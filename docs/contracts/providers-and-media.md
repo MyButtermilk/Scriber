@@ -143,7 +143,7 @@ Validate accepted authentication with a real download before reporting sign-in r
   provider StageResult remains the only safe way to continue without a second
   provider call.
 - Standard backend builds pin `pipecat-ai[silero]==1.14.0`. Regenerate both
-  constraint files with a Windows/CPython 3.14.9 resolution and keep them
+  constraint files with a Windows/CPython 3.15.3 resolution and keep them
   identical apart from their headers. Pipecat 1.8+ connects services inside
   `setup()` and holds frames until `StartFrame`; tests that drive a real
   service connection must patch the connector before `setup()` or drive

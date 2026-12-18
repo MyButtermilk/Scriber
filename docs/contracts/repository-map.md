@@ -568,7 +568,7 @@
 ### Packaging and scripts
 
 - `packaging/scriber-backend.spec`: PyInstaller onedir backend sidecar spec.
-- `packaging/wheels/numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl`:
+- `packaging/wheels/numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl`:
   locked no-external-BLAS NumPy product wheel for the frozen backend only. Its
   provenance and complete validation contract live in
   `packaging/wheels/numpy-noblas-wheel-lock-v1.json`; never install it into the
@@ -577,13 +577,12 @@
   independent clean builds must produce identical shipping bytes.
 - `packaging/cpython-windows-runtime-input-lock-v1.json`,
   `scripts/build_cpython_windows_runtime.ps1`, and
-  `scripts/perf/profiles/python-runtime/`: exact CPython 3.14.9/LLVM 19.1.7
+  `scripts/perf/profiles/python-runtime/`: exact CPython 3.15.3/LLVM 21.1.4
   runtime inputs, offline ClangCL/ThinLTO/PGO/tail builders, and the isolated
   `python-runtime-ab-v1` promotion profile. Shipping defaults to official
-  CPython 3.14.9 with JIT disabled unless installed FullLocal evidence promotes
-  a variant; microbenchmarks cannot select a product runtime. Stock PyInstaller
-  6.20 ignores `PYTHON_JIT` in its isolated embedded interpreter, so O1/C1/T1
-  currently fail the frozen runtime policy and are not eligible variants.
+  CPython 3.15.3 with JIT disabled unless installed FullLocal evidence promotes
+  a variant. Verify the frozen interpreter's effective state independently
+  for every JIT experiment. The official CP315 runtime enables tail calls.
   `scripts/run_python314_o0_full_local_correctness.ps1` measures the selected
   O0 fallback from a fresh installed tree but is explicitly not promotion
   evidence because it has no same-source A13 or rebooted AB/BA blocks.
@@ -591,9 +590,10 @@
   identity, 33 exact CP313 ABI tombstones, 43 exact CP313/UCRT runtime
   tombstones, and the one known empty runtime directory for the 3.14
   transition. Installer hooks may use only exact `Delete` and non-recursive
-  `RMDir` statements. Final acceptance compares a real v0.5.47 overlay
-  byte-for-byte with a clean CP314 install and preserves user data through
-  strict uninstall.
+  `RMDir` statements.
+- `packaging/python-315-upgrade-from-v0.5.169.json` binds the CP314 baseline
+  to the last published installer. Compare the upgraded tree byte-for-byte
+  with a clean CP315 install and preserve user data through strict uninstall.
 - `packaging/overlay-upgrade-from-v0.5.138.json`: public v0.5.138 installer
   identity plus the 48 files and 17 directories an overlay would otherwise
   keep after Pipecat 1.14 dropped NLTK/Punkt/regex and the dependency

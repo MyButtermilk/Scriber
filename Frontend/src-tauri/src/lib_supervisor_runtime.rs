@@ -1444,10 +1444,10 @@ fn python_runtime_environment(
     if policy.schema_version != 1 || policy.name != "scriber-python-runtime-policy" {
         return Err("Packaged Python runtime policy contract is unsupported.".to_string());
     }
-    if policy.python.version != "3.14.9" || policy.python.cache_tag != "cpython-314" {
-        return Err("Packaged Python runtime must be exactly CPython 3.14.9.".to_string());
+    if policy.python.version != "3.15.3" || policy.python.cache_tag != "cpython-315" {
+        return Err("Packaged Python runtime must be exactly CPython 3.15.3.".to_string());
     }
-    let expected_tail = policy.runtime_flavor == "ClangPgoTail";
+    let expected_tail = policy.runtime_flavor != "ClangPgo";
     if !matches!(
         policy.runtime_flavor.as_str(),
         "Official" | "ClangPgo" | "ClangPgoTail"
@@ -1476,19 +1476,19 @@ fn python_runtime_environment(
     if policy.variant_id != expected_variant {
         return Err("Packaged Python runtime variant is invalid.".to_string());
     }
-    if policy.python.dll.path != "_internal/python314.dll"
+    if policy.python.dll.path != "_internal/python315.dll"
         || policy.python.dll.length == 0
         || !is_lower_sha256(&policy.python.dll.sha256)
         || !is_lower_sha256(&policy.runtime_lock_sha256)
     {
         return Err("Packaged Python runtime identity is invalid.".to_string());
     }
-    let dll_path = spec.working_dir.join("_internal").join("python314.dll");
+    let dll_path = spec.working_dir.join("_internal").join("python315.dll");
     let dll_length = fs::metadata(&dll_path)
-        .map_err(|_| "Packaged python314.dll is missing.".to_string())?
+        .map_err(|_| "Packaged python315.dll is missing.".to_string())?
         .len();
     if dll_length != policy.python.dll.length {
-        return Err("Packaged python314.dll length does not match its policy.".to_string());
+        return Err("Packaged python315.dll length does not match its policy.".to_string());
     }
 
     Ok(PythonRuntimeChildEnvironment {

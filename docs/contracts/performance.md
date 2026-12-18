@@ -13,10 +13,10 @@ Already implemented and should not be regressed:
   representative pruned imports, and exercise Pipecat's sentencex
   segmentation without NLTK.
 - The Windows frozen backend uses the validated
-  `numpy-2.4.6+scriber.noblas.1` wheel through a work-root-local,
+  `numpy-2.5.5+scriber.noblas.1` wheel through a work-root-local,
   PyInstaller-child-only overlay. Keep wheel/lock/validator in both the internal
   runtime key and the normalized CI runtime key, while leaving requirements,
-  wheelhouse, pip-store, and build-venv identities on public NumPy `2.4.6`.
+  wheelhouse, pip-store, and build-venv identities on public NumPy `2.5.5`.
   The spec must fail closed on wheel path, import origin, version, metadata, and
   licenses; the frozen import probe must reject any external BLAS/LAPACK
   configuration or retained OpenBLAS file. SmartTurn may use only the pinned
@@ -341,7 +341,7 @@ Already implemented and should not be regressed:
   downloaded GitHub draft candidate before publication.
 - Cold Windows release producers and stdlib planners avoid redundant toolchain
   installs: `release-plan`, `prepare-tauri-cold`, and `release-qualification.yml`
-  use the runner's preinstalled Python `3.14` minor series for stdlib helper
+  use the runner's preinstalled Python `3.15` minor series for stdlib helper
   scripts (keeping `SCRIBER_RELEASE_PYTHON_VERSION` explicit for frozen-runtime
   probing and builds), and `prepare-backend-cold` validates restored Rust audio
   and diarization sidecar caches (`-ValidateRustWorkerCachesOnly`) before

@@ -399,13 +399,28 @@ $numpyWheelLock = Get-Content -LiteralPath $numpyWheelLockPath -Raw | ConvertFro
 $numpyWheelRelativePath = [string]$numpyWheelLock.artifact.relativePath
 if (
     [string]::IsNullOrWhiteSpace($numpyWheelRelativePath) -or
-    $numpyWheelRelativePath -notmatch '^packaging/wheels/numpy-[^/]+-cp314-cp314-win_amd64\.whl$'
+    $numpyWheelRelativePath -notmatch '^packaging/wheels/numpy-[^/]+-cp315-cp315-win_amd64\.whl$'
 ) {
-    throw "NumPy no-BLAS wheel lock does not reference the required CPython 3.14 Windows x64 wheel."
+    throw "NumPy no-BLAS wheel lock does not reference the required CPython 3.15 Windows x64 wheel."
 }
 
 $pythonDependencyEntries = New-EntryList
+$wheelDirectory = "packaging/wheels/cp315"
+$wheelLock = Get-Content -LiteralPath (Join-Path $repoRoot "$wheelDirectory/manifest.json") -Raw | ConvertFrom-Json
+$wheels = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot $wheelDirectory) -File -Filter "*.whl")
+if ($wheelLock.wheels.Count -ne 3 -or (Compare-Object @($wheelLock.wheels.file) @($wheels.Name) -CaseSensitive)) {
+    throw "The CPython 3.15 wheel inventory differs from the Windows manifest."
+}
+foreach ($wheel in $wheelLock.wheels) {
+    $relative = "$wheelDirectory/$($wheel.file)"
+    if ($wheel.file -cnotmatch '^[a-z0-9_]+-[0-9.]+-cp315-cp315-win_amd64\.whl$' -or
+        (Get-FileSha256 (Join-Path $repoRoot $relative)) -cne $wheel.sha256) {
+        throw "The locked Windows wheel is invalid: $relative"
+    }
+    Add-RawFileEntry -Entries $pythonDependencyEntries -Path $relative
+}
 foreach ($path in @(
+    "$wheelDirectory/manifest.json",
     "requirements-base.txt",
     "requirements-build.txt",
     "requirements-release-constraints.txt",
@@ -415,8 +430,8 @@ foreach ($path in @(
 )) {
     Add-RawFileEntry -Entries $pythonDependencyEntries -Path $path
 }
-$pythonDependencyEntries.Add("constant`tpython-version`t3.14.9")
-$pythonDependencyEntries.Add("constant`tpython-cache-tag`tcpython-314")
+$pythonDependencyEntries.Add("constant`tpython-version`t3.15.3")
+$pythonDependencyEntries.Add("constant`tpython-cache-tag`tcpython-315")
 $pythonDependencyEntries.Add("parameter`tpython-runtime-flavor`t$PythonRuntimeFlavor")
 $pythonDependencyEntries.Add("parameter`tpython-jit-mode`t$PythonJitMode")
 Write-KeyFile -Name "python-dependencies.txt" -Entries $pythonDependencyEntries

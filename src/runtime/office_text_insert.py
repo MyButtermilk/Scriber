@@ -75,12 +75,12 @@ def _focused_editor(api) -> _EditorIdentity | None:
 
 
 def _unicode_variant(text: str):
-    from comtypes.automation import VARIANT, VT_BSTR  # type: ignore[import-untyped]
+    from comtypes.automation import VARIANT, VT_BSTR
 
     api = ctypes.WinDLL("oleaut32")
     api.SysAllocStringLen.argtypes = [wintypes.LPCWSTR, ctypes.c_uint]
     api.SysAllocStringLen.restype = ctypes.c_void_p
-    # comtypes 1.4.16 passes Python len(str) to SysAllocStringLen. Windows
+    # comtypes 1.5.0 passes Python len(str) to SysAllocStringLen. Windows
     # expects UTF-16 units, so astral characters would truncate the string.
     value = VARIANT()
     value.vt = VT_BSTR
@@ -93,9 +93,9 @@ def _unicode_variant(text: str):
 @cache
 def _native_bindings():
     """Cache only DLL bindings and Python types, never an editor or COM interface."""
-    from comtypes import GUID  # type: ignore[import-untyped]
+    from comtypes import GUID
     from comtypes.automation import IDispatch
-    from comtypes.client.dynamic import Dispatch  # type: ignore[import-untyped]
+    from comtypes.client.dynamic import Dispatch
 
     api = ctypes.OleDLL("oleacc")
     api.AccessibleObjectFromWindow.argtypes = [

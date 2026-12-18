@@ -28,7 +28,7 @@ function Assert-LockedInterpreter {
     if (!(Test-Path -LiteralPath (Join-Path $slot "x64.complete") -PathType Leaf)) {
         throw "The setup-python completion marker is missing."
     }
-    $expected = @("python.exe", "python3.dll", "python314.dll")
+    $expected = @("python.exe", "python3.dll", "python315.dll")
     $pins = @($official.lockedInstalledFiles)
     if ($pins.Count -ne $expected.Count -or (Compare-Object $expected $pins.relativePath -CaseSensitive)) {
         throw "Incomplete Windows CPython file lock."

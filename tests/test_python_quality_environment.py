@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -18,6 +19,31 @@ def root(tmp_path: Path) -> Path:
         path.write_text("test input\n", encoding="utf-8")
     (tmp_path / "requirements-test-constraints.txt").write_text("pip==26.1.2\npytest==9.0.1\n", encoding="utf-8")
     return tmp_path
+
+
+def test_native_wheel_inputs_match_the_locked_windows_distributions() -> None:
+    setup.check_windows_wheels(setup.ROOT)
+    pins = setup.pinned_packages(setup.ROOT)
+    directory = setup.ROOT / "packaging/wheels/cp315"
+    assert {path.name for path in directory.glob("*.whl")} == {
+        f"{package}-{pins[package]}-cp315-cp315-win_amd64.whl" for package in ("loudness", "onnxruntime", "sentencex")
+    }
+
+
+def test_tampered_wheel_rejected_even_with_unchanged_cache_key(root: Path) -> None:
+    directory = root / "packaging/wheels/cp315"
+    wheels = []
+    for package in ("loudness", "onnxruntime", "sentencex"):
+        wheel = directory / f"{package}-1.0-cp315-cp315-win_amd64.whl"
+        wheel.write_bytes(package.encode())
+        wheels.append({"file": wheel.name, "sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()})
+    (directory / "manifest.json").write_text(json.dumps({"wheels": wheels}), encoding="utf-8")
+    setup.check_windows_wheels(root)
+    original = setup.cache_key(setup.environment_identity(root))
+    (directory / wheels[0]["file"]).write_bytes(b"changed")
+    assert setup.cache_key(setup.environment_identity(root)) == original
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        setup.check_windows_wheels(root)
 
 
 def _inventory(identity: dict) -> dict:
@@ -130,6 +156,8 @@ def test_invalid_cache_rebuilds_the_locked_environment_and_validates_again(root:
         "-m",
         "pip",
         "install",
+        "--find-links",
+        "packaging/wheels/cp315",
         "-c",
         "requirements-test-constraints.txt",
         "-c",

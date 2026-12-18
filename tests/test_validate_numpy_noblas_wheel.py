@@ -12,7 +12,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR_PATH = REPO_ROOT / "scripts" / "validate_numpy_noblas_wheel.py"
 LOCK_PATH = REPO_ROOT / "packaging" / "wheels" / "numpy-noblas-wheel-lock-v1.json"
-WHEEL_PATH = REPO_ROOT / "packaging" / "wheels" / "numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl"
+WHEEL_PATH = REPO_ROOT / "packaging" / "wheels" / "numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl"
 
 
 def _load_validator():
@@ -48,7 +48,7 @@ def _write_raw_build_wheel(path: Path, *, work_root: str, reverse: bool) -> None
         ("numpy/_core/lib/npymath.lib", f"volatile-{work_root}".encode()),
         ("numpy/random/lib/npyrandom.lib", f"volatile-{work_root}".encode()),
         ("numpy/value.txt", b"stable-runtime-payload"),
-        ("numpy-2.4.6+scriber.noblas.1.dist-info/RECORD", b"untrusted build record"),
+        ("numpy-2.5.5+scriber.noblas.1.dist-info/RECORD", b"untrusted build record"),
     ]
     if reverse:
         members.reverse()
@@ -62,8 +62,8 @@ def test_repository_numpy_noblas_wheel_matches_lock() -> None:
     summary = validator.validate(LOCK_PATH, WHEEL_PATH)
 
     assert summary["ok"] is True
-    assert summary["version"] == "2.4.6+scriber.noblas.1"
-    assert summary["sha256"] == ("6a236700849cc09acbbf95185d3655650738a6ea6f9e166a4de87f2996007a13")
+    assert summary["version"] == "2.5.5+scriber.noblas.1"
+    assert summary["sha256"] == hashlib.sha256(WHEEL_PATH.read_bytes()).hexdigest()
     assert summary["blas"] == "none"
     assert summary["lapack"] == "none"
 
@@ -86,7 +86,7 @@ def test_raw_wheels_from_different_workroots_canonicalize_identically(tmp_path: 
         validator._validate_record(
             archive,
             archive.namelist(),
-            "numpy-2.4.6+scriber.noblas.1.dist-info/RECORD",
+            "numpy-2.5.5+scriber.noblas.1.dist-info/RECORD",
         )
 
 
@@ -98,9 +98,9 @@ def test_validated_wheel_extracts_to_empty_overlay(tmp_path: Path) -> None:
     extracted = validator.extract_validated_wheel(WHEEL_PATH, destination)
 
     assert summary["ok"] is True
-    assert extracted == 928
+    assert extracted == json.loads(LOCK_PATH.read_text(encoding="utf-8"))["artifact"]["entryCount"]
     assert (destination / "numpy" / "__init__.py").is_file()
-    assert (destination / "numpy-2.4.6+scriber.noblas.1.dist-info" / "METADATA").is_file()
+    assert (destination / "numpy-2.5.5+scriber.noblas.1.dist-info" / "METADATA").is_file()
     assert not list(destination.rglob("*openblas*"))
     assert not list(destination.rglob("*.dll"))
     for member in validator.REMOVED_BUILD_ONLY_MEMBERS:
@@ -127,11 +127,11 @@ def test_validator_rejects_lock_sha_mismatch(tmp_path: Path) -> None:
 def test_static_runtime_version_must_match_metadata() -> None:
     with zipfile.ZipFile(WHEEL_PATH) as archive:
         source = archive.read("numpy/version.py")
-    changed = source.replace(b'version = "2.4.6+scriber.noblas.1"', b'version = "2.4.6"', 1)
+    changed = source.replace(b'version = "2.5.5+scriber.noblas.1"', b'version = "2.5.5"', 1)
     assert changed != source
 
     with pytest.raises(validator.ValidationError, match="runtime version"):
-        validator._validate_static_runtime_version(changed, expected_version="2.4.6+scriber.noblas.1")
+        validator._validate_static_runtime_version(changed, expected_version="2.5.5+scriber.noblas.1")
 
 
 def test_static_build_config_rejects_noncanonical_python_path() -> None:

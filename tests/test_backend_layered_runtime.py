@@ -299,8 +299,8 @@ def test_numpy_product_overlay_is_validated_safe_fail_closed_and_pyinstaller_sco
     assert "-m pip install" not in overlay_function
 
     assert 'numpy_version = str(numpy_artifact["version"])' in spec
-    assert 'numpy_artifact.get("pythonTag") != "cp314"' in spec
-    assert 'numpy_artifact.get("abiTag") != "cp314"' in spec
+    assert 'numpy_artifact.get("pythonTag") != "cp315"' in spec
+    assert 'numpy_artifact.get("abiTag") != "cp315"' in spec
     assert 'os.environ.get("SCRIBER_NUMPY_WHEEL_PATH")' in spec
     assert 'os.environ.get("SCRIBER_NUMPY_OVERLAY_ROOT")' in spec
     assert "numpy_wheel_path != expected_numpy_wheel" in spec
@@ -311,7 +311,7 @@ def test_numpy_product_overlay_is_validated_safe_fail_closed_and_pyinstaller_sco
     assert "Path(numpy_metadata_source).resolve() != expected_numpy_dist_info" in spec
     assert 'numpy_metadata_prefix + "METADATA" not in analysis_data_destinations' in spec
     assert 'destination.startswith(numpy_metadata_prefix + "licenses/")' in spec
-    assert 'destination.startswith("numpy-2.4.6.dist-info/")' in spec
+    assert 'destination.startswith("numpy-2.5.5.dist-info/")' in spec
     assert "pathex=[str(numpy_overlay_root)," in spec
 
 
@@ -331,7 +331,7 @@ def test_runtime_cache_key_source_excludes_application_code() -> None:
     assert '"requirements-release-constraints.txt"' in dependency_block
     assert '"packaging/cpython-windows-runtime-input-lock-v1.json"' in dependency_block
     assert "$numpyWheelRelativePath" in dependency_block
-    assert "cp314-cp314-win_amd64" in script
+    assert "cp315-cp315-win_amd64" in script
     assert '"packaging/wheels/numpy-noblas-wheel-lock-v1.json"' in dependency_block
     assert "python-runtime-flavor" in dependency_block
     assert "python-jit-mode" in dependency_block

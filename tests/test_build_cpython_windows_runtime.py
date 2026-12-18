@@ -13,14 +13,14 @@ def test_runtime_lock_binds_complete_matrix_and_exact_inputs() -> None:
     lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
     assert lock["lockContract"] == "ScriberCPythonWindowsRuntimeInputLockV1"
     assert lock["target"] == {
-        "pythonVersion": "3.14.9",
-        "cacheTag": "cpython-314",
+        "pythonVersion": "3.15.3",
+        "cacheTag": "cpython-315",
         "architecture": "win_amd64",
-        "cpythonTag": "v3.14.9",
+        "cpythonTag": "v3.15.3",
     }
     assert set(lock["buildMatrix"]) == {"A13", "O0", "O1", "C0", "C1", "T0", "T1", "K0"}
-    assert lock["customBuildInputs"]["llvm"]["version"] == "19.1.7"
-    assert lock["customBuildInputs"]["llvm"]["sizeBytes"] == 845236708
+    assert lock["customBuildInputs"]["llvm"]["version"] == "21.1.4"
+    assert lock["customBuildInputs"]["llvm"]["sizeBytes"] == 942593228
     assert re.fullmatch(r"[0-9a-f]{64}", lock["customBuildInputs"]["llvm"]["sha256"])
     visual_studio = lock["customBuildInputs"]["visualStudio"]
     assert visual_studio["installationVersion"] == "17.14.37516.0"
@@ -43,7 +43,25 @@ def test_runtime_lock_binds_complete_matrix_and_exact_inputs() -> None:
         "Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset",
     ]
     assert lock["customBuildInputs"]["windowsSdk"]["directoryVersion"] == "10.0.26100.0"
-    assert len(lock["customBuildInputs"]["hostPython"]["files"]) == 3
+    official = lock["officialRuntimes"]["O"]
+    assert official["version"] == lock["target"]["pythonVersion"]
+    assert official["cacheTag"] == lock["target"]["cacheTag"]
+    assert official["lockedInstalledFiles"] == lock["customBuildInputs"]["hostPython"]["files"]
+    assert (
+        [entry["relativePath"] for entry in official["lockedInstalledFiles"]]
+        == lock["requiredRuntimeOutputs"]
+        == [
+            "python.exe",
+            "python3.dll",
+            "python315.dll",
+        ]
+    )
+    assert {name for name, variant in lock["buildMatrix"].items() if variant["tailCallInterpreter"]} == {
+        "O0",
+        "O1",
+        "T0",
+        "T1",
+    }
     assert lock["customBuildInputs"]["externals"]
     for external in lock["customBuildInputs"]["externals"]:
         assert external["fileCount"] > 0
@@ -70,7 +88,7 @@ def test_clang_runtime_commands_preserve_upstream_pgo_tail_and_jit_contract() ->
     for arguments in clang.values():
         assert "-E" not in arguments
         assert "/p:PlatformToolset=ClangCL" in arguments
-        assert "/p:LLVMToolsVersion=19.1.7" in arguments
+        assert "/p:LLVMToolsVersion=21.1.4" in arguments
 
 
 def test_builder_is_offline_fail_closed_and_reuses_one_binary_family_per_jit_pair() -> None:
@@ -91,7 +109,7 @@ def test_builder_is_offline_fail_closed_and_reuses_one_binary_family_per_jit_pai
     assert '"IncludeLLVM", "GIT"' in source
     assert '"exit /b 1"' in source
     assert "Custom CPython identity probe did not emit valid JSON." in source
-    assert "Custom CPython build identity is not the isolated v3.14.9 archive identity." in source
+    assert "Custom CPython build identity is not the isolated v3.15.3 archive identity." in source
     assert '[string]$buildGitIdentity[0] -cne "CPython"' in source
     assert '[string]$buildGitIdentity[1] -cne ""' in source
     assert '[string]$buildGitIdentity[2] -cne ""' in source

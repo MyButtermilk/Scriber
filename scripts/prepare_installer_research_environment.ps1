@@ -125,6 +125,8 @@ if (-not (Test-Path -LiteralPath $resolvedBasePython -PathType Leaf)) {
 
 $resolvedRequirementsBase = Resolve-PlainFileUnderRoot -Root $RepoRoot -Path $RequirementsBase -Label "Base requirements"
 $resolvedRequirementsBuild = Resolve-PlainFileUnderRoot -Root $RepoRoot -Path $RequirementsBuild -Label "Build requirements"
+$releaseConstraints = Resolve-PlainFileUnderRoot -Root $RepoRoot -Path "requirements-release-constraints.txt" -Label "Release constraints"
+$nativeWheels = Assert-NoReparsePath -Root $RepoRoot -Path (Join-Path $RepoRoot "packaging/wheels/cp315") -Label "CPython wheels" -Recurse
 if ($EnvironmentName -eq "baseline") {
     $canonicalRequirementsBase = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "requirements-base.txt"))
     $canonicalRequirementsBuild = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot "requirements-build.txt"))
@@ -183,14 +185,8 @@ if ($RebuildWheelhouse -and (Test-Path -LiteralPath $wheelhouseRoot)) {
 
 if (-not (Test-Path -LiteralPath $wheelhouseRoot -PathType Container)) {
     New-Item -ItemType Directory -Force -Path $wheelhouseRoot | Out-Null
-    Invoke-Checked -Label "Building the locked research wheelhouse" -Command {
-        & $resolvedBasePython -m pip wheel `
-            --wheel-dir $wheelhouseRoot `
-            --prefer-binary `
-            -r $resolvedRequirementsBase `
-            -r $resolvedRequirementsBuild
-    }
-} elseif (-not (Test-Path -LiteralPath $wheelhouseManifest -PathType Leaf)) {
+}
+if (-not (Test-Path -LiteralPath $wheelhouseManifest -PathType Leaf)) {
     $existingWheels = @(Get-ChildItem -LiteralPath $wheelhouseRoot -Filter *.whl -File)
     if ($existingWheels.Count -gt 0) {
         throw "A pre-existing wheelhouse without an attested manifest cannot be reused. Use -RebuildWheelhouse."
@@ -198,6 +194,8 @@ if (-not (Test-Path -LiteralPath $wheelhouseRoot -PathType Container)) {
     Invoke-Checked -Label "Building the locked research wheelhouse" -Command {
         & $resolvedBasePython -m pip wheel `
             --wheel-dir $wheelhouseRoot `
+            --constraint $releaseConstraints `
+            --find-links $nativeWheels `
             --prefer-binary `
             -r $resolvedRequirementsBase `
             -r $resolvedRequirementsBuild
@@ -227,12 +225,14 @@ Invoke-Checked -Label "Installing runtime requirements from the locked wheelhous
     & $venvPython -m pip install `
         --no-index `
         --find-links $wheelhouseRoot `
+        --constraint $releaseConstraints `
         -r $resolvedRequirementsBase
 }
 Invoke-Checked -Label "Installing build requirements from the locked wheelhouse" -Command {
     & $venvPython -m pip install `
         --no-index `
         --find-links $wheelhouseRoot `
+        --constraint $releaseConstraints `
         -r $resolvedRequirementsBuild
 }
 Invoke-Checked -Label "Validating the research Python dependency graph" -Command {

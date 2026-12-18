@@ -84,7 +84,7 @@ BLOCKED_FROZEN_YT_DLP_IMPORTS: tuple[str, ...] = (
 )
 
 REQUIRED_FROZEN_EXPORT_IMPORTS: tuple[str, ...] = ("src.export",)
-FROZEN_NUMPY_VERSION = "2.4.6+scriber.noblas.1"
+FROZEN_NUMPY_VERSION = "2.5.5+scriber.noblas.1"
 
 FROZEN_EXPORT_COMPAT_IMPORTS: tuple[str, ...] = (
     "PIL",
@@ -92,7 +92,7 @@ FROZEN_EXPORT_COMPAT_IMPORTS: tuple[str, ...] = (
     "reportlab.platypus",
 )
 
-PYTHON314_NATIVE_RUNTIME_IMPORTS: tuple[str, ...] = (
+PYTHON315_NATIVE_RUNTIME_IMPORTS: tuple[str, ...] = (
     "aiohttp",
     "comtypes",
     "compression.zstd",
@@ -472,11 +472,11 @@ def check_frozen_text_export_graph(
     return []
 
 
-def check_python314_native_runtime(
+def check_python315_native_runtime(
     *,
     import_module: Callable[[str], object] = importlib.import_module,
 ) -> list[dict[str, str]]:
-    """Exercise the CP314 native/stdlib surface used by source and frozen builds."""
+    """Exercise the CP315 native/stdlib surface used by source and frozen builds."""
 
     active_module = "unknown"
     com_initialized = False
@@ -485,7 +485,7 @@ def check_python314_native_runtime(
     sqlite_connection: object | None = None
     try:
         loaded: dict[str, object] = {}
-        for module_name in PYTHON314_NATIVE_RUNTIME_IMPORTS:
+        for module_name in PYTHON315_NATIVE_RUNTIME_IMPORTS:
             active_module = module_name
             loaded[module_name] = import_module(module_name)
 
@@ -526,7 +526,7 @@ def check_python314_native_runtime(
 
         active_module = "compression.zstd"
         zstd = loaded["compression.zstd"]
-        zstd_payload = b"scriber-python314" * 128
+        zstd_payload = b"scriber-python315" * 128
         if zstd.decompress(zstd.compress(zstd_payload)) != zstd_payload:
             raise RuntimeError("Zstandard round trip failed")
 
@@ -580,8 +580,8 @@ def check_python314_native_runtime(
         sqlite3 = loaded["sqlite3"]
         sqlite_connection = sqlite3.connect(":memory:")
         sqlite_connection.execute("CREATE TABLE smoke(value INTEGER)")
-        sqlite_connection.execute("INSERT INTO smoke VALUES (314)")
-        if sqlite_connection.execute("SELECT value FROM smoke").fetchone() != (314,):
+        sqlite_connection.execute("INSERT INTO smoke VALUES (315)")
+        if sqlite_connection.execute("SELECT value FROM smoke").fetchone() != (315,):
             raise RuntimeError("SQLite round trip failed")
 
         active_module = "ssl"
@@ -591,8 +591,8 @@ def check_python314_native_runtime(
     except Exception as exc:
         return [
             {
-                "module": f"python314-native-runtime:{active_module}",
-                "reason": "functional CPython 3.14 source/frozen native dependency surface",
+                "module": f"python315-native-runtime:{active_module}",
+                "reason": "functional CPython 3.15 source/frozen native dependency surface",
                 "error": f"{type(exc).__name__}: native runtime probe failed",
             }
         ]
@@ -910,7 +910,7 @@ def check_runtime_requirements() -> list[dict[str, str]]:
         *check_package_versions(),
         *check_frozen_youtube_only_yt_dlp(),
         *check_frozen_text_export_graph(),
-        *check_python314_native_runtime(),
+        *check_python315_native_runtime(),
         *check_provider_initialization_matrix(),
         *check_frozen_build_tool_pruning(),
         *check_frozen_docstring_pruning(),

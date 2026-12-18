@@ -18,13 +18,13 @@ from scripts.verify_smart_turn_numpy_equivalence import (
 
 def _wheel_identity(*, core_sha256: str = "a" * 64) -> dict:
     return {
-        "name": "numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl",
+        "name": "numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl",
         "length": 1234,
         "sha256": "e" * 64,
         "coreSha256": core_sha256,
         "recordSha256": "f" * 64,
         "entryCount": 928,
-        "recordPath": "numpy-2.4.6+scriber.noblas.1.dist-info/RECORD",
+        "recordPath": "numpy-2.5.5+scriber.noblas.1.dist-info/RECORD",
     }
 
 
@@ -48,8 +48,8 @@ def _payload(
         }
     return {
         "role": role,
-        "pythonVersion": "3.14.6",
-        "pythonCacheTag": "cpython-314",
+        "pythonVersion": "3.15.3",
+        "pythonCacheTag": "cpython-315",
         "numpyVersion": version,
         "buildDependencies": {
             "blas": "none" if "+scriber" in version else "scipy-openblas",
@@ -96,8 +96,8 @@ def _payload(
 
 def test_equivalent_public_and_no_blas_payloads_are_accepted() -> None:
     wheel = _wheel_identity()
-    baseline = _payload("2.4.6", role="baseline")
-    candidate = _payload("2.4.6+scriber.noblas.1", role="candidate", wheel_identity=wheel)
+    baseline = _payload("2.5.5", role="baseline")
+    candidate = _payload("2.5.5+scriber.noblas.1", role="candidate", wheel_identity=wheel)
 
     ok, errors = compare_payloads(
         baseline,
@@ -117,8 +117,8 @@ def test_current_release_package_versions_are_accepted_and_drift_is_rejected(tmp
         if line.startswith(("onnxruntime==", "pipecat-ai=="))
     )
     wheel = _wheel_identity()
-    baseline = _payload("2.4.6", role="baseline")
-    candidate = _payload("2.4.6+scriber.noblas.1", role="candidate")
+    baseline = _payload("2.5.5", role="baseline")
+    candidate = _payload("2.5.5+scriber.noblas.1", role="candidate")
     for payload in (baseline, candidate):
         payload["packageVersions"] = dict(pins)
 
@@ -150,8 +150,8 @@ def test_current_release_package_versions_are_accepted_and_drift_is_rejected(tmp
 
 def test_feature_probability_and_decision_drift_fail_closed() -> None:
     wheel = _wheel_identity()
-    baseline = _payload("2.4.6", role="baseline")
-    candidate = _payload("2.4.6+scriber.noblas.1", role="candidate", wheel_identity=wheel)
+    baseline = _payload("2.5.5", role="baseline")
+    candidate = _payload("2.5.5+scriber.noblas.1", role="candidate", wheel_identity=wheel)
     candidate["features"] = {**candidate["features"], "sha256": "c" * 64}
     candidate["probability"] = 0.7501
     candidate["prediction"] = 0
@@ -174,8 +174,8 @@ def test_feature_probability_and_decision_drift_fail_closed() -> None:
 
 def test_fixture_model_package_and_acceleration_drift_fail_closed() -> None:
     wheel = _wheel_identity()
-    baseline = _payload("2.4.6", role="baseline")
-    candidate = _payload("2.4.6+scriber.noblas.1", role="candidate", wheel_identity=wheel)
+    baseline = _payload("2.5.5", role="baseline")
+    candidate = _payload("2.5.5+scriber.noblas.1", role="candidate", wheel_identity=wheel)
     candidate["packageVersions"] = {**candidate["packageVersions"], "onnxruntime": "0.0.0"}
     candidate["fixture"] = {**candidate["fixture"], "pcmS16leSha256": "7" * 64}
     candidate["models"] = {**candidate["models"], "melFiltersSha256": "8" * 64}
@@ -198,8 +198,8 @@ def test_fixture_model_package_and_acceleration_drift_fail_closed() -> None:
 
 def test_candidate_must_match_the_complete_locked_no_blas_wheel() -> None:
     wheel = _wheel_identity(core_sha256="d" * 64)
-    baseline = _payload("2.4.6", role="baseline")
-    candidate = _payload("2.4.6+scriber.noblas.1", role="candidate")
+    baseline = _payload("2.5.5", role="baseline")
+    candidate = _payload("2.5.5+scriber.noblas.1", role="candidate")
 
     ok, errors = compare_payloads(
         baseline,
@@ -227,18 +227,18 @@ def _record_bytes(rows: list[tuple[str, str, str]]) -> bytes:
 
 
 def _tiny_numpy_wheel(tmp_path: Path) -> tuple[Path, Path, str]:
-    dist_info = "numpy-2.4.6+scriber.noblas.1.dist-info"
+    dist_info = "numpy-2.5.5+scriber.noblas.1.dist-info"
     files = {
-        "numpy/__init__.py": b'__version__ = "2.4.6+scriber.noblas.1"\n',
-        "numpy/_core/_multiarray_umath.cp314-win_amd64.pyd": b"test-pyd",
-        f"{dist_info}/METADATA": b"Name: numpy\nVersion: 2.4.6+scriber.noblas.1\n",
-        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nTag: cp314-cp314-win_amd64\n",
+        "numpy/__init__.py": b'__version__ = "2.5.5+scriber.noblas.1"\n',
+        "numpy/_core/_multiarray_umath.cp315-win_amd64.pyd": b"test-pyd",
+        f"{dist_info}/METADATA": b"Name: numpy\nVersion: 2.5.5+scriber.noblas.1\n",
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nTag: cp315-cp315-win_amd64\n",
     }
     record_name = f"{dist_info}/RECORD"
     rows = [(name, _record_digest(data), str(len(data))) for name, data in sorted(files.items())]
     rows.append((record_name, "", ""))
     wheel_record = _record_bytes(rows)
-    wheel = tmp_path / "numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl"
+    wheel = tmp_path / "numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         for name, data in files.items():
             archive.writestr(name, data)
@@ -270,7 +270,7 @@ def test_candidate_record_verifier_rejects_a_tampered_wheel_file(tmp_path: Path)
     assert summary["verified"] is True
     assert summary["wheelEntriesVerified"] == 4
 
-    (site_root / "numpy/_core/_multiarray_umath.cp314-win_amd64.pyd").write_bytes(b"tampered")
+    (site_root / "numpy/_core/_multiarray_umath.cp315-win_amd64.pyd").write_bytes(b"tampered")
 
     with pytest.raises(RuntimeError, match="differs from the wheel"):
         equivalence._verify_installed_distribution_matches_wheel(

@@ -23,8 +23,8 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
-PUBLIC_NUMPY_VERSION = "2.4.6"
-SCRIBER_NUMPY_VERSION = "2.4.6+scriber.noblas.1"
+PUBLIC_NUMPY_VERSION = "2.5.5"
+SCRIBER_NUMPY_VERSION = "2.5.5+scriber.noblas.1"
 PROBABILITY_ABS_TOLERANCE = 1e-7
 SMART_TURN_PACKAGES = ("onnxruntime", "pipecat-ai")
 NUMPY_WHEEL_LOCK_PATH = Path("packaging/wheels/numpy-noblas-wheel-lock-v1.json")

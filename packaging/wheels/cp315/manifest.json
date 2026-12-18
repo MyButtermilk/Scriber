@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "pythonVersion": "3.15.3",
+  "platformTag": "win_amd64",
+  "wheels": [
+    {
+      "file": "loudness-0.2.0-cp315-cp315-win_amd64.whl",
+      "sha256": "03c6422fddc3b2573ae1f54c2235652ce27f10708c1a085a99153eeebcf291f6",
+      "source": "https://files.pythonhosted.org/packages/c6/38/ba4379e1725ab776c9b1ee795841899d5678f0c362a95597d91cfe32e459/loudness-0.2.0.tar.gz#sha256=282da508fc3251fccc132973d7e3dc32e1b7388f6328a3ee168708ce47cb7576",
+      "buildRun": "https://github.com/MyButtermilk/Scriber/actions/runs/50167283277"
+    },
+    {
+      "file": "onnxruntime-1.32.0-cp315-cp315-win_amd64.whl",
+      "sha256": "f7e2c6d1cc68ce879b8309e963a23d003430abacc7c9306b19665ecf8a49925d",
+      "source": "https://github.com/microsoft/onnxruntime/tree/fab30a46491a40f5e4c968b80e8a59acbbb91b53",
+      "buildRun": "https://github.com/MyButtermilk/Scriber/actions/runs/50180909674"
+    },
+    {
+      "file": "sentencex-1.0.32-cp315-cp315-win_amd64.whl",
+      "sha256": "158bdbb0238347e47eafe9f4acef5ec1a54abec881cd271684de89b9ff878918",
+      "source": "https://files.pythonhosted.org/packages/4c/3e/1b812c476abc8b8d59c78a460e0a1c93c64bfd101c6c19a98625bea41f3c/sentencex-1.0.32.tar.gz#sha256=322b2501ceada10fc44d356216955047714e2a46d7c253d5281a9b6a834fe86c",
+      "buildRun": "https://github.com/MyButtermilk/Scriber/actions/runs/50167283277"
+    }
+  ]
+}

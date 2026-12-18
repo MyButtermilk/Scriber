@@ -31,7 +31,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$script:Contract = "ScriberPython314O0FullLocalCorrectnessV1"
+$script:Contract = "ScriberPython315O0FullLocalCorrectnessV1"
 $script:AttestationName = "scriber-autoresearch-runtime-attestation.json"
 
 function Get-NormalizedFullPath {
@@ -317,50 +317,7 @@ function Get-HostPolicy {
 
 function Assert-O0Runtime {
     param([Parameter(Mandatory = $true)][string]$InstallRoot)
-    $manifestPath = Join-Path $InstallRoot "backend\runtime-layer-manifest.json"
-    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-        throw "missing_runtime_layer_manifest"
-    }
-    $manifest = Read-JsonFile -Path $manifestPath
-    $policy = $manifest.runtimePolicy
-    if (
-        [string]$policy.python.version -cne "3.14.9" -or
-        [string]$policy.python.cacheTag -cne "cpython-314" -or
-        [string]$policy.runtimeFlavor -cne "Official" -or
-        [string]$policy.variantId -cne "O0" -or
-        [bool]$policy.tailCallInterpreter -or
-        [bool]$policy.jit.expected -or
-        [bool]$policy.jit.active
-    ) {
-        throw "runtime_is_not_official_o0"
-    }
-    $python314 = Join-Path $InstallRoot "backend\_internal\python314.dll"
-    if (-not (Test-Path -LiteralPath $python314 -PathType Leaf)) {
-        throw "missing_python314_dll"
-    }
-    $cp313Artifacts = @(
-        Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force |
-            Where-Object {
-                $_.Name -ieq "python313.dll" -or
-                $_.Name -match "\.cp313-win_amd64\.pyd$"
-            }
-    )
-    if ($cp313Artifacts.Count -ne 0) {
-        throw "python313_artifact_present"
-    }
-    return [ordered]@{
-        pythonVersion = [string]$policy.python.version
-        cacheTag = [string]$policy.python.cacheTag
-        runtimeFlavor = [string]$policy.runtimeFlavor
-        variantId = [string]$policy.variantId
-        tailCallInterpreter = [bool]$policy.tailCallInterpreter
-        jitAvailable = [bool]$policy.jit.available
-        jitExpected = [bool]$policy.jit.expected
-        jitActive = [bool]$policy.jit.active
-        python314DllSha256 = Get-Sha256Hex -Path $python314
-        runtimeManifestSha256 = Get-Sha256Hex -Path $manifestPath
-        cp313ArtifactCount = $cp313Artifacts.Count
-    }
+    return & (Join-Path $PSScriptRoot "assert_python315_o0_runtime.ps1") -InstallRoot $InstallRoot
 }
 
 function Invoke-StrictUninstall {

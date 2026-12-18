@@ -18,8 +18,8 @@ from backend_runtime.contract import (
     PYTHON_RUNTIME_POLICY_SCHEMA_VERSION,
 )
 
-TARGET_PYTHON_VERSION = "3.14.9"
-TARGET_CACHE_TAG = "cpython-314"
+TARGET_PYTHON_VERSION = "3.15.3"
+TARGET_CACHE_TAG = "cpython-315"
 RUNTIME_FLAVORS = frozenset({"Official", "ClangPgo", "ClangPgoTail"})
 RUNTIME_VARIANTS = {
     ("Official", False): "O0",
@@ -105,7 +105,7 @@ def validate_runtime_policy_payload(
     if flavor not in RUNTIME_FLAVORS:
         raise RuntimePolicyError("Python runtime flavor is unsupported.")
     tail_enabled = _bool(payload.get("tailCallInterpreter"), "Tail-call interpreter state")
-    if tail_enabled != (flavor == "ClangPgoTail"):
+    if tail_enabled != (flavor in {"Official", "ClangPgoTail"}):
         raise RuntimePolicyError("Python runtime flavor and tail-call state disagree.")
 
     expected_compiler = payload.get("compiler")
@@ -131,21 +131,21 @@ def validate_runtime_policy_payload(
         or actual_version != TARGET_PYTHON_VERSION
         or actual_cache_tag != TARGET_CACHE_TAG
     ):
-        raise RuntimePolicyError("Packaged Python must be exactly CPython 3.14.9.")
+        raise RuntimePolicyError("Packaged Python must be exactly CPython 3.15.3.")
 
     dll = python.get("dll")
     if not isinstance(dll, dict):
         raise RuntimePolicyError("Python DLL identity is missing.")
-    if dll.get("path") != "_internal/python314.dll":
+    if dll.get("path") != "_internal/python315.dll":
         raise RuntimePolicyError("Python DLL path is unsupported.")
-    dll_path = root / "_internal" / "python314.dll"
+    dll_path = root / "_internal" / "python315.dll"
     if not dll_path.is_file():
-        raise RuntimePolicyError("python314.dll is missing from the packaged runtime.")
+        raise RuntimePolicyError("python315.dll is missing from the packaged runtime.")
     expected_length = dll.get("length")
     if not isinstance(expected_length, int) or expected_length <= 0 or dll_path.stat().st_size != expected_length:
-        raise RuntimePolicyError("python314.dll length does not match its policy.")
+        raise RuntimePolicyError("python315.dll length does not match its policy.")
     if _sha(dll.get("sha256"), "Python DLL checksum") != _sha256(dll_path):
-        raise RuntimePolicyError("python314.dll checksum does not match its policy.")
+        raise RuntimePolicyError("python315.dll checksum does not match its policy.")
 
     runtime_lock_sha = _sha(payload.get("runtimeLockSha256"), "Runtime lock checksum")
     jit = payload.get("jit")

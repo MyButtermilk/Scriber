@@ -898,7 +898,7 @@ def inspect_pyinstaller_executable(
     carchive_regions: list[tuple[int, int, str]] = []
     for name, value in archive.toc.items():
         if not isinstance(value, tuple) or len(value) != 5:
-            raise InventoryError("Unexpected PyInstaller 6.20 CArchive TOC shape.")
+            raise InventoryError("Unexpected PyInstaller CArchive TOC shape.")
         entry_offset, data_length, uncompressed_length, compression_flag, typecode = value
         if any(isinstance(item, bool) or not isinstance(item, int) for item in value[:4]):
             raise InventoryError(f"Invalid CArchive numeric fields for entry: {name}")
@@ -948,7 +948,7 @@ def inspect_pyinstaller_executable(
     with backend_exe.open("rb") as handle:
         for module_name, value in pyz_reader.toc.items():
             if not isinstance(value, tuple) or len(value) != 3:
-                raise InventoryError("Unexpected PyInstaller 6.20 PYZ TOC shape.")
+                raise InventoryError("Unexpected PyInstaller PYZ TOC shape.")
             typecode, offset, length = value
             if any(isinstance(item, bool) or not isinstance(item, int) for item in (typecode, offset, length)):
                 raise InventoryError(f"Invalid PYZ fields for module: {module_name}")

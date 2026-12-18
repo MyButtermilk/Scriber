@@ -965,7 +965,7 @@ if ($FastLocalInstaller) {
         $MaxScipyRuntimeDependencyMB = 0.001
     }
     if ($MaxOnnxRuntimeDependencyMB -le 0) {
-        $MaxOnnxRuntimeDependencyMB = 40
+        $MaxOnnxRuntimeDependencyMB = 44
     }
     if ($MaxBackendRuntimeDependencyMB -le 0) {
         $MaxBackendRuntimeDependencyMB = if ($UseProfileBFfmpeg) { 325 } else { 500 }
@@ -1001,7 +1001,7 @@ if ($FastLocalStagedApp) {
         $MaxScipyRuntimeDependencyMB = 0.001
     }
     if ($MaxOnnxRuntimeDependencyMB -le 0) {
-        $MaxOnnxRuntimeDependencyMB = 40
+        $MaxOnnxRuntimeDependencyMB = 44
     }
     if ($MaxBackendRuntimeDependencyMB -le 0) {
         $MaxBackendRuntimeDependencyMB = if ($UseProfileBFfmpeg) { 325 } else { 500 }

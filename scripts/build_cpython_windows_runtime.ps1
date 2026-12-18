@@ -182,10 +182,10 @@ if (-not $InputCacheRoot) {
     $InputCacheRoot = Join-Path $repoRoot "build\runtime-input-cache"
 }
 if (-not $ExternalsRoot) {
-    $ExternalsRoot = Join-Path $InputCacheRoot "cpython-3.14.9-externals"
+    $ExternalsRoot = Join-Path $InputCacheRoot "cpython-3.15.3-externals"
 }
 if (-not $HostPythonRoot) {
-    $HostPythonRoot = Join-Path $repoRoot "build\python-3.14.9-official"
+    $HostPythonRoot = Join-Path $repoRoot "build\python-3.15.3-official"
 }
 if (-not $OfficialA13Root) {
     $OfficialA13Root = Join-Path $repoRoot "build\python-3.13.14-official"
@@ -204,8 +204,10 @@ $lock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Jso
 if (
     [string]$lock.lockContract -cne "ScriberCPythonWindowsRuntimeInputLockV1" -or
     [int]$lock.schemaVersion -ne 1 -or
-    [string]$lock.target.pythonVersion -cne "3.14.9" -or
-    [string]$lock.target.cpythonTag -cne "v3.14.9"
+    [string]$lock.target.pythonVersion -cne "3.15.3" -or
+    [string]$lock.target.cacheTag -cne "cpython-315" -or
+    [string]$lock.target.architecture -cne "win_amd64" -or
+    [string]$lock.target.cpythonTag -cne "v3.15.3"
 ) {
     throw "The CPython Windows runtime input lock has an unsupported identity."
 }
@@ -265,6 +267,11 @@ if ($isOfficial) {
                     throw "Official Python installer exited with code $($process.ExitCode)"
                 }
             }
+            if ($officialKey -eq "O") {
+                foreach ($fileLock in $officialLock.lockedInstalledFiles) {
+                    Assert-LockedFile -Path (Join-Path $temporaryFamily ([string]$fileLock.relativePath)) -LockEntry $fileLock -Label "O family output"
+                }
+            }
             $pythonPath = Join-Path $temporaryFamily "python.exe"
             $reportedIdentity = (& $pythonPath -c "import json,sys; print(json.dumps({'version': '.'.join(map(str, sys.version_info[:3])), 'cacheTag': sys.implementation.cache_tag}, sort_keys=True))")
             if ($LASTEXITCODE -ne 0) {
@@ -276,11 +283,6 @@ if ($isOfficial) {
                 [string]$reportedIdentity.cacheTag -cne [string]$officialLock.cacheTag
             ) {
                 throw "Official Python identity does not match the locked version and cache tag."
-            }
-            if ($officialKey -eq "O") {
-                foreach ($fileLock in $officialLock.lockedInstalledFiles) {
-                    Assert-LockedFile -Path (Join-Path $temporaryFamily ([string]$fileLock.relativePath)) -LockEntry $fileLock -Label "O family output"
-                }
             }
             $runtimeOutputs = @()
             $requiredOutputs = if ($Variant -eq "A13") {
@@ -308,7 +310,7 @@ if ($isOfficial) {
                 pythonVersion = [string]$officialLock.version
                 cacheTag = [string]$officialLock.cacheTag
                 compiler = "official-cpython-windows"
-                tailCallInterpreter = $false
+                tailCallInterpreter = [bool]$variantLock.tailCallInterpreter
                 jitAvailable = ($Variant -ne "A13")
                 runtimeLockSha256 = $lockSha256
                 builderSha256 = $builderSha256
@@ -528,16 +530,14 @@ print(json.dumps({
             $buildGitIdentity = @($buildIdentity.git)
             if (
                 @($buildIdentity.versionInfo).Count -ne 3 -or
-                [int]$buildIdentity.versionInfo[0] -ne 3 -or
-                [int]$buildIdentity.versionInfo[1] -ne 14 -or
-                [int]$buildIdentity.versionInfo[2] -ne 6 -or
-                [string]$buildIdentity.cacheTag -cne "cpython-314" -or
+                ($buildIdentity.versionInfo -join ".") -cne [string]$lock.target.pythonVersion -or
+                [string]$buildIdentity.cacheTag -cne [string]$lock.target.cacheTag -or
                 $buildGitIdentity.Count -ne 3 -or
                 [string]$buildGitIdentity[0] -cne "CPython" -or
                 [string]$buildGitIdentity[1] -cne "" -or
                 [string]$buildGitIdentity[2] -cne ""
             ) {
-                throw "Custom CPython build identity is not the isolated v3.14.9 archive identity."
+                throw "Custom CPython build identity is not the isolated v3.15.3 archive identity."
             }
             $runtimeOutputs = @()
             foreach ($relativePath in $lock.requiredRuntimeOutputs) {
@@ -556,9 +556,9 @@ print(json.dumps({
                 schemaVersion = 1
                 family = [string]$variantLock.family
                 runtimeFlavor = [string]$variantLock.runtimeFlavor
-                pythonVersion = "3.14.9"
-                cacheTag = "cpython-314"
-                compiler = "ClangCL 19.1.7 ThinLTO PGO=$($familyPrefix -ne 'K')"
+                pythonVersion = [string]$lock.target.pythonVersion
+                cacheTag = [string]$lock.target.cacheTag
+                compiler = "ClangCL $($llvmLock.version) ThinLTO PGO=$($familyPrefix -ne 'K')"
                 tailCallInterpreter = [bool]$variantLock.tailCallInterpreter
                 jitAvailable = ($familyPrefix -ne "K")
                 runtimeLockSha256 = $lockSha256

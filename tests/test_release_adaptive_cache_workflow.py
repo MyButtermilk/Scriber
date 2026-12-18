@@ -126,7 +126,7 @@ def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparati
     plan = jobs["release-plan"]
     selector = next(step for step in plan["steps"] if step.get("id") == "quality-source")
     planner_python = next(step for step in plan["steps"] if step.get("name") == "Set up release planning Python")
-    assert planner_python["with"]["python-version"] == "3.14"
+    assert planner_python["with"]["python-version"] == "3.15"
     planner_path = next(step for step in plan["steps"] if step.get("id") == "release-path")
     assert "-PythonVersion $env:SCRIBER_RELEASE_PYTHON_VERSION" in planner_path["run"]
     assert plan["steps"].index(planner_python) < plan["steps"].index(selector)
@@ -596,7 +596,7 @@ def test_numpy_overlay_lock_invalidates_only_python_product_cache_keys(
         for name in changed:
             manifest = after[name]
             assert b"packaging/wheels/numpy-noblas-wheel-lock-v1.json" in manifest
-            assert b"packaging/wheels/numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl" in manifest
+            assert b"packaging/wheels/numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl" in manifest
         for name in ("backend-runtime.txt", "backend-sidecar.txt"):
             assert b"scripts/validate_numpy_noblas_wheel.py" in after[name]
     finally:
@@ -647,7 +647,7 @@ def test_runtime_cache_validator_roundtrip_and_tamper_rejection() -> None:
             "name": "scriber-frozen-python-runtime",
             "revision": RUNTIME_CONTRACT_REVISION,
         },
-        "python": {"version": "3.14.9", "cacheTag": "cpython-314"},
+        "python": {"version": "3.15.3", "cacheTag": "cpython-315"},
     }
     inner_key = hashlib.sha256(_compact(input_manifest).encode()).hexdigest()
     runtime_files = [
@@ -663,7 +663,7 @@ def test_runtime_cache_validator_roundtrip_and_tamper_rejection() -> None:
             "name": "scriber-frozen-python-runtime",
             "revision": RUNTIME_CONTRACT_REVISION,
         },
-        "python": {"version": "3.14.9", "cacheTag": "cpython-314"},
+        "python": {"version": "3.15.3", "cacheTag": "cpython-315"},
         "executable": {"sha256": _sha256(executable), "length": executable.stat().st_size},
         "content": {"fileCount": 2, "treeSha256": tree_sha, "files": runtime_files},
     }
@@ -739,7 +739,7 @@ def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_ca
     build_names = [step["name"] for step in build_steps]
     qualification = _load_workflow(".github/workflows/release-qualification.yml")
 
-    assert tauri_steps["Set up Python"]["with"]["python-version"] == "3.14"
+    assert tauri_steps["Set up Python"]["with"]["python-version"] == "3.15"
 
     assert backend_names.index("Restore finished component fallbacks in parallel") < backend_names.index(
         "Resolve Rust worker caches"
@@ -775,4 +775,4 @@ def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_ca
 
     for job_name in ("qualification-plan", "reuse-main-quality", "qualification-contract"):
         steps = {step["name"]: step for step in qualification["jobs"][job_name]["steps"]}
-        assert steps["Set up Python"]["with"]["python-version"] == "3.14"
+        assert steps["Set up Python"]["with"]["python-version"] == "3.15"

@@ -207,8 +207,8 @@ function Test-ManifestFileSet {
 
 Write-GitHubOutput -Name "usable" -Value "false"
 
-if ($PythonVersion -ne '3.14.9') {
-    throw "Cold backend product requires exact Python 3.14.9."
+if ($PythonVersion -ne '3.15.3') {
+    throw "Cold backend product requires exact Python 3.15.3."
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path

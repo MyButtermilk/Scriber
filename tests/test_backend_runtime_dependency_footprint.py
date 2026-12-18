@@ -17,7 +17,7 @@ def write_fake_sidecar(root: Path) -> Path:
         "onnxruntime/capi/onnxruntime_pybind11_state.pyd": b"p" * 4096,
         "google/__init__.py": b"",
         "grpc/_cython/cygrpc.pyd": b"r" * 1024,
-        "lxml/etree.cp314-win_amd64.pyd": b"l" * 1024,
+        "lxml/etree.cp315-win_amd64.pyd": b"l" * 1024,
     }
     sidecar_files = {
         "tools/ffmpeg/ffmpeg.exe": b"f" * 20480,

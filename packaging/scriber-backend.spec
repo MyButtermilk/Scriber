@@ -21,11 +21,11 @@ numpy_lock = json.loads(numpy_lock_path.read_text(encoding="utf-8"))
 numpy_artifact = numpy_lock["artifact"]
 numpy_version = str(numpy_artifact["version"])
 if (
-    numpy_artifact.get("pythonTag") != "cp314"
-    or numpy_artifact.get("abiTag") != "cp314"
+    numpy_artifact.get("pythonTag") != "cp315"
+    or numpy_artifact.get("abiTag") != "cp315"
     or numpy_artifact.get("platformTag") != "win_amd64"
 ):
-    raise RuntimeError("PyInstaller requires the locked CPython 3.14 Windows x64 NumPy wheel")
+    raise RuntimeError("PyInstaller requires the locked CPython 3.15 Windows x64 NumPy wheel")
 expected_numpy_wheel = (repo_root / str(numpy_artifact["relativePath"])).resolve()
 numpy_wheel_value = os.environ.get("SCRIBER_NUMPY_WHEEL_PATH")
 numpy_overlay_value = os.environ.get("SCRIBER_NUMPY_OVERLAY_ROOT")
@@ -292,7 +292,7 @@ hiddenimports += list(HUGGINGFACE_HUB_REQUIRED_HIDDEN_IMPORTS)
 # Scriber does not expose. Analysis resolves those names to tiny packaging-only
 # compatibility modules. Pillow binaries and the real document libraries and
 # their data stay out of the installer. lxml.etree remains solely as a native
-# CP314 qualification dependency and is bounded by the local PyInstaller hook.
+# CP315 qualification dependency and is bounded by the local PyInstaller hook.
 
 yt_dlp_modules, excluded_yt_dlp_extractor_modules = partition_yt_dlp_modules(
     collect_submodules("yt_dlp")
@@ -469,8 +469,8 @@ if (
 ):
     raise RuntimeError("Frozen runtime is missing custom NumPy metadata or licenses")
 if any(
-    destination == "numpy-2.4.6.dist-info"
-    or destination.startswith("numpy-2.4.6.dist-info/")
+    destination == "numpy-2.5.5.dist-info"
+    or destination.startswith("numpy-2.5.5.dist-info/")
     for destination in analysis_data_destinations
 ):
     raise RuntimeError("Frozen runtime retained official NumPy metadata")

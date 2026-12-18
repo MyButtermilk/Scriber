@@ -1,4 +1,4 @@
-"""Canonicalize and validate Scriber's locked CPython 3.14 NumPy no-BLAS wheel.
+"""Canonicalize and validate Scriber's locked CPython 3.15 NumPy no-BLAS wheel.
 
 The validator is intentionally standard-library-only so it can run before the
 backend environment exists.  It treats the wheel, its lock, its static runtime
@@ -34,7 +34,7 @@ SCHEMA_VERSION = 1
 MAX_PYD_BYTES = 64 * 1024 * 1024
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 CANONICAL_ZIP_TIMESTAMP = (2000, 1, 1, 0, 0, 0)
-CANONICAL_BUILD_PYTHON = r"<scriber-cpython-3.14-build>\python.exe"
+CANONICAL_BUILD_PYTHON = r"<scriber-cpython-3.15-build>\python.exe"
 REMOVED_BUILD_ONLY_MEMBERS = frozenset(
     {
         "numpy/_core/lib/npymath.lib",
@@ -253,8 +253,8 @@ def _validate_artifact_lock(lock: Mapping[str, Any]) -> dict[str, Any]:
     expected_file_name = f"{distribution}-{version}-{python_tag}-{abi_tag}-{platform_tag}.whl"
     if file_name != expected_file_name or wheel_tag != f"{python_tag}-{abi_tag}-{platform_tag}":
         raise ValidationError("artifact filename and wheel tags are inconsistent")
-    if (python_tag, abi_tag, platform_tag) != ("cp314", "cp314", "win_amd64"):
-        raise ValidationError("artifact must be the CPython 3.14 Windows x64 product wheel")
+    if (python_tag, abi_tag, platform_tag) != ("cp315", "cp315", "win_amd64"):
+        raise ValidationError("artifact must be the CPython 3.15 Windows x64 product wheel")
 
     if validation.get("metadataName") != distribution:
         raise ValidationError("validation metadata name differs from artifact distribution")

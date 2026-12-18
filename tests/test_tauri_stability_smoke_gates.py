@@ -687,10 +687,13 @@ def test_release_workflow_uses_incremental_dependency_caches() -> None:
     assert "Restore Python wheelhouse cache" in workflow
     assert "scriber-python-wheelhouse-" in workflow
     assert 'Name = "Python pip download store"' in workflow
-    assert (
-        "pip wheel --constraint requirements-release-constraints.txt --wheel-dir $wheelhouse --prefer-binary"
-        in workflow
-    )
+    wheel_builds = [line for line in workflow.splitlines() if "-m pip wheel " in line]
+    assert wheel_builds
+    for command in wheel_builds:
+        assert "--constraint requirements-release-constraints.txt" in command
+        assert "--find-links packaging/wheels/cp315" in command
+        assert "--wheel-dir $wheelhouse" in command
+        assert "--prefer-binary" in command
     assert "requirements-dev.txt" not in workflow
     assert "npm ci --prefer-offline --no-audit --fund=false" in workflow
     assert "npm ls --depth=0 --silent" not in workflow
@@ -1196,8 +1199,8 @@ def test_python_release_environment_is_exact_and_reproducible() -> None:
         "- name: Restore Python venv release artifact", 1
     )[0]
     assert "restore-keys:" not in venv_block
-    assert "pyinstaller==6.20.0" in requirements
-    assert "pyinstaller-hooks-contrib==2026.6" in requirements
+    assert "pyinstaller==6.22.3" in requirements
+    assert "pyinstaller-hooks-contrib==2026.11" in requirements
     assert "pytest-asyncio==1.3.0" in requirements
     assert "pytest==9.0.3" in requirements
     assert "setuptools==84.2.1" in requirements

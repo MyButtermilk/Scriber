@@ -141,8 +141,18 @@ is requested or a hardware probe is enabled. For individual tests and
 other pytest options use `scripts\project-python.cmd -m pytest <path>`.
 CI specifies its own worker count. Worker processes never invoke the launcher.
 
+For a new project environment use the official Windows x64 CPython 3.15.3
+installer and run these commands at the repository root.
+
+```powershell
+py -3.15 -m venv venv
+venv\Scripts\python.exe -m pip install -c requirements-test-constraints.txt pip==26.2.2
+venv\Scripts\python.exe -m pip install --find-links packaging/wheels/cp315 -c requirements-test-constraints.txt -r requirements-base.txt -r requirements-test.txt
+scripts\project-python.cmd -m pip check
+```
+
 Install the CI test tools from `requirements-test.txt` and resolve the complete
-Windows CPython 3.14.9 graph through `requirements-test-constraints.txt`. The
+Windows CPython 3.15.3 graph through `requirements-test-constraints.txt`. The
 constraints file closes all direct and transitive versions used by the full
 suite without changing the broader application dependency policy. Pytest, real-browser
 integration and mypy run in separate Windows jobs with their own validated environments.
@@ -879,16 +889,16 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
 ## Compact NumPy packaging gates
 
 The frozen Windows backend uses the tracked
-`numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl`; the development and
-build venv intentionally continue to use public NumPy `2.4.6`. Validate the
+`numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl`; the development and
+build venv intentionally continue to use public NumPy `2.5.5`. Validate the
 artifact and its extraction contract before investigating PyInstaller:
 
 ```powershell
-build\venv-py314\Scripts\python.exe scripts\validate_numpy_noblas_wheel.py `
+build\venv-py315\Scripts\python.exe scripts\validate_numpy_noblas_wheel.py `
   --lock packaging\wheels\numpy-noblas-wheel-lock-v1.json `
-  --wheel packaging\wheels\numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl
+  --wheel packaging\wheels\numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl
 
-build\venv-py314\Scripts\python.exe -m pytest -q `
+build\venv-py315\Scripts\python.exe -m pytest -q `
   tests\test_validate_numpy_noblas_wheel.py `
   tests\test_smart_turn_mel.py `
   tests\test_backend_runtime_import_check.py `
@@ -899,7 +909,7 @@ build\venv-py314\Scripts\python.exe -m pytest -q `
 The authoritative byte length and SHA-256 live only in
 `packaging/wheels/numpy-noblas-wheel-lock-v1.json`; do not duplicate or infer
 them from a developer wheel. The validator checks every RECORD entry, runtime
-and metadata versions, exact `cp314-cp314-win_amd64` tags, licenses, expected
+and metadata versions, exact `cp315-cp315-win_amd64` tags, licenses, expected
 PYDs, absence of bundled DLLs, and absence of BLAS/LAPACK/GFortran PE imports.
 Extraction additionally rejects absolute, parent-traversing, drive/colon, NUL,
 duplicate-target, symlink, and non-empty destination cases. Rebuilding uses
@@ -920,28 +930,42 @@ modules. The installed desktop smoke also rejects Rust panic headers in its own
 shell stderr, including panics from background IPC clients while backend health
 still reports ready.
 
-## Python 3.14 runtime selection
+## Python 3.15 runtime selection
 
-The shipping fallback and current production default are the official Windows
-CPython 3.14.9 runtime with JIT disabled (`Official` / `Disabled`). The default
-is compiled into the release build; it is not a `.env` or Settings option.
+The default build uses official Windows CPython 3.15.3 x64 with JIT disabled
+(`Official` / `Disabled`). Its tail-call interpreter is enabled by the upstream
+build. The choice is fixed when building the application.
 The Tauri supervisor removes inherited `PYTHON_JIT`, `PYTHON_GIL`, and
 `PYTHON_TLBC`, sets the manifest-bound `PYTHON_JIT=0`, and the frozen backend
 fails closed if version, cache tag, DLL hash, runtime lock, flavour, tail-call
 state, or JIT expectation differs from the packaged policy.
 
+The CP315 wheels for ONNX Runtime, loudness and sentencex are built from
+upstream sources for Windows x64. `packaging/wheels/cp315/manifest.json`
+records the source identities, build provenance and exact wheel hashes.
+Quality setup validates the bytes before it restores a venv. The release
+cache key also covers the complete wheel set. Pass this directory to pip
+when creating the wheelhouse. Offline installations use the wheelhouse
+alone. Keep the separately qualified no-BLAS NumPy wheel in its parent
+directory so pip selects public NumPy for development and analysis.
+
+The x64 ONNX Runtime 1.32.0 CPU libraries and notices occupy 43.68 MiB
+in the CP315 build (37.82 MiB in v0.5.169). The 44 MiB component limit
+includes the required C API and Python bindings. The overall runtime
+and installer budgets are unchanged.
+
 The separate `python-runtime-ab-v1` research profile may compare A13, O0/O1,
 C0/C1, T0/T1, and the non-release K0 calibration. Build inputs are bound by
 `packaging/cpython-windows-runtime-input-lock-v1.json`; custom builds are
-offline after provisioning and use the unchanged CPython `v3.14.9` source,
-LLVM 19.1.7, ClangCL, ThinLTO, and the upstream PGO job. Run the evaluator
+offline after provisioning and use the unchanged CPython `v3.15.3` source,
+LLVM 21.1.4, ClangCL, ThinLTO, and the upstream PGO job. Run the evaluator
 through `scripts/perf/python_runtime_ab.py`. Never promote JIT, Clang/PGO, or
 the tail-call interpreter from a microbenchmark. A candidate must pass every
 installed FastLocal/FullLocal latency, correctness, CPU, RSS, idle, and UX
 guardrail in the profile. Statistical equality resolves to official before
 custom, JIT off before on, and non-tail before tail; no clear winner means O0.
 
-The final clean AMD screening selected O0. C0's frozen-startup p50 gain was
+The previous CPython 3.14 AMD screening selected O0. C0's frozen-startup p50 gain was
 3.56% (below the 5% floor), its App UX p50 was 5.69% slower, and 11 of the 48
 canonical provider p50/p95 metrics regressed by more than 3%. All provider
 series contained five capture-attested samples with zero failures, and the
@@ -970,7 +994,7 @@ strictly uninstalls. Its output is deliberately correctness-only:
 stand in for the two clean-install/reboot AB/BA blocks or the same-source A13
 anchor required to promote an optimized runtime.
 
-For the current PyInstaller 6.20 frozen backend, O1/C1/T1 are expected to fail
+For the historical PyInstaller 6.20 frozen backend, O1/C1/T1 failed
 closed: PyInstaller's isolated embedded-interpreter configuration ignores
 `PYTHON_JIT`, while CPython 3.14.9 exposes no supported post-initialization JIT
 setter. Do not weaken isolation by enabling every Python environment variable
@@ -986,13 +1010,14 @@ diarization, Cargo and other unrelated caches remain reusable. The first tag
 after the transition must take a cold backend path; do not create a warm-up
 release.
 
-The real upgrade source is the public v0.5.47 installer at
-`aa918d3d111dab834e05e5b588c24da503f9176d`. Its release/asset identity, size,
-SHA-256, 33 exact CP313 ABI tombstones, 43 CP313-era UCRT forwarders, and the
-one known empty runtime directory are bound by
-`packaging/python-314-upgrade-from-v0.5.47.json`. Validate it with
-`scripts/validate_python314_upgrade_manifest.py`. Final acceptance installs
-that exact binary, creates a data sentinel, overlays the CP314 candidate,
+Use the published v0.5.169 installer at
+`e33abde8590a64d5430bc9ded37ffbba8e4e80c9` as the CP314 upgrade baseline.
+Its asset identity and exact obsolete paths are pinned in
+`packaging/python-315-upgrade-from-v0.5.169.json`. Run
+`scripts\project-python.cmd scripts/validate_python314_upgrade_manifest.py --manifest packaging/python-315-upgrade-from-v0.5.169.json`.
+The historical CP313 baseline remains available through `-BaselineTag v0.5.47`.
+By default `scripts/run_python314_upgrade_acceptance.ps1` installs
+the verified v0.5.169 binary, creates a data sentinel, overlays the CP315 candidate,
 compares the resulting program tree byte-for-byte with a clean candidate
 installation, and proves that strict uninstall preserves user data. Wildcard
 or recursive installer deletion is forbidden; directory cleanup is exact and
@@ -1011,8 +1036,8 @@ directories the candidate no longer ships.
 The probe must report the exact custom NumPy version, `blas` and `lapack` as
 `none`, successful numerical probes, and no OpenBLAS file. Also inventory the
 tree directly; `backend\_internal\numpy.libs`, public
-`numpy-2.4.6.dist-info`, and every `*openblas*` file must be absent, while
-`numpy-2.4.6+scriber.noblas.1.dist-info` and its licenses must be present.
+`numpy-2.5.5.dist-info`, and every `*openblas*` file must be absent, while
+`numpy-2.5.5+scriber.noblas.1.dist-info` and its licenses must be present.
 
 Since Pipecat 1.12 sentence segmentation uses the `sentencex` rules embedded
 in its wheel, so a runtime-cache miss no longer prepares NLTK Punkt data. If a
@@ -1183,7 +1208,7 @@ powershell -NoProfile -File scripts\perf\collect_app_ux.ps1 `
   -Suite FastLocal `
   -InstallRoot Frontend\src-tauri\target\release `
   -OutputDir tmp\app-ux-fastlocal `
-  -PythonExecutable build\venv-py314-offline\Scripts\python.exe
+  -PythonExecutable build\venv-py315-offline\Scripts\python.exe
 
 powershell -NoProfile -File scripts\perf\run.ps1 `
   -Suite FastLocal `

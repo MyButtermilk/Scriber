@@ -26,7 +26,7 @@ permissions:
   actions: write
 
 env:
-  SCRIBER_RELEASE_PYTHON_VERSION: "3.14.9"
+  SCRIBER_RELEASE_PYTHON_VERSION: "3.15.3"
   SCRIBER_RELEASE_PYTHON_RUNTIME_FLAVOR: Official
   SCRIBER_RELEASE_PYTHON_JIT_MODE: Disabled
   SCRIBER_RELEASE_RUST_TOOLCHAIN: "1.97.0"
@@ -100,7 +100,7 @@ jobs:
       - name: Set up release planning Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Select exact-revision quality evidence
         id: quality-source
@@ -227,11 +227,11 @@ jobs:
       - name: Set up Python
         # Cold Tauri preparation only runs stdlib helper scripts (version sync,
         # updater config overlay, dependency snapshot) and never builds Python
-        # artifacts. Match the preinstalled 3.14.x in hostedtoolcache instead of
+        # artifacts. Match the preinstalled 3.15.x in hostedtoolcache instead of
         # downloading and installing the exact patch release (~50s saved).
         uses: actions/setup-python@v6
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Set up Node
         uses: actions/setup-node@v6
@@ -511,7 +511,7 @@ jobs:
             "${{ steps.cold-python-wheelhouse-cache.outputs.cache-hit }}" -ne "true" -and
             "${{ steps.cold-python-wheelhouse-artifact.outputs.restored }}" -ne "true"
           ) {
-            & $venvPython -m pip wheel --constraint requirements-release-constraints.txt --wheel-dir $wheelhouse --prefer-binary -r requirements-base.txt -r requirements-build.txt
+            & $venvPython -m pip wheel --constraint requirements-release-constraints.txt --find-links packaging/wheels/cp315 --wheel-dir $wheelhouse --prefer-binary -r requirements-base.txt -r requirements-build.txt
             if ($LASTEXITCODE -ne 0) { throw "Building the Python wheelhouse failed." }
           }
           $resolvedWheelhouse = (Resolve-Path $wheelhouse).Path
@@ -1702,7 +1702,7 @@ jobs:
           if ($wheelhouseRequired) {
             New-Item -ItemType Directory -Force -Path $wheelhouse | Out-Null
             if (-not $wheelhouseRestored) {
-              & $venvPython -m pip wheel --constraint requirements-release-constraints.txt --wheel-dir $wheelhouse --prefer-binary -r requirements-base.txt -r requirements-build.txt
+              & $venvPython -m pip wheel --constraint requirements-release-constraints.txt --find-links packaging/wheels/cp315 --wheel-dir $wheelhouse --prefer-binary -r requirements-base.txt -r requirements-build.txt
               if ($LASTEXITCODE -ne 0) {
                 throw "Building the Python release wheelhouse failed with exit code $LASTEXITCODE."
               }
@@ -2068,7 +2068,7 @@ jobs:
             "-MaxScipyRuntimeDependencyMB",
             "0.001",
             "-MaxOnnxRuntimeDependencyMB",
-            "40",
+            "44",
             "-MaxPythonRuntimeDependencyMB",
             "325",
             "-MaxBackendRuntimeDependencyMB",

@@ -1,3 +1,4 @@
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -6,6 +7,12 @@ import pytest
 
 from src import injector
 from src.runtime import office_text_insert as office
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows BSTR allocation")
+def test_office_unicode_variant_preserves_text_after_surrogate_pair():
+    text = "Grüße 👋 und weiter"
+    assert office._unicode_variant(text).value == text
 
 
 @pytest.mark.parametrize("focused", [None, 42, 71])

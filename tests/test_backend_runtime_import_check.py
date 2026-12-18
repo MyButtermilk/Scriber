@@ -27,7 +27,7 @@ from scripts.check_backend_runtime_imports import (
     check_imports,
     check_package_versions,
     check_provider_initialization_matrix,
-    check_python314_native_runtime,
+    check_python315_native_runtime,
     check_runtime_requirements,
     check_sentence_segmentation,
 )
@@ -171,11 +171,11 @@ def test_native_runtime_gate_rejects_nonvalidating_podcast_tls(missing_verificat
             return SimpleNamespace(SSLContext=invalid_context)
         return importlib.import_module(module_name)
 
-    errors = check_python314_native_runtime(import_module=import_with_invalid_truststore)
+    errors = check_python315_native_runtime(import_module=import_with_invalid_truststore)
     assert errors == [
         {
-            "module": "python314-native-runtime:truststore",
-            "reason": "functional CPython 3.14 source/frozen native dependency surface",
+            "module": "python315-native-runtime:truststore",
+            "reason": "functional CPython 3.15 source/frozen native dependency surface",
             "error": "RuntimeError: native runtime probe failed",
         }
     ]
@@ -262,8 +262,8 @@ def test_frozen_runtime_contract_covers_direct_pipecat_pipeline_imports():
     assert "grpc._channel" not in runtime_import_checks.BLOCKED_FROZEN_UNUSED_PROVIDER_IMPORTS
 
 
-def test_python314_native_runtime_gate_is_functional_in_source() -> None:
-    assert check_python314_native_runtime() == []
+def test_python315_native_runtime_gate_is_functional_in_source() -> None:
+    assert check_python315_native_runtime() == []
 
 
 def test_sidecar_spec_prunes_exact_build_and_test_pyz_prefixes():
@@ -477,6 +477,11 @@ def test_nsis_upgrade_hook_removes_only_obsolete_frozen_runtime_files_and_direct
     )
     overlay_upgrade_paths = {f"backend/{path}" for path in overlay_upgrade_manifest["obsoleteFiles"]}
     obsolete_installed_paths.update(overlay_upgrade_paths)
+    python315_upgrade_manifest = json.loads(
+        (repo_root / "packaging" / "python-315-upgrade-from-v0.5.169.json").read_text(encoding="utf-8")
+    )
+    for group in ("obsoletePython314Files", "obsoleteRuntimeFiles", "obsoleteYtDlpFiles"):
+        obsolete_installed_paths.update(f"backend/{path}" for path in python315_upgrade_manifest[group])
     delete_prefix = '  Delete "$INSTDIR\\'
     deleted_installed_paths = {
         line.removeprefix(delete_prefix).removesuffix('"').replace("\\", "/")
@@ -514,6 +519,7 @@ def test_nsis_upgrade_hook_removes_only_obsolete_frozen_runtime_files_and_direct
         "backend/_internal/setuptools",
         "backend/_internal/websockets",
         *(f"backend/{path}" for path in overlay_upgrade_manifest["obsoleteDirectories"]),
+        *(f"backend/{path}" for path in python315_upgrade_manifest["obsoleteDirectories"]),
         "backend/_internal",
         "backend",
     )
@@ -675,7 +681,7 @@ def test_runtime_requirements_run_every_gate_when_sentence_gate_fails(monkeypatc
     for gate in (
         "check_frozen_youtube_only_yt_dlp",
         "check_frozen_text_export_graph",
-        "check_python314_native_runtime",
+        "check_python315_native_runtime",
         "check_provider_initialization_matrix",
         "check_frozen_build_tool_pruning",
         "check_frozen_docstring_pruning",
@@ -752,7 +758,7 @@ def test_standard_requirements_include_audio_runtime_dependencies():
     )
 
     assert "scipy" not in requirements
-    assert "onnxruntime" in requirements
+    assert "onnxruntime==1.32.0" in requirements
     assert "onnx-asr[cpu,hub]>=0.10.2,<0.11" in requirements
     assert "soxr>=1.0,<2" in requirements
     assert "sherpa-onnx==1.13.4" not in requirements

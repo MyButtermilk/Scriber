@@ -15,6 +15,8 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern("^[0-9a-f]{64}$")]
     [string]$SourceTreeSha256,
+    [ValidateSet("v0.5.47", "v0.5.169")]
+    [string]$BaselineTag = "v0.5.169",
     [string]$ManifestPath = "",
     [string]$InstallerHooksPath = "",
     [string]$WorkRoot = "",
@@ -26,15 +28,29 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$script:Contract = "ScriberPython314UpgradeAcceptanceV1"
+$script:Contract = "ScriberPython315UpgradeAcceptanceV1"
 $script:BaselineRepository = "MyButtermilk/Scriber"
-$script:BaselineReleaseId = 360523309
-$script:BaselineTag = "v0.5.47"
-$script:BaselineCommit = "aa918d3d111dab834e05e5b588c24da503f9176d"
-$script:BaselineAssetId = 491618831
-$script:BaselineInstallerName = "Scriber_0.5.47_x64-setup.exe"
-$script:BaselineInstallerLength = [int64]79787381
-$script:BaselineInstallerSha256 = "a4c242935e2eb26d6ab2517a38538b4942f204477cb745ef6c7909312efdd8f5"
+if ($BaselineTag -eq "v0.5.47") {
+    $script:BaselineManifestContract = "ScriberPython314UpgradeManifestV1"
+    $script:BaselineManifestFile = "python-314-upgrade-from-v0.5.47.json"
+    $script:BaselineReleaseId = 360523309
+    $script:BaselineTag = "v0.5.47"
+    $script:BaselineCommit = "aa918d3d111dab834e05e5b588c24da503f9176d"
+    $script:BaselineAssetId = 491618831
+    $script:BaselineInstallerName = "Scriber_0.5.47_x64-setup.exe"
+    $script:BaselineInstallerLength = [int64]79787381
+    $script:BaselineInstallerSha256 = "a4c242935e2eb26d6ab2517a38538b4942f204477cb745ef6c7909312efdd8f5"
+} else {
+    $script:BaselineManifestContract = "ScriberPython315UpgradeManifestV1"
+    $script:BaselineManifestFile = "python-315-upgrade-from-v0.5.169.json"
+    $script:BaselineReleaseId = 487040979
+    $script:BaselineTag = "v0.5.169"
+    $script:BaselineCommit = "e33abde8590a64d5430bc9ded37ffbba8e4e80c9"
+    $script:BaselineAssetId = 897879306
+    $script:BaselineInstallerName = "Scriber_0.5.169_x64-setup.exe"
+    $script:BaselineInstallerLength = [int64]130231344
+    $script:BaselineInstallerSha256 = "7043e1f9d80ea67bd95c6a9446ba2af35ccedd583d17947d32a7ea71533ce637"
+}
 $script:AttestationName = "scriber-autoresearch-runtime-attestation.json"
 
 function Get-NormalizedFullPath {
@@ -128,7 +144,7 @@ function Assert-PublicBaselineManifest {
     $source = $Manifest.sourceRelease
     $installer = $source.installer
     if (
-        [string]$Manifest.contract -cne "ScriberPython314UpgradeManifestV1" -or
+        [string]$Manifest.contract -cne $script:BaselineManifestContract -or
         [int]$Manifest.schemaVersion -ne 1 -or
         [string]$source.repository -cne $script:BaselineRepository -or
         [int64]$source.releaseId -ne $script:BaselineReleaseId -or
@@ -314,49 +330,7 @@ function Invoke-InstallerSmokeKeepInstalled {
 
 function Assert-O0Runtime {
     param([Parameter(Mandatory = $true)][string]$InstallRoot)
-    $manifestPath = Join-Path $InstallRoot "backend\runtime-layer-manifest.json"
-    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-        throw "missing_runtime_layer_manifest"
-    }
-    $manifest = Read-JsonFile -Path $manifestPath
-    $policy = $manifest.runtimePolicy
-    if (
-        [string]$policy.python.version -cne "3.14.9" -or
-        [string]$policy.python.cacheTag -cne "cpython-314" -or
-        [string]$policy.runtimeFlavor -cne "Official" -or
-        [string]$policy.variantId -cne "O0" -or
-        [bool]$policy.tailCallInterpreter -or
-        [bool]$policy.jit.expected -or
-        [bool]$policy.jit.active
-    ) {
-        throw "runtime_is_not_official_o0"
-    }
-    $python314 = Join-Path $InstallRoot "backend\_internal\python314.dll"
-    if (-not (Test-Path -LiteralPath $python314 -PathType Leaf)) {
-        throw "missing_python314_dll"
-    }
-    $cp313 = @(
-        Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force |
-            Where-Object {
-                $_.Name -ieq "python313.dll" -or
-                $_.Name -match "\.cp313-win_amd64\.pyd$"
-            }
-    )
-    if ($cp313.Count -ne 0) {
-        throw "python313_artifact_present"
-    }
-    return [ordered]@{
-        pythonVersion = [string]$policy.python.version
-        cacheTag = [string]$policy.python.cacheTag
-        runtimeFlavor = [string]$policy.runtimeFlavor
-        variantId = [string]$policy.variantId
-        tailCallInterpreter = [bool]$policy.tailCallInterpreter
-        jitAvailable = [bool]$policy.jit.available
-        jitExpected = [bool]$policy.jit.expected
-        jitActive = [bool]$policy.jit.active
-        python314DllSha256 = Get-Sha256Hex -Path $python314
-        cp313ArtifactCount = $cp313.Count
-    }
+    return & (Join-Path $PSScriptRoot "assert_python315_o0_runtime.ps1") -InstallRoot $InstallRoot
 }
 
 function Verify-CandidateRuntimeAttestation {
@@ -474,14 +448,14 @@ function Invoke-StrictUninstall {
 
 $RepoRoot = Get-NormalizedFullPath -Path $RepoRoot
 if (-not $ManifestPath) {
-    $ManifestPath = Join-Path $RepoRoot "packaging\python-314-upgrade-from-v0.5.47.json"
+    $ManifestPath = Join-Path $RepoRoot "packaging\$script:BaselineManifestFile"
 }
 if (-not $InstallerHooksPath) {
     $InstallerHooksPath = Join-Path $RepoRoot "Frontend\src-tauri\windows\installer-hooks.nsh"
 }
 if (-not $WorkRoot) {
     $runName = "{0}-{1}" -f (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssfffZ"), [guid]::NewGuid()
-    $WorkRoot = Join-Path $RepoRoot ("tmp\installer-smoke\python314-upgrade-acceptance\{0}" -f $runName)
+    $WorkRoot = Join-Path $RepoRoot ("tmp\installer-smoke\python315-upgrade-acceptance\{0}" -f $runName)
 }
 $BaselineInstallerPath = Get-NormalizedFullPath -Path $BaselineInstallerPath
 $CandidateInstallerPath = Get-NormalizedFullPath -Path $CandidateInstallerPath
@@ -492,7 +466,7 @@ $ManifestPath = Get-NormalizedFullPath -Path $ManifestPath
 $InstallerHooksPath = Get-NormalizedFullPath -Path $InstallerHooksPath
 $WorkRoot = Get-NormalizedFullPath -Path $WorkRoot
 if (-not $OutputPath) {
-    $OutputPath = Join-Path $WorkRoot "evidence\python314-upgrade-acceptance.json"
+    $OutputPath = Join-Path $WorkRoot "evidence\python315-upgrade-acceptance.json"
 }
 $OutputPath = Get-NormalizedFullPath -Path $OutputPath
 
@@ -633,10 +607,10 @@ try {
         [string]$cleanAttestation.sourceContentSha256 -ceq $SourceTreeSha256
     )
     $cleanRuntime = Assert-O0Runtime -InstallRoot $cleanInstallRoot
-    Add-GateCheck -Checks $checks -Name "cleanOfficialPython314O0" -Ok $true
+    Add-GateCheck -Checks $checks -Name "cleanOfficialPython315O0" -Ok $true
     $cleanInventory = Get-InstalledTreeInventory -InstallRoot $cleanInstallRoot
     $cleanSentinel = Join-Path $cleanDataRoot "clean-uninstall-sentinel.bin"
-    [System.IO.File]::WriteAllBytes($cleanSentinel, [System.Text.Encoding]::UTF8.GetBytes("scriber-cp314-clean-data-sentinel-v1"))
+    [System.IO.File]::WriteAllBytes($cleanSentinel, [System.Text.Encoding]::UTF8.GetBytes("scriber-cp315-clean-data-sentinel-v1"))
     $cleanSentinelSha256 = Get-Sha256Hex -Path $cleanSentinel
     [void](Invoke-StrictUninstall `
         -InstallRoot $cleanInstallRoot `
@@ -657,10 +631,10 @@ try {
         -DataRoot $upgradeDataRoot `
         -ReportPath (Join-Path $WorkRoot "baseline-installer-smoke.json")
     Add-GateCheck -Checks $checks -Name "publicBaselineInstalled" -Ok $true
-    $sentinelPath = Join-Path $upgradeDataRoot "python314-upgrade-user-data-sentinel.bin"
+    $sentinelPath = Join-Path $upgradeDataRoot "python315-upgrade-user-data-sentinel.bin"
     [System.IO.File]::WriteAllBytes(
         $sentinelPath,
-        [System.Text.Encoding]::UTF8.GetBytes("scriber-python314-upgrade-user-data-sentinel-v1")
+        [System.Text.Encoding]::UTF8.GetBytes("scriber-python315-upgrade-user-data-sentinel-v1")
     )
     $sentinelSha256 = Get-Sha256Hex -Path $sentinelPath
 
@@ -683,7 +657,7 @@ try {
         (Get-Sha256Hex -Path $sentinelPath) -ceq $sentinelSha256
     )
     $upgradeRuntime = Assert-O0Runtime -InstallRoot $upgradeInstallRoot
-    Add-GateCheck -Checks $checks -Name "upgradeOfficialPython314O0" -Ok $true
+    Add-GateCheck -Checks $checks -Name "upgradeOfficialPython315O0" -Ok $true
     Wait-ScopedProcessesExit -InstallRoot $upgradeInstallRoot -Timeout $TimeoutSec
     Add-GateCheck -Checks $checks -Name "upgradeProcessCleanup" -Ok (
         @(Get-ScopedScriberProcesses -InstallRoot $upgradeInstallRoot).Count -eq 0
@@ -696,7 +670,7 @@ try {
     }
     $result.parity = $parity
     $result.sentinel = [ordered]@{
-        relativePath = "upgrade-data/python314-upgrade-user-data-sentinel.bin"
+        relativePath = "upgrade-data/python315-upgrade-user-data-sentinel.bin"
         sha256 = $sentinelSha256
         survivedUpgrade = $true
         survivedUninstall = $false
@@ -710,7 +684,7 @@ try {
     $result.sentinel.survivedUninstall = [bool]$uninstall.dataSentinelPreserved
     $result.ok = $true
 } catch {
-    $result.failureCode = "python314_upgrade_acceptance_failed"
+    $result.failureCode = "python315_upgrade_acceptance_failed"
     throw
 } finally {
     if ($lockStream) {

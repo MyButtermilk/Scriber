@@ -1,6 +1,6 @@
 -r requirements-dev.txt
 
-PyInstaller==6.20.0
-mypy==2.3.0
+PyInstaller==6.22.3
+mypy==2.3.1
 pytest-xdist==3.8.0
 tzdata==2025.3

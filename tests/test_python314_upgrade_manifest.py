@@ -12,6 +12,53 @@ MANIFEST = REPO_ROOT / "packaging" / "python-314-upgrade-from-v0.5.47.json"
 HOOKS = REPO_ROOT / "Frontend" / "src-tauri" / "windows" / "installer-hooks.nsh"
 
 
+MANIFEST_315 = REPO_ROOT / "packaging" / "python-315-upgrade-from-v0.5.169.json"
+
+
+def test_python315_upgrade_manifest_and_exact_tombstones_are_valid() -> None:
+    result = validate_manifest(MANIFEST_315, HOOKS)
+    assert result["sourceReleaseId"] == 487040979
+    assert result["sourceTag"] == "v0.5.169"
+    assert result["sourceAssetId"] == 897879306
+    assert result["obsoleteFileCount"] == 35
+    assert result["obsoleteRuntimeFileCount"] == 28
+    assert result["obsoleteRuntimeDirectoryCount"] == 31
+    assert not result["installerVerified"]
+
+
+def test_python315_upgrade_rejects_an_unverified_installer(tmp_path: Path) -> None:
+    installer = tmp_path / "Scriber_0.5.169_x64-setup.exe"
+    installer.write_bytes(b"wrong-version")
+    with pytest.raises(ValueError, match="length"):
+        validate_manifest(MANIFEST_315, HOOKS, installer_path=installer)
+
+
+@pytest.mark.parametrize(
+    ("field", "path", "error"),
+    [
+        ("obsoletePython314Files", "_internal/python315.dll", "3.14 ABI artifact"),
+        ("obsoleteRuntimeFiles", "_internal/numpy-2.5.5+scriber.noblas.1.dist-info/METADATA", "retired metadata"),
+        ("obsoleteYtDlpFiles", "_internal/yt_dlp-2026.7.4.dist-info/../stale", "unsafe"),
+        ("obsoleteDirectories", "_internal", "child-first"),
+    ],
+)
+def test_python315_upgrade_rejects_broadened_cleanup(tmp_path: Path, field: str, path: str, error: str) -> None:
+    data = json.loads(MANIFEST_315.read_text(encoding="utf-8"))
+    data[field][0] = path
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        validate_manifest(manifest, HOOKS)
+
+
+def test_python315_requires_the_exact_active_tombstone(tmp_path: Path) -> None:
+    hooks = tmp_path / "installer-hooks.nsh"
+    line = r'Delete "$INSTDIR\backend\_internal\python314.dll"'
+    hooks.write_text(HOOKS.read_text(encoding="utf-8").replace(line, "; " + line), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing exact tombstone"):
+        validate_manifest(MANIFEST_315, hooks)
+
+
 def test_python314_upgrade_manifest_and_exact_tombstones_are_valid() -> None:
     result = validate_manifest(MANIFEST, HOOKS)
 

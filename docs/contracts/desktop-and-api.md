@@ -3,13 +3,13 @@
 ## Tauri Runtime
 
 - Tauri is the primary desktop runtime.
-- The packaged backend runtime is exact CPython 3.14.9 (`cpython-314`). Release
+- The packaged backend runtime is exact CPython 3.15.3 (`cpython-315`). Release
   defaults are `PythonRuntimeFlavor=Official` and
   `PythonJitMode=Disabled`; they are build parameters, not `.env` or Settings
   values. Before launching the worker, Rust removes inherited `PYTHON_JIT`,
   `PYTHON_GIL`, and `PYTHON_TLBC`, then sets the manifest-bound JIT state
   explicitly. The frozen backend must fail closed when its version, cache tag,
-  `python314.dll` hash, runtime-lock hash, flavour, tail status, JIT
+  `python315.dll` hash, runtime-lock hash, flavour, tail status, JIT
   availability, or expected/actual JIT state disagrees with the packaged
   policy. Do not enable general Python environment processing to make JIT work
   in PyInstaller; that would weaken the embedded-runtime isolation contract.

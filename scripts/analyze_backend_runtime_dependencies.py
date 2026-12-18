@@ -131,7 +131,7 @@ COMPONENT_GROUPS: dict[str, dict[str, Any]] = {
         ),
         "reason": (
             "Text export is standard-library-only; PIL, docx, and reportlab stay "
-            "excluded while minimal lxml.etree qualifies the CP314 native runtime"
+            "excluded while minimal lxml.etree qualifies the CP315 native runtime"
         ),
     },
 }

@@ -17,17 +17,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _payload(root: Path, *, flavor: str = "Official", jit: bool = False) -> dict[str, object]:
-    dll = root / "_internal" / "python314.dll"
+    dll = root / "_internal" / "python315.dll"
     dll.parent.mkdir(parents=True)
     dll.write_bytes(b"locked-python-runtime")
     return {
         "schemaVersion": 1,
         "name": "scriber-python-runtime-policy",
         "python": {
-            "version": "3.14.9",
-            "cacheTag": "cpython-314",
+            "version": "3.15.3",
+            "cacheTag": "cpython-315",
             "dll": {
-                "path": "_internal/python314.dll",
+                "path": "_internal/python315.dll",
                 "length": dll.stat().st_size,
                 "sha256": hashlib.sha256(dll.read_bytes()).hexdigest(),
             },
@@ -41,23 +41,23 @@ def _payload(root: Path, *, flavor: str = "Official", jit: bool = False) -> dict
             ("ClangPgoTail", False): "T0",
             ("ClangPgoTail", True): "T1",
         }[(flavor, jit)],
-        "compiler": "MSC v.1944 64 bit (AMD64)" if flavor == "Official" else "Clang 19.1.7",
-        "tailCallInterpreter": flavor == "ClangPgoTail",
+        "compiler": "MSC v.1952 64 bit (AMD64)" if flavor == "Official" else "Clang 21.1.4",
+        "tailCallInterpreter": flavor in {"Official", "ClangPgoTail"},
         "jit": {"available": True, "expected": jit, "active": jit},
         "runtimeLockSha256": "a" * 64,
     }
 
 
-def test_runtime_policy_accepts_exact_official_cp314_with_disabled_jit(tmp_path: Path) -> None:
+def test_runtime_policy_accepts_exact_official_cp315_with_disabled_jit(tmp_path: Path) -> None:
     payload = _payload(tmp_path)
 
     assert (
         validate_runtime_policy_payload(
             payload,
             tmp_path,
-            python_version="3.14.9",
-            cache_tag="cpython-314",
-            compiler="MSC v.1944 64 bit (AMD64)",
+            python_version="3.15.3",
+            cache_tag="cpython-315",
+            compiler="MSC v.1952 64 bit (AMD64)",
             jit_available=True,
             jit_active=False,
         )
@@ -68,8 +68,8 @@ def test_runtime_policy_accepts_exact_official_cp314_with_disabled_jit(tmp_path:
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
-        (lambda payload: payload["python"].update(version="3.14.5"), "exactly CPython 3.14.9"),
-        (lambda payload: payload.update(runtimeFlavor="ClangPgoTail"), "tail-call"),
+        (lambda payload: payload["python"].update(version="3.14.9"), "exactly CPython 3.15.3"),
+        (lambda payload: payload.update(tailCallInterpreter=False), "tail-call"),
         (lambda payload: payload["jit"].update(active=True), "JIT state"),
         (lambda payload: payload.update(runtimeLockSha256="bad"), "lock checksum"),
     ],
@@ -86,9 +86,9 @@ def test_runtime_policy_rejects_identity_drift(
         validate_runtime_policy_payload(
             payload,
             tmp_path,
-            python_version="3.14.9",
-            cache_tag="cpython-314",
-            compiler="MSC v.1944 64 bit (AMD64)",
+            python_version="3.15.3",
+            cache_tag="cpython-315",
+            compiler="MSC v.1952 64 bit (AMD64)",
             jit_available=True,
             jit_active=False,
         )
@@ -104,9 +104,9 @@ def test_supervised_runtime_requires_clean_explicit_environment(tmp_path: Path, 
         validate_runtime_policy_payload(
             payload,
             tmp_path,
-            python_version="3.14.9",
-            cache_tag="cpython-314",
-            compiler="MSC v.1944 64 bit (AMD64)",
+            python_version="3.15.3",
+            cache_tag="cpython-315",
+            compiler="MSC v.1952 64 bit (AMD64)",
             jit_available=True,
             jit_active=False,
             environ={},
@@ -120,9 +120,9 @@ def test_supervised_runtime_requires_clean_explicit_environment(tmp_path: Path, 
     validate_runtime_policy_payload(
         payload,
         tmp_path,
-        python_version="3.14.9",
-        cache_tag="cpython-314",
-        compiler="MSC v.1944 64 bit (AMD64)",
+        python_version="3.15.3",
+        cache_tag="cpython-315",
+        compiler="MSC v.1952 64 bit (AMD64)",
         jit_available=True,
         jit_active=False,
         environ=clean_environment,
@@ -132,9 +132,9 @@ def test_supervised_runtime_requires_clean_explicit_environment(tmp_path: Path, 
         validate_runtime_policy_payload(
             payload,
             tmp_path,
-            python_version="3.14.9",
-            cache_tag="cpython-314",
-            compiler="MSC v.1944 64 bit (AMD64)",
+            python_version="3.15.3",
+            cache_tag="cpython-315",
+            compiler="MSC v.1952 64 bit (AMD64)",
             jit_available=True,
             jit_active=False,
             environ={**clean_environment, "PYTHON_GIL": "1"},

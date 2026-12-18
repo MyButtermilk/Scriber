@@ -466,8 +466,12 @@ def run_smoke(args: argparse.Namespace) -> dict[str, Any]:
                     prewarm_id=prewarm_id,
                     capture_route=(adopted or {}).get("captureRoute"),
                 )
+                # start() returns after the first live frame, not just the
+                # buffered pre-roll. Use one clock for the complete interval.
+                open_started = time.perf_counter_ns()
                 source.open(callback)
                 source.start()
+                cycle["openToLiveMs"] = (time.perf_counter_ns() - open_started) / 1_000_000
                 if not manager.commit_active_capture(prewarm_id):
                     payload["error"] = "RustAudioPrewarmManager could not commit the adopted prewarm lease"
                     payload["cycles"] = [*cycles, cycle]

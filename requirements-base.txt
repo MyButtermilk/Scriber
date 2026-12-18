@@ -1,6 +1,13 @@
 # Pipecat core plus Silero VAD. Provider SDKs are explicit below so clean builds
 # do not pull unused TTS, GenAI, or compatibility extras into the installer.
+# Online installs also need --find-links packaging/wheels/cp315 (included
+# by requirements.txt). Offline installs use their own verified wheelhouse.
+--only-binary=onnxruntime
+--only-binary=loudness
+--only-binary=sentencex
 pipecat-ai[silero]==1.14.0
+loudness==0.2.0
+sentencex==1.0.32
 audioop-lts==0.2.2
 aiohttp>=3.10,<4
 truststore==0.10.5
@@ -13,6 +20,7 @@ speechmatics-agent-stt==0.3.0
 speechmatics-rt==1.2.1
 websockets<16.0,>=13.1
 sounddevice
+comtypes==1.5.0
 pycaw
 keyboard
 pyautogui
@@ -20,7 +28,7 @@ python-dotenv
 loguru
 pillow
 numpy
-onnxruntime
+onnxruntime==1.32.0
 onnx-asr[cpu,hub]>=0.10.2,<0.11
 soxr>=1.0,<2
 yt-dlp[default]==2026.8.19

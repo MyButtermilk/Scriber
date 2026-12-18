@@ -240,7 +240,7 @@ function New-ValidatedNumPyPyInstallerOverlay {
             -Label "Extracted NumPy PyInstaller overlay" `
             -Recurse
         $expectedPackage = Join-Path $stagingRoot "numpy\__init__.py"
-        $expectedMetadata = Join-Path $stagingRoot "numpy-2.4.6+scriber.noblas.1.dist-info\METADATA"
+        $expectedMetadata = Join-Path $stagingRoot "numpy-2.5.5+scriber.noblas.1.dist-info\METADATA"
         if (
             -not (Test-Path -LiteralPath $expectedPackage -PathType Leaf) -or
             -not (Test-Path -LiteralPath $expectedMetadata -PathType Leaf)
@@ -658,11 +658,11 @@ function Get-PythonRuntimeSelection {
     if (
         [string]$runtimeLockPayload.lockContract -ne "ScriberCPythonWindowsRuntimeInputLockV1" -or
         [int]$runtimeLockPayload.schemaVersion -ne 1 -or
-        [string]$runtimeLockPayload.target.pythonVersion -ne "3.14.9" -or
-        [string]$runtimeLockPayload.target.cacheTag -ne "cpython-314" -or
+        [string]$runtimeLockPayload.target.pythonVersion -ne "3.15.3" -or
+        [string]$runtimeLockPayload.target.cacheTag -ne "cpython-315" -or
         [string]$runtimeLockPayload.target.architecture -ne "win_amd64"
     ) {
-        throw "Python runtime lock does not target CPython 3.14.9 for Windows x64."
+        throw "Python runtime lock does not target CPython 3.15.3 for Windows x64."
     }
     $jitValue = if ($JitMode -eq "Enabled") { "1" } else { "0" }
     $savedValues = @{}
@@ -689,8 +689,8 @@ function Get-PythonRuntimeSelection {
         }
     }
 
-    if ([string]$identity.version -ne "3.14.9" -or [string]$identity.cacheTag -ne "cpython-314") {
-        throw "The frozen backend requires exactly CPython 3.14.9 (cpython-314)."
+    if ([string]$identity.version -ne "3.15.3" -or [string]$identity.cacheTag -ne "cpython-315") {
+        throw "The frozen backend requires exactly CPython 3.15.3 (cpython-315)."
     }
     if ([bool]$identity.jitActive -ne ($JitMode -eq "Enabled")) {
         throw "The selected CPython runtime did not honor PYTHON_JIT=$jitValue."
@@ -705,12 +705,14 @@ function Get-PythonRuntimeSelection {
     if ($Flavor -ne "Official" -and $compiler -notmatch '(?i)Clang') {
         throw "Custom Python runtime flavors require a Clang CPython build."
     }
+    # CPython 3.15's official Windows x64 release also uses tail calls.
+    $usesTailCalls = $Flavor -in @("Official", "ClangPgoTail")
     $matchingVariants = @(
         $runtimeLockPayload.buildMatrix.PSObject.Properties |
             Where-Object {
                 [string]$_.Value.runtimeFlavor -eq $Flavor -and
                 [bool]$_.Value.jit -eq ($JitMode -eq "Enabled") -and
-                [bool]$_.Value.tailCallInterpreter -eq ($Flavor -eq "ClangPgoTail") -and
+                [bool]$_.Value.tailCallInterpreter -eq $usesTailCalls -and
                 [bool]$_.Value.releaseCandidate
             }
     )
@@ -718,21 +720,21 @@ function Get-PythonRuntimeSelection {
         throw "Python runtime flavor and JIT mode do not map to one locked release candidate."
     }
     $runtimeVariant = [string]$matchingVariants[0].Name
-    $runtimeDll = Join-Path ([string]$identity.basePrefix) "python314.dll"
+    $runtimeDll = Join-Path ([string]$identity.basePrefix) "python315.dll"
     if (-not (Test-Path -LiteralPath $runtimeDll -PathType Leaf)) {
-        throw "The selected CPython runtime is missing python314.dll."
+        throw "The selected CPython runtime is missing python315.dll."
     }
     if ($Flavor -eq "Official") {
         $officialDll = @(
             $runtimeLockPayload.officialRuntimes.O.lockedInstalledFiles |
-                Where-Object { [string]$_.relativePath -eq "python314.dll" }
+                Where-Object { [string]$_.relativePath -eq "python315.dll" }
         )
         if (
             $officialDll.Count -ne 1 -or
             [int64](Get-Item -LiteralPath $runtimeDll).Length -ne [int64]$officialDll[0].sizeBytes -or
             (Get-Sha256Hex -Path $runtimeDll) -cne [string]$officialDll[0].sha256
         ) {
-            throw "Official python314.dll does not match the locked CPython 3.14.9 runtime."
+            throw "Official python315.dll does not match the locked CPython 3.15.3 runtime."
         }
     }
 
@@ -744,7 +746,7 @@ function Get-PythonRuntimeSelection {
         runtimeFlavor = $Flavor
         variantId = $runtimeVariant
         compiler = $compiler
-        tailCallInterpreter = ($Flavor -eq "ClangPgoTail")
+        tailCallInterpreter = $usesTailCalls
         jit = [ordered]@{
             available = [bool]$identity.jitAvailable
             expected = ($JitMode -eq "Enabled")
@@ -764,9 +766,9 @@ function Write-PythonRuntimePolicyManifest {
         [object]$Selection
     )
 
-    $pythonDll = Join-Path $RuntimeDir "_internal\python314.dll"
+    $pythonDll = Join-Path $RuntimeDir "_internal\python315.dll"
     if (-not (Test-Path -LiteralPath $pythonDll -PathType Leaf)) {
-        throw "The frozen backend did not contain _internal\\python314.dll."
+        throw "The frozen backend did not contain _internal\\python315.dll."
     }
     $payload = [ordered]@{
         schemaVersion = 1
@@ -775,7 +777,7 @@ function Write-PythonRuntimePolicyManifest {
             version = [string]$Selection.python.version
             cacheTag = [string]$Selection.python.cacheTag
             dll = [ordered]@{
-                path = "_internal/python314.dll"
+                path = "_internal/python315.dll"
                 length = [int64](Get-Item -LiteralPath $pythonDll).Length
                 sha256 = Get-Sha256Hex -Path $pythonDll
             }
@@ -885,6 +887,7 @@ function Get-BackendRuntimeInputManifest {
         "packaging\scriber-backend.spec",
         "packaging\backend-sidecar-output-contract.json",
         "packaging\wheels\numpy-noblas-wheel-lock-v1.json",
+        "packaging\wheels\cp315\manifest.json",
         "packaging\quickjs-youtube-runtime-lock-v1.json",
         "requirements-base.txt",
         "requirements-build.txt",
@@ -2947,8 +2950,13 @@ function Test-PyInstaller {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        & $Python -c "import PyInstaller" *> $null
-        return $LASTEXITCODE -eq 0
+        $pins = Get-Content -LiteralPath (Join-Path $RepoRoot "requirements-build.txt")
+        $actual = @(& $Python -c "import PyInstaller; from importlib.metadata import version; print(PyInstaller.__version__); print(version('pyinstaller-hooks-contrib'))" 2>$null)
+        return (
+            $LASTEXITCODE -eq 0 -and $actual.Count -eq 2 -and
+            $pins -contains "pyinstaller==$($actual[0])" -and
+            $pins -contains "pyinstaller-hooks-contrib==$($actual[1])"
+        )
     } catch {
         return $false
     } finally {
@@ -2974,7 +2982,7 @@ function Invoke-BackendRuntimeImportCheck {
         Pop-Location
     }
     if ($LASTEXITCODE -ne 0) {
-        throw "Backend runtime dependency check failed. Install the standard build dependencies with: $Python -m pip install -r requirements-base.txt"
+        throw "Backend runtime dependency check failed. Install the standard build dependencies with: $Python -m pip install --find-links packaging/wheels/cp315 -c requirements-release-constraints.txt -r requirements-base.txt"
     }
 }
 
@@ -4145,11 +4153,11 @@ if (-not $cacheHit) {
     if (-not $runtimeCacheHit) {
         if (-not (Test-PyInstaller -Python $PythonPath)) {
             if (-not $InstallPyInstaller) {
-                throw "PyInstaller is not installed for $PythonPath. Re-run with -InstallPyInstaller or install pyinstaller manually."
+                throw "PyInstaller or its hooks differ from requirements-build.txt for $PythonPath. Install the locked build requirements."
             }
-            & $PythonPath -m pip install pyinstaller
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to install PyInstaller."
+            & $PythonPath -m pip install --constraint (Join-Path $RepoRoot "requirements-release-constraints.txt") pyinstaller pyinstaller-hooks-contrib
+            if ($LASTEXITCODE -ne 0 -or -not (Test-PyInstaller -Python $PythonPath)) {
+                throw "Failed to install the locked PyInstaller and hooks."
             }
         }
 

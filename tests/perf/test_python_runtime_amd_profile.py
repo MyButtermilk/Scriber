@@ -24,8 +24,8 @@ def _identity(variant_id: str, config: dict[str, object]) -> dict[str, object]:
     variant = config["variants"][variant_id]  # type: ignore[index]
     jit = bool(variant["jit"])  # type: ignore[index]
     return {
-        "pythonVersion": "3.13.14" if variant_id == "A13" else "3.14.9",
-        "cacheTag": "cpython-313" if variant_id == "A13" else "cpython-314",
+        "pythonVersion": "3.13.14" if variant_id == "A13" else "3.15.3",
+        "cacheTag": "cpython-313" if variant_id == "A13" else "cpython-315",
         "runtimeFlavor": variant["runtimeFlavor"],  # type: ignore[index]
         "compiler": "test-compiler",
         "pythonDllSha256": "1" * 64,
@@ -230,8 +230,8 @@ def _startup_screening() -> dict[str, object]:
         variants[variant_id] = {
             "identity": {
                 "variantId": variant_id,
-                "pythonVersion": "3.14.9",
-                "cacheTag": "cpython-314",
+                "pythonVersion": "3.15.3",
+                "cacheTag": "cpython-315",
                 "runtimeFlavor": flavour,
                 "compiler": "test-compiler",
                 "pythonDll": {"sha256": ("6" if variant_id == "O0" else "7") * 64},
@@ -239,7 +239,7 @@ def _startup_screening() -> dict[str, object]:
                 "executable": {"sha256": backend},
                 "jitExpected": False,
                 "jitActive": False,
-                "tailCallInterpreter": False,
+                "tailCallInterpreter": variant_id == "O0",
             },
             "summary": {
                 "count": 30,
@@ -290,7 +290,7 @@ def test_isolated_o0_reference_selects_o0_from_regressing_c0() -> None:
         startup_sha256="b" * 64,
     )
     assert decision["selectedVariant"] == "O0"
-    assert decision["reason"] == "fallback-official-3.14.9-jit-disabled"
+    assert decision["reason"] == "fallback-official-3.15.3-jit-disabled"
     assert decision["productionPromotionAuthorized"] is False
     assert "app-ux-gain-below-threshold" in decision["candidates"][0]["reasons"]
     assert any(

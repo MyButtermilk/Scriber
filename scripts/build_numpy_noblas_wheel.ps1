@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds Scriber's locked CPython 3.14 NumPy no-BLAS product wheel.
+Builds Scriber's locked CPython 3.15 NumPy no-BLAS product wheel.
 
 .DESCRIPTION
 Downloads only byte-locked inputs, verifies them before use, prepares a clean
@@ -206,11 +206,11 @@ $lock = Get-Content -LiteralPath $LockPath -Raw | ConvertFrom-Json
 if (
     [string]$lock.contract -ne "ScriberNumPyNoBlasWheelLockV1" -or
     [int]$lock.schemaVersion -ne 1 -or
-    [string]$lock.artifact.pythonTag -ne "cp314" -or
-    [string]$lock.artifact.abiTag -ne "cp314" -or
+    [string]$lock.artifact.pythonTag -ne "cp315" -or
+    [string]$lock.artifact.abiTag -ne "cp315" -or
     [string]$lock.artifact.platformTag -ne "win_amd64"
 ) {
-    throw "NumPy wheel lock is not the CPython 3.14 Windows x64 product contract."
+    throw "NumPy wheel lock is not the CPython 3.15 Windows x64 product contract."
 }
 
 $pythonIdentityJson = & $PythonExecutable -c @'
@@ -226,8 +226,8 @@ print(json.dumps({
     'architecture':platform.machine(),
     'cacheTag':sys.implementation.cache_tag,
     'executable':item(Path(sys.executable)),
-    'runtimeDll':item(root/'python314.dll'),
-    'importLibrary':item(root/'libs'/'python314.lib'),
+    'runtimeDll':item(root/'python315.dll'),
+    'importLibrary':item(root/'libs'/'python315.lib'),
 },separators=(',',':')))
 '@
 if ($LASTEXITCODE -ne 0) {
@@ -239,7 +239,7 @@ if (
     [string]$pythonIdentity.version -ne [string]$lockedPython.version -or
     [string]$pythonIdentity.implementation -ne [string]$lockedPython.implementation -or
     [string]$pythonIdentity.architecture -ne [string]$lockedPython.architecture -or
-    [string]$pythonIdentity.cacheTag -ne "cpython-314" -or
+    [string]$pythonIdentity.cacheTag -ne "cpython-315" -or
     [int64]$pythonIdentity.executable.length -ne [int64]$lockedPython.executableLength -or
     [string]$pythonIdentity.executable.sha256 -ne [string]$lockedPython.executableSha256 -or
     [int64]$pythonIdentity.runtimeDll.length -ne [int64]$lockedPython.runtimeDllLength -or
@@ -336,6 +336,8 @@ foreach ($name in @(
     "PATH",
     "PYTHONHASHSEED",
     "SOURCE_DATE_EPOCH",
+    "CC",
+    "CXX",
     "CL",
     "LINK",
     "CFLAGS",
@@ -352,6 +354,10 @@ try {
     $env:PATH = $buildScripts + [System.IO.Path]::PathSeparator + $env:PATH
     $env:PYTHONHASHSEED = [string]$lock.build.determinism.PYTHONHASHSEED
     $env:SOURCE_DATE_EPOCH = [string]$lock.build.determinism.SOURCE_DATE_EPOCH
+    # Explicit compiler selection prevents Meson from putting a runner's
+    # unrelated ccache in front of cl.exe and swallowing /showIncludes.
+    $env:CC = "cl.exe"
+    $env:CXX = "cl.exe"
     $env:CL = [string]$lock.build.determinism.CL
     $env:LINK = [string]$lock.build.determinism.LINK
     $env:CFLAGS = [string]$lock.build.determinism.CFLAGS

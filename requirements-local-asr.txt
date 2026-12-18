@@ -1,2 +1,5 @@
+--find-links packaging/wheels/cp315
+--only-binary=onnxruntime
+onnxruntime==1.32.0
 onnx-asr[cpu,hub]>=0.10.2,<0.11
 soxr>=1.0,<2

@@ -569,7 +569,7 @@ from Settings.
 ### Requirements
 
 - Windows 10 or newer for the primary desktop runtime
-- Python 3.14.9
+- Python 3.15.3
 - Node.js 26.12.1 and npm
 - Stable Rust toolchain
 - Git
@@ -587,8 +587,8 @@ Run the backend and frontend separately when you are working on one layer:
 
 ```powershell
 cd Scriber
-py -3.14 -m venv venv
-venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.15 -m venv venv
+venv\Scripts\python.exe -m pip install -c requirements-test-constraints.txt -r requirements.txt -r requirements-test.txt
 scripts\project-python.cmd -m src.web_api
 ```
 
@@ -613,11 +613,10 @@ The NSIS installer is written to:
 Frontend\src-tauri\target\release\bundle\nsis\
 ```
 
-Windows releases use exact CPython 3.14.9. The conservative product default is
-the official runtime with JIT disabled; JIT and custom Clang/PGO/tail-call
-variants remain internal, installed-performance experiments and are not user
-settings. The stock PyInstaller 6.20 frozen interpreter currently ignores
-`PYTHON_JIT`, so JIT-on variants fail closed instead of being shipped.
+Windows builds use the official 64-bit CPython 3.15.3 interpreter with its
+default tail-call interpreter and JIT disabled. Recreate a 3.14 project venv
+before installing dependencies. The Windows wheels, exact versions and
+verification steps are in the [test handbook](docs/TESTING_AND_RELEASE.md#python-315-runtime-selection).
 
 ### Test
 

@@ -2,51 +2,51 @@
   "contract": "ScriberNumPyNoBlasWheelLockV1",
   "schemaVersion": 1,
   "artifact": {
-    "relativePath": "packaging/wheels/numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl",
-    "fileName": "numpy-2.4.6+scriber.noblas.1-cp314-cp314-win_amd64.whl",
+    "relativePath": "packaging/wheels/numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl",
+    "fileName": "numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl",
     "distribution": "numpy",
-    "version": "2.4.6+scriber.noblas.1",
-    "pythonTag": "cp314",
-    "abiTag": "cp314",
+    "version": "2.5.5+scriber.noblas.1",
+    "pythonTag": "cp315",
+    "abiTag": "cp315",
     "platformTag": "win_amd64",
-    "wheelTag": "cp314-cp314-win_amd64",
-    "length": 6227840,
-    "sha256": "6a236700849cc09acbbf95185d3655650738a6ea6f9e166a4de87f2996007a13",
-    "entryCount": 928,
-    "uncompressedBytes": 20709161,
-    "compressedPayloadBytes": 6090186,
+    "wheelTag": "cp315-cp315-win_amd64",
+    "length": 6397642,
+    "sha256": "d483b5a8f4822c52bf32fb273327015a9ea569a74ff01b45845940b8320f99bd",
+    "entryCount": 940,
+    "uncompressedBytes": 21708908,
+    "compressedPayloadBytes": 6258484,
     "pydCount": 19,
-    "pydBytes": 8521728
+    "pydBytes": 8946688
   },
   "source": {
     "project": "numpy",
-    "version": "2.4.6",
-    "url": "https://files.pythonhosted.org/packages/d0/ad/fed0499ce6a338d2a03ebae59cd15093910c8875328855781952abf6c2fe/numpy-2.4.6.tar.gz",
-    "fileName": "numpy-2.4.6.tar.gz",
-    "length": 20735807,
-    "sha256": "f3a3570c4a2a16746ac2c31a7c7c7b0c186b95ce902e33db6f28094ed7387dda",
+    "version": "2.5.5",
+    "url": "https://files.pythonhosted.org/packages/4e/3a/8770c288c47f0b5c2a786d3c20e79f66fd245f2d42cd232d7cd5e00e83e5/numpy-2.5.5.tar.gz",
+    "fileName": "numpy-2.5.5.tar.gz",
+    "length": 20873892,
+    "sha256": "5cddc243c75114ba845f01b1f87aca1572dbf7b6c2d88636ed3e1d2bccd7f1bf",
     "patches": [
       {
         "relativePath": "pyproject.toml",
-        "upstreamLength": 9743,
-        "upstreamSha256": "2a9ddeef4bf8b3d600e2a31ebc2263e8298f3af4643a763061534c6b115f9228",
-        "patchedLength": 9760,
-        "patchedSha256": "6f92b8d358e386b81386d2bc8fca976cf646e9c71dcaf89b9c3311df70984650",
+        "upstreamLength": 10481,
+        "upstreamSha256": "7d5577dd1f5db9cd41826f1f47ba8a515e85f641133a05fe30289a57b861be68",
+        "patchedLength": 10498,
+        "patchedSha256": "5d8d573020fde64d24243243c84efe97f2eb7f8d545ff9583b3bbd24037577a3",
         "replacement": {
-          "expected": "version = \"2.4.6\"",
-          "value": "version = \"2.4.6+scriber.noblas.1\""
+          "expected": "version = \"2.5.5\"",
+          "value": "version = \"2.5.5+scriber.noblas.1\""
         },
         "purpose": "give the custom wheel an exact PEP 440 local distribution version"
       },
       {
         "relativePath": "numpy/version.py",
         "upstreamLength": 293,
-        "upstreamSha256": "833eb1051581de6bf4d23cd6f090e0fa4cbab6c548463dc718b5be62920fa2d7",
+        "upstreamSha256": "47db3f361d3654b178d534794c9d9c5f987a69d8a0c1b9d3afb854f5d326df1b",
         "patchedLength": 310,
-        "patchedSha256": "b0b9bd0f94a7d78e1b07434eaee80722944325a98d0e9f62a0644640429bdb12",
+        "patchedSha256": "795c29e06403219c8d1d72c1488e3a9e799d24315fd238f57c7b22e13d3d3eef",
         "replacement": {
-          "expected": "version = \"2.4.6\"",
-          "value": "version = \"2.4.6+scriber.noblas.1\""
+          "expected": "version = \"2.5.5\"",
+          "value": "version = \"2.5.5+scriber.noblas.1\""
         },
         "purpose": "keep numpy.__version__ equal to the wheel METADATA version"
       }
@@ -54,55 +54,58 @@
   },
   "build": {
     "python": {
-      "version": "3.14.6",
+      "version": "3.15.3",
       "implementation": "CPython",
       "architecture": "AMD64",
-      "executableLength": 106208,
-      "executableSha256": "03168c01b7b7491423350e82c26fee71f35b43694d1319d3c668bda6903a0c38",
-      "runtimeDllLength": 6778592,
-      "runtimeDllSha256": "fde89cdb5c2d08ae65de7ef4abca1876c93ba3796002f5ac0bf7e4d4f5a94da0",
-      "importLibraryLength": 404054,
-      "importLibrarySha256": "aecae800a80414b7f11471561fb4693bb12793046b2097c29fe38709c4ac6a68",
+      "executableLength": 105696,
+      "executableSha256": "095bd96a1ed7aa196be8dfd6cee4d72b947e833c3688ae48a263dafd95aac88b",
+      "runtimeDllLength": 7839456,
+      "runtimeDllSha256": "5990517d05a764d579667a78f7d140450b924315a2776861f2853e8b618b414d",
+      "importLibraryLength": 452564,
+      "importLibrarySha256": "4f580a97fe6db6d34f4fef09ec6aa8bc037336718b03e33499702813f1174b91",
       "bundledPip": {
-        "version": "25.2",
-        "fileName": "pip-25.2-py3-none-any.whl",
-        "length": 1752557,
-        "sha256": "6d67a2b4e7f14d8b31b8b52648866fa717f45a1eb70e83002f4331d07e953717"
+        "version": "26.3",
+        "fileName": "pip-26.3-py3-none-any.whl",
+        "length": 1950951,
+        "sha256": "f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
       }
     },
     "nativeToolchain": {
-      "visualStudio": "16.11.58 Build Tools",
-      "vcToolsVersion": "14.29",
-      "vcVarsArguments": ["-vcvars_ver=14.29"],
+      "visualStudio": "Visual Studio Enterprise 2026 18.13.12503.80",
+      "vcToolsVersion": "14.52.37025",
+      "vcVarsArguments": [
+        "-vcvars_ver=14.52.37025",
+        "-winsdk=10.0.26100.0"
+      ],
       "compiler": {
-        "version": "19.29.30159",
-        "length": 402544,
-        "sha256": "8e4352b523f4ff37b429aea1d340094be1e17bbdf4f687247fc0be92d6eb9440"
+        "version": "19.52.37032.0",
+        "length": 784232,
+        "sha256": "d8c46a127d398eba987caecda686ec54f8563774535d364a784aaffac7daadee"
       },
       "linker": {
-        "version": "14.29.30159.0",
-        "length": 2243680,
-        "sha256": "7d80b89e242e2ab4d002c3b3508361a45691a01bd1f4be4d19eb765c8d319762"
+        "version": "14.52.37032.0",
+        "length": 3592544,
+        "sha256": "5aaf9365fabd86eb2a7f3fccd85c835e1453c462a93d44270058ba583414c276"
       },
       "librarian": {
-        "version": "14.29.30159.0",
-        "length": 23632,
-        "sha256": "c97dcaf4b4e0d28864aa8be6b5ebd2fe56b0aaad19bc4ba43118b48db771e460"
+        "version": "14.52.37032.0",
+        "length": 23416,
+        "sha256": "f465886ec9054770085e19cc6240c3a25c44e91e8be229af98d74b6b8c443c54"
       },
-      "windowsSdkVersion": "10.0.19041.0",
+      "windowsSdkVersion": "10.0.26100.0",
       "resourceCompiler": {
-        "version": "10.0.19041.5609",
-        "length": 71208,
-        "sha256": "2cbcc6024fe41ae92fada6b3f74e6e2a1b2fe71c51b288167d6abab319da2628"
+        "version": "10.0.26100.9457 (WinBuild.160101.0800)",
+        "length": 55736,
+        "sha256": "9e2ee68da28b3318f50a9f1008d64567a9b402bda384a007a9b71a3f16bd011b"
       }
     },
     "pythonBuildWheels": [
       {
-        "fileName": "cython-3.2.8-cp314-cp314-win_amd64.whl",
-        "version": "3.2.8",
-        "url": "https://files.pythonhosted.org/packages/27/f7/4edbf4ca4832e2c5ba5f8a09ab91f347a591d9b00dbf8eec3edce95c7c3f/cython-3.2.8-cp314-cp314-win_amd64.whl",
-        "length": 2807626,
-        "sha256": "89b0fdc2ca0b502afedc4dd4ddbc4f9cb5a135245afacf9483e556e8ad3ada3b"
+        "fileName": "cython-3.3.2-cp315-cp315-win_amd64.whl",
+        "version": "3.3.2",
+        "url": "https://files.pythonhosted.org/packages/2c/ed/5f153df3d294d7a3bc02739a76557611cf9cd6ad6081c0b7e9eb8a5de815/cython-3.3.2-cp315-cp315-win_amd64.whl",
+        "length": 2926590,
+        "sha256": "a15465611e6b5b12ae8822a45f53ecc7b0fe47b4e36d21be7d816079fdc7438b"
       },
       {
         "fileName": "meson_python-0.20.0-py3-none-any.whl",
@@ -141,7 +144,7 @@
       }
     ],
     "meson": {
-      "executedVendoredVersion": "1.9.2",
+      "executedVendoredVersion": "1.12.1",
       "crossFile": null,
       "nativeFile": "generated by meson-python with the isolated CPython executable",
       "configSettings": [
@@ -171,7 +174,7 @@
       "wheelCanonicalization": {
         "zipTimestamp": "2000-01-01T00:00:00Z",
         "compression": "deflate-9",
-        "buildPythonPath": "<scriber-cpython-3.14-build>\\python.exe",
+        "buildPythonPath": "<scriber-cpython-3.15-build>\\python.exe",
         "removedBuildOnlyMembers": [
           "numpy/_core/lib/npymath.lib",
           "numpy/random/lib/npyrandom.lib"
@@ -187,14 +190,19 @@
   },
   "validation": {
     "metadataName": "numpy",
-    "metadataVersion": "2.4.6+scriber.noblas.1",
+    "metadataVersion": "2.5.5+scriber.noblas.1",
     "rootIsPurelib": false,
     "buildDependencies": {
       "blas": "none",
       "lapack": "none"
     },
-    "forbiddenArchiveSuffixes": [".dll"],
-    "forbiddenArchivePathMarkers": ["numpy.libs/", ".libs/"],
+    "forbiddenArchiveSuffixes": [
+      ".dll"
+    ],
+    "forbiddenArchivePathMarkers": [
+      "numpy.libs/",
+      ".libs/"
+    ],
     "forbiddenPeImportMarkers": [
       "openblas",
       "blas",
@@ -221,27 +229,27 @@
       "api-ms-win-crt-string-l1-1-0.dll",
       "api-ms-win-crt-time-l1-1-0.dll",
       "api-ms-win-crt-utility-l1-1-0.dll",
-      "python314.dll"
+      "python315.dll"
     ],
     "licenseExpression": "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
     "licenseFiles": [
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/LICENSE.txt",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/src/highway/LICENSE",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/ma/LICENSE",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/distributions/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/philox/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md",
-      "numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md"
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/LICENSE.txt",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/include/numpy/libdivide/LICENSE.txt",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/src/common/pythoncapi-compat/COPYING",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/src/highway/LICENSE",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/src/multiarray/dragon4_LICENSE.txt",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/src/npysort/x86-simd-sort/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/_core/src/umath/svml/LICENSE",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/fft/pocketfft/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/linalg/lapack_lite/LICENSE.txt",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/ma/LICENSE",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/distributions/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/mt19937/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/pcg64/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/philox/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/sfc64/LICENSE.md",
+      "numpy-2.5.5+scriber.noblas.1.dist-info/licenses/numpy/random/src/splitmix64/LICENSE.md"
     ]
   }
 }

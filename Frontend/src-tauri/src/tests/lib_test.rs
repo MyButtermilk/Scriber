@@ -429,17 +429,17 @@ fn runtime_policy_fixture(
 ) -> BackendCommandSpec {
     let internal = root.join("_internal");
     fs::create_dir_all(&internal).expect("create internal runtime");
-    fs::write(internal.join("python314.dll"), b"dll!").expect("write runtime dll");
+    fs::write(internal.join("python315.dll"), b"dll!").expect("write runtime dll");
     fs::write(
         root.join("python-runtime-manifest.json"),
         serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 1,
             "name": "scriber-python-runtime-policy",
             "python": {
-                "version": "3.14.9",
-                "cacheTag": "cpython-314",
+                "version": "3.15.3",
+                "cacheTag": "cpython-315",
                 "dll": {
-                    "path": "_internal/python314.dll",
+                    "path": "_internal/python315.dll",
                     "length": 4,
                     "sha256": "0".repeat(64),
                 }
@@ -454,7 +454,7 @@ fn runtime_policy_fixture(
                 ("ClangPgoTail", true) => "T1",
                 _ => "invalid",
             },
-            "compiler": if flavor == "Official" { "MSC v.1944 64 bit (AMD64)" } else { "Clang 19.1.7" },
+            "compiler": if flavor == "Official" { "MSC v.1952 64 bit (AMD64)" } else { "Clang 21.1.4" },
             "tailCallInterpreter": tail,
             "jit": {
                 "available": jit_available,
@@ -480,7 +480,7 @@ fn python_runtime_policy_selects_explicit_disabled_jit() {
         "scriber-python-policy-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let spec = runtime_policy_fixture(&root, "Official", false, true, false);
+    let spec = runtime_policy_fixture(&root, "Official", true, true, false);
     let selected = python_runtime_environment(&spec).expect("valid runtime policy");
     let expected_manifest = root.join("python-runtime-manifest.json");
 

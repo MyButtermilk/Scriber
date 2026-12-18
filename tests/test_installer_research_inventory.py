@@ -205,7 +205,7 @@ def _inventory(staged: Path, installer: Path, *, installed: Path | None = None) 
     )
 
 
-def test_real_pyinstaller_620_payload_has_exact_physical_and_virtual_partitions(
+def test_real_pyinstaller_payload_has_exact_physical_and_virtual_partitions(
     minimal_pyinstaller_payload: Path,
     tmp_path: Path,
 ) -> None:
@@ -221,7 +221,7 @@ def test_real_pyinstaller_620_payload_has_exact_physical_and_virtual_partitions(
     assert tree["totalBytes"] == sum(item["length"] for item in tree["files"])
     assert tree["componentBytesSum"] == tree["totalBytes"]
     assert sum(item["rawBytes"] for item in tree["components"].values()) == tree["totalBytes"]
-    assert backend["pyinstallerVersion"] == "6.20.0"
+    assert backend["pyinstallerVersion"] == "6.22.3"
     assert backend["physicalAllocationMode"] == "disjoint-virtual-leaves"
     assert backend["virtualPartitionBytes"] == backend["length"]
     assert sum(backend["componentAllocations"].values()) == backend["length"]

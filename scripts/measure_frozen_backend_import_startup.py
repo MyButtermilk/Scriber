@@ -23,8 +23,8 @@ POLICY_FILE = "python-runtime-manifest.json"
 RUNTIME_MANIFEST_FILE = "runtime-layer-manifest.json"
 APP_MANIFEST = Path("app") / "app-layer-manifest.json"
 VARIANT_POLICY: dict[str, tuple[str, bool, bool]] = {
-    "O0": ("Official", False, False),
-    "O1": ("Official", True, False),
+    "O0": ("Official", False, True),
+    "O1": ("Official", True, True),
     "C0": ("ClangPgo", False, False),
     "C1": ("ClangPgo", True, False),
     "T0": ("ClangPgoTail", False, True),
@@ -98,22 +98,22 @@ def load_candidate(variant_id: str, executable: Path) -> Candidate:
     jit = policy.get("jit")
     if not isinstance(python, dict) or not isinstance(jit, dict):
         raise BenchmarkError(f"{variant_id} runtime policy is incomplete")
-    if python.get("version") != "3.14.9" or python.get("cacheTag") != "cpython-314":
-        raise BenchmarkError(f"{variant_id} is not CPython 3.14.9")
+    if python.get("version") != "3.15.3" or python.get("cacheTag") != "cpython-315":
+        raise BenchmarkError(f"{variant_id} is not CPython 3.15.3")
     expected_flavor, expected_jit, expected_tail = VARIANT_POLICY[variant_id]
     if jit.get("available") is not True:
-        raise BenchmarkError(f"{variant_id} requires a JIT-capable CPython 3.14.9 build")
+        raise BenchmarkError(f"{variant_id} requires a JIT-capable CPython 3.15.3 build")
     if jit.get("expected") is not expected_jit or jit.get("active") is not expected_jit:
         raise BenchmarkError(f"{variant_id} JIT policy is invalid")
     if policy.get("runtimeFlavor") != expected_flavor or policy.get("tailCallInterpreter") is not expected_tail:
         raise BenchmarkError(f"{variant_id} runtime flavor is invalid")
     dll = python.get("dll")
-    if not isinstance(dll, dict) or dll.get("path") != "_internal/python314.dll":
+    if not isinstance(dll, dict) or dll.get("path") != "_internal/python315.dll":
         raise BenchmarkError(f"{variant_id} Python DLL identity is invalid")
-    dll_path = root / "_internal" / "python314.dll"
-    dll_file = _locked_file(dll_path, f"{variant_id} python314.dll")
+    dll_path = root / "_internal" / "python315.dll"
+    dll_file = _locked_file(dll_path, f"{variant_id} python315.dll")
     if dll.get("length") != dll_file["sizeBytes"] or dll.get("sha256") != dll_file["sha256"]:
-        raise BenchmarkError(f"{variant_id} python314.dll differs from its policy")
+        raise BenchmarkError(f"{variant_id} python315.dll differs from its policy")
     runtime_manifest = _locked_file(root / RUNTIME_MANIFEST_FILE, f"{variant_id} runtime manifest")
     app_manifest = _locked_file(root / APP_MANIFEST, f"{variant_id} application manifest")
     executable_file = _locked_file(exe, f"{variant_id} executable")
@@ -409,7 +409,7 @@ def _atomic_write(path: Path, payload: Mapping[str, Any]) -> None:
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Measure a CPython 3.14.9 runtime-variant subset through frozen process startup "
+            "Measure a CPython 3.15.3 runtime-variant subset through frozen process startup "
             "plus --runtime-import-check on AMD."
         )
     )

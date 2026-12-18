@@ -2,10 +2,10 @@
   "lockContract": "ScriberCPythonWindowsRuntimeInputLockV1",
   "schemaVersion": 1,
   "target": {
-    "pythonVersion": "3.14.9",
-    "cacheTag": "cpython-314",
+    "pythonVersion": "3.15.3",
+    "cacheTag": "cpython-315",
     "architecture": "win_amd64",
-    "cpythonTag": "v3.14.9"
+    "cpythonTag": "v3.15.3"
   },
   "officialRuntimes": {
     "A13": {
@@ -19,46 +19,46 @@
       }
     },
     "O": {
-      "version": "3.14.9",
-      "cacheTag": "cpython-314",
+      "version": "3.15.3",
+      "cacheTag": "cpython-315",
       "installer": {
-        "fileName": "python-3.14.9-amd64.exe",
-        "url": "https://www.python.org/ftp/python/3.14.9/python-3.14.9-amd64.exe",
-        "sizeBytes": 33453216,
-        "sha256": "a247a0b612244a803f507b39fb7121e3602e4160d59c3b99d98e735289c53394"
+        "fileName": "python-3.15.3-amd64.exe",
+        "url": "https://www.python.org/ftp/python/3.15.3/python-3.15.3-amd64.exe",
+        "sizeBytes": 35859152,
+        "sha256": "fe13ff24929b14629d05df373260205465162c847e940ecd00afe7a30b182403"
       },
       "lockedInstalledFiles": [
         {
           "relativePath": "python.exe",
-          "sizeBytes": 106208,
-          "sha256": "e67f33a86fc64a07798a136af126f38a8e0d3c0a25787c635fb1678c2b66b12a"
+          "sizeBytes": 105696,
+          "sha256": "095bd96a1ed7aa196be8dfd6cee4d72b947e833c3688ae48a263dafd95aac88b"
         },
         {
           "relativePath": "python3.dll",
-          "sizeBytes": 73952,
-          "sha256": "f1af2c16d941d55fea8cc2e7afceb9948649d5ce58ca6e49392b947b6015caa8"
+          "sizeBytes": 76512,
+          "sha256": "ef21406ae119dc3515d67d59999e068c52bdf3bfc22105466ffd0b80d0cd8cbe"
         },
         {
-          "relativePath": "python314.dll",
-          "sizeBytes": 6796000,
-          "sha256": "6a0abe3e09cf7896c54b5b065c9a268f6545d3ca93437f7e55b9f8258bf0bc18"
+          "relativePath": "python315.dll",
+          "sizeBytes": 7839456,
+          "sha256": "5990517d05a764d579667a78f7d140450b924315a2776861f2853e8b618b414d"
         }
       ]
     }
   },
   "customBuildInputs": {
     "source": {
-      "fileName": "Python-3.14.9.tar.xz",
-      "url": "https://www.python.org/ftp/python/3.14.9/Python-3.14.9.tar.xz",
-      "sizeBytes": 24176992,
-      "sha256": "e02d9ac21cebda6e46435369744a92c65cc7cd8669697694122cf97ffacd1e53"
+      "fileName": "Python-3.15.3.tar.xz",
+      "url": "https://www.python.org/ftp/python/3.15.3/Python-3.15.3.tar.xz",
+      "sizeBytes": 26246652,
+      "sha256": "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8"
     },
     "llvm": {
-      "version": "19.1.7",
-      "fileName": "clang+llvm-19.1.7-x86_64-pc-windows-msvc.tar.xz",
-      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang%2Bllvm-19.1.7-x86_64-pc-windows-msvc.tar.xz",
-      "sizeBytes": 845236708,
-      "sha256": "b4557b4f012161f56a2f5d9e877ab9635cafd7a08f7affe14829bd60c9d357f0"
+      "version": "21.1.4",
+      "fileName": "clang+llvm-21.1.4-x86_64-pc-windows-msvc.tar.xz",
+      "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-21.1.4/clang%2Bllvm-21.1.4-x86_64-pc-windows-msvc.tar.xz",
+      "sizeBytes": 942593228,
+      "sha256": "511e4e7e0a43156cb1410578285f1db246ebb400db0018cd304c84a369562b6d"
     },
     "visualStudio": {
       "product": "Microsoft.VisualStudio.Product.BuildTools",
@@ -85,23 +85,23 @@
       "servicingVersion": "10.0.26100.6584"
     },
     "hostPython": {
-      "version": "3.14.9",
-      "cacheTag": "cpython-314",
+      "version": "3.15.3",
+      "cacheTag": "cpython-315",
       "files": [
         {
           "relativePath": "python.exe",
-          "sizeBytes": 106208,
-          "sha256": "e67f33a86fc64a07798a136af126f38a8e0d3c0a25787c635fb1678c2b66b12a"
+          "sizeBytes": 105696,
+          "sha256": "095bd96a1ed7aa196be8dfd6cee4d72b947e833c3688ae48a263dafd95aac88b"
         },
         {
           "relativePath": "python3.dll",
-          "sizeBytes": 73952,
-          "sha256": "f1af2c16d941d55fea8cc2e7afceb9948649d5ce58ca6e49392b947b6015caa8"
+          "sizeBytes": 76512,
+          "sha256": "ef21406ae119dc3515d67d59999e068c52bdf3bfc22105466ffd0b80d0cd8cbe"
         },
         {
-          "relativePath": "python314.dll",
-          "sizeBytes": 6796000,
-          "sha256": "6a0abe3e09cf7896c54b5b065c9a268f6545d3ca93437f7e55b9f8258bf0bc18"
+          "relativePath": "python315.dll",
+          "sizeBytes": 7839456,
+          "sha256": "5990517d05a764d579667a78f7d140450b924315a2776861f2853e8b618b414d"
         }
       ]
     },
@@ -125,40 +125,40 @@
         "treeSha256": "d9f9a50ea4c124a5414a513b7e453c30ba5b301cadd7a6940468adaa31501088"
       },
       {
-        "directory": "openssl-bin-3.5.9",
+        "directory": "openssl-bin-3.5.10",
         "fileCount": 541,
-        "sizeBytes": 122103255,
-        "treeSha256": "1b836fbc0138874a586a143c322da7dab1709ecccb742d779df37c1950fbd555"
+        "sizeBytes": 122717530,
+        "treeSha256": "aca5fd588a2b0970ce1e5086fdc124625022d3397410a095e34b30bbe5a10f14"
       },
       {
-        "directory": "sqlite-3.50.4.0",
+        "directory": "sqlite-3.53.4.0",
         "fileCount": 5,
-        "sizeBytes": 11050706,
-        "treeSha256": "95a0be170daec714fa3a7fa11f7e99938ed1c6b8988b91a7006cbe83df3806e4"
+        "sizeBytes": 11432135,
+        "treeSha256": "61f1fdf23046b9a6101ce76bc08e31be88f4f91c6d284cdadd47b7e3c7803773"
       },
       {
-        "directory": "tcltk-8.6.15.0",
-        "fileCount": 3175,
-        "sizeBytes": 29763999,
-        "treeSha256": "d178918f763ba52596561ad5e8d4f67636d4ae3811a449ed423ebd7c427dd8ea"
+        "directory": "tcltk-9.0.5.0",
+        "fileCount": 451,
+        "sizeBytes": 28847410,
+        "treeSha256": "a2426829a87b2db7d70f8fdfeff8a746a38867d3d64183cbafc91f4843e0445c"
       },
       {
-        "directory": "xz-5.2.5",
-        "fileCount": 480,
-        "sizeBytes": 5933159,
-        "treeSha256": "ba97ab8bc82a6948a5b57c4f0026816563121401cd664a22100189bdc06b3293"
+        "directory": "xz-5.8.1.1",
+        "fileCount": 203,
+        "sizeBytes": 2292096,
+        "treeSha256": "7b257869fff5682e404534a41f1d4b340280be665609c3923a40dad72708467c"
       },
       {
-        "directory": "zlib-ng-2.2.4",
-        "fileCount": 330,
-        "sizeBytes": 7190075,
-        "treeSha256": "c5fe930bf70c48efc9cdd61db801cf09c01dd4d4bab200900364c89797e65284"
+        "directory": "zlib-ng-2.2.5",
+        "fileCount": 332,
+        "sizeBytes": 7199439,
+        "treeSha256": "09a85657fd2f8dcd8bc2a5c14e19ab13eeb033211b70bbc07997f26709e43ba6"
       },
       {
-        "directory": "zstd-1.5.7",
-        "fileCount": 628,
-        "sizeBytes": 8301270,
-        "treeSha256": "8caaae4698b11abc0cd85c01279f657e8f60ce0aef4df78b2cc8e66a11dbc118"
+        "directory": "zstd-1.6.0",
+        "fileCount": 680,
+        "sizeBytes": 8834271,
+        "treeSha256": "2feaf519ac32ddfad70abad367486ece5b567fcf88214137f47912db03109844"
       }
     ]
   },
@@ -171,49 +171,49 @@
       "releaseCandidate": false
     },
     "O0": {
-      "family": "official-3.14.9",
+      "family": "official-3.15.3",
       "runtimeFlavor": "Official",
       "jit": false,
-      "tailCallInterpreter": false,
+      "tailCallInterpreter": true,
       "releaseCandidate": true
     },
     "O1": {
-      "family": "official-3.14.9",
+      "family": "official-3.15.3",
       "runtimeFlavor": "Official",
       "jit": true,
-      "tailCallInterpreter": false,
+      "tailCallInterpreter": true,
       "releaseCandidate": true
     },
     "C0": {
-      "family": "clang-pgo-3.14.9",
+      "family": "clang-pgo-3.15.3",
       "runtimeFlavor": "ClangPgo",
       "jit": false,
       "tailCallInterpreter": false,
       "releaseCandidate": true
     },
     "C1": {
-      "family": "clang-pgo-3.14.9",
+      "family": "clang-pgo-3.15.3",
       "runtimeFlavor": "ClangPgo",
       "jit": true,
       "tailCallInterpreter": false,
       "releaseCandidate": true
     },
     "T0": {
-      "family": "clang-pgo-tail-3.14.9",
+      "family": "clang-pgo-tail-3.15.3",
       "runtimeFlavor": "ClangPgoTail",
       "jit": false,
       "tailCallInterpreter": true,
       "releaseCandidate": true
     },
     "T1": {
-      "family": "clang-pgo-tail-3.14.9",
+      "family": "clang-pgo-tail-3.15.3",
       "runtimeFlavor": "ClangPgoTail",
       "jit": true,
       "tailCallInterpreter": true,
       "releaseCandidate": true
     },
     "K0": {
-      "family": "clang-calibration-3.14.9",
+      "family": "clang-calibration-3.15.3",
       "runtimeFlavor": "ClangCalibration",
       "jit": false,
       "tailCallInterpreter": false,
@@ -230,7 +230,7 @@
       "-m test --pgo",
       "--experimental-jit-off",
       "/p:PlatformToolset=ClangCL",
-      "/p:LLVMToolsVersion=19.1.7"
+      "/p:LLVMToolsVersion=21.1.4"
     ],
     "T": [
       "PCbuild\\build.bat",
@@ -242,20 +242,20 @@
       "--experimental-jit-off",
       "--tail-call-interp",
       "/p:PlatformToolset=ClangCL",
-      "/p:LLVMToolsVersion=19.1.7"
+      "/p:LLVMToolsVersion=21.1.4"
     ],
     "K": [
       "PCbuild\\build.bat",
       "-p",
       "x64",
       "/p:PlatformToolset=ClangCL",
-      "/p:LLVMToolsVersion=19.1.7"
+      "/p:LLVMToolsVersion=21.1.4"
     ]
   },
   "requiredRuntimeOutputs": [
     "python.exe",
     "python3.dll",
-    "python314.dll"
+    "python315.dll"
   ],
   "networkPolicy": {
     "provisioningMayUseNetwork": true,

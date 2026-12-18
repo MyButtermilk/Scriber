@@ -31,27 +31,33 @@ def _candidate(tmp_path: Path, variant_id: str) -> Candidate:
     executable = root / "scriber-backend.exe"
     executable.write_bytes(b"exe-" + variant_id.encode())
     dll = b"dll-" + variant_id.encode()
-    (internal / "python314.dll").write_bytes(dll)
+    (internal / "python315.dll").write_bytes(dll)
     (root / "runtime-layer-manifest.json").write_text("{}", encoding="utf-8")
     (app / "app-layer-manifest.json").write_text("{}", encoding="utf-8")
-    flavor = "Official" if variant_id.startswith("O") else "ClangPgoTail" if variant_id.startswith("T") else "ClangPgo"
+    flavor = (
+        "Official"
+        if variant_id.startswith("O")
+        else "ClangPgoTail"
+        if variant_id.startswith(("O", "T"))
+        else "ClangPgo"
+    )
     jit = variant_id.endswith("1")
     policy = {
         "schemaVersion": 1,
         "name": "scriber-python-runtime-policy",
         "python": {
-            "version": "3.14.9",
-            "cacheTag": "cpython-314",
+            "version": "3.15.3",
+            "cacheTag": "cpython-315",
             "dll": {
-                "path": "_internal/python314.dll",
+                "path": "_internal/python315.dll",
                 "length": len(dll),
                 "sha256": _sha(dll),
             },
         },
         "runtimeFlavor": flavor,
         "variantId": variant_id,
-        "compiler": "MSC test" if variant_id.startswith("O") else "Clang 19.1.7",
-        "tailCallInterpreter": variant_id.startswith("T"),
+        "compiler": "MSC test" if variant_id.startswith("O") else "Clang 21.1.4",
+        "tailCallInterpreter": variant_id.startswith(("O", "T")),
         "jit": {"available": True, "expected": jit, "active": jit},
         "runtimeLockSha256": "a" * 64,
     }
@@ -121,7 +127,7 @@ def test_summary_uses_nearest_rank_p95_and_sample_cv() -> None:
 
 def test_candidate_rejects_policy_dll_drift(tmp_path: Path) -> None:
     candidate = _candidate(tmp_path, "O0")
-    (candidate.executable.parent / "_internal" / "python314.dll").write_bytes(b"changed")
+    (candidate.executable.parent / "_internal" / "python315.dll").write_bytes(b"changed")
     with pytest.raises(BenchmarkError, match="differs from its policy"):
         load_candidate("O0", candidate.executable)
 
@@ -164,7 +170,7 @@ def test_candidate_enforces_flavor_jit_and_tail_policy(
     expected_jit = variant_id.endswith("1")
     assert candidate.identity["jitExpected"] is expected_jit
     assert candidate.identity["jitActive"] is expected_jit
-    assert candidate.identity["tailCallInterpreter"] is variant_id.startswith("T")
+    assert candidate.identity["tailCallInterpreter"] is variant_id.startswith(("O", "T"))
 
 
 def test_jit_environment_is_explicit_and_incompatible_modes_are_removed(

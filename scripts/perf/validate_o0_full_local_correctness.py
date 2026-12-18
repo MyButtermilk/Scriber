@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-CONTRACT = "ScriberPython314O0FullLocalMeasurementValidationV1"
+CONTRACT = "ScriberPython315O0FullLocalMeasurementValidationV1"
 APP_UX_CONTRACT = "b7-app-ux-v1"
 EXPECTED_APP_UX_SCENARIOS = (
     "cold_app_launch",

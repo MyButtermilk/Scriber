@@ -9,8 +9,8 @@ _PIPECAT_PIN = re.compile(
     r"^\s*pipecat-ai(?:\[[^\]]+\])?==([^\s;]+)",
     flags=re.IGNORECASE,
 )
-_REQUIRED_PYTHON = (3, 14, 9)
-_REQUIRED_CACHE_TAG = "cpython-314"
+_REQUIRED_PYTHON = (3, 15, 3)
+_REQUIRED_CACHE_TAG = "cpython-315"
 
 
 def _required_pipecat_version(requirements_path: Path) -> str:
@@ -27,9 +27,9 @@ def main() -> int:
     if actual_python != _REQUIRED_PYTHON or actual_cache_tag != _REQUIRED_CACHE_TAG:
         print(
             "Scriber project Python is out of date: "
-            "CPython 3.14.9 (cpython-314) is required, but "
+            "CPython 3.15.3 (cpython-315) is required, but "
             f"{sys.version.split()[0]} ({actual_cache_tag}) was found. "
-            "Recreate venv with `py -3.14 -m venv venv` before running "
+            "Recreate venv with `py -3.15 -m venv venv` before running "
             "Scriber commands.",
             file=sys.stderr,
         )

@@ -28,6 +28,9 @@ INPUTS = (
     "requirements-test.txt",
     "requirements-test-constraints.txt",
     "requirements-release-constraints.txt",
+    "packaging/wheels/cp315/manifest.json",
+    ".github/actions/setup-windows-python/action.yml",
+    "scripts/ci/windows_python_toolcache.ps1",
     ".github/actions/setup-python-quality/action.yml",
     "scripts/ci/prepare_python_quality_environment.py",
 )
@@ -42,6 +45,15 @@ INVENTORY_CODE = (
 
 def _canonical(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def check_windows_wheels(root: Path) -> None:
+    directory = root / "packaging/wheels/cp315"
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    expected = {item["file"]: item["sha256"] for item in manifest["wheels"]}
+    actual = {wheel.name: hashlib.sha256(wheel.read_bytes()).hexdigest() for wheel in directory.glob("*.whl")}
+    if len(manifest["wheels"]) != 3 or len(expected) != 3 or expected != actual:
+        raise ValueError("Windows CPython 3.15 wheel inventory or SHA-256 mismatch")
 
 
 def environment_identity(root: Path) -> dict[str, Any]:
@@ -141,6 +153,8 @@ def prepare_environment(root: Path, identity: dict[str, Any]) -> str:
             "-m",
             "pip",
             "install",
+            "--find-links",
+            "packaging/wheels/cp315",
             "-c",
             "requirements-test-constraints.txt",
             "-c",
@@ -165,6 +179,7 @@ def main() -> None:
     args = parser.parse_args()
     if sys.platform != "win32" or sys.prefix != sys.base_prefix:
         raise SystemExit("Run quality environment setup with the Windows setup-python base interpreter")
+    check_windows_wheels(ROOT)
     identity = environment_identity(ROOT)
     if not identity["imageOS"] or not identity["imageVersion"]:
         raise SystemExit("Hosted-runner image identity is required for quality environment reuse")
