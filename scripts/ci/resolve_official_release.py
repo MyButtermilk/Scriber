@@ -78,10 +78,26 @@ def main() -> int:
     parser.add_argument("--ref", required=True)
     parser.add_argument("--ref-type", required=True)
     parser.add_argument("--github-sha", required=True)
-    parser.add_argument("--main-sha", required=True)
+    parser.add_argument("--main-sha", default="")
+    parser.add_argument("--repo", default="")
     parser.add_argument("--version-file", type=Path, default=Path("src/version.py"))
     parser.add_argument("--github-output", type=Path)
     args = parser.parse_args()
+
+    main_sha = args.main_sha.strip()
+    if not main_sha:
+        if not args.repo:
+            print("Either --main-sha or --repo is required.", file=sys.stderr)
+            return 1
+        try:
+            from scripts.ci.wait_release_quality_gates import gh_json
+        except ModuleNotFoundError:
+            from wait_release_quality_gates import gh_json  # type: ignore[import-not-found,no-redef]
+        commit = gh_json(f"repos/{args.repo}/commits/main", 30)
+        main_sha = str(commit.get("sha") or "").strip()
+        if not main_sha:
+            print("Could not resolve the exact main commit.", file=sys.stderr)
+            return 1
 
     source_version = read_source_version(args.version_file)
     decision = resolve_official_release(
@@ -89,7 +105,7 @@ def main() -> int:
         ref=args.ref,
         ref_type=args.ref_type,
         github_sha=args.github_sha,
-        main_sha=args.main_sha,
+        main_sha=main_sha,
         source_version=source_version,
     )
     print(json.dumps(decision, indent=2, sort_keys=True))

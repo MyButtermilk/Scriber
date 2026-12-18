@@ -69,12 +69,12 @@ def test_verify_partition_rejects_duplicates_missing_files_and_empty_shards() ->
         sharder.verify_partition(counts, [["tests/test_a.py"], ["tests/test_b.py", "tests/test_extra.py"]])
 
 
-def test_real_repository_collection_verifies_two_shard_partition() -> None:
+def test_real_repository_collection_verifies_three_shard_partition() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     exit_code = sharder.run_shard(
         python_executable=sys.executable,
         shard_index=1,
-        shard_count=2,
+        shard_count=3,
         workers=4,
         junitxml=None,
         verify_only=True,

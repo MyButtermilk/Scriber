@@ -181,3 +181,52 @@ def test_api_failure_records_fixed_diagnostic_without_secrets(tmp_path: Path) ->
     result = github.wait(tmp_path, api=api)
     assert result["reason"] == "unexpected_product_gate_error"
     assert "secret-token" not in json.dumps(result)
+
+
+def test_single_product_backend_wait_returns_immediately_while_tauri_is_still_running(tmp_path: Path) -> None:
+    github = GitHub()
+    github.jobs[0]["steps"][0].update(status="in_progress", conclusion=None)
+    github.jobs[0]["steps"][1].update(status="pending", conclusion=None)
+    github.artifacts = [artifact for artifact in github.artifacts if artifact["name"] == "scriber-cold-backend-product"]
+
+    result = github.wait(tmp_path, product="backend")
+    assert result["status"] == "success"
+    assert result["productFilter"] == "backend"
+    assert len(result["products"]) == 1
+    assert result["products"][0]["artifactName"] == "scriber-cold-backend-product"
+    assert github.clock == 0
+
+
+def test_exclude_output_product_still_verifies_both_producers_and_emits_only_tauri_artifact(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from scripts.ci import wait_release_cold_products as module
+
+    github = GitHub()
+    output = tmp_path / "github_output"
+    evidence = tmp_path / "evidence.json"
+    original = module.wait_for_cold_products
+    monkeypatch.setattr(module, "wait_for_cold_products", lambda **kwargs: original(**kwargs, api=github.api))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "wait_release_cold_products",
+            "--repo",
+            "MyButtermilk/Scriber",
+            "--run-id",
+            "42",
+            "--run-attempt",
+            "2",
+            "--head-sha",
+            SHA,
+            "--evidence",
+            str(evidence),
+            "--github-output",
+            str(output),
+            "--exclude-output-product",
+            "backend",
+        ],
+    )
+    assert module.main() == 0
+    assert output.read_text(encoding="utf-8") == "artifact-ids=100\n"
+    assert len(json.loads(evidence.read_text(encoding="utf-8"))["products"]) == 2

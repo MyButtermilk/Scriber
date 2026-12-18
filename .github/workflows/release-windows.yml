@@ -76,31 +76,23 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
-      - name: Resolve canonical official release authorization
-        id: official-release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $mainSha = gh api "repos/${{ github.repository }}/commits/main" --jq .sha
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($mainSha)) {
-            throw "Could not resolve the exact main commit."
-          }
-          python scripts/ci/resolve_official_release.py `
-            --event-name "${{ github.event_name }}" `
-            --ref "${{ github.ref }}" `
-            --ref-type "${{ github.ref_type }}" `
-            --github-sha "${{ github.sha }}" `
-            --main-sha $mainSha `
-            --github-output $env:GITHUB_OUTPUT
-          if ($LASTEXITCODE -ne 0) {
-            throw "Canonical official release authorization failed."
-          }
-
       - name: Set up release planning Python
         uses: actions/setup-python@v6
         with:
           python-version: "3.15"
+
+      - name: Resolve canonical official release authorization
+        id: official-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python -m scripts.ci.resolve_official_release
+          --repo "${{ github.repository }}"
+          --event-name "${{ github.event_name }}"
+          --ref "${{ github.ref }}"
+          --ref-type "${{ github.ref_type }}"
+          --github-sha "${{ github.sha }}"
+          --github-output "$GITHUB_OUTPUT"
 
       - name: Select exact-revision quality evidence
         id: quality-source
@@ -184,15 +176,6 @@ jobs:
             -BackendSidecarHash "${{ hashFiles('build/cache-keys/backend-sidecar.txt') }}" `
             -TauriAppBinaryHash "${{ hashFiles('build/cache-keys/tauri-app-binary.txt') }}" `
             -BackendArtifactTag $env:SCRIBER_BACKEND_SIDECAR_ARTIFACT_TAG `
-            -BackendRuntimeHash "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
-            -BackendRuntimeArtifactTag $env:SCRIBER_BACKEND_RUNTIME_ARTIFACT_TAG `
-            -RustAudioHash "${{ hashFiles('build/cache-keys/rust-audio-sidecar.txt') }}" `
-            -RustAudioArtifactTag $env:SCRIBER_RUST_AUDIO_SIDECAR_ARTIFACT_TAG `
-            -RustDiarizationHash "${{ hashFiles('build/cache-keys/rust-diarization-sidecar.txt') }}" `
-            -RustDiarizationArtifactTag $env:SCRIBER_RUST_DIARIZATION_SIDECAR_ARTIFACT_TAG `
-            -FfmpegLockHash "${{ hashFiles('packaging/ffmpeg-profile-b-release-lock-v1.json') }}" `
-            -FfmpegArtifactTag $env:SCRIBER_FFMPEG_PROFILE_B_ARTIFACT_TAG `
-            -FfmpegArtifactName $env:SCRIBER_FFMPEG_PROFILE_B_ARTIFACT_NAME `
             -RequireAuthenticodeSignature $env:SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE
 
       - name: Summarize adaptive release path
@@ -951,8 +934,12 @@ jobs:
           restore-keys: |
             scriber-npm-package-store-v1-${{ runner.os }}-node-${{ hashFiles('.node-version') }}-
 
-      - name: Wait for attested cold products
-        id: cold-products-ready
+      # Pipeline the faster backend producer while Tauri is still compiling:
+      # download, import, and pre-stage target\release\backend during the idle
+      # Tauri wait so the final download transfers only the ~18 MiB Tauri pair
+      # and build_windows.ps1 hits targetCurrent=true.
+      - name: Wait for attested cold backend product
+        id: cold-backend-ready
         if: >-
           needs.release-plan.outputs.use-cold-path == 'true' &&
           steps.cache-key-parity.outputs.matches == 'true'
@@ -966,8 +953,91 @@ jobs:
           --run-id "${{ github.run_id }}"
           --run-attempt "${{ github.run_attempt }}"
           --head-sha "${{ github.sha }}"
-          --evidence build/test-results/release-cold-products-ready.json
+          --product backend
+          --poll-seconds 2
+          --evidence build/test-results/release-cold-backend-ready.json
           --github-output $env:GITHUB_OUTPUT
+
+      - name: Download cold backend product
+        id: cold-backend-download
+        if: >-
+          needs.release-plan.outputs.use-cold-path == 'true' &&
+          steps.cache-key-parity.outputs.matches == 'true' &&
+          steps.cold-backend-ready.outcome == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ steps.cold-backend-ready.outputs.artifact-ids }}
+          path: build/cold-transfer
+          merge-multiple: true
+
+      - name: Import cold backend product
+        id: cold-backend-import
+        if: steps.cold-backend-download.outcome == 'success'
+        shell: pwsh
+        run: |
+          & .\scripts\ci\sync_cold_backend_product.ps1 `
+            -Mode Import `
+            -PythonVersion "${{ steps.setup-python.outputs.python-version }}" `
+            -BackendWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-sidecar.txt') }}" `
+            -RuntimeWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
+            -SourceCommit "${{ github.sha }}" `
+            -ProductRoot "build\cold-transfer\backend-product"
+
+      - name: Pre-stage cold backend sidecar into Tauri release target
+        id: cold-backend-prestage
+        if: >-
+          steps.cold-backend-import.outputs.usable == 'true' &&
+          steps.smoke-environment.outputs.usable == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $prestagePython = (Resolve-Path -LiteralPath "venv\Scripts\python.exe" -ErrorAction Stop).Path
+          $mediaToolsDir = "${{ steps.cold-backend-import.outputs.media-tools-dir }}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_tauri_backend_sidecar.ps1 `
+            -PythonPath $prestagePython `
+            -PythonRuntimeFlavor $env:SCRIBER_RELEASE_PYTHON_RUNTIME_FLAVOR `
+            -PythonJitMode $env:SCRIBER_RELEASE_PYTHON_JIT_MODE `
+            -PythonRuntimeLockPath packaging\cpython-windows-runtime-input-lock-v1.json `
+            -SkipFrontendBuild `
+            -BundleMediaTools `
+            -BundleRustAudioSidecar `
+            -BundleRustDiarizationSidecar `
+            -BundleLocalPolishingRuntime `
+            -CopyToTauriRelease `
+            -InstallPyInstaller `
+            -ValidateSlimMediaTools `
+            -MediaToolsDir $mediaToolsDir `
+            -ReuseSidecarIfUnchanged `
+            -ParallelizeRustDiarizationBuild
+
+      - name: Wait for attested cold products
+        id: cold-products-ready
+        if: >-
+          needs.release-plan.outputs.use-cold-path == 'true' &&
+          steps.cache-key-parity.outputs.matches == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $waitArgs = @(
+            "-m", "scripts.ci.wait_release_cold_products",
+            "--repo", "${{ github.repository }}",
+            "--run-id", "${{ github.run_id }}",
+            "--run-attempt", "${{ github.run_attempt }}",
+            "--head-sha", "${{ github.sha }}",
+            "--poll-seconds", "2",
+            "--evidence", "build/test-results/release-cold-products-ready.json",
+            "--github-output", $env:GITHUB_OUTPUT
+          )
+          if ("${{ steps.cold-backend-import.outputs.usable }}" -eq "true") {
+            $waitArgs += @("--exclude-output-product", "backend")
+          }
+          python @waitArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Waiting for attested cold products failed with exit code $LASTEXITCODE."
+          }
 
       - name: Download cold products in parallel
         id: cold-products-download
@@ -981,19 +1051,6 @@ jobs:
           artifact-ids: ${{ steps.cold-products-ready.outputs.artifact-ids }}
           path: build/cold-transfer
           merge-multiple: true
-
-      - name: Import cold backend product
-        id: cold-backend-import
-        if: steps.cold-products-download.outcome == 'success'
-        shell: pwsh
-        run: |
-          & .\scripts\ci\sync_cold_backend_product.ps1 `
-            -Mode Import `
-            -PythonVersion "${{ steps.setup-python.outputs.python-version }}" `
-            -BackendWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-sidecar.txt') }}" `
-            -RuntimeWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
-            -SourceCommit "${{ github.sha }}" `
-            -ProductRoot "build\cold-transfer\backend-product"
 
       - name: Import cold Tauri product
         id: cold-tauri-import

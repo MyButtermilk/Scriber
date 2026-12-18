@@ -3,14 +3,13 @@
 Selects the warm single-runner or cold two-runner Windows release path.
 
 .DESCRIPTION
-This is a read-only GitHub probe. The cold two-runner path is selected only for
-a v* tag when both immutable finished products are absent AND at least one heavy
-reusable backend component (frozen Python runtime, Rust audio worker, Rust
-diarization worker, or FFmpeg Profile B) is also missing. When all four heavy
-backend components are cached, backend preparation is only an app-layer
-recomposition that overlaps Tauri compilation on a single Windows runner. Any
-probe failure falls back to the established single-runner path; it never weakens
-release validation.
+This is a read-only GitHub probe. The cold two-runner path is selected for a v*
+tag when both immutable finished products (exact backend sidecar and exact Tauri
+app binary) are absent and Authenticode signing is not enabled, so backend
+recomposition and Tauri compilation run on separate Windows runners without
+4-vCPU contention while build-windows pipelines cold backend download, import,
+and pre-staging during the Tauri wait. Any probe failure falls back to the
+established single-runner path; it never weakens release validation.
 #>
 
 param(

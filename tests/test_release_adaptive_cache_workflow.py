@@ -115,8 +115,19 @@ def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparati
     assert "steps.cold-products-ready.outcome == 'success'" in download["if"]
     assert download["with"]["artifact-ids"] == "${{ steps.cold-products-ready.outputs.artifact-ids }}"
     assert "pattern" not in download["with"]
-    assert names.index("Validate reusable installer smoke environment") < names.index(product_gate["name"])
+    assert names.index("Validate reusable installer smoke environment") < names.index(
+        "Wait for attested cold backend product"
+    )
+    assert names.index("Wait for attested cold backend product") < names.index("Download cold backend product")
+    assert names.index("Download cold backend product") < names.index("Import cold backend product")
+    assert names.index("Import cold backend product") < names.index(
+        "Pre-stage cold backend sidecar into Tauri release target"
+    )
+    assert names.index("Pre-stage cold backend sidecar into Tauri release target") < names.index(product_gate["name"])
     assert names.index(product_gate["name"]) < names.index(download["name"])
+    assert names.index(download["name"]) < names.index("Import cold Tauri product")
+    assert "--product backend" in next(step for step in steps if step.get("id") == "cold-backend-ready")["run"]
+    assert "--exclude-output-product" in product_gate["run"]
     gate = next(step for step in steps if step["name"] == "Require successful release quality gates")
     assert "if" not in gate
     assert not gate.get("continue-on-error", False)
@@ -129,7 +140,12 @@ def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparati
     assert planner_python["with"]["python-version"] == "3.15"
     planner_path = next(step for step in plan["steps"] if step.get("id") == "release-path")
     assert "-PythonVersion $env:SCRIBER_RELEASE_PYTHON_VERSION" in planner_path["run"]
+    planner_resolve = next(
+        step for step in plan["steps"] if step.get("name") == "Resolve canonical official release authorization"
+    )
+    assert plan["steps"].index(planner_python) < plan["steps"].index(planner_resolve)
     assert plan["steps"].index(planner_python) < plan["steps"].index(selector)
+    assert "--repo" in planner_resolve["run"]
     assert "scripts.ci.release_quality_source select" in selector["run"]
     assert "continue-on-error" not in selector
     assert "if ($LASTEXITCODE -ne 0)" in selector["run"]
@@ -790,10 +806,12 @@ def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_ca
     planner_step = next(
         step for step in workflow["jobs"]["release-plan"]["steps"] if step["name"] == "Select adaptive release path"
     )["run"]
-    for flag in (
-        "-BackendRuntimeHash \"${{ hashFiles('build/cache-keys/backend-runtime.txt') }}\"",
-        "-RustAudioHash \"${{ hashFiles('build/cache-keys/rust-audio-sidecar.txt') }}\"",
-        "-RustDiarizationHash \"${{ hashFiles('build/cache-keys/rust-diarization-sidecar.txt') }}\"",
-        "-FfmpegLockHash \"${{ hashFiles('packaging/ffmpeg-profile-b-release-lock-v1.json') }}\"",
+    assert "-BackendSidecarHash \"${{ hashFiles('build/cache-keys/backend-sidecar.txt') }}\"" in planner_step
+    assert "-TauriAppBinaryHash \"${{ hashFiles('build/cache-keys/tauri-app-binary.txt') }}\"" in planner_step
+    for removed_flag in (
+        "-BackendRuntimeHash",
+        "-RustAudioHash",
+        "-RustDiarizationHash",
+        "-FfmpegLockHash",
     ):
-        assert flag in planner_step
+        assert removed_flag not in planner_step

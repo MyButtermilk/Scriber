@@ -1,18 +1,15 @@
 """Select the warm single-runner or cold two-runner Windows release path.
 
-This is a read-only GitHub probe. The cold two-runner split is selected only
-for a ``v*`` tag when:
-- Authenticode does not require a single runner,
-- neither exact finished product (composed backend sidecar or Tauri binary) is
-  already cached, AND
-- at least one heavy reusable backend component (frozen Python runtime, Rust
-  audio worker, Rust diarization worker, or FFmpeg Profile B) is absent from
-  both Actions caches and durable internal release-cache artifacts.
+This is a read-only GitHub probe. The cold two-runner split is selected for a
+``v*`` tag when Authenticode does not require a single runner and both exact
+finished products (composed backend sidecar and Tauri application binary) are
+absent from Actions caches and durable internal release-cache artifacts.
 
-When all four heavy backend components are already cached, backend preparation
-is only a ~20s app-layer recomposition that overlaps Tauri compilation on a
-single Windows runner via ``-ParallelizeIndependentBuilds`` without paying
-cross-runner artifact upload/download/re-verification overhead.
+Live ``v0.5.173`` measurements confirmed that the two-runner cold split is
+faster in wall-clock time than the single-runner path even when the frozen
+Python runtime and Rust workers are cached, because Rust setup, Cargo cache
+restore, and incremental Tauri compilation overlap the packaging runner's setup
+and backend staging.
 
 Any probe failure falls back safely to the established single-runner path.
 """
@@ -245,7 +242,6 @@ def plan_release_path(
         and not authenticode_requires_single_runner
         and not backend_ready
         and not tauri_actions_ready
-        and not heavy_components_ready
     )
 
     if not is_tag_release:
@@ -255,19 +251,13 @@ def plan_release_path(
     elif authenticode_requires_single_runner:
         reason = "authenticode-requires-single-runner"
     elif use_cold_path:
-        reason = (
-            "heavy-backend-component-and-tauri-missing"
-            if probe_heavy_components
-            else "backend-and-tauri-products-missing"
-        )
+        reason = "backend-and-tauri-products-missing"
     elif backend_ready and tauri_actions_ready:
         reason = "both-products-ready"
     elif backend_ready:
         reason = "backend-product-ready"
-    elif tauri_actions_ready:
-        reason = "tauri-product-ready"
     else:
-        reason = "backend-components-ready-single-runner"
+        reason = "tauri-product-ready"
 
     return {
         "ok": probe_ok,

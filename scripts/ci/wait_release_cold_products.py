@@ -28,6 +28,10 @@ PRODUCTS = {
         "scriber-cold-backend-product",
     ),
 }
+PRODUCT_ALIASES = {
+    "tauri": "Prepare Tauri binary (cold path)",
+    "backend": "Prepare backend product (cold path)",
+}
 
 
 def _items(request: Callable[[str], dict[str, Any]], base: str, kind: str) -> list[dict[str, Any]]:
@@ -60,6 +64,7 @@ def wait_for_cold_products(
     attempt: int,
     head_sha: str,
     evidence_path: Path,
+    product: str = "all",
     timeout_seconds: float = 2400,
     poll_seconds: float = 5,
     api: Callable[[str, float], dict[str, Any]] = gh_json,
@@ -74,6 +79,7 @@ def wait_for_cold_products(
         "runId": run_id,
         "runAttempt": attempt,
         "headSha": head_sha,
+        "productFilter": product,
         "status": "failure",
         "reason": "invalid_arguments",
         "products": [],
@@ -105,10 +111,14 @@ def wait_for_cold_products(
             or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
             or run_id < 1
             or attempt < 1
+            or product not in {"all", *PRODUCT_ALIASES}
             or not 0 < timeout_seconds <= 7200
             or not 0 < poll_seconds <= 60
         ):
             raise GateError("invalid_arguments")
+        selected_products = (
+            PRODUCTS if product == "all" else {PRODUCT_ALIASES[product]: PRODUCTS[PRODUCT_ALIASES[product]]}
+        )
         base = f"repos/{repo}/actions/runs/{run_id}"
         while True:
             evidence["polls"] += 1
@@ -117,7 +127,7 @@ def wait_for_cold_products(
             jobs = _items(request, base, "jobs")
             artifacts = _items(request, base, "artifacts")
             ready = []
-            for name, (build_step, upload_step, artifact_name) in PRODUCTS.items():
+            for name, (build_step, upload_step, artifact_name) in selected_products.items():
                 matching_jobs = [job for job in jobs if job.get("name") == name]
                 if len(matching_jobs) > 1:
                     raise GateError("duplicate_effective_producer")
@@ -174,7 +184,7 @@ def wait_for_cold_products(
                     {"jobId": job["id"], "jobName": name, "artifactId": artifact["id"], "artifactName": artifact_name}
                 )
             evidence["products"] = ready
-            if len(ready) == len(PRODUCTS):
+            if len(ready) == len(selected_products):
                 validate_run(request(base))
                 evidence.update(status="success", reason="all_cold_products_ready")
                 break
@@ -205,6 +215,9 @@ def main() -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--product", choices=("all", "backend", "tauri"), default="all")
+    parser.add_argument("--exclude-output-product", action="append", choices=("backend", "tauri"), default=[])
+    parser.add_argument("--poll-seconds", type=float, default=5)
     parser.add_argument("--timeout-seconds", type=float, default=2400)
     args = parser.parse_args()
     result = wait_for_cold_products(
@@ -213,10 +226,14 @@ def main() -> int:
         attempt=args.run_attempt,
         head_sha=args.head_sha,
         evidence_path=args.evidence,
+        product=args.product,
+        poll_seconds=args.poll_seconds,
         timeout_seconds=args.timeout_seconds,
     )
     if args.github_output and result["status"] == "success":
-        artifact_ids = ",".join(str(product["artifactId"]) for product in result["products"])
+        excluded_jobs = {PRODUCT_ALIASES[alias] for alias in args.exclude_output_product}
+        emitted_products = [product for product in result["products"] if product["jobName"] not in excluded_jobs]
+        artifact_ids = ",".join(str(product["artifactId"]) for product in emitted_products)
         with args.github_output.open("a", encoding="utf-8") as target:
             target.write(f"artifact-ids={artifact_ids}\n")
     print(f"Release cold products: {result['status']} ({result['reason']}); evidence: {args.evidence}")

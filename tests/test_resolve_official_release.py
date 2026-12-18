@@ -84,3 +84,50 @@ def test_invalid_automatic_tag_fails_closed(tmp_path: Path) -> None:
     )
     assert completed.returncode == 1
     assert "sourceVersionMatchesTag" in completed.stderr
+
+
+def test_main_fetches_main_sha_via_repo_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.ci.resolve_official_release as module
+    import scripts.ci.wait_release_quality_gates as quality_gates
+
+    version_file = tmp_path / "version.py"
+    version_file.write_text('__version__ = "1.2.3"\n', encoding="utf-8")
+    github_output = tmp_path / "github_output.txt"
+    called: list[str] = []
+
+    def fake_gh_json(endpoint: str, timeout: float) -> dict[str, object]:
+        called.append(endpoint)
+        assert timeout > 0
+        return {"sha": SHA}
+
+    monkeypatch.setattr(quality_gates, "gh_json", fake_gh_json)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "resolve_official_release.py",
+            "--event-name",
+            "push",
+            "--ref",
+            "refs/tags/v1.2.3",
+            "--ref-type",
+            "tag",
+            "--github-sha",
+            SHA,
+            "--repo",
+            "MyButtermilk/Scriber",
+            "--version-file",
+            str(version_file),
+            "--github-output",
+            str(github_output),
+        ],
+    )
+    rc = module.main()
+    assert rc == 0
+    assert called == ["repos/MyButtermilk/Scriber/commits/main"]
+    output_text = github_output.read_text(encoding="utf-8")
+    assert "official-release=true" in output_text
+    assert "release-tag=v1.2.3" in output_text

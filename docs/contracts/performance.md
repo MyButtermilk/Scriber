@@ -287,21 +287,25 @@ Already implemented and should not be regressed:
   maintenance retains one active generation per rolling family, including both
   `scriber-frontend-quality-node-modules-v1-*` and
   `node-cache-Windows-x64-npm-*`.
-- `Python full suite` runs as two deterministic whole-file shards
-  (`Python full suite (1/2)` and `(2/2)`) via
+- `Python full suite` runs as three deterministic whole-file shards
+  (`Python full suite (1/3)`, `(2/3)`, and `(3/3)`) via
   `scripts/ci/shard_pytest_suite.py`, verifying partition completeness and
-  disjointness before invoking `pytest -n 4 --dist loadfile`. Both shards are
-  required in `scripts/ci/wait_release_quality_gates.py`. Shard 1 owns the
+  disjointness before invoking `pytest -n 4 --dist loadfile`. All three shards
+  are required in `scripts/ci/wait_release_quality_gates.py`. Shard 1 owns the
   serial Windows host profile smoke and main-only Python quality environment
   cache publication.
-- `scripts/ci/plan_release_windows_path.py` probes exact products and the four
-  heavy reusable backend components (`backend-runtime`, `rust-audio-sidecar`,
-  `rust-diarization-sidecar`, and `ffmpeg-profile-b`) concurrently. Signed tags
-  select the two-runner cold path only when both exact products miss and at
-  least one heavy backend component is absent; warm-runtime/warm-worker tags
-  use the single-runner `-ParallelizeIndependentBuilds` path and export the
-  passive `scriber-release-build-dependencies` snapshot after public release
-  verification so detached maintenance still updates `scriber-shell-incremental-v1`.
+- `scripts/ci/plan_release_windows_path.py` probes the exact backend sidecar and
+  exact Tauri app binary products concurrently over Keep-Alive HTTPS (while
+  `scripts/ci/resolve_official_release.py` resolves `commits/main` directly
+  over the same Keep-Alive client). Signed tags without Authenticode select the
+  two-runner cold split whenever both exact products miss so backend
+  recomposition and Tauri compilation run on separate 4-vCPU runners without
+  contention; `build-windows` polls cold products every 2 seconds and pipelines
+  cold backend download, import, and `target\release\backend` pre-staging during
+  the Tauri compile wait so `build_windows.ps1` hits `targetCurrent=true` and
+  the final download transfers only the ~18 MiB Tauri binary pair. Single-runner
+  tag fallbacks still export the passive `scriber-release-build-dependencies`
+  snapshot after public release verification.
 - `release-qualification.yml` binds reused canonical main quality directly in
   `qualification-contract`'s API-owned job name
   `Verify pre-tag quality contract (main <run>/<attempt>)` instead of spawning
@@ -380,8 +384,9 @@ Already implemented and should not be regressed:
   Rust worker rebuild paths enforce native Rust `1.97.0` for
   `x86_64-pc-windows-msvc`. `build-windows` restores the `nsis-3.13` Tauri
   bundler cache and `Frontend/node_modules` before waiting on cold producers so
-  they overlap producer compilation, and polls cold product readiness every 5
-  seconds.
+  they overlap producer compilation, polls cold product readiness every 2
+  seconds, and pipelines cold backend download, import, and sidecar pre-staging
+  while `prepare-tauri-cold` finishes.
 - `Frontend\src-tauri\tauri.conf.json` and `-FastLocalInstaller` default to
   efficient NSIS `/SOLID bzip2` compression (`SetCompressor /SOLID "bzip2"` in
   `installer-template.nsi`), matching the measured signed-tag production
@@ -396,9 +401,9 @@ Already implemented and should not be regressed:
   `gh_json()` reuses that Keep-Alive client when `GH_TOKEN`/`GITHUB_TOKEN` is
   set (falling back to `gh api` when an HTTPS proxy applies to
   `api.github.com`), and `sync_draft_release_assets.py` /
-  `verify_github_release_state.py` verify downloaded assets concurrently
-  (largest-first, bounded workers) when backed by `GitHubApi`, preserving every
-  exact-ID and SHA-256 invariant.
+  `verify_github_release_state.py` upload and verify downloaded draft assets
+  concurrently (largest-first, bounded workers) when backed by `GitHubApi`,
+  preserving every exact-ID and SHA-256 invariant.
 - `v*` tag releases require Tauri updater signing. Authenticode is optional
   until `SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE=1` is configured; that switch
   remains fail-closed for certificate, publisher, and timestamp evidence.

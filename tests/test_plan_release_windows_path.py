@@ -65,7 +65,7 @@ def test_non_tag_and_authenticode_stay_single_runner_without_probing() -> None:
     assert not reader.calls
 
 
-def test_warm_heavy_backend_components_select_single_runner_even_when_exact_products_miss() -> None:
+def test_warm_heavy_backend_components_still_select_cold_split_when_exact_products_miss() -> None:
     reader = FakeReader(
         cache_keys={
             f"scriber-backend-runtime-v1-Windows-python-{PYTHON_VERSION}-{RUNTIME_HASH}",
@@ -80,8 +80,8 @@ def test_warm_heavy_backend_components_select_single_runner_even_when_exact_prod
     )
     result = planner.plan_release_path(**_base_kwargs(reader=reader))
     assert result["ok"] is True
-    assert result["useColdPath"] is False
-    assert result["reason"] == "backend-components-ready-single-runner"
+    assert result["useColdPath"] is True
+    assert result["reason"] == "backend-and-tauri-products-missing"
     assert result["heavyBackendComponents"]["allReady"] is True
 
 
@@ -97,7 +97,7 @@ def test_any_missing_heavy_backend_component_selects_two_runner_cold_path(missin
     result = planner.plan_release_path(**_base_kwargs(reader=FakeReader(cache_keys=cache_keys)))
     assert result["ok"] is True
     assert result["useColdPath"] is True
-    assert result["reason"] == "heavy-backend-component-and-tauri-missing"
+    assert result["reason"] == "backend-and-tauri-products-missing"
     assert result["heavyBackendComponents"]["allReady"] is False
 
 

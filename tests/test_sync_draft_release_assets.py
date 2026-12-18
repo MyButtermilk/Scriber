@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,7 @@ class FakePublisherApi:
         self.deleted_ids: list[int] = []
         self.upload_calls: list[dict[str, Any]] = []
         self.downloaded_ids: list[int] = []
+        self._lock = threading.Lock()
 
     def _apply_release_read_action(self, release_id: int) -> None:
         action = self.action_on_release_read.get(self.release_reads)
@@ -257,26 +259,27 @@ class FakePublisherApi:
         content = source.read_bytes()
         assert len(content) == expected_size
         assert _digest(content) == expected_sha256
-        assert not any(asset["name"] == asset_name for asset in self.assets[release_id])
-        asset_id = self.next_asset_id
-        self.next_asset_id += 1
-        asset = {
-            "id": asset_id,
-            "name": asset_name,
-            "state": "uploaded",
-            "size": len(content),
-            "digest": f"sha256:{_digest(content)}",
-        }
-        self.assets[release_id].append(asset)
-        self.asset_bytes[asset_id] = content
-        self.upload_calls.append(
-            {
-                "releaseId": release_id,
-                "assetId": asset_id,
+        with self._lock:
+            assert not any(asset["name"] == asset_name for asset in self.assets[release_id])
+            asset_id = self.next_asset_id
+            self.next_asset_id += 1
+            asset = {
+                "id": asset_id,
                 "name": asset_name,
+                "state": "uploaded",
+                "size": len(content),
+                "digest": f"sha256:{_digest(content)}",
             }
-        )
-        return dict(asset)
+            self.assets[release_id].append(asset)
+            self.asset_bytes[asset_id] = content
+            self.upload_calls.append(
+                {
+                    "releaseId": release_id,
+                    "assetId": asset_id,
+                    "name": asset_name,
+                }
+            )
+            return dict(asset)
 
     def download_asset(
         self,
@@ -295,7 +298,8 @@ class FakePublisherApi:
         assert len(content) <= max_bytes or self.tamper_download
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(content)
-        self.downloaded_ids.append(asset_id)
+        with self._lock:
+            self.downloaded_ids.append(asset_id)
         return {
             "sizeBytes": len(content),
             "sha256": _digest(content),
@@ -589,3 +593,46 @@ def test_concurrent_post_upload_downloads_verify_every_asset_and_fail_closed_on_
     second_dir.mkdir()
     with pytest.raises(ValueError, match="Downloaded GitHub release asset bytes"):
         _sync(tampered, second_dir)
+
+
+def test_concurrent_uploads_verify_all_assets_and_block_published_drafts(
+    tmp_path: Path,
+) -> None:
+    expected = tmp_path / "many"
+    expected.mkdir()
+    (expected / "Scriber_1.2.3_x64-setup.exe").write_bytes(b"I" * 4096)
+    (expected / "latest.json").write_bytes(b'{"version":"1.2.3"}')
+    (expected / "SHA256SUMS.txt").write_bytes(b"checksums\n")
+    (expected / "build-timing.json").write_bytes(b"{}\n")
+
+    api = FakePublisherApi(exists=False)
+    api.supports_concurrent_downloads = True  # type: ignore[attr-defined]
+    report = sync_draft_release_assets(
+        api,
+        repository=REPOSITORY,
+        release_tag=RELEASE_TAG,
+        release_title=RELEASE_TITLE,
+        target_commitish=TARGET_COMMIT,
+        expected_dir=expected,
+        verification_dir=tmp_path / "verified",
+    )
+    assert report["assetCount"] == 4
+    assert len(api.upload_calls) == 4
+    assert {asset["assetId"] for asset in report["assets"]} == set(api.downloaded_ids)
+    # Concurrent path skips per-asset pre-upload GETs, doing one pre-upload read
+    # and one post-upload exact-ID read.
+    assert len(api.release_by_id_reads) < 8
+
+    published = FakePublisherApi(action_on_release_read={6: "publish"})
+    published.supports_concurrent_downloads = True  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="published"):
+        sync_draft_release_assets(
+            published,
+            repository=REPOSITORY,
+            release_tag=RELEASE_TAG,
+            release_title=RELEASE_TITLE,
+            target_commitish=TARGET_COMMIT,
+            expected_dir=expected,
+            verification_dir=tmp_path / "verified-published",
+        )
+    assert published.upload_calls == []

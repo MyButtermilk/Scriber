@@ -73,8 +73,9 @@ def test_all_python_quality_lanes_run_independently_and_remain_required() -> Non
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets:" not in raw
     expected = {
-        "python-full-suite-1": ("Python full suite (1/2)", 30),
-        "python-full-suite-2": ("Python full suite (2/2)", 30),
+        "python-full-suite-1": ("Python full suite (1/3)", 30),
+        "python-full-suite-2": ("Python full suite (2/3)", 30),
+        "python-full-suite-3": ("Python full suite (3/3)", 30),
         "python-real-browser": ("Python real-browser integration", 20),
         "python-typecheck": ("Python typecheck", 15),
     }
@@ -99,15 +100,15 @@ def test_all_python_quality_lanes_run_independently_and_remain_required() -> Non
 
 def test_pytest_lane_keeps_all_tests_and_file_isolation_without_browser_setup() -> None:
     _, workflow = _workflow()
-    for shard_index in (1, 2):
+    for shard_index in (1, 2, 3):
         job = workflow["jobs"][f"python-full-suite-{shard_index}"]
         steps = {step["name"]: step for step in job["steps"]}
-        assert _pwsh_logical_commands(steps[f"Run Python test suite shard {shard_index}/2"]["run"]) == [
+        assert _pwsh_logical_commands(steps[f"Run Python test suite shard {shard_index}/3"]["run"]) == [
             "New-Item -ItemType Directory -Force build\\test-results | Out-Null",
             (
                 ".\\venv\\Scripts\\python.exe -m scripts.ci.shard_pytest_suite "
                 "--python .\\venv\\Scripts\\python.exe "
-                f"--shard-index {shard_index} --shard-count 2 --workers 4 "
+                f"--shard-index {shard_index} --shard-count 3 --workers 4 "
                 f"--junitxml build\\test-results\\python-full-suite-shard-{shard_index}.xml"
             ),
         ]
@@ -123,7 +124,7 @@ def test_pytest_lane_keeps_all_tests_and_file_isolation_without_browser_setup() 
         "tests/perf/test_windows_autoresearch_contract.py::test_profile_script_writes_profile_json "
         "--junitxml build/test-results/windows-host-profile.xml"
     ]
-    assert list(shard1_steps).index("Run Python test suite shard 1/2") < list(shard1_steps).index(
+    assert list(shard1_steps).index("Run Python test suite shard 1/3") < list(shard1_steps).index(
         "Verify real Windows host profile serially"
     )
     upload1 = shard1_steps["Upload Python test results"]
@@ -133,12 +134,13 @@ def test_pytest_lane_keeps_all_tests_and_file_isolation_without_browser_setup() 
         "build/test-results/windows-host-profile.xml",
     ]
     assert upload1["with"]["if-no-files-found"] == "warn"
-    shard2_steps = {step["name"]: step for step in workflow["jobs"]["python-full-suite-2"]["steps"]}
-    assert "Verify real Windows host profile serially" not in shard2_steps
-    upload2 = shard2_steps["Upload Python test results"]
-    assert upload2["if"] == "always()"
-    assert upload2["with"]["path"] == "build/test-results/python-full-suite-shard-2.xml"
-    assert upload2["with"]["if-no-files-found"] == "warn"
+    for shard_index in (2, 3):
+        shard_steps = {step["name"]: step for step in workflow["jobs"][f"python-full-suite-{shard_index}"]["steps"]}
+        assert "Verify real Windows host profile serially" not in shard_steps
+        upload = shard_steps["Upload Python test results"]
+        assert upload["if"] == "always()"
+        assert upload["with"]["path"] == f"build/test-results/python-full-suite-shard-{shard_index}.xml"
+        assert upload["with"]["if-no-files-found"] == "warn"
 
 
 def test_browser_lane_preserves_real_production_composition_and_own_artifact() -> None:
@@ -161,7 +163,7 @@ def test_browser_lane_preserves_real_production_composition_and_own_artifact() -
 
 def test_media_lanes_both_use_the_verified_locked_ffmpeg_runtime() -> None:
     _, workflow = _workflow()
-    for job_id in ("python-full-suite-1", "python-full-suite-2", "python-real-browser"):
+    for job_id in ("python-full-suite-1", "python-full-suite-2", "python-full-suite-3", "python-real-browser"):
         steps = {step["name"]: step for step in workflow["jobs"][job_id]["steps"]}
         restore = steps["Restore locked FFmpeg test runtime"]
         assert restore["env"] == {"GH_TOKEN": "${{ github.token }}"}

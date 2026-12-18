@@ -485,12 +485,13 @@ def sync_draft_release_assets(
         raise ValueError("The bound GitHub draft was not empty after asset cleanup.")
 
     uploaded: dict[str, dict[str, Any]] = {}
-    for name, local in expected.items():
-        size_bytes, digest = _sha256_file(local["source"], expected_size=local["sizeBytes"])
-        if size_bytes != local["sizeBytes"] or digest != local["sha256"]:
-            raise ValueError(f"Release asset {name!r} changed before upload.")
+    if getattr(api, "supports_concurrent_downloads", False) and len(expected) > 1:
+        for name, local in expected.items():
+            size_bytes, digest = _sha256_file(local["source"], expected_size=local["sizeBytes"])
+            if size_bytes != local["sizeBytes"] or digest != local["sha256"]:
+                raise ValueError(f"Release asset {name!r} changed before upload.")
 
-        # This exact-ID read is intentionally the final API call before upload.
+        # This exact-ID read is intentionally the final API call before uploads begin.
         bound_release = _require_bound_draft(
             api,
             repository=repository,
@@ -498,25 +499,38 @@ def sync_draft_release_assets(
             release_tag=release_tag,
             expected_metadata=expected_metadata,
         )
-        uploaded_response = api.upload_asset(
-            bound_release["upload_url"],
-            repository=repository,
-            release_id=release_id,
-            asset_name=name,
-            source=local["source"],
-            expected_size=local["sizeBytes"],
-            expected_sha256=local["sha256"],
-        )
-        uploaded_asset = _asset_metadata(uploaded_response, complete=True)
-        if (
-            uploaded_asset["name"] != name
-            or uploaded_asset["sizeBytes"] != local["sizeBytes"]
-            or uploaded_asset["githubDigest"] != f"sha256:{local['sha256']}"
-        ):
-            raise ValueError(f"GitHub returned the wrong uploaded asset identity for {name!r}.")
-        if uploaded_asset["assetId"] in {asset["assetId"] for asset in uploaded.values()}:
-            raise ValueError("GitHub reused a release asset ID during upload.")
-        uploaded[name] = uploaded_asset
+        bound_upload_url = bound_release["upload_url"]
+
+        def _upload_one(name: str, local: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            uploaded_response = api.upload_asset(
+                bound_upload_url,
+                repository=repository,
+                release_id=release_id,
+                asset_name=name,
+                source=local["source"],
+                expected_size=local["sizeBytes"],
+                expected_sha256=local["sha256"],
+            )
+            uploaded_asset = _asset_metadata(uploaded_response, complete=True)
+            if (
+                uploaded_asset["name"] != name
+                or uploaded_asset["sizeBytes"] != local["sizeBytes"]
+                or uploaded_asset["githubDigest"] != f"sha256:{local['sha256']}"
+            ):
+                raise ValueError(f"GitHub returned the wrong uploaded asset identity for {name!r}.")
+            return name, uploaded_asset
+
+        ordered_uploads = sorted(expected.items(), key=lambda item: (-item[1]["sizeBytes"], item[0]))
+        with ThreadPoolExecutor(max_workers=min(6, len(ordered_uploads))) as executor:
+            upload_futures = [executor.submit(_upload_one, name, local) for name, local in ordered_uploads]
+            results = [future.result() for future in upload_futures]
+
+        seen_asset_ids: set[int] = set()
+        for name, uploaded_asset in results:
+            if uploaded_asset["assetId"] in seen_asset_ids:
+                raise ValueError("GitHub reused a release asset ID during upload.")
+            seen_asset_ids.add(uploaded_asset["assetId"])
+            uploaded[name] = uploaded_asset
 
         _require_bound_draft(
             api,
@@ -535,6 +549,57 @@ def sync_draft_release_assets(
             expected=expected,
             uploaded=uploaded,
         )
+    else:
+        for name, local in expected.items():
+            size_bytes, digest = _sha256_file(local["source"], expected_size=local["sizeBytes"])
+            if size_bytes != local["sizeBytes"] or digest != local["sha256"]:
+                raise ValueError(f"Release asset {name!r} changed before upload.")
+
+            # This exact-ID read is intentionally the final API call before upload.
+            bound_release = _require_bound_draft(
+                api,
+                repository=repository,
+                release_id=release_id,
+                release_tag=release_tag,
+                expected_metadata=expected_metadata,
+            )
+            uploaded_response = api.upload_asset(
+                bound_release["upload_url"],
+                repository=repository,
+                release_id=release_id,
+                asset_name=name,
+                source=local["source"],
+                expected_size=local["sizeBytes"],
+                expected_sha256=local["sha256"],
+            )
+            uploaded_asset = _asset_metadata(uploaded_response, complete=True)
+            if (
+                uploaded_asset["name"] != name
+                or uploaded_asset["sizeBytes"] != local["sizeBytes"]
+                or uploaded_asset["githubDigest"] != f"sha256:{local['sha256']}"
+            ):
+                raise ValueError(f"GitHub returned the wrong uploaded asset identity for {name!r}.")
+            if uploaded_asset["assetId"] in {asset["assetId"] for asset in uploaded.values()}:
+                raise ValueError("GitHub reused a release asset ID during upload.")
+            uploaded[name] = uploaded_asset
+
+            _require_bound_draft(
+                api,
+                repository=repository,
+                release_id=release_id,
+                release_tag=release_tag,
+                expected_metadata=expected_metadata,
+            )
+            _assert_remote_asset_set(
+                _listed_assets(
+                    api,
+                    repository=repository,
+                    release_id=release_id,
+                    complete=True,
+                ),
+                expected=expected,
+                uploaded=uploaded,
+            )
 
     _require_draft_binding(
         api,

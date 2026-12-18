@@ -30,8 +30,9 @@ REQUIRED_JOB_SUFFIXES = (
     "Repository-wide Python Ruff",
     "Frontend check, lint, test, and build",
     "Rust fmt, clippy, and tests",
-    "Python tests and extended mypy / Python full suite (1/2)",
-    "Python tests and extended mypy / Python full suite (2/2)",
+    "Python tests and extended mypy / Python full suite (1/3)",
+    "Python tests and extended mypy / Python full suite (2/3)",
+    "Python tests and extended mypy / Python full suite (3/3)",
     "Python tests and extended mypy / Python real-browser integration",
     "Python tests and extended mypy / Python typecheck",
 )
