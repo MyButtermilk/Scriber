@@ -32,6 +32,7 @@ from scripts.ci.wait_release_quality_gates import GateError, _evaluate_jobs, _li
 WORKFLOW = ".github/workflows/release-qualification.yml"
 CONTRACT_JOB = "Verify pre-tag quality contract"
 REUSE_JOB_PREFIX = "Reuse canonical main quality"
+_CONSOLIDATED_REUSE_RE = re.compile(rf"^{re.escape(CONTRACT_JOB)} \(main ([1-9][0-9]{{0,19}})/([1-9][0-9]{{0,2}})\)$")
 API = Callable[[str, float], dict[str, Any]]
 
 
@@ -180,13 +181,51 @@ def _verify_main_source(
     }
 
 
-def _reuse_binding(jobs: list[dict[str, Any]], *, run_id: int, attempt: int, head_sha: str) -> tuple[int, int] | None:
-    markers = [job for job in jobs if str(job.get("name", "")).startswith(REUSE_JOB_PREFIX)]
-    if not markers:
-        return None  # Legacy qualifications ran their own six jobs.
-    if len(markers) != 1:
+def _is_contract_job_name(name: Any) -> bool:
+    return isinstance(name, str) and (name == CONTRACT_JOB or name.startswith(f"{CONTRACT_JOB} ("))
+
+
+def _reuse_binding(
+    jobs: list[dict[str, Any]], *, run_id: int, attempt: int, head_sha: str, qualifying: bool = False
+) -> tuple[int, int] | None:
+    legacy_markers = [job for job in jobs if str(job.get("name", "")).startswith(REUSE_JOB_PREFIX)]
+    consolidated_markers = [
+        job for job in jobs if isinstance(job.get("name"), str) and job["name"].startswith(f"{CONTRACT_JOB} (")
+    ]
+    if legacy_markers and consolidated_markers:
         raise GateError("qualification_reuse_binding_ambiguous")
-    marker = markers[0]
+    if consolidated_markers:
+        if len(consolidated_markers) != 1:
+            raise GateError("qualification_reuse_binding_ambiguous")
+        marker = consolidated_markers[0]
+        if (
+            type(marker.get("id")) is not int
+            or marker["id"] < 1
+            or marker.get("run_id") != run_id
+            or marker.get("run_attempt") != attempt
+            or marker.get("head_sha") != head_sha
+        ):
+            raise GateError("qualification_reuse_binding_identity_mismatch")
+        match = _CONSOLIDATED_REUSE_RE.fullmatch(marker["name"])
+        status_ok = (
+            (marker.get("status") in PENDING and marker.get("conclusion") is None)
+            or (marker.get("status") == "completed" and marker.get("conclusion") == "success")
+            if qualifying
+            else (marker.get("status") == "completed" and marker.get("conclusion") == "success")
+        )
+        if (
+            match is None
+            or not status_ok
+            or int(match[2]) > 100
+            or any(str(job.get("name", "")).startswith("Reusable quality gates / ") for job in jobs)
+        ):
+            raise GateError("qualification_reuse_binding_invalid")
+        return int(match[1]), int(match[2])
+    if not legacy_markers:
+        return None  # Local fallback or legacy qualification ran its own gates.
+    if len(legacy_markers) != 1:
+        raise GateError("qualification_reuse_binding_ambiguous")
+    marker = legacy_markers[0]
     if (
         type(marker.get("id")) is not int
         or marker["id"] < 1
@@ -200,7 +239,7 @@ def _reuse_binding(jobs: list[dict[str, Any]], *, run_id: int, attempt: int, hea
         and marker.get("status") == "completed"
         and marker.get("conclusion") == "skipped"
     ):
-        return None  # Explicit local fallback; own six gates remain mandatory.
+        return None  # Explicit local fallback; own gates remain mandatory.
     match = re.fullmatch(rf"{REUSE_JOB_PREFIX} \(([1-9][0-9]{{0,19}})/([1-9][0-9]{{0,2}})\)", marker["name"])
     if (
         match is None
@@ -469,7 +508,7 @@ def _verify(
     base = f"repos/{REPOSITORY}/actions/runs/{run_id}"
     run = request(base)
     raw_jobs = _list_jobs(request, base)
-    binding = _reuse_binding(raw_jobs, run_id=run_id, attempt=attempt, head_sha=head_sha)
+    binding = _reuse_binding(raw_jobs, run_id=run_id, attempt=attempt, head_sha=head_sha, qualifying=qualifying)
     validate_qualification(
         run,
         run_id=run_id,
@@ -510,13 +549,14 @@ def _verify(
             before=before if qualifying else _timestamp(run["updated_at"]),
         )
     if not qualifying:
-        contracts = [job for job in raw_jobs if job.get("name") == CONTRACT_JOB]
+        contracts = [job for job in raw_jobs if _is_contract_job_name(job.get("name"))]
         if len(contracts) != 1 or any(
             job.get("run_id") != run_id
             or job.get("run_attempt") != attempt
             or job.get("head_sha") != head_sha
             or job.get("status") != "completed"
             or job.get("conclusion") != "success"
+            or (job.get("name") != CONTRACT_JOB and _CONSOLIDATED_REUSE_RE.fullmatch(str(job.get("name", ""))) is None)
             for job in contracts
         ):
             raise GateError("qualification_contract_missing")
@@ -533,16 +573,15 @@ def _verify(
     )
     if after != run:
         raise GateError("qualification_changed_during_verification")
+    has_planner_or_reuse_marker = any(str(job.get("name", "")).startswith(REUSE_JOB_PREFIX) for job in raw_jobs) or any(
+        job.get("name") == "Authorize exact main qualification" for job in raw_jobs
+    )
     return {
         "sourceRunId": run_id,
         "sourceRunAttempt": attempt,
         "sourceCreatedAt": run["created_at"],
         "sourceUpdatedAt": run["updated_at"],
-        "qualityMode": "main"
-        if binding
-        else "local"
-        if any(str(job.get("name", "")).startswith(REUSE_JOB_PREFIX) for job in raw_jobs)
-        else "legacy",
+        "qualityMode": "main" if binding else "local" if has_planner_or_reuse_marker else "legacy",
         **quality,
     }
 
@@ -615,15 +654,6 @@ def qualification_evidence(
             release = request(f"repos/{repo}/actions/runs/{run_id}")
             validate_release_run(release, run_id=run_id, attempt=attempt, head_sha=head_sha)
             before = _timestamp(release.get("created_at"))
-        if operation in {"release", "verify"}:
-            _verify(
-                request,
-                run_id=source_run_id or run_id,
-                attempt=source_attempt or attempt,
-                head_sha=head_sha,
-                now=checked_at,
-                before=before,
-            )
         if operation != "qualify":
             candidates = []
             for page in range(1, 11):
@@ -664,6 +694,15 @@ def qualification_evidence(
             else:
                 raise GateError("qualification_pagination_limit")
             if not candidates:
+                if operation in {"release", "verify"}:
+                    _verify(
+                        request,
+                        run_id=source_run_id or run_id,
+                        attempt=source_attempt or attempt,
+                        head_sha=head_sha,
+                        now=checked_at,
+                        before=before,
+                    )
                 raise GateError("missing_pre_tag_qualification")
             if operation == "select":
                 selected = max(
@@ -677,18 +716,17 @@ def qualification_evidence(
                     and candidate["sourceRunAttempt"] == (source_attempt or attempt)
                 ]
                 if len(pinned) != 1:
+                    _verify(
+                        request,
+                        run_id=source_run_id or run_id,
+                        attempt=source_attempt or attempt,
+                        head_sha=head_sha,
+                        now=checked_at,
+                        before=before,
+                    )
                     raise GateError("pinned_qualification_not_found")
                 selected = pinned[0]
-            evidence.update(
-                _verify(
-                    request,
-                    run_id=selected["sourceRunId"],
-                    attempt=selected["sourceRunAttempt"],
-                    head_sha=head_sha,
-                    now=checked_at,
-                    before=before,
-                )
-            )
+            evidence.update(selected)
         else:
             evidence.update(
                 _verify(

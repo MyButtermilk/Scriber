@@ -1,0 +1,70 @@
+name: Set up cached frontend dependencies
+description: Set up pinned Node and restore or install Frontend/node_modules with version-normalized cache keys
+
+inputs:
+  publish-cache:
+    description: Save the validated Frontend/node_modules cache on canonical main pushes
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node
+      uses: actions/setup-node@v6
+      with:
+        node-version-file: .node-version
+
+    - name: Compute frontend dependency cache key
+      id: frontend-key
+      shell: pwsh
+      run: |
+        function Normalize-FirstJsonVersionProperties {
+          param([string]$Text, [int]$Count)
+          $normalized = $Text -replace "`r`n", "`n" -replace "`r", "`n"
+          $regex = [regex]'"version"\s*:\s*"[^"]*"'
+          return $regex.Replace($normalized, '"version": "<normalized>"', $Count)
+        }
+        $nodeVersion = (Get-Content -LiteralPath ".node-version" -Raw).Trim()
+        $pkg = Normalize-FirstJsonVersionProperties -Text (Get-Content -LiteralPath "Frontend\package.json" -Raw) -Count 1
+        $lock = Normalize-FirstJsonVersionProperties -Text (Get-Content -LiteralPath "Frontend\package-lock.json" -Raw) -Count 2
+        $payload = "$($env:RUNNER_OS)|$($env:RUNNER_ARCH)|$nodeVersion|`n$pkg`n$lock"
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+        "cache-key=scriber-frontend-quality-node-modules-v1-$($env:RUNNER_OS)-$($env:RUNNER_ARCH)-node-$nodeVersion-$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Restore frontend node_modules cache
+      id: node-modules-cache
+      uses: actions/cache/restore@v6
+      with:
+        path: Frontend/node_modules
+        key: ${{ steps.frontend-key.outputs.cache-key }}
+
+    - name: Validate restored frontend dependencies
+      id: node-modules-validation
+      if: steps.node-modules-cache.outputs.cache-hit == 'true'
+      shell: pwsh
+      run: |
+        $usable = Test-Path -LiteralPath "Frontend\node_modules\.package-lock.json" -PathType Leaf
+        if (-not $usable) {
+          Write-Warning "Restored Frontend/node_modules is missing .package-lock.json; falling back to npm ci."
+        }
+        "usable=$(if ($usable) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Install frontend dependencies
+      if: steps.node-modules-validation.outputs.usable != 'true'
+      working-directory: Frontend
+      shell: pwsh
+      run: npm ci --no-audit --no-fund
+
+    - name: Save trusted frontend node_modules cache
+      if: >-
+        inputs.publish-cache == 'true' &&
+        github.repository == 'MyButtermilk/Scriber' &&
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main' &&
+        steps.node-modules-validation.outputs.usable != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: Frontend/node_modules
+        key: ${{ steps.frontend-key.outputs.cache-key }}

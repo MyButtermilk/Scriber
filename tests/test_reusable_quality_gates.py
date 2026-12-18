@@ -135,3 +135,38 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         "Frontend/src-tauri/target/debug/deps",
         "Frontend/src-tauri/target/debug/incremental",
     }
+
+
+def test_quality_gates_reuse_validated_frontend_node_modules_cache_and_save_only_on_main() -> None:
+    workflow = yaml.safe_load(QUALITY_WORKFLOW.read_text(encoding="utf-8"))
+    frontend_steps = {step["name"]: step for step in workflow["jobs"]["frontend"]["steps"]}
+    rust_steps = {step["name"]: step for step in workflow["jobs"]["rust"]["steps"]}
+    assert frontend_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
+    assert frontend_steps["Set up cached frontend dependencies"]["with"] == {"publish-cache": "true"}
+    assert rust_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
+    assert rust_steps["Set up cached frontend dependencies"].get("with", {}).get("publish-cache", "false") == "false"
+
+    action = yaml.safe_load(
+        (REPO_ROOT / ".github" / "actions" / "setup-frontend-deps" / "action.yml").read_text(encoding="utf-8")
+    )
+    steps = {step["name"]: step for step in action["runs"]["steps"]}
+    assert steps["Set up Node"]["uses"] == "actions/setup-node@v6"
+    assert steps["Set up Node"]["with"]["node-version-file"] == ".node-version"
+    assert "cache" not in steps["Set up Node"]["with"]
+    assert "Normalize-FirstJsonVersionProperties" in steps["Compute frontend dependency cache key"]["run"]
+    assert "scriber-frontend-quality-node-modules-v1-" in steps["Compute frontend dependency cache key"]["run"]
+    assert steps["Restore frontend node_modules cache"]["uses"] == "actions/cache/restore@v6"
+    assert "restore-keys" not in steps["Restore frontend node_modules cache"]["with"]
+    assert ".package-lock.json" in steps["Validate restored frontend dependencies"]["run"]
+    assert steps["Install frontend dependencies"]["run"] == "npm ci --no-audit --no-fund"
+    save = steps["Save trusted frontend node_modules cache"]
+    assert save["uses"] == "actions/cache/save@v6"
+    assert " ".join(save["if"].split()) == (
+        "inputs.publish-cache == 'true' && "
+        "github.repository == 'MyButtermilk/Scriber' && "
+        "github.event_name == 'push' && "
+        "github.ref == 'refs/heads/main' && "
+        "steps.node-modules-validation.outputs.usable != 'true'"
+    )
+    gc = (REPO_ROOT / "scripts" / "ci" / "prune_obsolete_release_caches.ps1").read_text(encoding="utf-8")
+    assert "Pattern = '^scriber-frontend-quality-node-modules-v1-'" in gc

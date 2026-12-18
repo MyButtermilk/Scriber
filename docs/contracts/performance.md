@@ -278,10 +278,36 @@ Already implemented and should not be regressed:
 - Frontend dependency reuse in GitHub release builds is two-layered: restore
   `Frontend\node_modules` first, then restore the explicitly keyed npm package
   store only when that stronger cache misses. `actions/setup-node` must not
-  eagerly restore the same package store on a hot `node_modules` path. Cache
-  maintenance retains exactly one active
-  `node-cache-Windows-x64-npm-*` generation on `main` for the two Quality
-  Gates; do not classify that live setup-node family as obsolete.
+  eagerly restore the same package store on a hot `node_modules` path. Quality
+  Gates (`frontend`, `rust`, and `python-real-browser`) share the composite
+  action `.github/actions/setup-frontend-deps` with a version-normalized
+  `scriber-frontend-quality-node-modules-v1-*` cache (published only on
+  canonical `main` pushes by `frontend`, validated via
+  `Frontend\node_modules\.package-lock.json`, with `npm ci` fallback). Cache
+  maintenance retains one active generation per rolling family, including both
+  `scriber-frontend-quality-node-modules-v1-*` and
+  `node-cache-Windows-x64-npm-*`.
+- `Python full suite` runs as two deterministic whole-file shards
+  (`Python full suite (1/2)` and `(2/2)`) via
+  `scripts/ci/shard_pytest_suite.py`, verifying partition completeness and
+  disjointness before invoking `pytest -n 4 --dist loadfile`. Both shards are
+  required in `scripts/ci/wait_release_quality_gates.py`. Shard 1 owns the
+  serial Windows host profile smoke and main-only Python quality environment
+  cache publication.
+- `scripts/ci/plan_release_windows_path.py` probes exact products and the four
+  heavy reusable backend components (`backend-runtime`, `rust-audio-sidecar`,
+  `rust-diarization-sidecar`, and `ffmpeg-profile-b`) concurrently. Signed tags
+  select the two-runner cold path only when both exact products miss and at
+  least one heavy backend component is absent; warm-runtime/warm-worker tags
+  use the single-runner `-ParallelizeIndependentBuilds` path and export the
+  passive `scriber-release-build-dependencies` snapshot after public release
+  verification so detached maintenance still updates `scriber-shell-incremental-v1`.
+- `release-qualification.yml` binds reused canonical main quality directly in
+  `qualification-contract`'s API-owned job name
+  `Verify pre-tag quality contract (main <run>/<attempt>)` instead of spawning
+  a separate sequential `reuse-main-quality` runner job, while
+  `scripts/ci/pre_tag_qualification.py` retains backward compatibility for
+  legacy `Reuse canonical main quality (<run>/<attempt>)` runs.
 - The Windows quality and release jobs share the exact official interpreter
   under its original runner tool path. Only the full pytest lane on a canonical
   `main` push can populate this cache, before installing project packages.

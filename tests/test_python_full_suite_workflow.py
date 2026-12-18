@@ -73,7 +73,8 @@ def test_all_python_quality_lanes_run_independently_and_remain_required() -> Non
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets:" not in raw
     expected = {
-        "python-full-suite": ("Python full suite", 30),
+        "python-full-suite-1": ("Python full suite (1/2)", 30),
+        "python-full-suite-2": ("Python full suite (2/2)", 30),
         "python-real-browser": ("Python real-browser integration", 20),
         "python-typecheck": ("Python typecheck", 15),
     }
@@ -88,7 +89,7 @@ def test_all_python_quality_lanes_run_independently_and_remain_required() -> Non
         setup = job["steps"][1]
         assert setup["uses"] == "./.github/actions/setup-python-quality"
         assert setup["with"]["python-version"] == "3.15.3"
-        assert setup["with"].get("publish-cache", "false") == ("true" if job_id == "python-full-suite" else "false")
+        assert setup["with"].get("publish-cache", "false") == ("true" if job_id == "python-full-suite-1" else "false")
         for step in job["steps"]:
             assert "continue-on-error" not in step
             if "if" in step:
@@ -98,48 +99,56 @@ def test_all_python_quality_lanes_run_independently_and_remain_required() -> Non
 
 def test_pytest_lane_keeps_all_tests_and_file_isolation_without_browser_setup() -> None:
     _, workflow = _workflow()
-    job = workflow["jobs"]["python-full-suite"]
-    steps = {step["name"]: step for step in job["steps"]}
-    assert _pwsh_logical_commands(steps["Run complete Python test suite"]["run"]) == [
-        "New-Item -ItemType Directory -Force build\\test-results | Out-Null",
-        (
-            ".\\venv\\Scripts\\python.exe -m pytest -n 4 --dist loadfile -ra "
-            "--junitxml build\\test-results\\python-full-suite.xml"
-        ),
-    ]
-    assert all("setup-node" not in step.get("uses", "") for step in job["steps"])
-    assert all("smoke_real_file_upload_browser" not in step.get("run", "") for step in job["steps"])
-    host_profile = steps["Verify real Windows host profile serially"]
+    for shard_index in (1, 2):
+        job = workflow["jobs"][f"python-full-suite-{shard_index}"]
+        steps = {step["name"]: step for step in job["steps"]}
+        assert _pwsh_logical_commands(steps[f"Run Python test suite shard {shard_index}/2"]["run"]) == [
+            "New-Item -ItemType Directory -Force build\\test-results | Out-Null",
+            (
+                ".\\venv\\Scripts\\python.exe -m scripts.ci.shard_pytest_suite "
+                "--python .\\venv\\Scripts\\python.exe "
+                f"--shard-index {shard_index} --shard-count 2 --workers 4 "
+                f"--junitxml build\\test-results\\python-full-suite-shard-{shard_index}.xml"
+            ),
+        ]
+        assert all("setup-node" not in step.get("uses", "") for step in job["steps"])
+        assert all("setup-frontend-deps" not in step.get("uses", "") for step in job["steps"])
+        assert all("smoke_real_file_upload_browser" not in step.get("run", "") for step in job["steps"])
+
+    shard1_steps = {step["name"]: step for step in workflow["jobs"]["python-full-suite-1"]["steps"]}
+    host_profile = shard1_steps["Verify real Windows host profile serially"]
     assert host_profile["env"] == {"SCRIBER_RUN_HOST_PROFILE_SMOKE": "1"}
     assert _pwsh_logical_commands(host_profile["run"]) == [
         ".\\venv\\Scripts\\python.exe -m pytest -q "
         "tests/perf/test_windows_autoresearch_contract.py::test_profile_script_writes_profile_json "
         "--junitxml build/test-results/windows-host-profile.xml"
     ]
-    assert list(steps).index("Run complete Python test suite") < list(steps).index(
+    assert list(shard1_steps).index("Run Python test suite shard 1/2") < list(shard1_steps).index(
         "Verify real Windows host profile serially"
     )
-    upload = steps["Upload Python test results"]
-    assert upload["if"] == "always()"
-    assert upload["with"]["path"].splitlines() == [
-        "build/test-results/python-full-suite.xml",
+    upload1 = shard1_steps["Upload Python test results"]
+    assert upload1["if"] == "always()"
+    assert upload1["with"]["path"].splitlines() == [
+        "build/test-results/python-full-suite-shard-1.xml",
         "build/test-results/windows-host-profile.xml",
     ]
-    assert upload["with"]["if-no-files-found"] == "warn"
+    assert upload1["with"]["if-no-files-found"] == "warn"
+    shard2_steps = {step["name"]: step for step in workflow["jobs"]["python-full-suite-2"]["steps"]}
+    assert "Verify real Windows host profile serially" not in shard2_steps
+    upload2 = shard2_steps["Upload Python test results"]
+    assert upload2["if"] == "always()"
+    assert upload2["with"]["path"] == "build/test-results/python-full-suite-shard-2.xml"
+    assert upload2["with"]["if-no-files-found"] == "warn"
 
 
 def test_browser_lane_preserves_real_production_composition_and_own_artifact() -> None:
     _, workflow = _workflow()
     job = workflow["jobs"]["python-real-browser"]
     steps = {step["name"]: step for step in job["steps"]}
-    setup_node = steps["Set up pinned Node for the real-browser File smoke"]
-    install_frontend = steps["Install frontend dependencies for the real-browser File smoke"]
+    frontend_deps = steps["Set up cached frontend dependencies for the real-browser File smoke"]
     browser_smoke = steps["Run real-browser File upload against production composition"]
-    assert setup_node["uses"] == "actions/setup-node@v6"
-    assert setup_node["with"]["node-version-file"] == ".node-version"
-    assert setup_node["with"]["cache-dependency-path"] == "Frontend/package-lock.json"
-    assert install_frontend["working-directory"] == "Frontend"
-    assert install_frontend["run"] == "npm ci --no-audit --no-fund"
+    assert frontend_deps["uses"] == "./.github/actions/setup-frontend-deps"
+    assert frontend_deps.get("with", {}).get("publish-cache", "false") == "false"
     assert browser_smoke["shell"] == "pwsh"
     assert "scripts\\smoke_real_file_upload_browser.py" in browser_smoke["run"]
     assert "build\\test-results\\real-file-browser-smoke.json" in browser_smoke["run"]
@@ -152,7 +161,7 @@ def test_browser_lane_preserves_real_production_composition_and_own_artifact() -
 
 def test_media_lanes_both_use_the_verified_locked_ffmpeg_runtime() -> None:
     _, workflow = _workflow()
-    for job_id in ("python-full-suite", "python-real-browser"):
+    for job_id in ("python-full-suite-1", "python-full-suite-2", "python-real-browser"):
         steps = {step["name"]: step for step in workflow["jobs"][job_id]["steps"]}
         restore = steps["Restore locked FFmpeg test runtime"]
         assert restore["env"] == {"GH_TOKEN": "${{ github.token }}"}

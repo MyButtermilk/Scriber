@@ -184,6 +184,15 @@ jobs:
             -BackendSidecarHash "${{ hashFiles('build/cache-keys/backend-sidecar.txt') }}" `
             -TauriAppBinaryHash "${{ hashFiles('build/cache-keys/tauri-app-binary.txt') }}" `
             -BackendArtifactTag $env:SCRIBER_BACKEND_SIDECAR_ARTIFACT_TAG `
+            -BackendRuntimeHash "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
+            -BackendRuntimeArtifactTag $env:SCRIBER_BACKEND_RUNTIME_ARTIFACT_TAG `
+            -RustAudioHash "${{ hashFiles('build/cache-keys/rust-audio-sidecar.txt') }}" `
+            -RustAudioArtifactTag $env:SCRIBER_RUST_AUDIO_SIDECAR_ARTIFACT_TAG `
+            -RustDiarizationHash "${{ hashFiles('build/cache-keys/rust-diarization-sidecar.txt') }}" `
+            -RustDiarizationArtifactTag $env:SCRIBER_RUST_DIARIZATION_SIDECAR_ARTIFACT_TAG `
+            -FfmpegLockHash "${{ hashFiles('packaging/ffmpeg-profile-b-release-lock-v1.json') }}" `
+            -FfmpegArtifactTag $env:SCRIBER_FFMPEG_PROFILE_B_ARTIFACT_TAG `
+            -FfmpegArtifactName $env:SCRIBER_FFMPEG_PROFILE_B_ARTIFACT_NAME `
             -RequireAuthenticodeSignature $env:SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE
 
       - name: Summarize adaptive release path
@@ -1097,6 +1106,7 @@ jobs:
           & .\scripts\ci\prune_rust_dependency_cache.ps1 -ResetShellIncremental
 
       - name: Restore shell compiler state
+        id: shell-incremental-cache
         if: steps.cold-products.outputs.usable != 'true' && steps.tauri-app-binary-import.outputs.usable != 'true'
         uses: actions/cache/restore@v6
         with:
@@ -1123,7 +1133,7 @@ jobs:
 
       - name: Restore Sherpa ONNX static archive cache
         id: sherpa-onnx-archive-cache
-        if: steps.cold-products.outputs.usable != 'true'
+        if: steps.cold-products.outputs.usable != 'true' && steps.rust-diarization-sidecar-cache.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v6
         with:
           path: build/sherpa-onnx-archive-cache
@@ -2760,6 +2770,55 @@ jobs:
           include-hidden-files: true
           compression-level: 0
           retention-days: 1
+
+      # When the single-runner warm-runtime path compiled the versioned Tauri
+      # binary directly, export the bounded dependency/shell-incremental
+      # snapshot after public release verification so detached maintenance
+      # keeps main-branch caches current for the next tag.
+      - name: Export current build dependencies after single-runner release
+        id: single-runner-dependency-snapshot
+        if: >-
+          needs.release-plan.outputs.official-release == 'true' &&
+          needs.release-plan.outputs.use-cold-path != 'true' &&
+          steps.cold-products.outputs.usable != 'true' &&
+          steps.tauri-app-binary-import.outputs.usable != 'true' &&
+          (steps.rust-build-cache.outputs.cache-hit != 'true' ||
+           steps.shell-incremental-cache.outputs.cache-hit != 'true' ||
+           steps.frontend-node-modules-cache.outputs.cache-hit != 'true')
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $arguments = @(
+            "scripts/ci/release_build_dependency_snapshot.py", "export",
+            "--snapshot", "build/release-build-dependencies",
+            "--repository", "${{ github.repository }}",
+            "--source-run-id", "${{ github.run_id }}",
+            "--source-run-attempt", "${{ github.run_attempt }}",
+            "--source-sha", "${{ github.sha }}",
+            "--source-ref", "${{ github.ref }}"
+          )
+          if ("${{ steps.rust-build-cache.outputs.cache-hit }}" -ne "true") {
+            $arguments += @("--rust-key", "scriber-rust-dependencies-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}")
+          }
+          if ("${{ steps.shell-incremental-cache.outputs.cache-hit }}" -ne "true") {
+            $arguments += @("--shell-key", "scriber-shell-incremental-v1-${{ runner.os }}-${{ hashFiles('build/cache-keys/rust-dependencies.txt') }}-${{ hashFiles('build/cache-keys/rust-release.txt') }}")
+          }
+          if ("${{ steps.frontend-node-modules-cache.outputs.cache-hit }}" -ne "true") {
+            $arguments += @("--frontend-key", "scriber-frontend-node-modules-${{ runner.os }}-node-${{ hashFiles('.node-version') }}-${{ hashFiles('build/cache-keys/frontend-dependencies.txt') }}")
+          }
+          python @arguments
+          if ($LASTEXITCODE -ne 0) { throw "Optional dependency snapshot did not complete." }
+
+      - name: Upload passive single-runner build dependency snapshot
+        if: steps.single-runner-dependency-snapshot.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: scriber-release-build-dependencies
+          path: build/release-build-dependencies
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
 
       - name: Publish bounded finished component caches in parallel
         id: publish-finished-component-caches

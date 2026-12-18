@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 jobs:
-  python-full-suite:
-    name: Python full suite
+  python-full-suite-1:
+    name: Python full suite (1/2)
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -46,12 +46,16 @@ jobs:
           "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Run complete Python test suite
+      - name: Run Python test suite shard 1/2
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build\test-results | Out-Null
-          .\venv\Scripts\python.exe -m pytest -n 4 --dist loadfile -ra `
-            --junitxml build\test-results\python-full-suite.xml
+          .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
+            --python .\venv\Scripts\python.exe `
+            --shard-index 1 `
+            --shard-count 2 `
+            --workers 4 `
+            --junitxml build\test-results\python-full-suite-shard-1.xml
 
       - name: Verify real Windows host profile serially
         shell: pwsh
@@ -66,10 +70,68 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: python-full-suite-${{ github.run_id }}-${{ github.run_attempt }}
+          name: python-full-suite-shard-1-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            build/test-results/python-full-suite.xml
+            build/test-results/python-full-suite-shard-1.xml
             build/test-results/windows-host-profile.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  python-full-suite-2:
+    name: Python full suite (2/2)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Prepare validated Python test environment
+        uses: ./.github/actions/setup-python-quality
+        with:
+          python-version: "3.15.3"
+
+      - name: Restore locked FFmpeg test runtime
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
+            -Repo MyButtermilk/Scriber `
+            -Tag ffmpeg-profile-b-n7.0-v4 `
+            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
+          $mediaTools = (Resolve-Path `
+            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
+          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
+            --media-tools-dir $mediaTools `
+            --profile B `
+            --require-lgpl `
+            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
+          if ($LASTEXITCODE -ne 0) {
+            throw "Locked FFmpeg test runtime validation failed."
+          }
+          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run Python test suite shard 2/2
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build\test-results | Out-Null
+          .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
+            --python .\venv\Scripts\python.exe `
+            --shard-index 2 `
+            --shard-count 2 `
+            --workers 4 `
+            --junitxml build\test-results\python-full-suite-shard-2.xml
+
+      - name: Upload Python test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-full-suite-shard-2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/test-results/python-full-suite-shard-2.xml
           if-no-files-found: warn
           retention-days: 14
 
@@ -88,16 +150,8 @@ jobs:
         with:
           python-version: "3.15.3"
 
-      - name: Set up pinned Node for the real-browser File smoke
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: Frontend/package-lock.json
-
-      - name: Install frontend dependencies for the real-browser File smoke
-        working-directory: Frontend
-        run: npm ci --no-audit --no-fund
+      - name: Set up cached frontend dependencies for the real-browser File smoke
+        uses: ./.github/actions/setup-frontend-deps
 
       - name: Verify native dictation in Windows Chromium editors
         shell: pwsh

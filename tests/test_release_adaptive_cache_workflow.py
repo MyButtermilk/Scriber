@@ -773,6 +773,27 @@ def test_cold_producers_avoid_redundant_toolchain_setup_and_track_active_nsis_ca
     assert build_names.index("Restore Tauri bundler cache") < wait_index
     assert build_names.index("Restore frontend dependency cache") < wait_index
 
-    for job_name in ("qualification-plan", "reuse-main-quality", "qualification-contract"):
+    for job_name in ("qualification-plan", "qualification-contract"):
         steps = {step["name"]: step for step in qualification["jobs"][job_name]["steps"]}
         assert steps["Set up Python"]["with"]["python-version"] == "3.15"
+
+    assert build_by_name["Restore Sherpa ONNX static archive cache"]["if"] == (
+        "steps.cold-products.outputs.usable != 'true' && "
+        "steps.rust-diarization-sidecar-cache.outputs.cache-hit != 'true'"
+    )
+    assert "Export current build dependencies after single-runner release" in build_by_name
+    assert "Upload passive single-runner build dependency snapshot" in build_by_name
+    single_runner_export = build_by_name["Export current build dependencies after single-runner release"]
+    assert "needs.release-plan.outputs.use-cold-path != 'true'" in single_runner_export["if"]
+    assert "steps.shell-incremental-cache.outputs.cache-hit != 'true'" in single_runner_export["if"]
+
+    planner_step = next(
+        step for step in workflow["jobs"]["release-plan"]["steps"] if step["name"] == "Select adaptive release path"
+    )["run"]
+    for flag in (
+        "-BackendRuntimeHash \"${{ hashFiles('build/cache-keys/backend-runtime.txt') }}\"",
+        "-RustAudioHash \"${{ hashFiles('build/cache-keys/rust-audio-sidecar.txt') }}\"",
+        "-RustDiarizationHash \"${{ hashFiles('build/cache-keys/rust-diarization-sidecar.txt') }}\"",
+        "-FfmpegLockHash \"${{ hashFiles('packaging/ffmpeg-profile-b-release-lock-v1.json') }}\"",
+    ):
+        assert flag in planner_step

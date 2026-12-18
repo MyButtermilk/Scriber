@@ -42,15 +42,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      - name: Set up Node
-        uses: actions/setup-node@v6
+      - name: Set up cached frontend dependencies
+        uses: ./.github/actions/setup-frontend-deps
         with:
-          node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: Frontend/package-lock.json
-      - name: Install frontend dependencies
-        working-directory: Frontend
-        run: npm ci --no-audit --no-fund
+          publish-cache: "true"
       - name: Typecheck frontend
         working-directory: Frontend
         run: npm run check
@@ -80,15 +75,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      - name: Set up Node
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: .node-version
-          cache: npm
-          cache-dependency-path: Frontend/package-lock.json
-      - name: Install frontend dependencies
-        working-directory: Frontend
-        run: npm ci --no-audit --no-fund
+      - name: Set up cached frontend dependencies
+        uses: ./.github/actions/setup-frontend-deps
       - name: Build frontend assets for Tauri gates
         working-directory: Frontend
         run: npm run build

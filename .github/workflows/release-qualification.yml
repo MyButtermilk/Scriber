@@ -56,41 +56,11 @@ jobs:
     permissions:
       contents: read
 
-  reuse-main-quality:
-    # The successful API job name binds the exact source independently of artifacts.
-    name: Reuse canonical main quality (${{ needs.qualification-plan.outputs.quality-source-run-id }}/${{ needs.qualification-plan.outputs.quality-source-run-attempt }})
-    needs: qualification-plan
-    if: needs.qualification-plan.outputs.reuse-quality == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - name: Checkout exact qualified revision
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.sha }}
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.15"
-      - name: Verify selected main quality evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          python -m scripts.ci.pre_tag_qualification reuse
-          --repo "${{ github.repository }}"
-          --run-id "${{ github.run_id }}"
-          --run-attempt "${{ github.run_attempt }}"
-          --head-sha "${{ github.sha }}"
-          --source-run-id "${{ needs.qualification-plan.outputs.quality-source-run-id }}"
-          --source-run-attempt "${{ needs.qualification-plan.outputs.quality-source-run-attempt }}"
-          --evidence build/test-results/pre-tag-reused-quality.json
-
   qualification-contract:
-    name: Verify pre-tag quality contract
-    needs: [qualification-plan, quality-gates, reuse-main-quality]
+    # The API-owned job name binds the verified main quality source directly on
+    # the reuse path without spawning an extra sequential runner job.
+    name: ${{ needs.qualification-plan.outputs.reuse-quality == 'true' && format('Verify pre-tag quality contract (main {0}/{1})', needs.qualification-plan.outputs.quality-source-run-id, needs.qualification-plan.outputs.quality-source-run-attempt) || 'Verify pre-tag quality contract' }}
+    needs: [qualification-plan, quality-gates]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -103,12 +73,11 @@ jobs:
           PLAN_RESULT: ${{ needs.qualification-plan.result }}
           REUSE_QUALITY: ${{ needs.qualification-plan.outputs.reuse-quality }}
           LOCAL_RESULT: ${{ needs.quality-gates.result }}
-          REUSE_RESULT: ${{ needs.reuse-main-quality.result }}
         run: |
           test "$PLAN_RESULT" = success
           case "$REUSE_QUALITY" in
-            true) test "$REUSE_RESULT" = success && test "$LOCAL_RESULT" = skipped ;;
-            false) test "$LOCAL_RESULT" = success && test "$REUSE_RESULT" = skipped ;;
+            true) test "$LOCAL_RESULT" = skipped ;;
+            false) test "$LOCAL_RESULT" = success ;;
             *) exit 1 ;;
           esac
       - name: Checkout exact qualified revision

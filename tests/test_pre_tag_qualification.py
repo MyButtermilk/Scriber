@@ -118,7 +118,7 @@ def test_accepts_completed_exact_sha_pre_tag_evidence(tmp_path, operation):
     assert result["status"] == "success"
     assert result["sourceRunId"] == SOURCE_ID
     assert result["sourceRunAttempt"] == 1
-    assert len(result["jobs"]) == 6
+    assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
 
 
 def test_qualification_contract_can_validate_its_own_running_run(tmp_path):
@@ -160,7 +160,7 @@ def test_qualification_waits_for_parallel_main_without_ignoring_failures(tmp_pat
     assert sleeps and all(0 < seconds <= 5 for seconds in sleeps)
     if outcome == "success":
         assert result["status"] == "success"
-        assert len(result["jobs"]) == 6
+        assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
     else:
         assert result["status"] == "failure"
         assert (
@@ -375,7 +375,7 @@ def test_tag_creation_occurs_only_after_qualification_and_uses_exact_sha(monkeyp
         assert not any("tag" in command or "push" in command for command in calls)
 
 
-def test_workflow_reuses_main_or_runs_shared_six_gates_without_signing_or_publication():
+def test_workflow_reuses_main_or_runs_shared_gates_without_signing_or_publication():
     root = Path(__file__).resolve().parents[1]
     payload = yaml.safe_load((root / gate.WORKFLOW).read_text())
     assert (payload.get("on") or payload[True]) == {"workflow_dispatch": None}
@@ -383,20 +383,19 @@ def test_workflow_reuses_main_or_runs_shared_six_gates_without_signing_or_public
     assert payload["jobs"]["quality-gates"]["uses"] == "./.github/workflows/quality-gates.yml"
     assert payload["jobs"]["quality-gates"]["needs"] == "qualification-plan"
     assert payload["jobs"]["quality-gates"]["if"] == "needs.qualification-plan.outputs.reuse-quality == 'false'"
-    reuse = payload["jobs"]["reuse-main-quality"]
-    assert reuse["if"] == "needs.qualification-plan.outputs.reuse-quality == 'true'"
-    assert reuse["name"] == (
-        "Reuse canonical main quality (${{ needs.qualification-plan.outputs.quality-source-run-id }}/"
-        "${{ needs.qualification-plan.outputs.quality-source-run-attempt }})"
-    )
+    assert "reuse-main-quality" not in payload["jobs"]
     contract = payload["jobs"]["qualification-contract"]
-    assert contract["needs"] == ["qualification-plan", "quality-gates", "reuse-main-quality"]
+    assert contract["needs"] == ["qualification-plan", "quality-gates"]
     assert contract["if"] == "always()"
+    assert (
+        "format('Verify pre-tag quality contract (main {0}/{1})', "
+        "needs.qualification-plan.outputs.quality-source-run-id, "
+        "needs.qualification-plan.outputs.quality-source-run-attempt)"
+    ) in contract["name"]
     guard = contract["steps"][0]
-    assert 'test "$REUSE_RESULT" = success' in guard["run"]
+    assert 'test "$PLAN_RESULT" = success' in guard["run"]
     assert 'test "$LOCAL_RESULT" = skipped' in guard["run"]
     assert 'test "$LOCAL_RESULT" = success' in guard["run"]
-    assert 'test "$REUSE_RESULT" = skipped' in guard["run"]
     text = (root / gate.WORKFLOW).read_text()
     assert "github.ref == 'refs/heads/main'" in text
     for prohibited in ["secrets.", "contents: write", "actions: write", "build_windows.ps1", "publish", "signing"]:
@@ -598,7 +597,7 @@ def test_planner_reuses_completed_main_gates_without_own_workflow_provenance(tmp
     assert result["decision"] == "reuse"
     assert result["sourceRunId"] == 400
     assert result["sourceRunAttempt"] == 1
-    assert len(result["jobs"]) == 6
+    assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
     assert not github.sleeps
 
 
@@ -727,7 +726,7 @@ def test_reused_qualification_rechecks_api_bound_source_at_every_boundary(tmp_pa
     assert result["qualitySourceRunId"] == 400
     assert result["qualitySourceRunAttempt"] == 1
     assert result["qualityMode"] == "main"
-    assert len(result["jobs"]) == 6
+    assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
 
 
 @pytest.mark.parametrize(
@@ -852,3 +851,66 @@ def test_plan_cli_publishes_only_api_verified_source_ids(monkeypatch, tmp_path):
     )
     assert gate.main() == 0
     assert output.read_text() == "reuse-quality=true\nquality-source-run-id=400\nquality-source-run-attempt=1\n"
+
+
+@pytest.mark.parametrize("operation", ["select", "verify", "release", "qualify"])
+def test_consolidated_contract_job_binds_main_quality_without_extra_reuse_job(tmp_path, operation):
+    github = ReusedGitHub()
+    contract_job = {
+        **github.marker,
+        "id": 101,
+        "name": f"{gate.CONTRACT_JOB} (main 400/1)",
+    }
+    if operation == "qualify":
+        github.source.update(status="in_progress", conclusion=None, updated_at=github.source["created_at"])
+        contract_job.update(status="in_progress", conclusion=None)
+    github.jobs = [
+        {**github.marker, "id": 98, "name": "Authorize exact main qualification"},
+        {**github.marker, "id": 99, "name": "Reusable quality gates", "conclusion": "skipped"},
+        contract_job,
+    ]
+    kwargs = {"run_id": SOURCE_ID} if operation == "qualify" else {}
+    result = github.check(tmp_path, operation, **kwargs)
+    assert result["status"] == "success"
+    assert result["sourceRunId"] == SOURCE_ID
+    assert result["qualitySourceRunId"] == 400
+    assert result["qualitySourceRunAttempt"] == 1
+    assert result["qualityMode"] == "main"
+    assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["failed", "skipped", "in-progress-after-complete", "malformed", "duplicate", "mixed", "ambiguous"]
+)
+def test_consolidated_contract_reuse_binding_fails_closed_on_tampering(tmp_path, mutation):
+    github = ReusedGitHub()
+    contract_job = {
+        **github.marker,
+        "id": 101,
+        "name": f"{gate.CONTRACT_JOB} (main 400/1)",
+    }
+    github.jobs = [contract_job]
+    if mutation in {"failed", "skipped"}:
+        contract_job["conclusion"] = mutation
+    elif mutation == "in-progress-after-complete":
+        contract_job.update(status="in_progress", conclusion=None)
+    elif mutation == "malformed":
+        contract_job["name"] = f"{gate.CONTRACT_JOB} (main 400/01)"
+    elif mutation == "duplicate":
+        github.jobs.append(deepcopy(contract_job))
+    elif mutation == "mixed":
+        github.jobs.append({**github.main_jobs[0], "run_id": SOURCE_ID})
+    else:
+        github.jobs.append(deepcopy(github.marker))
+    assert github.check(tmp_path)["status"] == "failure"
+
+
+def test_consolidated_local_fallback_reports_local_quality_mode_and_enforces_gates(tmp_path):
+    github = ReusedGitHub()
+    github.jobs = GitHub().jobs + [{**github.marker, "id": 98, "name": "Authorize exact main qualification"}]
+    github.source["referenced_workflows"] = GitHub().source["referenced_workflows"]
+    github.main["referenced_workflows"] = []
+    result = github.check(tmp_path)
+    assert result["status"] == "success"
+    assert result["qualityMode"] == "local"
+    assert "qualitySourceRunId" not in result

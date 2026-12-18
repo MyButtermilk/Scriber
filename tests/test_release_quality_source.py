@@ -308,7 +308,7 @@ def test_barrier_accepts_only_six_required_main_jobs_and_records_both_runs(tmp_p
     assert result["releaseRunId"] == RELEASE_ID
     assert result["sourceRunId"] == SOURCE_ID
     assert result["jobSelection"] == "canonical-main-same-sha-latest-effective"
-    assert len(result["jobs"]) == 6
+    assert len(result["jobs"]) == len(REQUIRED_JOB_SUFFIXES)
     source_indices = [index for index, endpoint in enumerate(github.requests) if endpoint == SOURCE_BASE]
     assert len(source_indices) == 2
     for index in source_indices:
