@@ -34,6 +34,9 @@ if (
 ) {
     throw "python315_dll_identity_mismatch"
 }
+if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot "backend\_internal\python3t.dll") -PathType Leaf)) {
+    throw "missing_abi3t_compatibility_dll"
+}
 $obsolete = @(
     Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force |
         Where-Object { $_.Name -match "(?:^python31[34]\.dll|\.cp31[34]-win_amd64\.pyd)$" }

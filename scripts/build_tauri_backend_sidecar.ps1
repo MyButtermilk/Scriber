@@ -729,6 +729,15 @@ function Get-PythonRuntimeSelection {
             $runtimeLockPayload.officialRuntimes.O.lockedInstalledFiles |
                 Where-Object { [string]$_.relativePath -eq "python315.dll" }
         )
+        $compat = $runtimeLockPayload.officialRuntimes.O.abi3tCompatibility
+        $compatDll = Join-Path ([string]$identity.basePrefix) $compat.relativePath
+        if (
+            -not (Test-Path -LiteralPath $compatDll -PathType Leaf) -or
+            [int64](Get-Item -LiteralPath $compatDll).Length -ne [int64]$compat.sizeBytes -or
+            (Get-Sha256Hex -Path $compatDll) -cne [string]$compat.sha256
+        ) {
+            throw "Official python3t.dll does not match the locked CPython 3.15.3 runtime."
+        }
         if (
             $officialDll.Count -ne 1 -or
             [int64](Get-Item -LiteralPath $runtimeDll).Length -ne [int64]$officialDll[0].sizeBytes -or
@@ -769,6 +778,9 @@ function Write-PythonRuntimePolicyManifest {
     $pythonDll = Join-Path $RuntimeDir "_internal\python315.dll"
     if (-not (Test-Path -LiteralPath $pythonDll -PathType Leaf)) {
         throw "The frozen backend did not contain _internal\\python315.dll."
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $RuntimeDir "_internal\python3t.dll") -PathType Leaf)) {
+        throw "The frozen backend is missing the CPython 3.15 stable ABI compatibility DLL."
     }
     $payload = [ordered]@{
         schemaVersion = 1

@@ -320,6 +320,16 @@ def collect_required_dynamic_libs(package):
 
 binaries = collect_required_dynamic_libs("onnxruntime")
 
+# PyInstaller 6.22.3 misses the GIL build's compatibility DLL when an abi3.abi3t
+# extension (cryptography._rust) imports it. Never take it from PATH or a 3.15t install.
+abi3t_dll = Path(sys.base_prefix) / "abi3t-compat" / "python3t.dll"
+if not abi3t_dll.is_file():
+    # CPython layouts containing only the selected interpreter can put it next to python315.dll.
+    abi3t_dll = Path(sys.base_prefix) / "python3t.dll"
+if not abi3t_dll.is_file():
+    raise RuntimeError("The CPython 3.15 stable ABI compatibility DLL is missing")
+binaries.append((str(abi3t_dll), "."))
+
 datas = []
 numpy_metadata_datas = copy_metadata("numpy")
 if len(numpy_metadata_datas) != 1:

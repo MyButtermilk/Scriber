@@ -27,6 +27,11 @@
         "sizeBytes": 35859152,
         "sha256": "fe13ff24929b14629d05df373260205465162c847e940ecd00afe7a30b182403"
       },
+      "abi3tCompatibility": {
+        "relativePath": "abi3t-compat/python3t.dll",
+        "sizeBytes": 76512,
+        "sha256": "62161ff98268788523a2cd5cb94b647d0d0cd2ad867f9320a7972f4318164007"
+      },
       "lockedInstalledFiles": [
         {
           "relativePath": "python.exe",

@@ -116,6 +116,7 @@ def test_both_runners_check_the_installed_runtime_before_and_after() -> None:
         ("feature", "runtime_is_not_official_o0"),
         ("version", "runtime_is_not_official_o0"),
         ("digest", "python315_dll_identity_mismatch"),
+        ("no-abi3t", "missing_abi3t_compatibility_dll"),
         ("python314.dll", "obsolete_python_abi_artifact_present"),
         ("nested/mod.CP313-WIN_AMD64.PYD", "obsolete_python_abi_artifact_present"),
     ],
@@ -129,6 +130,8 @@ def test_installed_o0_runtime_checks(tmp_path: Path, case: str, error: str) -> N
     internal.mkdir(parents=True)
     data = b"python315"
     (internal / "python315.dll").write_bytes(data)
+    if case != "no-abi3t":
+        (internal / "python3t.dll").write_bytes(b"abi3t")
     dll = {
         "sha256": "0" * 64 if case == "digest" else hashlib.sha256(data).hexdigest(),
         "length": len(data),

@@ -940,6 +940,12 @@ The Tauri supervisor removes inherited `PYTHON_JIT`, `PYTHON_GIL`, and
 fails closed if version, cache tag, DLL hash, runtime lock, flavour, tail-call
 state, or JIT expectation differs from the packaged policy.
 
+The Windows installer also ships the GIL build's `abi3t-compat/python3t.dll`
+beside `python315.dll`. The dual-ABI cryptography extension needs this shim.
+PyInstaller 6.22.3 [misses its directory](https://github.com/pyinstaller/pyinstaller/issues/9562).
+The official build pins the shim's digest and exercises the frozen
+`cryptography.fernet` and Google STT imports before packaging.
+
 The CP315 wheels for ONNX Runtime, loudness and sentencex are built from
 upstream sources for Windows x64. `packaging/wheels/cp315/manifest.json`
 records the source identities, build provenance and exact wheel hashes.
