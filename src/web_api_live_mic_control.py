@@ -649,6 +649,38 @@ class _WebApiLiveMicControlMixin:
             raise pending_cancel
         return result
 
+    async def _stop_pipeline_with_status(
+        self,
+        pipeline: Any,
+        *,
+        status: dict[str, Any] | None,
+        silent: bool,
+        timeout_secs: float | None,
+    ) -> None:
+        # Queue the WebSocket update first, but don't let a busy WebView
+        # extend the recording. Join it before publishing an error or final.
+        notification = (
+            asyncio.create_task(self.broadcast(status), name="live-mic-stop-status", eager_start=True)
+            if status is not None
+            else None
+        )
+        try:
+            if silent:
+                await pipeline.cancel_silent_recording()
+            else:
+                try:
+                    await pipeline.stop(timeout_secs=timeout_secs)
+                except TypeError as exc:
+                    if "timeout_secs" not in str(exc) and "unexpected keyword" not in str(exc):
+                        raise
+                    await pipeline.stop()
+        finally:
+            if notification is not None:
+                try:
+                    await notification
+                except Exception as exc:
+                    _wa().logger.warning("Live mic stop status delivery failed: {}", type(exc).__name__)
+
     async def _stop_listening_session(
         self, stop_owner: object, *, expected_session_id: str | None = None
     ) -> ProviderUserError | None:
@@ -775,6 +807,7 @@ class _WebApiLiveMicControlMixin:
         # Now do the actual stopping work (outside the lock to not block hotkey checks)
         # But we've already cleared _is_listening so no new start will happen
 
+        stop_status = None
         if is_realtime_service:
             # Realtime finals can be handed off as soon as the stop begins.
             self._overlay_audio_enabled = False
@@ -782,7 +815,7 @@ class _WebApiLiveMicControlMixin:
         elif silent_early_exit:
             self._overlay_audio_enabled = False
             self._hide_recording_overlay_async(session_id=session_id)
-            await self.broadcast(status_event("No speech detected", False, session_id=session_id))
+            stop_status = status_event("No speech detected", False, session_id=session_id)
             self._emit_workflow_event(
                 message="Live mic silent recording skipped provider finalization",
                 event="api.session.silent_skipped_provider",
@@ -811,9 +844,10 @@ class _WebApiLiveMicControlMixin:
             # Show transcribing state for async services that need processing time
             self._overlay_audio_enabled = False
             self._show_transcribing_overlay_async(session_id=session_id)
-            transcribing_payload = transcribing_event(session_id=session_id)
-            await self.broadcast(transcribing_payload)
+            stop_status = transcribing_event(session_id=session_id)
             if provider_replay_execution is not None:
+                await self.broadcast(stop_status)
+                stop_status = None
                 provider_replay_execution.marker("recording_state_transcribing_emitted")
                 # The private installed App-UX replay must keep this real
                 # frontend state observable for two independent UIA traversals.
@@ -829,27 +863,20 @@ class _WebApiLiveMicControlMixin:
         retrigger_hotkey_toggle = False
         try:
             if pipeline:
-                pipeline_stop_completed = False
-                if silent_early_exit:
-                    await pipeline.cancel_silent_recording()
+                try:
+                    await self._stop_pipeline_with_status(
+                        pipeline, status=stop_status, silent=silent_early_exit, timeout_secs=stop_timeout_secs
+                    )
                     pipeline_stop_completed = True
-                else:
-                    try:
-                        await pipeline.stop(timeout_secs=stop_timeout_secs)
-                        pipeline_stop_completed = True
-                    except TypeError as exc:
-                        if "timeout_secs" not in str(exc) and "unexpected keyword" not in str(exc):
-                            raise
-                        await pipeline.stop()
-                        pipeline_stop_completed = True
-                    except Exception as exc:
-                        if quiet_recording and _wa()._pipeline_stop_timeout_error(exc):
-                            _wa().logger.info(
-                                "Suppressing async live transcription timeout after quiet recording "
-                                f"(timeout={stop_timeout_secs:g}s, provider={provider_used})"
-                            )
-                        else:
-                            raise
+                except Exception as exc:
+                    if not silent_early_exit and quiet_recording and _wa()._pipeline_stop_timeout_error(exc):
+                        _wa().logger.info(
+                            "Suppressing async live transcription timeout after quiet recording "
+                            f"(timeout={stop_timeout_secs:g}s, provider={provider_used})"
+                        )
+                    else:
+                        raise
+                if not silent_early_exit:
                     if provider_replay_execution is not None:
                         capture_snapshot = getattr(
                             pipeline,
@@ -860,6 +887,8 @@ class _WebApiLiveMicControlMixin:
                             capture_snapshot() if callable(capture_snapshot) else None
                         )
                     self._record_provider_success(provider_used or "")
+            elif stop_status is not None:
+                await self.broadcast(stop_status)
 
             # Now that pipeline has stopped and transcription callback has fired,
             # clear _current to prevent any further modifications

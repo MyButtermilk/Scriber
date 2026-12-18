@@ -4420,6 +4420,35 @@ evidence, dock/USB/default-device transitions, longer Always-On-Mic runs,
 restart diagnostics, and eventually moving more device-listing/mapping helpers
 out of `sounddevice`.
 
+## Live Mic startup and history grouping (2026-12-18)
+
+The Windows comparison used Python 3.15.3 with source baseline `8ee8d22a`
+and the same installed 0.5.170 Rust audio worker in synthetic mode.
+Each run measured 22 warm starts after two discarded warmups, in baseline,
+candidate, candidate, baseline order. Both used the real controller, SQLite
+admission, Microsoft MAI pipeline construction, Silero VAD, 400 ms prebuffer
+and both DEBUG file sinks. Each cycle verified prewarm adoption. The harness
+disabled shell overlays, TLS warmup, insertion and provider traffic and
+cancelled synthetic audio locally after the start markers.
+
+| Backend interval | Baseline median | Candidate median | Baseline p95 | Candidate p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Controller entry to first live frame | 22.45 ms | 17.66 ms | 29.55 ms | 19.94 ms |
+| Controller entry to mic ready | 31.86 ms | 18.55 ms | 44.48 ms | 20.75 ms |
+| Stop request to pipeline stop invocation | 3.27 ms | 1.51 ms | 5.24 ms | 2.24 ms |
+
+With an additional 120 ms delay in the transcribing broadcast, the median
+time to invoke the pipeline stop fell from 126.43 to 1.40 ms over eight
+trials per version. The final session event still follows the status.
+These measurements exclude the physical hotkey, microphone, WebView paint,
+cloud inference and visible editor text.
+
+For the Live Mic history, grouping 5,760 synthetic timestamps as pages of
+100 accumulated took 29.82 ms before and 2.41 ms after in Node 26.15.0
+(median of 11 passes after two warmups, Europe/Berlin). Reusing immutable
+rows reduced timestamp classification from 171,060 to 5,760 calls. This
+measures grouping CPU time alone.
+
 ## Windows CPython 3.15.3 migration (2026-12-18)
 
 The local comparison used the same archived application code at `a99eae3c`

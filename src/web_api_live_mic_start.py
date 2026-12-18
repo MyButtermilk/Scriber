@@ -532,6 +532,9 @@ class _WebApiLiveMicStartMixin:
 
             cold_start_prewarm_started = False
             try:
+                # Stop can arrive while the lease is being committed. Roll it
+                # back before starting a native prebuffer or loading Pipecat.
+                check_start_current("during audio admission")
                 # Establish native capture before submitting the expensive
                 # Pipecat import. Using the same default executor concurrently
                 # was not capture-first when only one worker was available.

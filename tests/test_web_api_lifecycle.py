@@ -1099,6 +1099,10 @@ async def test_stop_listening_skips_provider_finalization_for_silent_async_recor
 
 @pytest.mark.asyncio
 async def test_stop_listening_finalizes_provider_when_audible_audio_was_seen(monkeypatch):
+    status_started = asyncio.Event()
+    stop_started = asyncio.Event()
+    deliver_status = asyncio.Event()
+
     class _AudiblePipeline:
         service_name = "soniox_async"
 
@@ -1124,6 +1128,7 @@ async def test_stop_listening_finalizes_provider_when_audible_audio_was_seen(mon
             self.cancel_silent_called = True
 
         async def stop(self, **kwargs):
+            stop_started.set()
             self.stop_called = True
             self.timeout_secs = kwargs.get("timeout_secs")
 
@@ -1148,6 +1153,9 @@ async def test_stop_listening_finalizes_provider_when_audible_audio_was_seen(mon
     ctl._set_recording_state(web_api.RecordingState.RECORDING, context="test")
 
     async def _capture_broadcast(payload):
+        if payload["type"] == "transcribing":
+            status_started.set()
+            await deliver_status.wait()
         broadcasts.append(payload)
 
     monkeypatch.setattr(ctl, "broadcast", AsyncMock(side_effect=_capture_broadcast))
@@ -1161,14 +1169,23 @@ async def test_stop_listening_finalizes_provider_when_audible_audio_was_seen(mon
     )
     monkeypatch.setattr(ctl, "_resume_idle_mic_prewarm_after_capture", lambda: None)
 
-    await ctl.stop_listening()
+    stopping = asyncio.create_task(ctl.stop_listening())
+    try:
+        await asyncio.wait_for(status_started.wait(), timeout=2)
+        await asyncio.wait_for(stop_started.wait(), timeout=2)
+        assert not stopping.done()
+        assert all(payload["type"] != "session_finished" for payload in broadcasts)
+    finally:
+        deliver_status.set()
+        await stopping
 
     assert pipeline.cancel_silent_called is False
     assert pipeline.stop_called is True
     assert pipeline.timeout_secs is not None
     assert pipeline.timeout_secs > 4.0
     assert transcribing_overlay_calls == [{"session_id": session_id}]
-    assert any(payload.get("type") == "transcribing" for payload in broadcasts)
+    types = [payload["type"] for payload in broadcasts]
+    assert types.index("transcribing") < types.index("session_finished")
     assert record.status == "completed"
 
 
@@ -4797,9 +4814,8 @@ async def test_live_start_trace_exists_before_first_audio_conflict_lookup():
 
 
 @pytest.mark.asyncio
-async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construction(
-    monkeypatch,
-):
+@pytest.mark.parametrize("cold", [False, True])
+async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construction(monkeypatch, cold):
     ctl = ScriberWebController(asyncio.get_running_loop())
     manager = _FakeRustMicPrewarmManager()
     ctl._mic_prewarm = manager
@@ -4814,7 +4830,7 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
         0.0,
         raising=False,
     )
-    monkeypatch.setattr(web_api, "ScriberPipeline", _PrewarmAwarePipeline)
+    monkeypatch.setattr(web_api, "ScriberPipeline", None if cold else _PrewarmAwarePipeline)
 
     async def delayed_claim(*_args, **_kwargs):
         claim_started.set()
@@ -4824,6 +4840,8 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
     with (
         patch("src.web_api._live_mic_audio_conflict", new=AsyncMock(return_value=None)),
         patch("src.web_api._claim_persistent_audio", side_effect=delayed_claim),
+        patch("src.web_api._release_persistent_audio", new_callable=AsyncMock) as release,
+        patch("src.web_api._load_scriber_pipeline_runtime") as load_runtime,
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
@@ -4844,6 +4862,9 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
         await asyncio.wait_for(start_task, timeout=1.0)
         await asyncio.wait_for(asyncio.shield(queued_stop), timeout=1.0)
 
+    release.assert_awaited_once_with(ctl)
+    load_runtime.assert_not_called()
+    assert manager.resume_calls == 0
     assert _PrewarmAwarePipeline.instances == []
     assert ctl._live_mic_start_in_progress_generation is None
     assert ctl._persistent_audio_claim is None

@@ -43,7 +43,7 @@ import {
   TRANSCRIPTION_MODEL_OPTIONS,
 } from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
-import { transcriptHistoryPeriod } from "@/lib/transcript-history-period";
+import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period";
 import { useLiveMicCommand } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
@@ -778,18 +778,15 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
 export default function LiveMic() {
   const active = useIsRouteActive();
+  const { t } = useI18n();
   const filters = useTranscriptHistoryPanelState({ defaultViewMode: "grid" });
   const { debouncedSearch, viewMode } = filters;
   const { cardProps, refreshHistory } = useTranscriptHistoryActions("mic", viewMode);
   const transcriptsQuery = useTranscriptHistoryQuery<TranscriptHistoryItem>({ type: "mic", q: debouncedSearch });
-  const historyLocalDay = new Date().toDateString();
-  const historyReferenceTime = useMemo(() => {
-    void historyLocalDay;
-    return new Date();
-  }, [historyLocalDay]);
-  const getTranscriptHistoryGroup = useCallback(
-    (item: TranscriptHistoryItem) => transcriptHistoryPeriod(item.createdAt, historyReferenceTime),
-    [historyReferenceTime],
+  const historyLocalDay = new Date().setHours(0, 0, 0, 0);
+  const getTranscriptHistoryGroup = useMemo(
+    () => createTranscriptHistoryGrouper(new Date(historyLocalDay), t),
+    [historyLocalDay, t],
   );
 
   const renderHistoryItem = useCallback(

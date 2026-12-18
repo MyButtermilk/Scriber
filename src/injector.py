@@ -716,7 +716,7 @@ def _get_pre_delay_for_window() -> int:
     title = _active_window_title()
     if title and _is_slow_app(title):
         # Slow apps need the full configured delay
-        return max(0, int(getattr(Config, "PASTE_PRE_DELAY_MS", 80) or 80))
+        return Config.PASTE_PRE_DELAY_MS
     # Fast path: no delay needed for most applications
     return 0
 
@@ -1266,7 +1266,6 @@ def _tauri_inject_text(
 ) -> bool:
     client_timeout_seconds = 2.5
     deadline_ms = 2000
-    pre_delay_ms = max(0, int(getattr(Config, "PASTE_PRE_DELAY_MS", 80) or 80))
     expected_target_title = _expected_injection_target_title()
 
     payload = {
@@ -1274,7 +1273,7 @@ def _tauri_inject_text(
         "restoreClipboard": True,
         "restoreDelayMs": max(0, int(getattr(Config, "PASTE_RESTORE_DELAY_MS", 1500) or 0)),
         "preDelayMode": "auto",
-        "preDelayMs": pre_delay_ms,
+        "preDelayMs": Config.PASTE_PRE_DELAY_MS,
         "dispatch": "ctrlV",
         "maxClipboardRetries": 5,
         "clipboardRetryDelayMs": 5,

@@ -223,6 +223,9 @@
   `type`, `sendinput` and `tauri` selections therefore require manual insertion
   from history for these sessions. Never silently substitute clipboard paste.
   Standalone and explicit benchmark paths retain their existing strict methods.
+  In the standalone Python and Tauri paste paths an explicit
+  `SCRIBER_PASTE_PRE_DELAY_MS=0` disables the Word/Outlook pre-delay.
+  The default remains 80 ms.
   `office_text_insert.py` first binds the exact focused classic Office `_WwG`
   editor by HWND and inserts via NativeOM without touching the clipboard.
   At recording start the ordered worker may prepare Python and DLL bindings

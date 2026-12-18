@@ -110,6 +110,34 @@ def test_restart_preserves_previous_diagnostics_by_default(isolated_logging):
         assert "after-restart-marker" in contents
 
 
+def test_diagnostic_writers_follow_replaced_files_and_close_on_opt_out(monkeypatch, isolated_logging):
+    writers = []
+    open_appender = logging_setup.open_log_appender
+
+    def track_writer(path):
+        stream = open_appender(path)
+        writers.append(stream)
+        return stream
+
+    monkeypatch.setattr(logging_setup, "open_log_appender", track_writer)
+    logging_setup.setup_logging(component="test", force=True, add_stderr=False)
+    logger.info("first marker")
+    logger.info("second marker")
+    assert len(writers) == 2
+    active = isolated_logging / "latest.log"
+    archive = isolated_logging / "external.log"
+    active.replace(archive)
+    assert "second marker" in archive.read_text(encoding="utf-8")
+    active.write_text("external marker\n", encoding="utf-8")
+    logger.info("third marker")
+    assert "third marker" not in archive.read_text(encoding="utf-8")
+    assert "third marker" in active.read_text(encoding="utf-8")
+    assert active.read_text(encoding="utf-8").startswith("external marker\n")
+    assert len(writers) == 3
+    logging_setup.set_diagnostic_logging_enabled(False)
+    assert all(stream.closed for stream in writers)
+
+
 def test_python_diagnostic_files_rotate_with_bounded_retention(monkeypatch, isolated_logging):
     monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 2048)
     monkeypatch.setattr(logging_setup, "_LOG_RETENTION_FILES", 2)
@@ -191,14 +219,25 @@ def _windows_reader_without_delete_sharing(path):
         assert close_handle(handle), ctypes.get_last_error()
 
 
+@pytest.fixture
+def rotation_sink(monkeypatch, request):
+    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
+
+    def create(path):
+        sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=path.suffix == ".jsonl")
+        request.addfinalizer(sink.stop)
+        return sink
+
+    return create
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows reader sharing semantics")
 @pytest.mark.parametrize("locked_target", ["active", "oldest_archive"])
 def test_real_windows_lock_preserves_archives_caps_append_and_reports_exact_losses(
-    monkeypatch, tmp_path, locked_target, capfd
+    rotation_sink, tmp_path, locked_target, capfd
 ):
-    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
     path = tmp_path / "latest.log"
-    sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=False)
+    sink = rotation_sink(path)
     archives = [tmp_path / f"latest.{index}.log" for index in range(1, 4)]
     for index, archive in enumerate(archives, 1):
         archive.write_text(f"archive-{index}\n", encoding="utf-8")
@@ -230,10 +269,9 @@ def test_real_windows_lock_preserves_archives_caps_append_and_reports_exact_loss
     assert capfd.readouterr().err == ""
 
 
-def test_oversized_utf8_record_is_counted_once_and_structured_recovery_remains_valid(monkeypatch, tmp_path):
-    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
+def test_oversized_utf8_record_is_counted_once_and_structured_recovery_remains_valid(rotation_sink, tmp_path):
     path = tmp_path / "latest.structured.jsonl"
-    sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=True)
+    sink = rotation_sink(path)
     oversized = "private-oversized-" + "ä" * 1024
     sink.write(oversized)
     sink.write(json.dumps({"message": "accepted-after-oversized"}) + "\n")
@@ -250,14 +288,13 @@ def test_oversized_utf8_record_is_counted_once_and_structured_recovery_remains_v
 
 
 @pytest.mark.parametrize("legacy_count", [3, 5])
-def test_rotation_reuses_legacy_timestamp_archives_without_adding_generations(monkeypatch, tmp_path, legacy_count):
-    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
+def test_rotation_reuses_legacy_timestamp_archives_without_adding_generations(rotation_sink, tmp_path, legacy_count):
     path = tmp_path / "latest.structured.jsonl"
     archives = [tmp_path / f"latest.structured.2026-10-01_12-00-0{index}_000000.jsonl" for index in range(legacy_count)]
     for index, archive in enumerate(archives, 1):
         archive.write_text(f"legacy-{index}\n", encoding="utf-8")
         os.utime(archive, (index, index))
-    sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=True)
+    sink = rotation_sink(path)
     sink.write("a" * 1000 + "\n")
     sink.write("new-current\n" * 10)
     assert len(list(tmp_path.glob("*.jsonl"))) == 4
@@ -265,10 +302,9 @@ def test_rotation_reuses_legacy_timestamp_archives_without_adding_generations(mo
     assert "new-current" in path.read_text(encoding="utf-8")
 
 
-def test_recovery_notice_cannot_displace_a_record_at_the_normal_size_limit(monkeypatch, tmp_path):
-    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
+def test_recovery_notice_cannot_displace_a_record_at_the_normal_size_limit(monkeypatch, tmp_path, rotation_sink):
     path = tmp_path / "latest.log"
-    sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=False)
+    sink = rotation_sink(path)
     sink.write("before-lock\n" * 80)
     original_replace = logging_setup.os.replace
 
@@ -287,10 +323,9 @@ def test_recovery_notice_cannot_displace_a_record_at_the_normal_size_limit(monke
     assert path.stat().st_size <= 2048
 
 
-def test_blocked_notice_reserves_space_for_the_original_record(monkeypatch, tmp_path):
-    monkeypatch.setattr(logging_setup, "_LOG_ROTATION_BYTES", 1024)
+def test_blocked_notice_reserves_space_for_the_original_record(monkeypatch, tmp_path, rotation_sink):
     path = tmp_path / "latest.log"
-    sink = logging_setup._BoundedDiagnosticSink(path, append=True, structured=False)
+    sink = rotation_sink(path)
     sink.write("x" * 999 + "\n")
     original_replace = logging_setup.os.replace
 

@@ -382,6 +382,10 @@
   Off closes and drains diagnostic writers, including optional metric workers,
   while shell child pipes continue draining without writing files. Re-enabling
   appends to existing logs. Transcript and durable job writes are unaffected.
+- Keep each Python log writer unbuffered and reuse it across events. Check
+  the current file's identity and size before appending. Allow readers and
+  external rotation on Windows, release the handle on rotation, write failure
+  or opt-out, and preserve the existing bounds and recovery notices.
 - The optional `dictationTarget` on an authenticated native Live Mic start,
   toggle or scoped stop request carries `processId`, `processCreationTime100ns`,
   `windowHandle` and `focusHandle` as positive integers. Older clients may omit

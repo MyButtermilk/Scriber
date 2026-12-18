@@ -1,32 +1,38 @@
-import { translateNow } from "@/i18n";
+import type { TranscriptHistoryItem } from "./api-types";
 
 export interface TranscriptHistoryPeriod {
   key: "today" | "last-week" | "last-month" | "older";
   label: string;
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+export function createTranscriptHistoryGrouper(now: Date, t: (source: string) => string) {
+  // Use local calendar boundaries, including weeks with a daylight-saving change.
+  const midnight = (daysAgo: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime();
+  const today = { key: "today", label: t("Today") } as const;
+  const week = { key: "last-week", label: t("Previous 7 days") } as const;
+  const month = { key: "last-month", label: t("Previous 30 days") } as const;
+  const older = { key: "older", label: t("Older") } as const;
+  const todayStart = midnight(0);
+  const weekStart = midnight(7);
+  const monthStart = midnight(30);
 
-function localCalendarDayNumber(value: Date): number {
-  return Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / DAY_MS;
-}
-
-export function transcriptHistoryPeriod(createdAt?: string, now: Date = new Date()): TranscriptHistoryPeriod {
-  const created = createdAt ? new Date(createdAt) : new Date(Number.NaN);
-  if (Number.isNaN(created.getTime())) {
-    return { key: "older", label: translateNow("Older") };
+  function classify(createdAt?: string) {
+    const time = createdAt ? Date.parse(createdAt) : NaN;
+    if (time >= todayStart) return today;
+    if (time >= weekStart) return week;
+    if (time >= monthStart) return month;
+    return older;
   }
 
-  const ageInDays = Math.max(0, localCalendarDayNumber(now) - localCalendarDayNumber(created));
-
-  if (ageInDays === 0) {
-    return { key: "today", label: translateNow("Today") };
-  }
-  if (ageInDays <= 7) {
-    return { key: "last-week", label: translateNow("Previous 7 days") };
-  }
-  if (ageInDays <= 30) {
-    return { key: "last-month", label: translateNow("Previous 30 days") };
-  }
-  return { key: "older", label: translateNow("Older") };
+  // Repacking the grid or appending a page revisits every loaded row. Query
+  // data is immutable; weak keys let discarded pages leave the cache.
+  type Item = Pick<TranscriptHistoryItem, "createdAt">;
+  const cached = new WeakMap<Item, TranscriptHistoryPeriod>();
+  return (item: Item): TranscriptHistoryPeriod => {
+    const known = cached.get(item);
+    if (known) return known;
+    const period = classify(item.createdAt);
+    cached.set(item, period);
+    return period;
+  };
 }

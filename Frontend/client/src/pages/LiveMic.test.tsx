@@ -926,6 +926,34 @@ it("keeps the real history virtualizer idle while typing in the Live Mic search"
   expect(vi.mocked(useVirtualizer)).toHaveBeenCalled();
 });
 
+it("updates cached history group labels when the language changes", async () => {
+  setHistoryViewport();
+  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+  const created = new Date();
+  created.setDate(created.getDate() - 3);
+  history.push({
+    id: "history-1",
+    title: "Dictation",
+    type: "mic",
+    status: "completed",
+    date: created.toISOString().slice(0, 10),
+    duration: "1:00",
+    createdAt: created.toISOString(),
+  });
+  mount();
+  expect(screen.getByText("Previous 7 days")).toBeInTheDocument();
+  const changeLanguage = (newValue: string) =>
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue }));
+    });
+  try {
+    changeLanguage("de");
+    expect(await screen.findByText(componentTranslations["Previous 7 days"])).toBeInTheDocument();
+  } finally {
+    changeLanguage("en");
+  }
+});
+
 it("marks failed recordings and never copies a legacy failure message as transcript", async () => {
   setHistoryViewport();
   const writeText = vi.fn().mockResolvedValue(undefined);

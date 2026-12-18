@@ -904,6 +904,28 @@ def test_recording_state_check_does_not_decode_capture_history(store: MeetingSto
     assert store.state(meeting_id) == "paused"
 
 
+def test_active_lookup_skips_finished_history_during_live_mic_admission(store: MeetingStore):
+    meeting = store.create(create_request())
+    with database._get_connection() as conn:
+        conn.executemany(
+            """INSERT INTO meetings (id, title, state, live_provider, final_provider, created_at, updated_at)
+               VALUES (?, 'finished', 'ready', '', '', '2099-01-01', '2099-01-01')""",
+            [(f"finished-{index}",) for index in range(500)],
+        )
+
+    def bounded_lookup():
+        # Abort a history scan without depending on machine speed.
+        conn.set_progress_handler(lambda: 1, 1000)
+        try:
+            return store.active()
+        finally:
+            conn.set_progress_handler(None, 0)
+
+    assert bounded_lookup()["id"] == meeting["id"]
+    store.transition(meeting["id"], "capture_failed")
+    assert bounded_lookup() is None
+
+
 def test_enforces_one_open_meeting_and_state_transitions(store: MeetingStore):
     meeting = store.create(create_request())
     assert meeting["state"] == "starting"

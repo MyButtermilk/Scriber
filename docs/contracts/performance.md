@@ -25,6 +25,8 @@ Already implemented and should not be regressed:
   cleanup uses exact obsolete filenames plus a non-recursive empty-directory
   removal; never replace it with wildcard or recursive `numpy.libs` deletion.
 - Cached VAD/analyzer setup.
+- Live Mic admission looks up the single open Meeting through the existing
+  partial unique index. Keep this query independent of finished history size.
 - Live Mic teardown shuts down session VAD executors and breaks processor links.
   Leave cyclic collection to Python. A full heap collection on the event loop
   delays insertion and any replacement recording.
@@ -77,6 +79,8 @@ Already implemented and should not be regressed:
   row-render callbacks and next-page callbacks stable across unrelated inputs.
   Include all row-visible action state in callback dependencies. Preserve
   internal scroll/resize updates, replacement data, locale and layout changes.
+  Reuse Live Mic's calendar groups for unchanged rows across pagination and
+  grid repacking. Invalidate the groups on a new local day or locale change.
 - Live Mic hydrates `/api/state` once on route re-entry because the shared
   WebSocket does not replay its initial snapshot. Newer lifecycle and transcript
   events fence stale responses. Preserve completed text on idle snapshots and

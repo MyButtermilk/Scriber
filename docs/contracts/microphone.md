@@ -43,6 +43,10 @@
   ongoing polish does not imply consent to a new paste. See the
   [insertion race tests](../../tests/test_dictation_insertion_races.py).
 - Keep PortAudio access guarded through the shared device guard lock.
+- Start the normal transcribing or silence notification alongside capture
+  shutdown. A slow WebSocket must not extend recording. Join the notification
+  before reporting failure or completion. Keep the explicit visibility hold
+  for manual provider replay.
 - Do not enumerate or refresh PortAudio devices while an active stream is being
   torn down unless the existing guarded/deferred path handles it.
 - Reuse one `InputDeviceInventory` within a selection. Cache format checks
@@ -237,7 +241,9 @@
   normal bounded post-recording prewarm policy. Live Mic start owns an explicit
   generation: a second toggle, explicit stop, or shutdown cancels that exact
   generation after ownership-changing waits finish, releases the persistent
-  audio claim, and prevents late provider activation. The Rust prewarm path is the app
+  audio claim, and prevents late provider activation. Recheck cancellation
+  immediately after acquiring the claim, before starting the cold prebuffer
+  or importing the pipeline. The Rust prewarm path is the app
   default. When no
   favorite/non-default mic is selected, keep the request as
   `devicePreference=default` with no `nativeEndpointIdHash`; the Rust sidecar

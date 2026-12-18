@@ -10,10 +10,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from loguru import logger
 
+from src.runtime.log_io import open_log_appender
 from src.runtime.paths import logs_dir
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -35,10 +36,10 @@ _LOG_RETENTION_FILES = 3
 class _BoundedDiagnosticSink:
     """A synchronous Loguru sink whose I/O failures never expose its record.
 
-    Loguru serializes calls to each sink, and remove() drains those calls. Open
-    handles only for the append itself so our own writer cannot block Windows
-    rotation. A locked reader may delay rotation, but never grow a file beyond
-    twice the normal limit. Counters retain no original message or exception.
+    Loguru serializes calls to each sink, and remove() drains them before stop().
+    Reuse one unbuffered writer per generation. A locked reader may delay
+    rotation, but never grow a file beyond twice the normal limit. Counters
+    retain no original message or exception.
     """
 
     def __init__(self, path: Path, *, append: bool, structured: bool) -> None:
@@ -51,6 +52,8 @@ class _BoundedDiagnosticSink:
         self._dropped_records = 0
         self._dropped_bytes = 0
         self._reason = "io_unavailable"
+        self._stream: BinaryIO | None = None
+        self._identity: os.stat_result | None = None
         self._archive_pattern = re.compile(
             rf"{re.escape(path.stem)}\.(?:[0-9]+|[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9_.-]+)"
             rf"{re.escape(path.suffix)}"
@@ -60,7 +63,15 @@ class _BoundedDiagnosticSink:
         with path.open("ab" if append else "wb"):
             pass
 
+    def stop(self) -> None:
+        stream, self._stream = self._stream, None
+        self._identity = None
+        if stream is not None:
+            with suppress(OSError):
+                stream.close()
+
     def _rotate(self) -> None:
+        self.stop()
         archives = [
             path for path in self.path.parent.iterdir() if self._archive_pattern.fullmatch(path.name) and path.is_file()
         ]
@@ -94,9 +105,23 @@ class _BoundedDiagnosticSink:
             for path in oldest[:surplus]:
                 path.unlink()
 
+    def _active_writer(self) -> tuple[BinaryIO, int]:
+        # Another process may truncate or replace the file between writes.
+        # Validate its generation and size, not the cached writer's position.
+        if self._stream is not None and self._identity is not None:
+            with suppress(FileNotFoundError):
+                current = self.path.stat()
+                if os.path.samestat(self._identity, current):
+                    return self._stream, current.st_size
+            self.stop()
+        self._stream = open_log_appender(self.path)
+        self._identity = os.fstat(self._stream.fileno())
+        return self._stream, self._identity.st_size
+
     def _append(self, data: bytes, *, limit: int) -> bool:
-        with self.path.open("ab", buffering=0) as stream:
-            if stream.tell() + len(data) > limit:
+        try:
+            stream, size = self._active_writer()
+            if size + len(data) > limit:
                 return False
             view = memoryview(data)
             written = 0
@@ -106,7 +131,10 @@ class _BoundedDiagnosticSink:
                 if not step:
                     raise OSError("Short diagnostic log write")
                 written += step
-        return True
+            return True
+        except OSError:
+            self.stop()
+            raise
 
     def _health_line(self, *, recovered: bool) -> bytes:
         now = datetime.now(UTC)
@@ -166,8 +194,6 @@ class _BoundedDiagnosticSink:
                 self._blocked_notice()
             return
         try:
-            # Fast path: when healthy, open once for append and check the file
-            # size via tell() instead of paying a separate stat() syscall per line.
             if not self._blocked and self._append(data, limit=self.limit):
                 return
             try:

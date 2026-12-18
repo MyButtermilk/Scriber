@@ -7,6 +7,7 @@ from src.injector import (
     InjectionTargetGuard,
     TextInjector,
     _ForegroundTargetSnapshot,
+    _get_pre_delay_for_window,
     inject_text_once,
 )
 from src.runtime import shell_ipc
@@ -303,6 +304,9 @@ def test_inject_method_type_rechecks_target_before_keyboard_dispatch(monkeypatch
 
 def test_inject_method_tauri_uses_shell_ipc_and_forwards_markers(monkeypatch):
     monkeypatch.setattr(Config, "INJECT_METHOD", "tauri")
+    monkeypatch.setattr(Config, "PASTE_PRE_DELAY_MS", 0)
+    with patch("src.injector._active_window_title", return_value="Document - Word"):
+        assert _get_pre_delay_for_window() == 0
     monkeypatch.setattr(Config, "DISABLE_TEXT_INJECTION", False)
     monkeypatch.setattr(Config, "INJECT_TARGET_TITLE", "Scriber Hot Path Text Target")
     shell_ipc._reset_diagnostics_for_tests()

@@ -200,12 +200,14 @@ class MeetingStore(
         return {"items": [self._meeting(row) for row in rows], "total": total, "limit": limit, "offset": offset}
 
     def active(self) -> dict[str, Any] | None:
+        # idx_meetings_one_open guarantees at most one match. Sorting by date
+        # can make SQLite walk the entire history on each Live Mic start.
         row = (
             db._get_connection()
             .execute(
                 """SELECT * FROM meetings
                WHERE state IN ('starting','recording','paused','stopping','finalizing','analyzing')
-               ORDER BY created_at DESC LIMIT 1"""
+               LIMIT 1"""
             )
             .fetchone()
         )
