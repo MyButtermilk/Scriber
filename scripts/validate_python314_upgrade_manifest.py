@@ -90,7 +90,8 @@ def _validate_python315_paths(payload: dict[str, Any], hooks: str) -> tuple[int,
     if payload.get("legacyYtDlpSource") != LEGACY_YT_DLP_SOURCE:
         raise ValueError("legacy yt-dlp metadata must be bound to the v0.5.94 installer")
     commands = [line.strip() for line in hooks.splitlines()]
-    directories: set[str] = set()
+    # These two CP314-only extension directories disappeared from the CP315 bundle.
+    directories = {"_internal/charset_normalizer", "_internal/frozenlist"}
     for group, count, metadata in (
         ("obsoletePython314Files", 35, ""),
         ("obsoleteRuntimeFiles", 21, NUMPY_METADATA),
@@ -122,7 +123,7 @@ def _validate_python315_paths(payload: dict[str, Any], hooks: str) -> tuple[int,
 
     ordered = sorted(directories, key=lambda p: (-p.count("/"), p))
     if payload.get("obsoleteDirectories") != ordered:
-        raise ValueError("obsoleteDirectories must contain the exact child-first metadata directories")
+        raise ValueError("obsoleteDirectories must contain the exact child-first retired directories")
     for raw in ordered:
         nsis_path = raw.replace("/", "\\")
         if commands.count(f'RMDir "$INSTDIR\\backend\\{nsis_path}"') != 1:

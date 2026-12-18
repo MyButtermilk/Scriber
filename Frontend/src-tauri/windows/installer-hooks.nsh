@@ -430,6 +430,8 @@
   RMDir "$INSTDIR\backend\_internal\numpy-2.4.6+scriber.noblas.1.dist-info\licenses\numpy"
   RMDir "$INSTDIR\backend\_internal\numpy-2.4.6+scriber.noblas.1.dist-info\licenses"
   RMDir "$INSTDIR\backend\_internal\yt_dlp-2026.7.4.dist-info\licenses"
+  RMDir "$INSTDIR\backend\_internal\charset_normalizer"
+  RMDir "$INSTDIR\backend\_internal\frozenlist"
   RMDir "$INSTDIR\backend\_internal\numpy-2.4.6+scriber.noblas.1.dist-info"
   RMDir "$INSTDIR\backend\_internal\yt_dlp-2026.7.4.dist-info"
   RMDir "$INSTDIR\backend\_internal"

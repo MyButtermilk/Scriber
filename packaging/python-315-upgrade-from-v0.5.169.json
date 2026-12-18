@@ -124,6 +124,8 @@
     "_internal/numpy-2.4.6+scriber.noblas.1.dist-info/licenses/numpy",
     "_internal/numpy-2.4.6+scriber.noblas.1.dist-info/licenses",
     "_internal/yt_dlp-2026.7.4.dist-info/licenses",
+    "_internal/charset_normalizer",
+    "_internal/frozenlist",
     "_internal/numpy-2.4.6+scriber.noblas.1.dist-info",
     "_internal/yt_dlp-2026.7.4.dist-info"
   ]

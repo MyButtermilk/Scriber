@@ -4452,6 +4452,24 @@ also matched all 64,000 feature values between public and compact NumPy
 2.5.5 on CP315. Segment normalization checked identical output across
 six paired runs (four passes per sample).
 
+### Frozen Windows backend comparison
+
+The published v0.5.169 installer and the [3.15.3 candidate at a8ce0766](https://github.com/MyButtermilk/Scriber/actions/runs/50194222509)
+were checksum-verified and extracted separately. Each launch verified the O0
+manifest and interpreter DLL. A warmup pair was discarded for each probe.
+Subsequent pairs alternated launch order, with model preloading disabled,
+no hardware, isolated profiles and no provider requests.
+
+| Median | 0.5.169 (3.14.9) | Candidate (3.15.3) | Measured pairs |
+| --- | ---: | ---: | ---: |
+| Process launch to authenticated, ready local health response with matching PID | 2,318 ms | 2,242 ms | 13 |
+| Working set at that response | 74.93 MiB | 74.63 MiB | 13 |
+| Complete frozen runtime import check | 5,669 ms | 5,344 ms | 8 |
+
+Time to readiness ranged from 1,989 to 2,485 ms and 2,019 to 2,498 ms.
+The distributions overlap. These measurements include packaging and dependency
+changes and exclude shell startup, UI presentation and real dictation latency.
+
 ## Python 3.14.9 runtime performance
 
 The previous product runtime was CPython 3.14.9. Its conservative release configuration

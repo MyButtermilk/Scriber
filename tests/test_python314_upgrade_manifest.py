@@ -22,7 +22,7 @@ def test_python315_upgrade_manifest_and_exact_tombstones_are_valid() -> None:
     assert result["sourceAssetId"] == 897879306
     assert result["obsoleteFileCount"] == 35
     assert result["obsoleteRuntimeFileCount"] == 28
-    assert result["obsoleteRuntimeDirectoryCount"] == 31
+    assert result["obsoleteRuntimeDirectoryCount"] == 33
     assert not result["installerVerified"]
 
 
