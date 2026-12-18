@@ -93,6 +93,10 @@ parallel tests: `tests/windows/test_clipboard_paste_latency.py` requires
 requires `SCRIBER_RUN_WINDOWS_OFFICE_SMOKE=1`. Run them serially. The clipboard
 probe owns a hidden Edit target and preserves the prior clipboard; the Office
 probe creates/discards its own document and restores focus if still owned.
+It checks the main document and, on Word versions offering modern comments,
+an unsubmitted draft followed by another dictation. Verify both the actual
+field contents and the unchanged document and clipboard. The packaged
+runtime check creates a UI Automation client without opening Word.
 Source tests do not establish an installed-app target matrix by themselves.
 
 The Windows real-browser job runs `scripts/smoke_chromium_dictation.py` in

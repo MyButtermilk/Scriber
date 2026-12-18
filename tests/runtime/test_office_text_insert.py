@@ -157,6 +157,99 @@ def test_failure_after_write_admission_is_terminal(window):
     window.Selection.TypeText.assert_called_once()
 
 
+@pytest.fixture
+def comment(window, monkeypatch):
+    class CommentSelection(SimpleNamespace):
+        @property
+        def LanguageID(self):
+            error = OSError("command unavailable")
+            error.hresult = -2146823683
+            raise error
+
+    window.Selection = CommentSelection(**vars(window.Selection))
+    field, value, pattern = Mock(), Mock(), Mock()
+    field.CurrentAutomationId = "cardEditor_test"
+    field.CurrentProcessId = 7
+    field.CurrentControlType = 50004
+    field.CurrentIsEnabled = field.CurrentHasKeyboardFocus = True
+    value.CurrentValue = ""
+    value.CurrentIsReadOnly = False
+    pattern.DocumentRange.GetText.return_value = ""
+    field.GetCurrentPattern.return_value.QueryInterface.side_effect = lambda interface: interface
+    uia = SimpleNamespace(
+        UIA_HasKeyboardFocusPropertyId=30008,
+        TreeScope_Descendants=4,
+        UIA_EditControlTypeId=50004,
+        UIA_ValuePatternId=10002,
+        IUIAutomationValuePattern=value,
+        UIA_TextPatternId=10014,
+        IUIAutomationTextPattern=pattern,
+    )
+    client = Mock()
+    root = client.ElementFromHandle.return_value
+    root.CurrentProcessId = 7
+    root.FindFirst.return_value = field
+    monkeypatch.setattr(office, "_automation_client", lambda: client)
+    monkeypatch.setattr(office, "_automation_interfaces", lambda: uia)
+    monkeypatch.setattr(office, "_user32", Mock())
+    send = Mock(return_value=True)
+    monkeypatch.setattr(office, "send_character", send)
+
+    def insert(marker=None):
+        result = office._insert_into_window(
+            window,
+            "ABC",
+            editor=office._EditorIdentity(1, 2, 7, "opusapp"),
+            still_focused=lambda: True,
+            on_marker=marker,
+        )
+        window.Selection.TypeText.assert_not_called()
+        return result
+
+    return SimpleNamespace(field=field, value=value, send=send, insert=insert)
+
+
+@pytest.mark.parametrize("reason", ["different_edit", "foreign", "read_only", "focus_lost"])
+def test_unavailable_word_command_never_authorizes_an_unverified_comment(comment, reason):
+    if reason == "different_edit":
+        comment.field.CurrentAutomationId = "Body"
+    elif reason == "foreign":
+        comment.field.CurrentProcessId = 8
+    elif reason == "read_only":
+        comment.field.CurrentAutomationId = "postEditor_test"
+        comment.value.CurrentIsReadOnly = True
+
+    def marker(_name):
+        if reason == "focus_lost":
+            comment.field.CurrentHasKeyboardFocus = False
+
+    assert comment.insert(marker) is office.OfficeInsertOutcome.CANCELLED
+    comment.value.SetValue.assert_not_called()
+    comment.send.assert_not_called()
+
+
+def test_comment_write_with_unknown_result_is_terminal(comment):
+    comment.value.SetValue.side_effect = OSError("disconnected")
+    assert comment.insert() is office.OfficeInsertOutcome.UNCERTAIN
+    comment.value.SetValue.assert_called_once_with("ABC")
+    comment.send.assert_not_called()
+
+
+def test_comment_losing_focus_mid_insert_keeps_existing_draft_and_stops_immediately(comment):
+    comment.field.CurrentAutomationId = "postEditor_test"
+    comment.value.CurrentValue = "Before and after"
+
+    def send(_api, hwnd, unit):
+        assert (hwnd, unit) == (2, ord("A"))
+        comment.field.CurrentHasKeyboardFocus = False
+        return True
+
+    comment.send.side_effect = send
+    assert comment.insert() is office.OfficeInsertOutcome.UNCERTAIN
+    comment.send.assert_called_once()
+    comment.value.SetValue.assert_not_called()
+
+
 @pytest.mark.parametrize("result", [office.OfficeInsertOutcome.UNCERTAIN, office.OfficeInsertOutcome.CANCELLED])
 def test_auto_never_retries_an_uncertain_or_cancelled_office_write(monkeypatch, result):
     monkeypatch.setattr(injector, "HAS_GUI", True)

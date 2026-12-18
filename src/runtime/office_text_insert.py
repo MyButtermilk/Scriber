@@ -1,9 +1,9 @@
 """Clipboard-free insertion into the exact focused classic Office editor.
 
 The native object model is obtained from the focused _WwG HWND, never from a
-global active Word/Outlook instance. Preflight is read-only. Once TypeText is
-invoked, every error is terminal: retrying an uncertain COM write could duplicate
-the dictation. Unsupported editors keep the existing clipboard path.
+global active Word/Outlook instance. Modern Word comments share that HWND
+with the document and require a separate check of the focused edit element.
+After a write starts, never retry through the clipboard.
 """
 
 from __future__ import annotations
@@ -25,8 +25,12 @@ from src.runtime.windows_editor import (
     DirectInsertOutcome as OfficeInsertOutcome,
     editor_api as _user32,
     focused_control,
+    printable_units,
+    send_character,
     window_class,
 )
+
+_WORD_COMMAND_UNAVAILABLE = -2146823683  # Word error 4605 (0x800A11FD)
 
 
 class _OfficeDeadlineExpired(Exception):
@@ -40,9 +44,15 @@ def _cancel_after_deadline(
     *,
     timeout: float = 0.75,
     interval: float = 0.05,
+    last_progress: Callable[[], float] | None = None,
 ) -> None:
-    if stopped.wait(timeout):
-        return
+    remaining = timeout
+    while remaining > 0:
+        if stopped.wait(remaining):
+            return
+        if last_progress is None:
+            break
+        remaining = timeout - (time.monotonic() - last_progress())
     expired.set()
     # The deadline can land between calls (E_NOINTERFACE). Keep cancelling
     # until the owner unwinds; later calls must still receive cancellation.
@@ -125,6 +135,112 @@ def _native_window(editor: _EditorIdentity):
     return Dispatch(dispatch)
 
 
+@cache
+def _automation_interfaces():
+    # Only the Windows type library is shared. Acquire fresh apartment-local
+    # objects for each insertion, just as for NativeOM.
+    from comtypes.client import GetModule
+
+    # Resolve UIAutomationClient 1.0 via its registered library ID. A bare
+    # filename would also search the working directory.
+    return GetModule(("{944DE083-8FB8-45CF-BCB7-C477ACB2F897}", 1, 0))
+
+
+def _automation_client():
+    from comtypes.client import CreateObject
+
+    uia = _automation_interfaces()
+    return CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+
+
+def _focused_comment(editor: _EditorIdentity):
+    client = _automation_client()
+    uia = _automation_interfaces()
+    # GetFocusedElement may return the document even with a comment open.
+    # Search only below the exact _WwG owning the accepted stop.
+    root = client.ElementFromHandle(editor.focus)
+    if root.CurrentProcessId != editor.process_id:
+        return None
+    focused = client.CreatePropertyCondition(uia.UIA_HasKeyboardFocusPropertyId, True)
+    field = root.FindFirst(uia.TreeScope_Descendants, focused)
+    if not field:
+        # Word can expose the accessibility subtree on the first query.
+        # Only repeat the lookup, never a write.
+        field = root.FindFirst(uia.TreeScope_Descendants, focused)
+    if (
+        not field
+        or field.CurrentProcessId != editor.process_id
+        or field.CurrentControlType != uia.UIA_EditControlTypeId
+        or not (field.CurrentAutomationId or "").startswith(("cardEditor_", "postEditor_"))
+        or not field.CurrentIsEnabled
+    ):
+        return None
+    value = field.GetCurrentPattern(uia.UIA_ValuePatternId).QueryInterface(uia.IUIAutomationValuePattern)
+    if value.CurrentIsReadOnly:
+        return None
+    return field, value
+
+
+def _insert_word_comment(
+    editor: _EditorIdentity,
+    text: str,
+    *,
+    still_focused: Callable[[], bool],
+    on_marker: Callable[[str], None] | None,
+    on_progress: Callable[[], None],
+) -> OfficeInsertOutcome:
+    """Write to a modern Word comment without replacing a pre-existing draft."""
+    try:
+        comment = _focused_comment(editor)
+        if comment is None or not still_focused():
+            return OfficeInsertOutcome.CANCELLED
+        field, value = comment
+        if on_marker:
+            on_marker("paste_requested")
+        if not field.CurrentHasKeyboardFocus or not still_focused():
+            return OfficeInsertOutcome.CANCELLED
+        if value.CurrentValue == "":
+            uia = _automation_interfaces()
+            pattern = field.GetCurrentPattern(uia.UIA_TextPatternId).QueryInterface(uia.IUIAutomationTextPattern)
+            if pattern.DocumentRange.GetText(1):
+                return OfficeInsertOutcome.CANCELLED
+            if (
+                value.CurrentIsReadOnly
+                or value.CurrentValue != ""
+                or not field.CurrentHasKeyboardFocus
+                or not still_focused()
+            ):
+                return OfficeInsertOutcome.CANCELLED
+            value.SetValue(text)
+            # Word leaves the caret before newly set content. Only move it
+            # inside this same, unchanged draft, never after a focus change.
+            if value.CurrentValue != text:
+                return OfficeInsertOutcome.UNCERTAIN
+            end = pattern.DocumentRange
+            end.MoveEndpointByRange(uia.TextPatternRangeEndpoint_Start, end, uia.TextPatternRangeEndpoint_End)
+            if field.CurrentHasKeyboardFocus and value.CurrentValue == text and still_focused():
+                end.Select()
+        else:
+            # Replacing the complete value would flatten mentions/formatting
+            # and ignore the selection. Let Word edit at its actual caret.
+            api = _user32()
+            units = printable_units(text)
+            if not units or value.CurrentIsReadOnly:
+                return OfficeInsertOutcome.CANCELLED
+            for index, unit in enumerate(units):
+                if not field.CurrentHasKeyboardFocus or not still_focused():
+                    return OfficeInsertOutcome.UNCERTAIN if index else OfficeInsertOutcome.CANCELLED
+                if not send_character(api, editor.focus, unit):
+                    return OfficeInsertOutcome.UNCERTAIN
+                on_progress()
+        if on_marker:
+            on_marker("paste")
+        return OfficeInsertOutcome.INSERTED
+    except Exception:
+        # A stale card must never fall through to a paste into the document.
+        return OfficeInsertOutcome.UNCERTAIN
+
+
 def _insert_into_window(
     window,
     text: str,
@@ -132,6 +248,8 @@ def _insert_into_window(
     still_focused: Callable[[], bool],
     on_marker,
     expired: Callable[[], bool] = lambda: False,
+    editor: _EditorIdentity | None = None,
+    on_progress: Callable[[], None] = lambda: None,
 ) -> OfficeInsertOutcome:
     def read(operation):
         if expired():
@@ -146,6 +264,21 @@ def _insert_into_window(
         or read(lambda: selection.Type) not in {1, 2}
     ):
         return OfficeInsertOutcome.UNAVAILABLE
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r")
+    if any(character in normalized for character in ("\0", "\x07")):
+        return OfficeInsertOutcome.UNAVAILABLE
+    if editor is not None and editor.host_class == "opusapp":
+        # Word retains an ordinary main-story Selection (often with zero
+        # Comments) while a modern comment owns input. A read-only probe
+        # detects the unavailable command BEFORE attempting TypeText.
+        try:
+            read(lambda: selection.LanguageID)
+        except Exception as exc:
+            if getattr(exc, "hresult", None) != _WORD_COMMAND_UNAVAILABLE:
+                raise
+            return _insert_word_comment(
+                editor, normalized, still_focused=still_focused, on_marker=on_marker, on_progress=on_progress
+            )
     comments = read(lambda: selection.Comments)
     if read(lambda: comments.Count):
         return OfficeInsertOutcome.UNAVAILABLE
@@ -157,9 +290,6 @@ def _insert_into_window(
     # Cell/row selection contains a structural marker; TypeText has special
     # behavior there. Keep that case on the established clipboard path.
     if "\x07" in (read(lambda: selection.Text) or ""):
-        return OfficeInsertOutcome.UNAVAILABLE
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r")
-    if any(character in normalized for character in ("\0", "\x07")):
         return OfficeInsertOutcome.UNAVAILABLE
     value = _unicode_variant(normalized)
     dispatch = read(lambda: selection.TypeText)
@@ -206,9 +336,18 @@ def try_insert_office_text(
         ole32.CoEnableCallCancellation(None)
         cancellation_enabled = True
         thread_id = threading.get_native_id()
+        progress = time.monotonic()
+
+        def mark_progress() -> None:
+            # Only acknowledged input to a populated comment renews the
+            # deadline. A hung COM operation still has the same 750 ms bound.
+            nonlocal progress
+            progress = time.monotonic()
 
         def cancel_if_stuck() -> None:
-            _cancel_after_deadline(stopped, expired, lambda: ole32.CoCancelCall(thread_id, 0))
+            _cancel_after_deadline(
+                stopped, expired, lambda: ole32.CoCancelCall(thread_id, 0), last_progress=lambda: progress
+            )
 
         watchdog = threading.Thread(target=cancel_if_stuck, name="scriber-office-call", daemon=True)
         watchdog.start()
@@ -238,6 +377,8 @@ def try_insert_office_text(
             still_focused=still_focused,
             on_marker=on_marker,
             expired=expired.is_set,
+            editor=editor,
+            on_progress=mark_progress,
         )
         # Release apartment-owned COM objects before CoUninitialize.
         window = None

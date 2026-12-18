@@ -235,6 +235,15 @@
   Preserve the UTF-16 BSTR length, repeated target checks, bounded COM
   cancellation, conservative unsupported-selection fallback, and terminal
   outcome after an uncertain write; never retry that write through paste.
+  Modern Word comments share the document's `_WwG`. A read of
+  `Selection.LanguageID` can report Word error 4605 even when
+  `Selection.Comments.Count` is zero. Before any `TypeText`, resolve that
+  case only to a focused, writable comment editor in the same process under
+  that HWND. Use UI Automation to fill an empty draft and position the
+  caret at its end. For existing drafts, deliver printable UTF-16 units at
+  the selection with a focus check before each unit. Only confirmed progress
+  renews the COM watchdog. Never replace a populated draft, submit the
+  comment, or retry a lost card in the document or via the clipboard.
   By default in a Chromium browser or Electron host, `auto` uses
   `runtime/windows_editor.py` to send printable UTF-16 units directly to the
   original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a

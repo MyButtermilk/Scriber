@@ -523,6 +523,12 @@ def check_python315_native_runtime(
         if office_value.value != office_unicode:
             raise RuntimeError("Office UTF-16 BSTR round trip failed")
         del office_value
+        # Exercise the OS type library in the packaged backend without
+        # attaching to a Word instance or inspecting the desktop.
+        automation = office_insert._automation_client()
+        if not automation:
+            raise RuntimeError("Word comment automation client unavailable")
+        del automation
 
         active_module = "compression.zstd"
         zstd = loaded["compression.zstd"]

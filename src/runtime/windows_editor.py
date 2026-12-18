@@ -142,12 +142,22 @@ def _browser_focus(api, root: int, process_id: int) -> int | None:
     return focus
 
 
-def _browser_units(text: str) -> memoryview:
-    # Never inject Return, Tab or other commands into a chat. Chromium ignores
-    # LF in WM_CHAR but preserves a Unicode line separator as printable text.
+def printable_units(text: str) -> memoryview:
+    # Never inject Return, Tab or other commands into a chat or comment.
+    # A Unicode line separator is printable and cannot submit the draft.
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u2028").replace("\t", "    ")
     printable = "".join(c for c in text if ord(c) >= 32 and not 127 <= ord(c) < 160)
     return memoryview(printable.encode("utf-16-le")).cast("H")
+
+
+def send_character(api, hwnd: int, unit: int) -> bool:
+    """Deliver one printable UTF-16 unit only to the caller's verified HWND."""
+    result = ctypes.c_size_t()
+    return bool(
+        api.SendMessageTimeoutW(
+            hwnd, _WM_CHAR, unit, 1, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, _MESSAGE_TIMEOUT_MS, ctypes.byref(result)
+        )
+    )
 
 
 def try_insert_chromium_text(
@@ -177,26 +187,17 @@ def try_insert_chromium_text(
             guard.skip("target_unavailable")
             outcome = DirectInsertOutcome.CANCELLED
             return outcome
-        units = _browser_units(text)
+        units = printable_units(text)
         if not units:
             return outcome
         on_marker("injection_target_validated")
         on_marker("paste_requested")
-        result = ctypes.c_size_t()
         for unit in units:
             if _browser_focus(api, root, target.process_id) != focus or not guard.allows():
                 guard.skip("target_changed")
                 outcome = DirectInsertOutcome.CANCELLED
                 return outcome
-            if not api.SendMessageTimeoutW(
-                root,
-                _WM_CHAR,
-                unit,
-                1,
-                _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT,
-                _MESSAGE_TIMEOUT_MS,
-                ctypes.byref(result),
-            ):
+            if not send_character(api, root, unit):
                 return outcome
             # A later focus loss is now a partial write, never a clean skip.
             guard.delivered = True
