@@ -4172,18 +4172,23 @@ async def test_stale_emergency_cleanup_releases_only_its_captured_audio_claim():
 
 
 @pytest.mark.asyncio
-async def test_start_listening_does_not_wait_for_overlay_shell_ipc(monkeypatch):
+async def test_start_listening_does_not_wait_for_overlay_shell_ipc():
     loop = asyncio.get_running_loop()
     ctl = ScriberWebController(loop)
     _PrewarmAwarePipeline.instances.clear()
-    overlay_started = threading.Event()
+    overlay_started = asyncio.Event()
     overlay_release = threading.Event()
+    overlay_returned = threading.Event()
 
     def slow_overlay_show(*, owner_id=None) -> None:
-        overlay_started.set()
-        assert overlay_release.wait(timeout=2.0)
+        loop.call_soon_threadsafe(overlay_started.set)
+        overlay_release.wait(timeout=10)
+        overlay_returned.set()
 
     with (
+        # Admission has its own integration tests. A slow SQLite lookup on a
+        # loaded runner must not consume the overlay test's startup deadline.
+        patch("src.web_api._live_mic_audio_conflict", new=AsyncMock(return_value=None)),
         patch("src.web_api.ScriberPipeline", _PrewarmAwarePipeline),
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
@@ -4196,21 +4201,22 @@ async def test_start_listening_does_not_wait_for_overlay_shell_ipc(monkeypatch):
         patch("src.web_api.hide_recording_overlay"),
     ):
         start_task = asyncio.create_task(ctl.start_listening())
-        assert await asyncio.to_thread(overlay_started.wait, 1.0)
         try:
-            await asyncio.wait_for(asyncio.shield(start_task), timeout=1.0)
+            await asyncio.wait_for(overlay_started.wait(), timeout=5)
+            await asyncio.wait_for(asyncio.shield(start_task), timeout=5)
+            assert ctl._pipeline_task is not None
+            assert not overlay_returned.is_set(), "Live Mic waited for the blocked overlay"
         finally:
             overlay_release.set()
             if not start_task.done():
                 await start_task
 
-        assert ctl._pipeline_task is not None
-
         if ctl._overlay_tasks:
             await asyncio.wait_for(
                 asyncio.gather(*list(ctl._overlay_tasks), return_exceptions=True),
-                timeout=1.0,
+                timeout=5,
             )
+        assert overlay_returned.is_set()
 
         pipeline = _PrewarmAwarePipeline.instances[-1]
         pipeline.stop_gate.set()
