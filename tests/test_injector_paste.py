@@ -680,23 +680,31 @@ def test_windows_clipboard_snapshot_skips_cache_above_size_cap_and_rebinds_new_a
         injector_mod._clear_clipboard_snapshot_cache()
 
 
-def test_windows_clipboard_snapshot_cache_reused_after_post_restore_sequence_update():
+def test_dictation_caches_original_only_after_restore_and_reuses_it_on_next_read():
     from src import injector as injector_mod
+    from src.runtime.dictation_target import DictationInsertion, DictationTarget
 
+    target = DictationTarget(123, 456, 789, 42)
     injector_mod._clear_clipboard_snapshot_cache()
     windll, state, _buf = _make_snapshot_windll(b"user-copy\x00", sequence=900)
     try:
         with (
             patch("src.injector.sys.platform", "win32"),
             patch("src.injector.ctypes.windll", windll, create=True),
+            patch("src.runtime.dictation_target.capture_dictation_target", return_value=target),
+            patch("src.injector._ACTIVE_CLIPBOARD_LEASE", None),
+            patch("src.injector.WindowsClipboardLease") as lease,
+            patch("src.injector._send_paste_shortcut", lambda *, before_dispatch: before_dispatch()),
         ):
-            snap = _windows_clipboard_snapshot()
-            assert isinstance(snap, _ClipboardSnapshot)
+            assert _paste_text("dictation", target_guard=DictationInsertion(target))
             assert state["open_calls"] == 1
+            assert injector_mod._CLIPBOARD_SNAPSHOT_CACHE is None
+            assert lease.call_args.args[1] == [(13, b"user-copy\x00")]
+            assert lease.call_args.kwargs["expected_sequence"] == 900
 
             # Simulate WindowsClipboardLease restoring the snapshot and advancing sequence to 903.
             state["sequence"] = 903
-            injector_mod._store_clipboard_snapshot_cache(snap, sequence_number=903, unsupported_format_count=0)
+            lease.call_args.kwargs["on_restored"](903)
 
             next_snap = _windows_clipboard_snapshot()
             assert isinstance(next_snap, _ClipboardSnapshot)

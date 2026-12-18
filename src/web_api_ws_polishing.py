@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
 
 _WS_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False)
+_OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 
 def _wa() -> Any:
@@ -181,7 +182,7 @@ class _WebApiWsPolishingMixin:
             if pp_model.startswith("cerebras/"):
                 targets.append(("https://api.cerebras.ai/v1/chat/completions", "cerebras"))
             elif "/" in pp_model:
-                targets.append(("https://openrouter.ai/api/v1/chat/completions", "openrouter"))
+                targets.append((_OPENROUTER_CHAT_URL, "openrouter"))
             elif pp_model.startswith("gemini"):
                 targets.append(("https://generativelanguage.googleapis.com/", "gemini"))
 
@@ -949,6 +950,30 @@ class _WebApiWsPolishingMixin:
             injection_method=("paste" if provider_replay_execution is not None else None),
         )
 
+    def _refresh_live_polishing_connection(self) -> None:
+        # A long recording can outlive the socket opened at start. The
+        # unauthenticated OPTIONS request can finish while Azure transcribes.
+        transport = self._provider_http_transport
+        if self._shutting_down or not transport.can_refresh_prewarm(_OPENROUTER_CHAT_URL):
+            return
+        if self._uses_openrouter_live_polishing():
+            self._spawn_detached(
+                transport.prewarm_origin(_OPENROUTER_CHAT_URL, provider="openrouter"),
+                name="live-tls-refresh-openrouter",
+            )
+
+    def _uses_openrouter_live_polishing(self) -> bool:
+        config = _wa().Config
+        if not config.POST_PROCESSING_ENABLED or str(config.POST_PROCESSING_ENGINE).strip().lower() != "cloud":
+            return False
+        try:
+            from src.summarization import _is_openrouter_model
+        except ImportError:
+            # Let the normal polishing path retain the raw draft on failure.
+            return False
+
+        return _is_openrouter_model(config.POST_PROCESSING_MODEL or config.DEFAULT_POST_PROCESSING_MODEL)
+
     async def _post_process_and_inject_live_transcript(
         self,
         record: TranscriptRecord,
@@ -1152,6 +1177,11 @@ class _WebApiWsPolishingMixin:
         finally:
             self._record_post_processing_diagnostic(diagnostic)
 
+        # Generation may finish out of order. Never insert (even on raw
+        # fallback) or validate the destination until our turn to write.
+        predecessor = self._live_mic_injection_predecessors.get(session_id or "")
+        if predecessor is not None:
+            await asyncio.shield(predecessor)
         await self._inject_live_transcript_text(
             record.content_text() or raw_text,
             record=record,
@@ -1161,6 +1191,10 @@ class _WebApiWsPolishingMixin:
             provider_replay_execution=provider_replay_execution,
             insertion=insertion,
         )
+        if session_id is not None:
+            # The write has settled. A slow fallback toast or failure-status
+            # broadcast still belongs to this finalizer, not its successor.
+            self._complete_live_mic_insertion(session_id=session_id)
         fallback_model = str(
             processing_diagnostics.get("fallbackModel") or processing_diagnostics.get("usedModel") or ""
         ).strip()

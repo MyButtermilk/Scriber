@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sys
+from collections.abc import AsyncIterator
 from typing import Any
 
 from src import cohere_model as cohere
@@ -649,37 +650,35 @@ class _WebApiLiveMicControlMixin:
             raise pending_cancel
         return result
 
-    async def _stop_pipeline_with_status(
-        self,
-        pipeline: Any,
-        *,
-        status: dict[str, Any] | None,
-        silent: bool,
-        timeout_secs: float | None,
-    ) -> None:
-        # Queue the WebSocket update first, but don't let a busy WebView
-        # extend the recording. Join it before publishing an error or final.
+    @contextlib.asynccontextmanager
+    async def _concurrent_stop_status(self, status: dict[str, Any] | None) -> AsyncIterator[None]:
+        # Start first so the per-client send lock preserves UI ordering. Join
+        # before reporting failure/completion, but never gate text on a WebView.
         notification = (
             asyncio.create_task(self.broadcast(status), name="live-mic-stop-status", eager_start=True)
             if status is not None
             else None
         )
         try:
-            if silent:
-                await pipeline.cancel_silent_recording()
-            else:
-                try:
-                    await pipeline.stop(timeout_secs=timeout_secs)
-                except TypeError as exc:
-                    if "timeout_secs" not in str(exc) and "unexpected keyword" not in str(exc):
-                        raise
-                    await pipeline.stop()
+            yield
         finally:
             if notification is not None:
                 try:
                     await notification
                 except Exception as exc:
                     _wa().logger.warning("Live mic stop status delivery failed: {}", type(exc).__name__)
+
+    @staticmethod
+    async def _stop_live_pipeline(pipeline: Any, *, silent: bool, timeout_secs: float | None) -> None:
+        if silent:
+            await pipeline.cancel_silent_recording()
+            return
+        try:
+            await pipeline.stop(timeout_secs=timeout_secs)
+        except TypeError as exc:
+            if "timeout_secs" not in str(exc) and "unexpected keyword" not in str(exc):
+                raise
+            await pipeline.stop()
 
     async def _stop_listening_session(
         self, stop_owner: object, *, expected_session_id: str | None = None
@@ -862,83 +861,105 @@ class _WebApiLiveMicControlMixin:
         pipeline_stop_completed = pipeline is None
         retrigger_hotkey_toggle = False
         try:
-            if pipeline:
-                try:
-                    await self._stop_pipeline_with_status(
-                        pipeline, status=stop_status, silent=silent_early_exit, timeout_secs=stop_timeout_secs
+            async with self._concurrent_stop_status(stop_status):
+                if pipeline:
+                    if (
+                        provider_used == "azure_mai"
+                        and post_processing_requested
+                        and not silent_early_exit
+                        and provider_replay_execution is None
+                    ):
+                        try:
+                            self._refresh_live_polishing_connection()
+                        except Exception as exc:
+                            # An optional connection hint must never prevent capture shutdown.
+                            _wa().logger.debug("Skipping live polishing TLS refresh: {}", type(exc).__name__)
+                    try:
+                        await self._stop_live_pipeline(
+                            pipeline, silent=silent_early_exit, timeout_secs=stop_timeout_secs
+                        )
+                        pipeline_stop_completed = True
+                    except Exception as exc:
+                        if not silent_early_exit and quiet_recording and _wa()._pipeline_stop_timeout_error(exc):
+                            _wa().logger.info(
+                                "Suppressing async live transcription timeout after quiet recording "
+                                f"(timeout={stop_timeout_secs:g}s, provider={provider_used})"
+                            )
+                        else:
+                            raise
+                    if not silent_early_exit:
+                        if provider_replay_execution is not None:
+                            capture_snapshot = getattr(
+                                pipeline,
+                                "provider_replay_capture_attestation",
+                                None,
+                            )
+                            provider_replay_execution.attach_capture_attestation(
+                                capture_snapshot() if callable(capture_snapshot) else None
+                            )
+                        self._record_provider_success(provider_used or "")
+
+                # Now that pipeline has stopped and transcription callback has fired,
+                # clear _current to prevent any further modifications
+                with self._current_lock:
+                    if self._current and (session_id is None or self._current.id == session_id):
+                        self._current = None
+
+                # Hide overlay for async services after processing completes
+                if not is_realtime_service and not post_processing_requested and self._session_id == session_id:
+                    self._overlay_audio_enabled = False
+                    self._hide_recording_overlay_async(session_id=session_id)
+
+                predecessor = self._live_mic_injection_predecessors.get(session_id or "")
+                deferred_output = polishing_session or predecessor is not None
+                if pipeline_task:
+                    pipeline_task.cancel()
+                    if deferred_output and current and not silent_early_exit:
+                        # The runner can emit a final in its cancellation cleanup.
+                        # Never polish or paste a snapshot that it can still change.
+                        done, _ = await asyncio.wait((pipeline_task,), timeout=_LIVE_MIC_RUNNER_DRAIN_SECONDS)
+                        if not done:
+                            slow_runner = pipeline_task
+                            raise TimeoutError("Live microphone output did not finish in time")
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await pipeline_task
+
+                # Overlap only a pair. Direct providers share failure circuits
+                # and the local model has one inference slot.
+                if predecessor is not None and not (
+                    post_processing_requested
+                    and provider_replay_execution is None
+                    and len(self._live_mic_insertion_done) <= 2
+                    and self._uses_openrouter_live_polishing()
+                ):
+                    await asyncio.shield(predecessor)
+                if (
+                    post_processing_requested
+                    and _wa().Config.POST_PROCESSING_ENABLED
+                    and current
+                    and not silent_early_exit
+                ):
+                    await self._post_process_and_inject_live_transcript(
+                        current,
+                        session_id=session_id,
+                        provider=provider_used,
+                        provider_replay_execution=provider_replay_execution,
+                        insertion=insertion,
                     )
-                    pipeline_stop_completed = True
-                except Exception as exc:
-                    if not silent_early_exit and quiet_recording and _wa()._pipeline_stop_timeout_error(exc):
-                        _wa().logger.info(
-                            "Suppressing async live transcription timeout after quiet recording "
-                            f"(timeout={stop_timeout_secs:g}s, provider={provider_used})"
-                        )
-                    else:
-                        raise
-                if not silent_early_exit:
-                    if provider_replay_execution is not None:
-                        capture_snapshot = getattr(
-                            pipeline,
-                            "provider_replay_capture_attestation",
-                            None,
-                        )
-                        provider_replay_execution.attach_capture_attestation(
-                            capture_snapshot() if callable(capture_snapshot) else None
-                        )
-                    self._record_provider_success(provider_used or "")
-            elif stop_status is not None:
-                await self.broadcast(stop_status)
-
-            # Now that pipeline has stopped and transcription callback has fired,
-            # clear _current to prevent any further modifications
-            with self._current_lock:
-                if self._current and (session_id is None or self._current.id == session_id):
-                    self._current = None
-
-            # Hide overlay for async services after processing completes
-            if not is_realtime_service and not post_processing_requested and self._session_id == session_id:
-                self._overlay_audio_enabled = False
-                self._hide_recording_overlay_async(session_id=session_id)
-
-            predecessor = self._live_mic_injection_predecessors.get(session_id or "")
-            deferred_output = polishing_session or predecessor is not None
-            if pipeline_task:
-                pipeline_task.cancel()
-                if deferred_output and current and not silent_early_exit:
-                    # The runner can emit a final in its cancellation cleanup.
-                    # Never polish or paste a snapshot that it can still change.
-                    done, _ = await asyncio.wait((pipeline_task,), timeout=_LIVE_MIC_RUNNER_DRAIN_SECONDS)
-                    if not done:
-                        slow_runner = pipeline_task
-                        raise TimeoutError("Live microphone output did not finish in time")
-                with contextlib.suppress(asyncio.CancelledError):
-                    await pipeline_task
-
-            if predecessor is not None:
-                await asyncio.shield(predecessor)
-            if post_processing_requested and _wa().Config.POST_PROCESSING_ENABLED and current and not silent_early_exit:
-                await self._post_process_and_inject_live_transcript(
-                    current,
-                    session_id=session_id,
-                    provider=provider_used,
-                    provider_replay_execution=provider_replay_execution,
-                    insertion=insertion,
-                )
-            elif deferred_output and current and not silent_early_exit:
-                await self._inject_live_transcript_text(
-                    current.content_text(),
-                    record=current,
-                    session_id=session_id,
-                    provider=provider_used,
-                    post_processed=False,
-                    insertion=insertion,
-                )
-            # The provider stream and pipeline task are closed, and raw or
-            # polished output is fully inserted. DB/UI cleanup must not hold
-            # ready successors. Per-chunk paste callbacks never release this.
-            if session_id is not None:
-                self._complete_live_mic_insertion(session_id=session_id)
+                elif deferred_output and current and not silent_early_exit:
+                    await self._inject_live_transcript_text(
+                        current.content_text(),
+                        record=current,
+                        session_id=session_id,
+                        provider=provider_used,
+                        post_processed=False,
+                        insertion=insertion,
+                    )
+                # The provider stream and pipeline task are closed, and raw or
+                # polished output is fully inserted. DB/UI cleanup must not hold
+                # ready successors. Per-chunk paste callbacks never release this.
+                if session_id is not None:
+                    self._complete_live_mic_insertion(session_id=session_id)
         except Exception as exc:
             stop_error = exc
             stop_error_info = self._provider_user_error(exc, provider=provider_used)

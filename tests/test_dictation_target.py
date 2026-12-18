@@ -464,6 +464,63 @@ def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_de
     assert lease._restore_due()
 
 
+@pytest.mark.parametrize(
+    "case", ["delivered", "timeout", "no_reader", "focus_changed", "new_copy", "explicit", "other_process", "read_only"]
+)
+def test_native_edit_only_uses_one_guarded_dispatch_and_requires_a_receipt(desktop, monkeypatch, case):
+    api = desktop.user32
+    desktop.target = replace(TARGET, focus_handle=101)
+    desktop.guard = DictationInsertion(desktop.target)
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
+
+    def owner(hwnd, pid):
+        assert hwnd == 101
+        pid._obj.value = TARGET.process_id + int(case == "other_process")
+        return 2
+
+    def style(hwnd, index):
+        if case == "focus_changed":
+            desktop.target = replace(TARGET, focus_handle=102)
+        if case == "new_copy":
+            api.GetClipboardSequenceNumber.return_value = 99
+        return 0x50010844 if case == "read_only" else 0x50010044
+
+    def render():
+        lease = injector._ACTIVE_CLIPBOARD_LEASE
+        assert lease._render(api, desktop.kernel32, lambda _: 7, 123, TARGET.process_id)
+
+    def shortcut(count, *_):
+        render()
+        return count
+
+    def paste(hwnd, message, wp, lp, _flags, timeout, _result):
+        assert (hwnd, message, wp, lp) == (101, 0x0302, 0, 0)
+        assert 0 < timeout <= 350
+        if case == "no_reader":
+            injector._ACTIVE_CLIPBOARD_LEASE._handoff.set()
+        else:
+            render()
+        return int(case != "timeout")
+
+    api.GetClassNameW.side_effect = lambda _hwnd, name, _size: setattr(name, "value", "Edit")
+    api.GetWindowThreadProcessId = owner
+    api.GetWindowLongW = style
+    api.SendMessageTimeoutW = Mock(side_effect=paste)
+    if case in {"explicit", "other_process", "read_only"}:
+        api.SendInput.side_effect = shortcut
+        assert desktop.inject(injection_method="paste" if case == "explicit" else "auto")
+        api.SendInput.assert_called_once()
+        api.SendMessageTimeoutW.assert_not_called()
+        return
+    assert desktop.inject() is (case == "delivered")
+    api.SendInput.assert_not_called()
+    assert api.SendMessageTimeoutW.call_count == int(case not in {"focus_changed", "new_copy"})
+    assert desktop.success.call_count == int(case == "delivered")
+    if case in {"focus_changed", "new_copy"}:
+        api.SetClipboardData.assert_not_called()
+        assert desktop.guard.reason == ("target_changed" if case == "focus_changed" else "clipboard_changed")
+
+
 @pytest.mark.parametrize("case", ["no_focus", "early", "expired", "revoked", "focus", "foreign", "cancelled"])
 def test_fast_paste_remains_bound_to_the_accepted_stop(desktop, monkeypatch, case):
     clock = SimpleNamespace(now=1.0)

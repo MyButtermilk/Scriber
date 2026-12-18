@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
@@ -447,37 +448,101 @@ async def test_early_lease_release_failure_preserves_pending_provider_text(conti
 
 
 @pytest.mark.asyncio
-async def test_capture_during_old_polishing_preserves_both_post_processing_modes(continuation, monkeypatch):
-    ctl = continuation.controller
-    polishing_started = asyncio.Event()
-    polishing_gate = asyncio.Event()
-    continuation.cleanup_gates.append(polishing_gate)
-    polished_ids = []
+@pytest.mark.parametrize("second_fails", [False, True])
+async def test_openrouter_can_prepare_the_next_draft_but_inserts_in_order(continuation, monkeypatch, second_fails):
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    first_started, release_first, second_ready = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    continuation.cleanup_gates.append(release_first)
 
-    async def polish(record, **kwargs):
-        polished_ids.append(record.id)
-        if len(polished_ids) == 1:
-            polishing_started.set()
-            await polishing_gate.wait()
-        await ctl._inject_live_transcript_text("Poliert: " + record.content_text(), **kwargs)
+    async def polish(text, **kwargs):
+        if text == "Eins.":
+            first_started.set()
+            await release_first.wait()
+        else:
+            assert text == "Zwei."
+            second_ready.set()
+            if second_fails:
+                raise RuntimeError("unavailable")
+        return "Poliert: " + text
 
-    monkeypatch.setattr(ctl, "_post_process_and_inject_live_transcript", polish)
-    first, first_record = await continuation.start("Eins.", post_process=True)
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", polish)
+    first, _ = await continuation.start("Eins.", post_process=True)
     first_stop = continuation.stop()
     first.provider_gate.set()
-    await asyncio.wait_for(polishing_started.wait(), 2)
-    second, second_record = await continuation.start("Zwei.", post_process=True)
-    assert ctl._is_listening is True
+    await asyncio.wait_for(first_started.wait(), 2)
+    second, _ = await continuation.start("Zwei.", post_process=True)
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second_ready.wait(), 2)
     assert continuation.injected == []
-    polishing_gate.set()
+    release_first.set()
     await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    assert continuation.injected == ["Poliert: Eins.", "Zwei." if second_fails else "Poliert: Zwei."]
 
-    assert polished_ids == [first_record.id, second_record.id]
-    assert continuation.injected == ["Poliert: Eins.", "Poliert: Zwei."]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("age", "limit", "expected"), [(5, 32, False), (61, 32, True), (61, 1, False)])
+async def test_only_refresh_expired_polishing_connection_while_azure_transcribes(
+    continuation, monkeypatch, age, limit, expected
+):
+    ctl = continuation.controller
+    transport = ctl._provider_http_transport
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTION_LIMIT", str(limit))
+    monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTIONS_PER_HOST", "8")
+    monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", "60")
+    await transport.session()
+    transport._prewarmed_origins[url] = time.monotonic() - age
+    refresh = AsyncMock()
+    monkeypatch.setattr(transport, "prewarm_origin", refresh)
+    polish = AsyncMock(return_value="Fertig.")
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", polish)
+    try:
+        pipeline, _ = await continuation.start("Entwurf.", post_process=True)
+        task = continuation.stop()
+        await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+        polish.assert_not_awaited()
+        if expected:
+            refresh.assert_awaited_once_with(url, provider="openrouter")
+        else:
+            refresh.assert_not_awaited()
+        pipeline.provider_gate.set()
+        await asyncio.wait_for(task, 2)
+        polish.assert_awaited_once()
+        assert continuation.injected == ["Fertig."]
+    finally:
+        await transport.close()
+
+
+@pytest.mark.asyncio
+async def test_polishing_and_write_do_not_wait_for_stop_ui_but_finish_event_does(continuation, monkeypatch):
+    ctl = continuation.controller
+    sent = []
+    release_status, inserted = asyncio.Event(), asyncio.Event()
+    continuation.cleanup_gates.append(release_status)
+
+    async def broadcast(payload):
+        if payload["type"] == "transcribing":
+            await release_status.wait()
+        sent.append(payload["type"])
+
+    async def inject(text, **_kwargs):
+        assert text == "Fertig."
+        inserted.set()
+        return True
+
+    monkeypatch.setattr(ctl, "broadcast", broadcast)
+    monkeypatch.setattr(ctl, "_inject_live_transcript_text", inject)
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", AsyncMock(return_value="Fertig."))
+    pipeline, _ = await continuation.start("Entwurf.", post_process=True)
+    task = continuation.stop()
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(inserted.wait(), 2)
+    assert not task.done() and "session_finished" not in sent
+    release_status.set()
+    await asyncio.wait_for(task, 2)
+    assert sent.index("transcribing") < sent.index("session_finished")
 
 
 @pytest.mark.asyncio

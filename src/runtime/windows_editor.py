@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from src.runtime.dictation_target import DictationInsertion
 
 _WM_CHAR = 0x0102
+_WM_PASTE = 0x0302
 _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020
 _MESSAGE_TIMEOUT_MS = 200
 _CHROMIUM_HOST = "Chrome_WidgetWin_1"
@@ -53,6 +54,7 @@ def editor_api():
         ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
         ("GetGUIThreadInfo", [wintypes.DWORD, ctypes.POINTER(_GUIThreadInfo)], wintypes.BOOL),
         ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+        ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], wintypes.LONG),
         ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
         (
             "SendMessageTimeoutW",
@@ -95,6 +97,35 @@ def focused_control(api, root: int) -> tuple[int, int] | None:
     tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
     focus = thread_focus(api, root, tid)
     return (focus, int(pid.value)) if focus is not None else None
+
+
+def standard_edit_paste_target(guard: DictationInsertion) -> int | None:
+    """Only address a native, writable Edit in the stop owner's process."""
+    target = guard.target
+    if sys.platform != "win32" or not target or not target.focus_handle:
+        return None
+    focus = target.focus_handle
+    api = editor_api()
+    if window_class(api, focus).lower() != "edit":
+        return None
+    pid = wintypes.DWORD()
+    if not api.GetWindowThreadProcessId(focus, ctypes.byref(pid)) or pid.value != target.process_id:
+        return None
+    style = api.GetWindowLongW(focus, -16)  # GWL_STYLE
+    # Keep the existing shortcut for password, read-only, numeric and disabled fields.
+    if not style or style & (0x0020 | 0x0800 | 0x2000 | 0x08000000):
+        return None
+    return focus
+
+
+def send_edit_paste(focus: int) -> None:
+    """Send no text in the message. The guarded clipboard must still render it."""
+    result = ctypes.c_size_t()
+    if not editor_api().SendMessageTimeoutW(
+        focus, _WM_PASTE, 0, 0, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, _MESSAGE_TIMEOUT_MS, ctypes.byref(result)
+    ):
+        # A timed-out recipient may already have consumed the text. Never retry.
+        raise OSError("editPasteDispatchUncertain")
 
 
 def _browser_focus(api, root: int, process_id: int) -> int | None:

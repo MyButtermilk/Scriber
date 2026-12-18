@@ -4449,6 +4449,38 @@ For the Live Mic history, grouping 5,760 synthetic timestamps as pages of
 rows reduced timestamp classification from 171,060 to 5,760 calls. This
 measures grouping CPU time alone.
 
+## Live Mic delivery after stop (2026-12-18)
+
+The Windows insertion comparison used the same Python 3.15.3 candidate,
+fast clipboard setting and separate-process Win32 `Edit` for both paths.
+Six pairs alternated the existing explicit Ctrl+V path and automatic
+`WM_PASTE` dispatch in ABBA blocks. From injection entry to the receiver's
+`EN_CHANGE`, medians were **57.17 ms** and **17.70 ms** respectively.
+Each of the 12 trials verified one exact text change and byte-for-byte
+restoration of every captured clipboard format. This isolates delivery in
+a standard Windows field. Browser, Office and other custom editors keep
+their previous delivery mechanisms.
+
+The separate offline controller comparison used source baseline `70bcbfa8`,
+the continuation fixture with isolated SQLite admission, simulated capture,
+immediate STT and a recording insertion callback. Each scenario ran 12
+times per version in two batches with reversed order. Times below measure
+the stop request to the corresponding insertion callback in milliseconds.
+
+| Scenario | Baseline median | Candidate median |
+| --- | ---: | ---: |
+| Second F13 stop with 250 ms of cleanup pending for each text | 525.00 | 257.92 |
+| Transcribing notification blocked for 250 ms, 40 ms cleanup | 308.31 | 52.87 |
+| Single dictation, prompt notification, 40 ms cleanup | 49.28 | 53.43 |
+
+The single-dictation control showed no consistent improvement. With no
+simulated timer delay, 24 runs per version yielded 2.98 and 2.38 ms.
+An independent candidate smoke ran six synthetic captures through the
+installed 0.5.171 Rust worker, real MP3 encoding and an offline Azure
+transport. Median time to the transport was 52.11 ms. The smoke disabled
+physical capture, network traffic and desktop input. These intervals use
+different boundaries and cannot be added or used to infer live cloud latency.
+
 ## Windows CPython 3.15.3 migration (2026-12-18)
 
 The local comparison used the same archived application code at `a99eae3c`

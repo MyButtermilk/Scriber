@@ -31,7 +31,12 @@ from src.runtime.dictation_target import DictationInsertion
 from src.runtime.office_text_insert import prepare_office_insert, try_insert_office_text
 from src.runtime.shell_ipc import call_shell_ipc, record_command_diagnostic
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
-from src.runtime.windows_editor import DirectInsertOutcome, try_insert_chromium_text
+from src.runtime.windows_editor import (
+    DirectInsertOutcome,
+    send_edit_paste,
+    standard_edit_paste_target,
+    try_insert_chromium_text,
+)
 
 HAS_GUI = not (sys.platform.startswith("linux") and "DISPLAY" not in os.environ)
 pyautogui = None
@@ -836,6 +841,7 @@ def _windows_clipboard_snapshot(
     *,
     retries: int = 5,
     delay_secs: float = 0.005,
+    cache_on_read: bool = True,
 ) -> _ClipboardSnapshot | _ClipboardAccessFailed:
     if sys.platform != "win32":
         return _CLIPBOARD_ACCESS_FAILED
@@ -908,7 +914,12 @@ def _windows_clipboard_snapshot(
                 logger.warning("Clipboard contains only unsupported formats; refusing to overwrite clipboard")
                 return _CLIPBOARD_ACCESS_FAILED
             snapshot.sequence_number = _windows_clipboard_sequence_number()
-            _store_clipboard_snapshot_cache(snapshot)
+            if cache_on_read:
+                _store_clipboard_snapshot_cache(snapshot)
+            else:
+                # The lease caches the original under its restored sequence.
+                # Drop a stale copy without starting a timer while the clipboard is locked.
+                _clear_clipboard_snapshot_cache()
             return snapshot
         finally:
             user32.CloseClipboard()
@@ -994,6 +1005,7 @@ def _paste_text(
     skip_clipboard_restore: bool = False,
     on_marker: Callable[[str], None] | None = None,
     target_guard: InjectionTargetGuard | DictationInsertion | None = None,
+    prefer_native_edit: bool = False,
 ) -> bool:
     # Two streamed finals must never snapshot the preceding temporary
     # transcript as if it were the user's original clipboard.
@@ -1002,7 +1014,7 @@ def _paste_text(
             logger.warning("Clipboard paste deferred because the preceding consumer still owns its lease")
             return False
         if isinstance(target_guard, DictationInsertion):
-            return _paste_dictation_locked(text, target_guard, on_marker)
+            return _paste_dictation_locked(text, target_guard, on_marker, prefer_native_edit=prefer_native_edit)
         return _paste_text_locked(
             text,
             skip_clipboard_restore=skip_clipboard_restore,
@@ -1015,6 +1027,8 @@ def _paste_dictation_locked(
     text: str,
     guard: DictationInsertion,
     on_marker: Callable[[str], None] | None,
+    *,
+    prefer_native_edit: bool,
 ) -> bool:
     """Release text on an allowed read after dispatch, never on publication."""
     global _ACTIVE_CLIPBOARD_LEASE
@@ -1022,7 +1036,7 @@ def _paste_dictation_locked(
         return False
     if on_marker:
         on_marker("injection_target_validated")
-    snapshot = _windows_clipboard_snapshot()
+    snapshot = _windows_clipboard_snapshot(cache_on_read=False)
     if not isinstance(snapshot, _ClipboardSnapshot) or not snapshot.sequence_number or not guard.allows():
         return False
     lease = WindowsClipboardLease(
@@ -1064,13 +1078,17 @@ def _paste_dictation_locked(
             return False
         if on_marker:
             on_marker("paste_requested")
-        _send_paste_shortcut(before_dispatch=before_dispatch)
+        edit = standard_edit_paste_target(guard) if prefer_native_edit and Config.FAST_CLIPBOARD_PASTE else None
+        if edit is None:
+            _send_paste_shortcut(before_dispatch=before_dispatch)
+        elif before_dispatch():
+            send_edit_paste(edit)
         if not dispatched:
             return False
         if on_marker:
             on_marker("paste")
     except Exception:
-        # A partial Ctrl+V is terminal. Do not retry even on a later final.
+        # An uncertain dispatch is terminal. Do not retry even on a later final.
         guard.skip("insertion_unconfirmed")
         return False
     finally:
@@ -1592,7 +1610,9 @@ class TextInjector(FrameProcessor):
             if result is not DirectInsertOutcome.UNAVAILABLE:
                 guard.skip("insertion_unconfirmed")
                 return
-        if not _paste_text(text, on_marker=self._notify_injection_marker, target_guard=guard):
+        if not _paste_text(
+            text, on_marker=self._notify_injection_marker, target_guard=guard, prefer_native_edit=method == "auto"
+        ):
             guard.skip("insertion_unconfirmed")
             return
         guard.delivered = True

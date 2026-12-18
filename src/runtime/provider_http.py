@@ -163,6 +163,7 @@ class ProviderHttpTransport:
         self._borrow_count = 0
         self._close_requested = False
         self._prewarmed_origins: dict[str, float] = {}
+        self._keepalive_seconds = 0.0
 
     @property
     def is_open(self) -> bool:
@@ -214,6 +215,7 @@ class ProviderHttpTransport:
             return self._session
 
         self._loop = loop
+        self._keepalive_seconds = env_float("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", 60.0, minimum=5.0, maximum=300.0)
         connector = aiohttp.TCPConnector(
             family=socket.AF_UNSPEC,
             happy_eyeballs_delay=env_float(
@@ -229,12 +231,7 @@ class ProviderHttpTransport:
                 minimum=0,
                 maximum=3600,
             ),
-            keepalive_timeout=env_float(
-                "SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS",
-                60.0,
-                minimum=5.0,
-                maximum=300.0,
-            ),
+            keepalive_timeout=self._keepalive_seconds,
             limit=env_int(
                 "SCRIBER_PROVIDER_HTTP_CONNECTION_LIMIT",
                 32,
@@ -271,6 +268,19 @@ class ProviderHttpTransport:
             trace_configs=[self._build_trace_config()],
         )
         return self._session
+
+    def can_refresh_prewarm(self, url: str) -> bool:
+        """Only refresh a previously warmed origin when both requests have room."""
+        last = self._prewarmed_origins.get(url)
+        if last is None or self._close_requested or not self.is_open:
+            return False
+        if time.monotonic() - last < self._keepalive_seconds:
+            return False
+        connector = self._session.connector if self._session is not None else None
+        if connector is None or connector.limit_per_host == 1:
+            return False
+        with self._diagnostics_lock:
+            return connector.limit >= len(self._active) + 2
 
     async def prewarm_origin(
         self,

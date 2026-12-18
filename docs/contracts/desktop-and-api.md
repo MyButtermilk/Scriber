@@ -255,8 +255,11 @@
   other visible windows and owner-destruction renders. A dispatched Ctrl+V
   alone is no receipt.
   With the explicit per-user `SCRIBER_FAST_CLIPBOARD_PASTE=1` setting,
-  `auto` keeps native Office insertion first and uses one Ctrl+V for each
-  ready block in all other editors. In this mode both `auto` and `paste`
+  `auto` keeps native Office insertion first. For an ordinary writable Win32
+  `Edit` in the accepted process it sends a single bounded `WM_PASTE` to the
+  focused control. The message carries no text. Other controls and explicit
+  `paste` use one Ctrl+V per block. Both paths require the delayed clipboard
+  read. A timeout or missing receipt is terminal. Both `auto` and `paste`
   allow anonymous, embedded child and hidden helper reads for up to 350 ms after dispatch
   only with the original native focus, process generation and window intact.
   A successful delayed render reports a handoff, not proof of editor content.

@@ -44,9 +44,17 @@
   [insertion race tests](../../tests/test_dictation_insertion_races.py).
 - Keep PortAudio access guarded through the shared device guard lock.
 - Start the normal transcribing or silence notification alongside capture
-  shutdown. A slow WebSocket must not extend recording. Join the notification
-  before reporting failure or completion. Keep the explicit visibility hold
-  for manual provider replay.
+  shutdown. A slow WebSocket must not delay capture shutdown, polishing or
+  insertion. Join the notification before reporting failure or completion.
+  Keep the explicit visibility hold for manual provider replay.
+- While Azure transcribes a long dictation, Scriber may refresh the previously
+  warmed OpenRouter chat connection after its keep-alive interval if the pool
+  has spare capacity. Use the same rate-limited, unauthenticated, empty
+  OPTIONS request. Generate only after the runner has settled its final text.
+  A second OpenRouter cleanup may overlap the previous dictation. Keep local
+  models and direct providers serialized. Wait for the predecessor before
+  handing off even a raw fallback, check the original target at delivery and
+  release the next write before any fallback notification.
 - Do not enumerate or refresh PortAudio devices while an active stream is being
   torn down unless the existing guarded/deferred path handles it.
 - Reuse one `InputDeviceInventory` within a selection. Cache format checks
