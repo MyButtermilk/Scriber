@@ -267,7 +267,9 @@ function Get-ScopedUninstallEntries {
             $value = Get-ItemProperty -LiteralPath $entry.PSPath -ErrorAction SilentlyContinue
             if (
                 $value -and
+                $value.PSObject.Properties["DisplayName"] -and
                 [string]$value.DisplayName -like "Scriber*" -and
+                $value.PSObject.Properties["InstallLocation"] -and
                 $value.InstallLocation -and
                 (Get-NormalizedFullPath -Path ([string]$value.InstallLocation)) -ieq $root
             ) {
@@ -313,7 +315,7 @@ function Invoke-InstallerSmokeKeepInstalled {
         -DataDir $DataRoot `
         -OutputPath $ReportPath `
         -VerifyFrontend `
-        -KeepInstalled
+        -KeepInstalled | Out-Null
     if (-not (Test-Path -LiteralPath $ReportPath -PathType Leaf)) {
         throw "installer_smoke_failed"
     }
@@ -568,7 +570,7 @@ try {
     $attestationPayload = Read-JsonFile -Path $CandidateRuntimeAttestationPath
     Add-GateCheck -Checks $checks -Name "candidateSourceBinding" -Ok (
         [string]$attestationPayload.kind -ceq "scriber-autoresearch-runtime-attestation" -and
-        [int]$attestationPayload.schemaVersion -eq 1 -and
+        [int]$attestationPayload.schemaVersion -eq 2 -and
         [string]$attestationPayload.source.head -ceq $SourceCommit -and
         [string]$attestationPayload.source.contentSha256 -ceq $SourceTreeSha256 -and
         [string]$attestationPayload.source.algorithm -ceq "git-worktree-sha256-v1"

@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from scripts.perf.runtime_attestation import SCHEMA_VERSION
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "run_python314_upgrade_acceptance.ps1"
 
@@ -98,6 +100,9 @@ def test_gate_performs_real_two_installer_clean_upgrade_parity() -> None:
 
 
 def test_both_runners_check_the_installed_runtime_before_and_after() -> None:
+    assert f"$attestationPayload.schemaVersion -eq {SCHEMA_VERSION} -and" in _source()
+    correctness = SCRIPT.with_name("run_python314_o0_full_local_correctness.ps1")
+    assert f"$attestationInput.schemaVersion -ne {SCHEMA_VERSION} -or" in correctness.read_text(encoding="utf-8")
     for runner in (SCRIPT, SCRIPT.with_name("run_python314_o0_full_local_correctness.ps1")):
         source = runner.read_text(encoding="utf-8")
         assert 'Join-Path $PSScriptRoot "assert_python315_o0_runtime.ps1"' in source

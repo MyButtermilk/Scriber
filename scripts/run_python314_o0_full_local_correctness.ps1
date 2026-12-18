@@ -473,7 +473,7 @@ try {
     $attestationInput = Read-JsonFile -Path $RuntimeAttestationPath
     if (
         [string]$attestationInput.kind -cne "scriber-autoresearch-runtime-attestation" -or
-        [int]$attestationInput.schemaVersion -ne 1 -or
+        [int]$attestationInput.schemaVersion -ne 2 -or
         [string]$attestationInput.source.head -cne $SourceCommit -or
         [string]$attestationInput.source.contentSha256 -cne $SourceTreeSha256 -or
         [string]$attestationInput.source.algorithm -cne "git-worktree-sha256-v1" -or
