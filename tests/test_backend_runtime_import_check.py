@@ -934,8 +934,15 @@ def test_sidecar_spec_bundles_silero_vad_runtime_dependency():
     assert "Get-QuickJsYoutubeRuntimeLockedFileMetadata" in sidecar_manifest_source
     assert 'Get-ToolMetadataEntry -Path $resolvedYtDlp -Name "yt-dlp"' not in sidecar_manifest_source
     assert 'Resolve-BackendStableMediaTool -Names @("yt-dlp.exe", "yt-dlp")' not in sidecar_manifest_source
-    assert '$ErrorActionPreference = "Continue"' in build_script
-    assert '& $Python -c "import PyInstaller" *> $null' in build_script
+    installer_commands = [
+        line for line in build_script.splitlines() if "-m pip install" in line and "pyinstaller" in line
+    ]
+    assert installer_commands and all(
+        "--constraint" in line
+        and "requirements-release-constraints.txt" in line
+        and "pyinstaller-hooks-contrib" in line
+        for line in installer_commands
+    )
     assert "Invoke-QuickJsYoutubeRuntimeBuild" in build_script
     assert '"--quickjs-engine", $env:SCRIBER_QUICKJS_ENGINE_BIN' in build_script
     assert '"--quickjs-license", $env:SCRIBER_QUICKJS_LICENSE_FILE' in build_script

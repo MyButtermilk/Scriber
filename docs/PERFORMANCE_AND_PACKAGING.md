@@ -4420,6 +4420,38 @@ evidence, dock/USB/default-device transitions, longer Always-On-Mic runs,
 restart diagnostics, and eventually moving more device-listing/mapping helpers
 out of `sounddevice`.
 
+## Windows CPython 3.15.3 migration (2026-12-18)
+
+The local comparison used the same archived application code at `a99eae3c`
+and the dependency sets for 3.14.9 (uv) and 3.15.3 (python.org). Both ran
+on the same Windows PC in alternating order with isolated data directories,
+no provider credentials and no physical capture. These are elapsed medians
+for the combined interpreter and dependency change.
+
+| Probe | 3.14.9 | 3.15.3 |
+| --- | ---: | ---: |
+| Prewarmed source open to first live frame | 12.38 ms | 12.27 ms |
+| Audio pipeline imports in a fresh process | 3,011 ms | 2,059 ms |
+| Prewarm Silero and SmartTurn after imports | 190.75 ms | 163.64 ms |
+| Silero VAD on 250 frames of 512 samples | 55.36 ms | 48.74 ms |
+| SmartTurn prediction for the same eight seconds | 62.22 ms | 63.83 ms |
+| Normalize 1,000 synthetic Azure MAI segments | 11.94 ms | 10.10 ms |
+
+The audio probe ran six pairs of ten synthetic capture cycles against
+the same v0.5.169 Rust worker with a 400 ms prebuffer. The 95th percentiles
+were 13.28 and 13.05 ms. The interval ends on a live frame and excludes
+keyboard handling, WASAPI device activation and provider work.
+
+The model probe used each version's locked compact NumPy wheel and the
+same `ScriberSmartTurnSyntheticPcmV1` input. One warmup pair preceded eight
+measured process pairs. Each process warmed the analyzers once and took the
+median of nine repeated predictions after one warmup. The endpoint decision,
+probability and maximum Silero confidence agreed across versions.
+The [Windows check](https://github.com/MyButtermilk/Scriber/actions/runs/50190241601)
+also matched all 64,000 feature values between public and compact NumPy
+2.5.5 on CP315. Segment normalization checked identical output across
+six paired runs (four passes per sample).
+
 ## Python 3.14.9 runtime performance
 
 The previous product runtime was CPython 3.14.9. Its conservative release configuration

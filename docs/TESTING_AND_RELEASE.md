@@ -954,6 +954,37 @@ in the CP315 build (37.82 MiB in v0.5.169). The 44 MiB component limit
 includes the required C API and Python bindings. The overall runtime
 and installer budgets are unchanged.
 
+To reproduce the three native wheels, start from a clean GitHub-hosted
+Windows x64 runner with the exact official interpreter. Keep all third-party
+builds separate from release jobs and compare the new hashes before replacing
+any artifact.
+
+1. For loudness and sentencex use Windows Server 2022, pip 26.2.2, NumPy
+   2.5.5 and the source URLs including their SHA-256 fragments from the
+   manifest. Run `python -m pip wheel --no-deps --wheel-dir dist <source>`
+   for each. Set `CMAKE_GENERATOR=Visual Studio 17 2022` and
+   `CMAKE_GENERATOR_PLATFORM=x64` only for loudness.
+2. For ONNX Runtime check out the manifest's Microsoft commit. Use the x64
+   MSVC developer environment, Git long paths, CMake 4.5.1, Ninja 1.13.2,
+   NumPy 2.5.5, packaging 26.2, setuptools 84.2.1 and wheel 0.48.0. Upstream
+   sets its own pybind build dependencies during configuration. Run the
+   following command from the upstream tree and collect the wheel from
+   `build/Windows/Release/dist`.
+
+   ```powershell
+   python tools/ci_build/build.py --build_dir build/Windows --config Release `
+     --build_wheel --skip_tests --parallel --compile_no_warning_as_error `
+     --cmake_generator Ninja --cmake_extra_defines `
+     onnxruntime_BUILD_UNIT_TESTS=OFF onnxruntime_USE_TELEMETRY=OFF
+   ```
+
+3. Check both dependency sets with `pip check`. The built-in
+   `mul_1.onnx` CPU smoke must multiply its input by the model's fixed
+   3×2 weights (1 through 6). The [separate Windows validation](https://github.com/MyButtermilk/Scriber/actions/runs/50190241601)
+   corrects the producer job's initial square-of-input expectation and
+   runs this check on both NumPy variants. Also compare the full SmartTurn
+   feature tensor and prediction with the procedure above.
+
 The separate `python-runtime-ab-v1` research profile may compare A13, O0/O1,
 C0/C1, T0/T1, and the non-release K0 calibration. Build inputs are bound by
 `packaging/cpython-windows-runtime-input-lock-v1.json`; custom builds are
