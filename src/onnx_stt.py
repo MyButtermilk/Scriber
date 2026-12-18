@@ -1053,13 +1053,33 @@ def _recognition_result_to_text(result: Any) -> str:
 
 
 def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int, channels: int = 1) -> tuple[Any, int]:
-    """Decode raw PCM16 or integer WAV into normalized mono model input."""
-    width = 2
+    """Decode raw PCM16 or a self-describing WAV into normalized mono model input."""
     if audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE":
         with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
-            sample_rate, channels, width = wav.getframerate(), wav.getnchannels(), wav.getsampwidth()
-            audio_bytes = wav.readframes(wav.getnframes())
-    return _pcm_to_float32(audio_bytes, width, channels), sample_rate
+            return _read_wav_mono(wav, wav.getnframes()), wav.getframerate()
+    return _pcm_to_float32(audio_bytes, 2, channels), sample_rate
+
+
+def _read_wav_mono(wav: wave.Wave_read, frames: int) -> Any:
+    """Decode one complete block. Both PCM32 and IEEE float32 use four bytes."""
+    import numpy as np
+
+    width, channels = wav.getsampwidth(), wav.getnchannels()
+    floating = wav.getformat() == wave.WAVE_FORMAT_IEEE_FLOAT
+    if width not in ((4, 8) if floating else (1, 2, 3, 4)) or wav.getframerate() <= 0:
+        raise ValueError("Invalid WAV sample width or rate")
+    raw = wav.readframes(frames)
+    if len(raw) != frames * width * channels:
+        raise ValueError("Incomplete WAV audio")
+    if not floating:
+        return _pcm_to_float32(raw, width, channels)
+
+    samples = np.frombuffer(raw, dtype="<f4" if width == 4 else "<f8")
+    if not np.isfinite(samples).all():
+        raise ValueError("Non-finite audio samples")
+    if channels > 1:
+        samples = samples.reshape(-1, channels).mean(axis=1, dtype=np.float64)
+    return np.clip(samples, -1.0, 1.0).astype(np.float32, copy=False)
 
 
 def _pcm_to_float32(audio_bytes: bytes, width: int, channels: int) -> Any:
@@ -1154,10 +1174,16 @@ async def _recognize(
 
     def recognize():
         try:
-            if isinstance(source, Path):
+            if isinstance(source, Path) and model_name == cohere.MODEL_ID:
+                # Cohere reads long recordings in bounded blocks.
                 result = model.recognize(str(source), **options)
             else:
-                audio, rate = _audio_bytes_to_float32(source, sample_rate, channels)
+                if isinstance(source, Path):
+                    # onnx-asr's filename reader assumes signed integers for 4/8-byte samples.
+                    with wave.open(str(source), "rb") as wav:
+                        audio, rate = _read_wav_mono(wav, wav.getnframes()), wav.getframerate()
+                else:
+                    audio, rate = _audio_bytes_to_float32(source, sample_rate, channels)
                 result = model.recognize(audio, sample_rate=rate, **options)
             return _recognition_result_to_text(result)
         finally:
@@ -1215,7 +1241,7 @@ async def transcribe_audio_bytes(
     use_vad: bool = False,
     channels: int = 1,
 ) -> str:
-    """Recognize raw interleaved PCM16 or a self-describing integer WAV."""
+    """Recognize raw interleaved PCM16 or an integer or IEEE float WAV."""
     return await _recognize(
         audio_bytes, model_name, language, quantization, use_vad, sample_rate=sample_rate, channels=channels
     )

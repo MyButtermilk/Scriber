@@ -70,7 +70,7 @@ def _normalize_public_client_id(value: Any) -> str:
 
 
 def _b64url(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+    return base64.urlsafe_b64encode(value, padded=False).decode("ascii")
 
 
 def create_pkce_pair() -> tuple[str, str]:

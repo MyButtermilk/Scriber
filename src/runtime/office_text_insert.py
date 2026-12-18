@@ -151,7 +151,8 @@ def _insert_into_window(
         return OfficeInsertOutcome.UNAVAILABLE
     application = read(lambda: selection.Application)
     options = read(lambda: application.Options)
-    if not read(lambda: options.ReplaceSelection):
+    # comtypes 1.5 returns a truthy VARIANT for VT_ERROR. Require a confirmed Boolean.
+    if read(lambda: options.ReplaceSelection) is not True:
         return OfficeInsertOutcome.UNAVAILABLE
     # Cell/row selection contains a structural marker; TypeText has special
     # behavior there. Keep that case on the established clipboard path.

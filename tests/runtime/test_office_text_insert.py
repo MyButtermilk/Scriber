@@ -128,6 +128,18 @@ def test_unsupported_selection_keeps_clipboard_fallback(window, unsupported):
     selection.TypeText.assert_not_called()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows COM variants")
+def test_office_replace_selection_error_keeps_fallback_before_dispatch(window):
+    from comtypes.automation import VARIANT
+
+    window.Selection.Application.Options.ReplaceSelection = VARIANT.missing.value
+    marker = Mock()
+    result = office._insert_into_window(window, "dictation", still_focused=lambda: True, on_marker=marker)
+    assert result is office.OfficeInsertOutcome.UNAVAILABLE
+    marker.assert_not_called()
+    window.Selection.TypeText.assert_not_called()
+
+
 def test_unicode_and_paragraphs_pass_as_one_operation(window):
     markers = []
     result = office._insert_into_window(

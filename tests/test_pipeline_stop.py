@@ -60,6 +60,7 @@ from src.pipeline import (
     _speechmatics_capture_time_wav_enabled,
     direct_file_workflow_timeout_seconds,
 )
+from src.pipeline_processors import _pcm16_rms
 from src.transcript_artifacts import freeze_provider_route
 
 
@@ -1066,6 +1067,13 @@ async def test_worker_cancel_reaches_a_worker_waiting_for_a_swallowed_end_frame(
 
 
 _FILE_BLOCK = 1024
+
+
+def test_pcm16_rms_handles_signed_peaks_and_partial_samples():
+    # One large negative peak and three silent samples, then a truncated sample.
+    audio = (-30_000).to_bytes(2, "little", signed=True) + bytes(6) + b"\xff"
+    assert _pcm16_rms(audio) == 15_000.0
+    assert _pcm16_rms(b"\xff") == 0.0
 
 
 class _BlocksFileInput(FrameProcessor):

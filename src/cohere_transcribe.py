@@ -94,19 +94,16 @@ class _Tokenizer:
 
 def _audio_blocks(audio: str | Path | np.ndarray, sample_rate: int) -> Iterator[tuple[np.ndarray, int]]:
     if isinstance(audio, (str, Path)):
-        from src.onnx_stt import _pcm_to_float32
+        from src.onnx_stt import _read_wav_mono
 
         with wave.open(str(audio), "rb") as wav:
-            rate, width, channels = wav.getframerate(), wav.getsampwidth(), wav.getnchannels()
+            rate, channels = wav.getframerate(), wav.getnchannels()
             if rate <= 0:
                 raise ValueError("Invalid WAV sample rate")
             remaining = wav.getnframes()
             while remaining:
                 frames = min(remaining, 10 * rate, 1_000_000 // channels)
-                raw = wav.readframes(frames)
-                if len(raw) != frames * width * channels:
-                    raise ValueError("Incomplete WAV audio")
-                yield _pcm_to_float32(raw, width, channels), rate
+                yield _read_wav_mono(wav, frames), rate
                 remaining -= frames
         return
     if sample_rate <= 0 or audio.ndim != 1 or audio.dtype.kind != "f":

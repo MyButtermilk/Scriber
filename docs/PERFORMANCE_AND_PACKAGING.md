@@ -4470,6 +4470,39 @@ Time to readiness ranged from 1,989 to 2,485 ms and 2,019 to 2,498 ms.
 The distributions overlap. These measurements include packaging and dependency
 changes and exclude shell startup, UI presentation and real dictation latency.
 
+### Dependency review after the 3.15.3 installer
+
+The [main build](https://github.com/MyButtermilk/Scriber/actions/runs/50196936722)
+passed the [clean installation and v0.5.169 upgrade comparison](https://github.com/MyButtermilk/Scriber/actions/runs/50199567115).
+Both installations had 554 byte-identical files. The data sentinel survived
+the update and uninstall. The two empty CP314 extension directories are
+removed only when empty. These results precede the application changes below.
+
+| Dependency | Decision for Scriber |
+| --- | --- |
+| [CPython 3.14.9 → 3.15.3](https://docs.python.org/3.15/whatsnew/3.15.html) | Use the [WAV frame format](https://docs.python.org/3.15/library/wave.html) to distinguish IEEE float audio from integer PCM in local ONNX and Cohere. Use unpadded URL-safe Base64 directly for Outlook PKCE. Keep standard Base64 padding on audio uploads. |
+| [comtypes 1.4.16 → 1.5.0](https://github.com/enthought/comtypes/releases/tag/1.5.0) | A COM error variant can be truthy. Require a Boolean confirmation of Word's ReplaceSelection before dispatch. The regression uses a real VT_ERROR with a simulated Office target. Keep the existing UTF-16 handling. |
+| [NumPy 2.4.6 → 2.5.5](https://numpy.org/doc/2.5/release/2.5.0-notes.html#faster-reductions-on-small-medium-contiguous-arrays) | Use the contiguous float64 sum and scalar square root on small PCM blocks in file segmentation. Keep the verified compact wheel. |
+| [ONNX Runtime 1.31.0 → 1.32.0](https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0) | Retain CPU graph improvements and the current thread counts. A second full model-directory hash would repeat work on startup. Parallel prepacking already existed and needs a model-specific benchmark. |
+| [PyInstaller 6.20.0 → 6.22.3](https://pyinstaller.org/en/v6.22.3/CHANGES.html) | Freeze with Python 3.15 support. Collect and verify the Windows ABI compatibility DLL for cryptography explicitly. Keep the directory distribution. |
+| [pyinstaller-hooks-contrib 2026.6 → 2026.11](https://github.com/pyinstaller/pyinstaller-hooks-contrib/blob/v2026.11/CHANGELOG.rst) | Adopt updated collectors. No need to add the unrelated ML packages covered by the new binary hooks. |
+| [PyYAML 6.0.3 → 6.0.5](https://github.com/yaml/pyyaml/blob/6.0.5/CHANGES) | Use upstream merge-key and integer parsing fixes in tooling. No new application parser. |
+| [Numba 0.66.0 → 0.68.1](https://numba.readthedocs.io/en/stable/release/0.68.1-notes.html) | Compatible with the new Python and NumPy. Its JIT corrections do not warrant adding a compiler to the frozen backend. |
+| [llvmlite 0.48.0 → 0.50.0](https://llvmlite.readthedocs.io/en/latest/release-notes.html) | Supply the compatible LLVM binding for Numba in the development environment. |
+| [mypy 2.3.0 → 2.3.1](https://github.com/python/mypy/pull/21830) | Take the checker fix for unpacking overloaded results. Keep the full type-check target. |
+| [librt 0.13.0 → 0.14.0](https://github.com/mypyc/librt/pull/43) | Supply the 3.15 wheel for the type checker. No additional application dependency. |
+
+Loudness 0.2.0 and sentencex 1.0.32 were rebuilt for the new ABI at the
+same upstream versions. The last four packages in the table are absent
+from the candidate's frozen runtime inventory.
+
+With the compact wheels, the original and revised file-segmentation RMS
+functions gave bit-identical results on 1,584 synthetic blocks per runtime.
+For 1,024 samples, 20 alternating pairs of 1,920 calls per implementation
+gave medians of 6.05 → 3.85 µs on 3.14.9 and 4.57 → 2.72 µs on 3.15.3.
+Both implementations used float64 accumulation. The benefit varies by
+block size and concerns only this function in the file streaming path.
+
 ## Python 3.14.9 runtime performance
 
 The previous product runtime was CPython 3.14.9. Its conservative release configuration

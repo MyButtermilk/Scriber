@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 import src.onnx_stt as onnx_stt
+from src import cohere_transcribe
 
 
 def test_primeline_model_advertises_uploaded_quantizations():
@@ -91,6 +92,40 @@ def test_decode_wav_preserves_sample_width_stereo_mix_and_rate(width):
     samples, rate = onnx_stt._audio_bytes_to_float32(data.getvalue(), 16000)
     assert samples.dtype == np.float32 and rate == 24000
     np.testing.assert_array_equal(samples, np.array([-0.5, 0.5, (scale - 1) / scale], dtype=np.float32))
+
+
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.asyncio
+async def test_float_wav_reaches_local_models_as_normalized_audio(tmp_path, monkeypatch, width):
+    path = tmp_path / "float.wav"
+    audio = np.array([[-0.75, 0.25], [0.125, 0.375], [1.25, 1.25]], dtype=f"<f{width}")
+    with wave.open(str(path), "wb") as writer:
+        writer.setparams((2, width, 24000, 0, "NONE", "not compressed", wave.WAVE_FORMAT_IEEE_FLOAT))
+        writer.writeframes(audio.tobytes())
+
+    def check(samples, rate):
+        assert samples.dtype == np.float32 and rate == 24000
+        np.testing.assert_array_equal(samples, [-0.25, 0.25, 1.0])
+
+    check(*onnx_stt._audio_bytes_to_float32(path.read_bytes(), 16000))
+    check(*next(cohere_transcribe._audio_blocks(path, 16000)))
+
+    class Model:
+        def recognize(self, samples, *, sample_rate, **_kwargs):
+            check(samples, sample_rate)
+            return "OK"
+
+    monkeypatch.setattr(onnx_stt, "load_model", lambda *_args: Model())
+    assert await onnx_stt.transcribe_audio(path, "nemo-canary-1b-v2") == "OK"
+
+
+def test_invalid_float_wav_never_reaches_inference():
+    data = io.BytesIO()
+    with wave.open(data, "wb") as writer:
+        writer.setparams((1, 4, 16000, 0, "NONE", "not compressed", wave.WAVE_FORMAT_IEEE_FLOAT))
+        writer.writeframes(np.array([np.nan, np.inf], dtype="<f4").tobytes())
+    with pytest.raises(ValueError, match="Non-finite"):
+        onnx_stt._audio_bytes_to_float32(data.getvalue(), 16000)
 
 
 def test_raw_stereo_is_mixed_down_before_recognition():
@@ -463,7 +498,9 @@ async def test_transcribe_audio_does_not_split_string_vad_result(monkeypatch, tm
     monkeypatch.setattr(onnx_stt, "load_model", lambda *_args, **_kwargs: FakeModel())
 
     audio_path = tmp_path / "audio.wav"
-    audio_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    with wave.open(str(audio_path), "wb") as writer:
+        writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        writer.writeframes(bytes(8))
 
     text = await onnx_stt.transcribe_audio(
         str(audio_path),
@@ -482,13 +519,15 @@ async def test_transcribe_audio_normalizes_non_wav_and_removes_temporary_file(
     source_path = tmp_path / "audio.mp3"
     source_path.write_bytes(b"ID3 synthetic")
     prepared_path = tmp_path / "prepared.wav"
-    prepared_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVE" + b"\x00" * 64)
-    recognized_paths = []
+    with wave.open(str(prepared_path), "wb") as writer:
+        writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        writer.writeframes(np.array([16384, -8192], dtype="<i2").tobytes())
 
     class FakeModel:
         @staticmethod
-        def recognize(path, **_kwargs):
-            recognized_paths.append(path)
+        def recognize(audio, *, sample_rate, **_kwargs):
+            np.testing.assert_array_equal(audio, [0.5, -0.25])
+            assert sample_rate == 16000
             assert prepared_path.exists()
             return "normalized result"
 
@@ -505,7 +544,6 @@ async def test_transcribe_audio_normalizes_non_wav_and_removes_temporary_file(
     )
 
     assert text == "normalized result"
-    assert recognized_paths == [str(prepared_path)]
     assert prepared_path.exists() is False
 
 

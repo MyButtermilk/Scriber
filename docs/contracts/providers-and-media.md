@@ -564,6 +564,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   Both have a 600-second ceiling. Completion releases the wait immediately.
   A selected `onnx_local` primary never falls through to a cloud STT fallback.
   Separate caption, analysis, summary and text cleanup choices still apply.
+- Local ONNX WAV input uses the frame format reported by Python 3.15.
+  Four bytes can mean PCM32 or IEEE float32. Decode float32 and float64,
+  reject non-finite and incomplete frames, mix channels to mono, and limit
+  the model input to the normalized range. Keep raw PCM16 and integer
+  WAV scaling unchanged. Cohere reads the same decoder in bounded blocks.
+  The local decoder does not expand any cloud provider's upload formats.
 - `src/cohere_model.py` pins the public
   [ryusei-46 export](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/tree/e801bb77ee513e893d351fc9690a3dc60a892dfe)
   of Cohere Transcribe 2. Only explicit model download can fetch its nine

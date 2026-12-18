@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import sqlite3
 import threading
 from datetime import UTC
@@ -44,7 +46,9 @@ def test_pkce_pair_uses_s256_compatible_entropy():
     verifier, challenge = create_pkce_pair()
     assert 43 <= len(verifier) <= 128
     assert 43 <= len(challenge) <= 128
-    assert verifier != challenge
+    assert (
+        challenge == base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode()
+    )
     assert "=" not in verifier + challenge
 
 

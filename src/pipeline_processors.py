@@ -1167,7 +1167,7 @@ def _pcm16_rms(audio: bytes) -> float:
     samples = np.frombuffer(audio[: len(audio) - len(audio) % 2], dtype="<i2")
     if not samples.size:
         return 0.0
-    return float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+    return math.sqrt(np.square(samples, dtype=np.float64).sum() / samples.size)
 
 
 class _FileCommitFlushFrame(SystemFrame):
