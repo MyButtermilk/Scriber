@@ -287,14 +287,16 @@ Already implemented and should not be regressed:
   maintenance retains one active generation per rolling family, including both
   `scriber-frontend-quality-node-modules-v1-*` and
   `node-cache-Windows-x64-npm-*`.
-- `Python full suite` runs as four deterministic whole-file shards
-  (`Python full suite (1/4)`–`(4/4)`) via
-  `scripts/ci/shard_pytest_suite.py`, verifying partition completeness and
-  disjointness before invoking `pytest -n 4 --dist loadfile`. Rust quality
-  checks run as two parallel jobs with independent compilation caches:
-  `Rust desktop fmt, clippy, and tests` (`scriber-rust-desktop-quality-v1-*`,
-  using a placeholder externalBin path so it never compiles the standalone audio
-  worker) and `Rust audio and LocalVQE fmt, clippy, and tests`
+- `Python full suite` runs as four deterministic duration-weighted whole-file
+  shards (`Python full suite (1/4)`–`(4/4)`) via
+  `scripts/ci/shard_pytest_suite.py` (balancing by measured per-file durations
+  with a Shard 1 headstart for its serial Windows host-profile smoke),
+  verifying partition completeness and disjointness before invoking
+  `pytest -n 4 --dist loadfile`. Rust quality checks run as two parallel jobs
+  with independent compilation caches: `Rust desktop fmt, clippy, and tests`
+  (`scriber-rust-desktop-quality-v1-*`, using a placeholder externalBin path so
+  it never compiles the standalone audio worker) and
+  `Rust audio and LocalVQE fmt, clippy, and tests`
   (`scriber-rust-audio-quality-v1-*`, with no frontend dependency setup, running
   real `stage_audio_worker.mjs --profile debug` self-tests plus `scriber-localvqe`).
   All ten quality jobs are required in `scripts/ci/wait_release_quality_gates.py`.
@@ -303,7 +305,10 @@ Already implemented and should not be regressed:
 - `scripts/ci/plan_release_windows_path.py` probes the exact backend sidecar and
   exact Tauri app binary products concurrently over Keep-Alive HTTPS (while
   `scripts/ci/resolve_official_release.py` resolves `commits/main` directly
-  over the same Keep-Alive client). Signed tags without Authenticode select the
+  over the same Keep-Alive client, `scripts/ci/verify_quickjs_wrapper_cache_asset.py`
+  verifies the locked QuickJS wrapper asset over Keep-Alive with `gh` fallback,
+  and `pre_tag_qualification.py` / `release_quality_source.py` parallelize
+  independent Keep-Alive `run`+`jobs` reads while preserving every TOCTOU check). Signed tags without Authenticode select the
   two-runner cold split whenever both exact products miss so backend
   recomposition and Tauri compilation run on separate 4-vCPU runners without
   contention; `build-windows` polls cold products every 2 seconds and pipelines

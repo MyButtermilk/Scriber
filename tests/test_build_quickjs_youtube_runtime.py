@@ -270,3 +270,71 @@ def test_ci_downloads_and_hashes_quickjs_wrapper_before_release_builds() -> None
     assert "verify_quickjs_wrapper_cache_asset.ps1" in publisher
     assert "release-cache-quickjs-wrapper-v3" in pruner
     assert "release-cache-quickjs-wrapper-v\\d+" in pruner
+
+
+def test_keepalive_quickjs_wrapper_verifier_validates_metadata_and_downloaded_bytes(tmp_path: Path) -> None:
+    from scripts.ci.verify_quickjs_wrapper_cache_asset import (
+        EXPECTED_NAME,
+        TAG,
+        verify_quickjs_wrapper_cache_asset,
+    )
+
+    payload = b"MZ-fake-quickjs-wrapper"
+    sha = hashlib.sha256(payload).hexdigest()
+    lock_path = tmp_path / "lock.json"
+    lock_path.write_text(
+        json.dumps(
+            {
+                "contract": "ScriberQuickJsWrapperRuntimeLockV1",
+                "wrapper": {
+                    "artifact": {
+                        "fileName": EXPECTED_NAME,
+                        "url": f"https://github.com/MyButtermilk/Scriber/releases/download/{TAG}/{EXPECTED_NAME}",
+                        "length": len(payload),
+                        "sha256": sha,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeApi:
+        def __init__(self, *, tamper: bool = False) -> None:
+            self.tamper = tamper
+
+        def get_json(self, path: str) -> dict[str, object]:
+            assert path == f"/repos/MyButtermilk/Scriber/releases/tags/{TAG}"
+            return {
+                "assets": [
+                    {
+                        "id": 999,
+                        "name": EXPECTED_NAME,
+                        "size": len(payload),
+                        "digest": f"sha256:{sha}",
+                    }
+                ]
+            }
+
+        def download_asset(self, path: str, *, destination: Path, max_bytes: int) -> dict[str, object]:
+            assert path == "/repos/MyButtermilk/Scriber/releases/assets/999"
+            assert max_bytes == len(payload)
+            written = payload[:-1] + b"X" if self.tamper else payload
+            destination.write_bytes(written)
+            return {
+                "sizeBytes": len(written),
+                "sha256": hashlib.sha256(written).hexdigest(),
+            }
+
+    ok_result = verify_quickjs_wrapper_cache_asset(repo="MyButtermilk/Scriber", api=_FakeApi(), lock_path=lock_path)
+    assert ok_result == {
+        "contract": "ScriberQuickJsWrapperCacheAssetCheckV1",
+        "ok": True,
+        "tag": TAG,
+        "asset": EXPECTED_NAME,
+        "length": len(payload),
+        "sha256": sha,
+    }
+
+    with pytest.raises(ValueError, match="protected identity"):
+        verify_quickjs_wrapper_cache_asset(repo="MyButtermilk/Scriber", api=_FakeApi(tamper=True), lock_path=lock_path)

@@ -12,6 +12,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -164,6 +165,7 @@ def select_quality_source(
     }
 
     deadline = monotonic() + 120
+    concurrent = api is gh_json
 
     def request(endpoint: str) -> dict[str, Any]:
         remaining = deadline - monotonic()
@@ -204,7 +206,15 @@ def select_quality_source(
                     continue
                 if listed.get("status") == "completed" and listed.get("conclusion") != "success":
                     raise GateError("matching_main_run_unsuccessful")
-                source = request(f"repos/{repo}/actions/runs/{listed['id']}")
+                source_base = f"repos/{repo}/actions/runs/{listed['id']}"
+                if concurrent:
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        source_future = executor.submit(request, source_base)
+                        jobs_future = executor.submit(_list_jobs, request, source_base)
+                        source, raw_jobs = source_future.result(), jobs_future.result()
+                else:
+                    source = request(source_base)
+                    raw_jobs = None
                 # Check failure before optional provenance: a known failed run
                 # cannot be hidden by missing referenced-workflow metadata.
                 if not _source_matches(source, head_sha) or source["id"] != listed["id"]:
@@ -215,7 +225,7 @@ def select_quality_source(
                 # A second green run must not hide a failure that is already
                 # visible in another still-running matching main run.
                 jobs, _pending = _evaluate_jobs(
-                    _list_jobs(request, f"repos/{repo}/actions/runs/{source['id']}"),
+                    _list_jobs(request, f"repos/{repo}/actions/runs/{source['id']}") if raw_jobs is None else raw_jobs,
                     run_id=source["id"],
                     attempt=source["run_attempt"],
                     head_sha=head_sha,
@@ -235,16 +245,23 @@ def select_quality_source(
             source_id = selected["id"]
             source_attempt = selected["run_attempt"]
             validate_source_run(selected, run_id=source_id, attempt=source_attempt, head_sha=head_sha, now=checked_at)
+            if concurrent:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    source_recheck_future = executor.submit(request, f"repos/{repo}/actions/runs/{source_id}")
+                    release_recheck_future = executor.submit(request, f"repos/{repo}/actions/runs/{run_id}")
+                    source_recheck = source_recheck_future.result()
+                    release_recheck = release_recheck_future.result()
+            else:
+                source_recheck = request(f"repos/{repo}/actions/runs/{source_id}")
+                release_recheck = request(f"repos/{repo}/actions/runs/{run_id}")
             validate_source_run(
-                request(f"repos/{repo}/actions/runs/{source_id}"),
+                source_recheck,
                 run_id=source_id,
                 attempt=source_attempt,
                 head_sha=head_sha,
                 now=checked_at,
             )
-            validate_release_run(
-                request(f"repos/{repo}/actions/runs/{run_id}"), run_id=run_id, attempt=attempt, head_sha=head_sha
-            )
+            validate_release_run(release_recheck, run_id=run_id, attempt=attempt, head_sha=head_sha)
             evidence.update(
                 decision="reuse",
                 reason="canonical_main_same_revision",

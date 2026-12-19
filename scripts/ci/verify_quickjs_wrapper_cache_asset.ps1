@@ -5,6 +5,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$hasToken = -not [string]::IsNullOrWhiteSpace($env:GH_TOKEN) -or -not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)
+$hasProxy = -not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:https_proxy) -or -not [string]::IsNullOrWhiteSpace($env:ALL_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:all_proxy)
+if ($hasToken -and -not $hasProxy -and (Get-Command python -ErrorAction SilentlyContinue)) {
+    Push-Location $repoRoot
+    try {
+        $pythonResult = & python -m scripts.ci.verify_quickjs_wrapper_cache_asset --repo $Repo
+        if ($LASTEXITCODE -eq 0) {
+            $pythonResult
+            exit 0
+        }
+        throw "Keep-Alive QuickJS wrapper cache asset verification failed with exit code $LASTEXITCODE."
+    } finally {
+        Pop-Location
+    }
+}
+
 $lockPath = Join-Path $repoRoot "packaging\quickjs-youtube-runtime-lock-v1.json"
 $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
 if ([string]$lock.contract -ne "ScriberQuickJsWrapperRuntimeLockV1") {

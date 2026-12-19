@@ -69,12 +69,34 @@ def test_verify_partition_rejects_duplicates_missing_files_and_empty_shards() ->
         sharder.verify_partition(counts, [["tests/test_a.py"], ["tests/test_b.py", "tests/test_extra.py"]])
 
 
-def test_real_repository_collection_verifies_three_shard_partition() -> None:
+def test_partition_test_files_balances_by_duration_weights_and_shard_headstarts() -> None:
+    counts = {
+        "tests/test_slow_a.py": 10,
+        "tests/test_slow_b.py": 10,
+        "tests/test_fast_big.py": 200,
+        "tests/test_fast_small.py": 20,
+    }
+    weights = {
+        "tests/test_slow_a.py": 50.0,
+        "tests/test_slow_b.py": 45.0,
+        "tests/test_fast_big.py": 5.0,
+        "tests/test_fast_small.py": 1.0,
+    }
+    shards = sharder.partition_test_files(counts, 2, duration_weights=weights, shard_headstarts=(20.0, 0.0))
+    assert len(shards) == 2
+    assert set(shards[0]).isdisjoint(shards[1])
+    assert set(shards[0]) | set(shards[1]) == set(counts)
+    # The slowest file goes to shard 2 (0.0 headstart), the second-slowest goes to shard 1 (20.0 headstart).
+    assert "tests/test_slow_a.py" in shards[1]
+    assert "tests/test_slow_b.py" in shards[0]
+
+
+def test_real_repository_collection_verifies_four_shard_partition() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     exit_code = sharder.run_shard(
         python_executable=sys.executable,
         shard_index=1,
-        shard_count=3,
+        shard_count=4,
         workers=4,
         junitxml=None,
         verify_only=True,

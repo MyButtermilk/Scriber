@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -36,14 +37,33 @@ _CONSOLIDATED_REUSE_RE = re.compile(rf"^{re.escape(CONTRACT_JOB)} \(main ([1-9][
 API = Callable[[str, float], dict[str, Any]]
 
 
+def _fetch_run_and_jobs(
+    request: Callable[[str], dict[str, Any]],
+    base: str,
+    *,
+    concurrent: bool,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not concurrent:
+        return request(base), _list_jobs(request, base)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        run_future = executor.submit(request, base)
+        jobs_future = executor.submit(_list_jobs, request, base)
+        return run_future.result(), jobs_future.result()
+
+
 def _require_clear_main_quality(
-    request: Callable[[str], dict[str, Any]], *, head_sha: str, now: datetime, allow_incompatible: bool = False
+    request: Callable[[str], dict[str, Any]],
+    *,
+    head_sha: str,
+    now: datetime,
+    allow_incompatible: bool = False,
+    concurrent: bool = False,
 ) -> None:
     if allow_incompatible:
         # A completed local fallback owns fresh quality evidence. An incomplete
         # main provenance contract cannot replace it, nor can a known failure
         # be hidden by the fallback. Discovery/API failures still fail closed.
-        _, pending_main = _discover_main_quality(request, head_sha=head_sha, now=now)
+        _, pending_main = _discover_main_quality(request, head_sha=head_sha, now=now, concurrent=concurrent)
         if pending_main:
             raise GateError("main_quality_not_completed")
         return
@@ -66,13 +86,13 @@ def _require_clear_main_quality(
             ):
                 continue
             base = f"repos/{REPOSITORY}/actions/runs/{listed['id']}"
-            run = request(base)
+            run, raw_jobs = _fetch_run_and_jobs(request, base, concurrent=concurrent)
             validate_source_run(run, run_id=listed["id"], attempt=listed["run_attempt"], head_sha=head_sha, now=now)
             if run.get("status") != "completed" or run.get("conclusion") != "success":
                 raise GateError("main_quality_not_completed")
             _check_prior_attempts(run, head_sha=head_sha, request=request)
             jobs, pending = _evaluate_jobs(
-                _list_jobs(request, base),
+                raw_jobs,
                 run_id=run["id"],
                 attempt=run["run_attempt"],
                 head_sha=head_sha,
@@ -151,9 +171,10 @@ def _verify_main_source(
     head_sha: str,
     now: datetime,
     before: datetime,
+    concurrent: bool = False,
 ) -> dict[str, Any]:
     base = f"repos/{REPOSITORY}/actions/runs/{run_id}"
-    run = request(base)
+    run, raw_jobs = _fetch_run_and_jobs(request, base, concurrent=concurrent)
     validate_source_run(run, run_id=run_id, attempt=attempt, head_sha=head_sha, now=now)
     if run.get("status") != "completed" or run.get("conclusion") != "success":
         raise GateError("main_quality_not_completed")
@@ -161,7 +182,7 @@ def _verify_main_source(
         raise GateError("main_quality_completed_after_qualification")
     _check_prior_attempts(run, head_sha=head_sha, request=request)
     jobs, pending = _evaluate_jobs(
-        _list_jobs(request, base),
+        raw_jobs,
         run_id=run_id,
         attempt=attempt,
         head_sha=head_sha,
@@ -253,7 +274,7 @@ def _reuse_binding(
 
 
 def _discover_main_quality(
-    request: Callable[[str], dict[str, Any]], *, head_sha: str, now: datetime
+    request: Callable[[str], dict[str, Any]], *, head_sha: str, now: datetime, concurrent: bool = False
 ) -> tuple[list[dict[str, Any]], bool]:
     candidates: list[dict[str, Any]] = []
     pending = False
@@ -277,14 +298,14 @@ def _discover_main_quality(
             if listed.get("status") == "completed" and listed.get("conclusion") != "success":
                 raise GateError("matching_main_run_unsuccessful")
             base = f"repos/{REPOSITORY}/actions/runs/{listed['id']}"
-            run = request(base)
+            run, raw_jobs = _fetch_run_and_jobs(request, base, concurrent=concurrent)
             if not _source_matches(run, head_sha) or run["id"] != listed["id"]:
                 raise GateError("main_quality_identity_changed")
             if run.get("status") == "completed" and run.get("conclusion") != "success":
                 raise GateError("matching_main_run_unsuccessful")
             _check_prior_attempts(run, head_sha=head_sha, request=request)
             jobs, unfinished = _evaluate_jobs(
-                _list_jobs(request, base),
+                raw_jobs,
                 run_id=run["id"],
                 attempt=run["run_attempt"],
                 head_sha=head_sha,
@@ -342,6 +363,7 @@ def plan_qualification(
     }
     started = monotonic()
     deadline = started + timeout_seconds
+    concurrent = api is gh_json
 
     def request(endpoint: str) -> dict[str, Any]:
         remaining = deadline - monotonic()
@@ -376,7 +398,9 @@ def plan_qualification(
         try:
             while True:
                 try:
-                    candidates, pending = _discover_main_quality(request, head_sha=head_sha, now=now())
+                    candidates, pending = _discover_main_quality(
+                        request, head_sha=head_sha, now=now(), concurrent=concurrent
+                    )
                 except GateError as error:
                     if str(error) != "main_quality_changed":
                         raise
@@ -393,6 +417,7 @@ def plan_qualification(
                         head_sha=head_sha,
                         now=now(),
                         before=now(),
+                        concurrent=concurrent,
                     )
                     evidence.update(
                         decision="reuse",
@@ -481,9 +506,10 @@ def reuse_main_quality(
                 head_sha=head_sha,
                 now=now(),
                 before=now(),
+                concurrent=api is gh_json,
             )
         )
-        _require_clear_main_quality(request, head_sha=head_sha, now=now())
+        _require_clear_main_quality(request, head_sha=head_sha, now=now(), concurrent=api is gh_json)
         if request(base) != run:
             raise GateError("qualification_changed_during_verification")
         evidence.update(status="success", reason="canonical_main_same_revision")
@@ -504,10 +530,10 @@ def _verify(
     now: datetime,
     before: datetime,
     qualifying: bool = False,
+    concurrent: bool = False,
 ) -> dict[str, Any]:
     base = f"repos/{REPOSITORY}/actions/runs/{run_id}"
-    run = request(base)
-    raw_jobs = _list_jobs(request, base)
+    run, raw_jobs = _fetch_run_and_jobs(request, base, concurrent=concurrent)
     binding = _reuse_binding(raw_jobs, run_id=run_id, attempt=attempt, head_sha=head_sha, qualifying=qualifying)
     validate_qualification(
         run,
@@ -547,6 +573,7 @@ def _verify(
             head_sha=head_sha,
             now=now,
             before=before if qualifying else _timestamp(run["updated_at"]),
+            concurrent=concurrent,
         )
     if not qualifying:
         contracts = [job for job in raw_jobs if _is_contract_job_name(job.get("name"))]
@@ -610,6 +637,7 @@ def qualification_evidence(
         "sourceRunAttempt": 0,
     }
     deadline = monotonic() + (1200 if operation == "qualify" else 120)
+    concurrent = api is gh_json
 
     def request(endpoint: str) -> dict[str, Any]:
         remaining = deadline - monotonic()
@@ -621,7 +649,11 @@ def qualification_evidence(
         while True:
             try:
                 _require_clear_main_quality(
-                    request, head_sha=head_sha, now=now(), allow_incompatible=evidence.get("qualityMode") == "local"
+                    request,
+                    head_sha=head_sha,
+                    now=now(),
+                    allow_incompatible=evidence.get("qualityMode") == "local",
+                    concurrent=concurrent,
                 )
                 return
             except GateError as error:
@@ -685,6 +717,7 @@ def qualification_evidence(
                         head_sha=head_sha,
                         now=checked_at,
                         before=before,
+                        concurrent=concurrent,
                     )
                     candidates.append(candidate)
                 if len(batch) < 100:
@@ -737,6 +770,7 @@ def qualification_evidence(
                     now=checked_at,
                     before=before,
                     qualifying=operation == "qualify",
+                    concurrent=concurrent,
                 )
             )
         require_clear_main_quality()
@@ -749,6 +783,7 @@ def qualification_evidence(
                 now=now(),
                 before=before if release is not None else now(),
                 qualifying=operation == "qualify",
+                concurrent=concurrent,
             )
         )
         if release is not None:
