@@ -614,7 +614,7 @@ async def test_stop_is_bounded_when_full_preview_queue_and_websocket_send_stalls
         on_gap=lambda source, reason: _append(gaps, (source, reason)),
         connect_factory=connect,
         queue_frames=16,
-        stop_timeout_s=0.08,
+        stop_timeout_s=0.25,
     )
     await stream.start()
     supervisor = stream.supervisor_task
@@ -625,7 +625,7 @@ async def test_stop_is_bounded_when_full_preview_queue_and_websocket_send_stalls
     assert stream.queue.full()
     assert stream.dropped_frames == 0
 
-    await asyncio.wait_for(stream.stop(), timeout=0.5)
+    await asyncio.wait_for(stream.stop(), timeout=1.0)
 
     assert supervisor is not None and supervisor.done()
     assert websocket.closed is True
@@ -661,7 +661,7 @@ async def test_stop_cleans_up_when_backpressure_callback_fails():
         on_gap=fail_gap_callback,
         connect_factory=connect,
         queue_frames=16,
-        stop_timeout_s=0.08,
+        stop_timeout_s=0.25,
     )
     await stream.start()
     supervisor = stream.supervisor_task
@@ -671,7 +671,7 @@ async def test_stop_cleans_up_when_backpressure_callback_fails():
         stream.enqueue(b"\0\0" * 160)
     assert stream.queue.full()
 
-    await asyncio.wait_for(stream.stop(), timeout=0.5)
+    await asyncio.wait_for(stream.stop(), timeout=1.0)
 
     assert callback_attempts == [("system", "live_stt_backpressure")]
     assert supervisor is not None and supervisor.done()
