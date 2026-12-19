@@ -21,14 +21,15 @@ def test_release_and_pr_use_the_same_reusable_quality_workflow() -> None:
         "python-ruff",
         "python-full-suite",
         "frontend",
-        "rust",
+        "rust-desktop",
+        "rust-audio",
     }
 
 
 def test_quality_workflow_runs_every_requested_exact_revision_gate() -> None:
     raw = QUALITY_WORKFLOW.read_text(encoding="utf-8")
 
-    assert raw.count("ref: ${{ github.sha }}") == 3
+    assert raw.count("ref: ${{ github.sha }}") == 4
     assert "python -m ruff check src tests scripts" in raw
     assert "python -m ruff format --check src tests scripts" in raw
     assert "uses: ./.github/workflows/python-full-suite.yml" in raw
@@ -41,48 +42,72 @@ def test_quality_workflow_runs_every_requested_exact_revision_gate() -> None:
 
 def test_rust_quality_cache_cannot_publish_from_a_pr_or_replace_tests() -> None:
     workflow = yaml.safe_load(QUALITY_WORKFLOW.read_text(encoding="utf-8"))
-    rust = workflow["jobs"]["rust"]
-    steps = {step["name"]: step for step in rust["steps"]}
-    restore = steps["Restore Rust quality compilation cache"]
-    save = steps["Save trusted Rust quality compilation cache"]
+    desktop = workflow["jobs"]["rust-desktop"]
+    desktop_steps = {step["name"]: step for step in desktop["steps"]}
+    desktop_restore = desktop_steps["Restore Rust desktop quality compilation cache"]
+    desktop_save = desktop_steps["Save trusted Rust desktop quality compilation cache"]
 
-    assert "needs" not in rust  # Do not serialize Rust behind the frontend gate.
-    assert restore["uses"] == "actions/cache/restore@v6"
-    assert "if" not in restore
-    assert save["uses"] == "actions/cache/save@v6"
-    assert " ".join(save["if"].split()) == (
+    assert "needs" not in desktop  # Do not serialize Rust behind the frontend gate.
+    assert desktop_restore["uses"] == "actions/cache/restore@v6"
+    assert "if" not in desktop_restore
+    assert desktop_save["uses"] == "actions/cache/save@v6"
+    assert " ".join(desktop_save["if"].split()) == (
         "success() && github.repository == 'MyButtermilk/Scriber' && "
         "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
         "steps.rust-quality-cache.outputs.cache-hit != 'true'"
     )
-    assert save["with"]["key"] == "${{ steps.rust-quality-cache.outputs.cache-primary-key }}"
-    names = list(steps)
+    assert desktop_save["with"]["key"] == "${{ steps.rust-quality-cache.outputs.cache-primary-key }}"
+    desktop_names = list(desktop_steps)
     for name in ("Check Rust formatting", "Run Rust clippy", "Run Rust tests"):
-        assert not {"if", "continue-on-error"} & steps[name].keys()
-        assert names.index(restore["name"]) < names.index(name) < names.index(save["name"])
+        assert not {"if", "continue-on-error"} & desktop_steps[name].keys()
+        assert (
+            desktop_names.index(desktop_restore["name"])
+            < desktop_names.index(name)
+            < desktop_names.index(desktop_save["name"])
+        )
+
+    audio = workflow["jobs"]["rust-audio"]
+    audio_steps = {step["name"]: step for step in audio["steps"]}
+    audio_restore = audio_steps["Restore Rust audio quality compilation cache"]
+    audio_save = audio_steps["Save trusted Rust audio quality compilation cache"]
+
+    assert "needs" not in audio
+    assert audio_restore["uses"] == "actions/cache/restore@v6"
+    assert "if" not in audio_restore
+    assert audio_save["uses"] == "actions/cache/save@v6"
+    assert " ".join(audio_save["if"].split()) == (
+        "success() && github.repository == 'MyButtermilk/Scriber' && "
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+        "steps.rust-audio-quality-cache.outputs.cache-hit != 'true'"
+    )
+    assert audio_save["with"]["key"] == "${{ steps.rust-audio-quality-cache.outputs.cache-primary-key }}"
+    audio_names = list(audio_steps)
     for name in (
         "Check standalone audio formatting",
         "Build and stage the standalone audio worker",
         "Run standalone audio clippy",
         "Run standalone audio tests",
+        "Verify LocalVQE against pinned upstream reference",
     ):
-        assert not {"if", "continue-on-error"} & steps[name].keys()
-        assert names.index(restore["name"]) < names.index(name) < names.index(save["name"])
-    assert names.index("Build and stage the standalone audio worker") < names.index("Run Rust clippy")
+        assert not {"if", "continue-on-error"} & audio_steps[name].keys()
+        assert (
+            audio_names.index(audio_restore["name"]) < audio_names.index(name) < audio_names.index(audio_save["name"])
+        )
     assert (
-        "scripts/stage_audio_worker.mjs --profile debug" in steps["Build and stage the standalone audio worker"]["run"]
+        "scripts/stage_audio_worker.mjs --profile debug"
+        in audio_steps["Build and stage the standalone audio worker"]["run"]
     )
 
 
 def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_credentials() -> None:
     workflow = yaml.safe_load(QUALITY_WORKFLOW.read_text(encoding="utf-8"))
-    rust = workflow["jobs"]["rust"]
-    steps = {step["name"]: step for step in rust["steps"]}
-    environment = steps["Identify Rust quality compilation environment"]["run"]
-    restore = steps["Restore Rust quality compilation cache"]["with"]
-    save = steps["Save trusted Rust quality compilation cache"]["with"]
+    desktop = workflow["jobs"]["rust-desktop"]
+    desktop_steps = {step["name"]: step for step in desktop["steps"]}
+    desktop_env = desktop_steps["Identify Rust quality compilation environment"]["run"]
+    desktop_restore = desktop_steps["Restore Rust desktop quality compilation cache"]["with"]
+    desktop_save = desktop_steps["Save trusted Rust desktop quality compilation cache"]["with"]
 
-    assert rust["env"]["CARGO_INCREMENTAL"] == "1"
+    assert desktop["env"]["CARGO_INCREMENTAL"] == "1"
     for identity in (
         "rustc --version --verbose",
         "node --version",
@@ -95,11 +120,12 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         "$env:CARGO_ENCODED_RUSTFLAGS",
         "$env:RUSTDOCFLAGS",
     ):
-        assert identity in environment
-    assert "IsNullOrWhiteSpace" in environment
-    assert "throw" in environment
-    key = restore["key"]
-    assert "steps.rust-quality-environment.outputs.identity" in key
+        assert identity in desktop_env
+    assert "IsNullOrWhiteSpace" in desktop_env
+    assert "throw" in desktop_env
+    desktop_key = desktop_restore["key"]
+    assert "scriber-rust-desktop-quality-v1-" in desktop_key
+    assert "steps.rust-quality-environment.outputs.identity" in desktop_key
     for path in (
         ".node-version",
         "Frontend/src-tauri/Cargo.toml",
@@ -114,6 +140,38 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         ".cargo/config.toml",
         "Frontend/src-tauri/.cargo/config",
         "Frontend/src-tauri/.cargo/config.toml",
+        ".github/workflows/quality-gates.yml",
+    ):
+        assert f"'{path}'" in desktop_key
+    assert "github.sha" not in desktop_key
+    assert "restore-keys" not in desktop_restore
+    assert desktop_restore["path"] == desktop_save["path"]
+
+    audio = workflow["jobs"]["rust-audio"]
+    audio_steps = {step["name"]: step for step in audio["steps"]}
+    audio_env = audio_steps["Identify Rust audio quality compilation environment"]["run"]
+    audio_restore = audio_steps["Restore Rust audio quality compilation cache"]["with"]
+    audio_save = audio_steps["Save trusted Rust audio quality compilation cache"]["with"]
+    assert audio["env"]["CARGO_INCREMENTAL"] == "1"
+    for identity in (
+        "rustc --version --verbose",
+        "$env:RUNNER_OS",
+        "$env:RUNNER_ARCH",
+        "$env:ImageOS",
+        "$env:ImageVersion",
+        "$env:CARGO_INCREMENTAL",
+        "$env:RUSTFLAGS",
+        "$env:CARGO_ENCODED_RUSTFLAGS",
+        "$env:RUSTDOCFLAGS",
+    ):
+        assert identity in audio_env
+    audio_key = audio_restore["key"]
+    assert "scriber-rust-audio-quality-v1-" in audio_key
+    assert "steps.rust-audio-quality-environment.outputs.identity" in audio_key
+    for path in (
+        ".cargo/config",
+        ".cargo/config.toml",
+        "native/scriber-localvqe/**",
         "native/scriber-audio-sidecar/Cargo.toml",
         "native/scriber-audio-sidecar/Cargo.lock",
         "native/scriber-audio-sidecar/build.rs",
@@ -121,30 +179,33 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         "scripts/stage_audio_worker.mjs",
         ".github/workflows/quality-gates.yml",
     ):
-        assert f"'{path}'" in key
-    assert "github.sha" not in key
-    assert "restore-keys" not in restore
-    assert restore["path"] == save["path"]
-    assert set(restore["path"].splitlines()) == {
-        "~/.cargo/registry/index",
-        "~/.cargo/registry/cache",
-        "~/.cargo/registry/src",
-        "~/.cargo/git/db",
-        "Frontend/src-tauri/target/debug/.fingerprint",
-        "Frontend/src-tauri/target/debug/build",
-        "Frontend/src-tauri/target/debug/deps",
-        "Frontend/src-tauri/target/debug/incremental",
-    }
+        assert f"'{path}'" in audio_key
+    assert "github.sha" not in audio_key
+    assert "restore-keys" not in audio_restore
+    assert audio_restore["path"] == audio_save["path"]
+    for restore in (desktop_restore, audio_restore):
+        assert set(restore["path"].splitlines()) == {
+            "~/.cargo/registry/index",
+            "~/.cargo/registry/cache",
+            "~/.cargo/registry/src",
+            "~/.cargo/git/db",
+            "Frontend/src-tauri/target/debug/.fingerprint",
+            "Frontend/src-tauri/target/debug/build",
+            "Frontend/src-tauri/target/debug/deps",
+            "Frontend/src-tauri/target/debug/incremental",
+        }
 
 
 def test_quality_gates_reuse_validated_frontend_node_modules_cache_and_save_only_on_main() -> None:
     workflow = yaml.safe_load(QUALITY_WORKFLOW.read_text(encoding="utf-8"))
     frontend_steps = {step["name"]: step for step in workflow["jobs"]["frontend"]["steps"]}
-    rust_steps = {step["name"]: step for step in workflow["jobs"]["rust"]["steps"]}
+    rust_steps = {step["name"]: step for step in workflow["jobs"]["rust-desktop"]["steps"]}
+    audio_steps = {step["name"]: step for step in workflow["jobs"]["rust-audio"]["steps"]}
     assert frontend_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
     assert frontend_steps["Set up cached frontend dependencies"]["with"] == {"publish-cache": "true"}
     assert rust_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
     assert rust_steps["Set up cached frontend dependencies"].get("with", {}).get("publish-cache", "false") == "false"
+    assert "Set up cached frontend dependencies" not in audio_steps
 
     action = yaml.safe_load(
         (REPO_ROOT / ".github" / "actions" / "setup-frontend-deps" / "action.yml").read_text(encoding="utf-8")

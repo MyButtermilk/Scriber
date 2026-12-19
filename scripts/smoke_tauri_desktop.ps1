@@ -194,7 +194,6 @@ function Wait-NewBackendListener {
 
     $deadline = (Get-Date).AddSeconds($DeadlineSec)
     while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 500
         $newProcesses = @(
             Get-ManagedBackendProcesses |
                 Where-Object { $BaselinePids -notcontains [int]$_.ProcessId }
@@ -211,6 +210,7 @@ function Wait-NewBackendListener {
                 }
             }
         }
+        Start-Sleep -Milliseconds 150
     }
     throw "No managed backend listener appeared within ${DeadlineSec}s."
 }
@@ -223,7 +223,6 @@ function Wait-NewBackendProcess {
 
     $deadline = (Get-Date).AddSeconds($DeadlineSec)
     while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 500
         $newProcess = Get-ManagedBackendProcesses |
             Where-Object { $BaselinePids -notcontains [int]$_.ProcessId } |
             Select-Object -First 1
@@ -233,6 +232,7 @@ function Wait-NewBackendProcess {
                 Name = $newProcess.Name
             }
         }
+        Start-Sleep -Milliseconds 150
     }
     throw "No managed backend process appeared within ${DeadlineSec}s."
 }
@@ -251,9 +251,9 @@ function Wait-BackendHealth {
             if ($health.ok -and $health.runtimeMode -eq $ExpectedRuntimeMode -and $health.apiVersion) {
                 return $health
             }
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 150
         } catch {
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 150
         }
     }
     throw "Backend on port $Port did not return $ExpectedRuntimeMode health."
@@ -612,7 +612,7 @@ function Wait-BackendState {
             }
             $lastState = $_.Exception.Message
         }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 150
     } while ((Get-Date) -lt $deadline)
 
     $lastStateJson = try { $lastState | ConvertTo-Json -Compress -Depth 4 } catch { [string]$lastState }
@@ -1537,7 +1537,7 @@ function Wait-FrontendReady {
         } catch {
             # Backend may still be waiting for the first WebView request.
         }
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 150
     }
 
     throw "Tauri WebView did not report frontend-ready within ${DeadlineSec}s."

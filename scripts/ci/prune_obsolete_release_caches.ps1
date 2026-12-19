@@ -108,6 +108,7 @@ $obsoletePatterns = @(
     '^scriber-backend-runtime-Windows-',
     '^scriber-ffmpeg-profile-b-msys2-n7\.0-v[23]-Windows$',
     '^scriber-rust-release-v2-Windows-',
+    '^scriber-rust-quality-v1-',
     '^scriber-tauri-app-binary-v1-Windows-',
     '^setup-python-',
     '^node-cache-(?!Windows-x64-npm-)'
@@ -127,7 +128,8 @@ $rollingFamilies = @(
     [pscustomobject]@{ Name = 'python-wheelhouse'; Pattern = '^scriber-python-wheelhouse-v2-Windows-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'rust-dependencies'; Pattern = '^scriber-rust-dependencies-v1-Windows-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'shell-incremental'; Pattern = '^scriber-shell-incremental-v1-Windows-[0-9a-f]{64}-[0-9a-f]{64}$'; Retain = $RetainPerRollingFamily },
-    [pscustomobject]@{ Name = 'rust-quality'; Pattern = '^scriber-rust-quality-v1-'; Retain = $RetainPerRollingFamily },
+    [pscustomobject]@{ Name = 'rust-desktop-quality'; Pattern = '^scriber-rust-desktop-quality-v1-'; Retain = $RetainPerRollingFamily },
+    [pscustomobject]@{ Name = 'rust-audio-quality'; Pattern = '^scriber-rust-audio-quality-v1-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'python-quality'; Pattern = '^scriber-python-quality-venv-v1-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'cpython'; Pattern = '^scriber-cpython-v1-Windows-X64-'; Retain = $RetainPerRollingFamily },
     [pscustomobject]@{ Name = 'diarization'; Pattern = '^scriber-rust-diarization-sidecar-Windows-'; Retain = $RetainPerRollingFamily },

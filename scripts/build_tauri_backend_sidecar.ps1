@@ -3884,6 +3884,7 @@ Invoke-TimedStep -Label "backend-runtime-cache-key" -Command {
 }
 $runtimeCacheKey = $script:BackendRuntimeCacheKey
 $applicationLayerKey = $script:BackendApplicationLayerKey
+$directCacheToTarget = $false
 
 if ($cacheEnabled) {
     Invoke-TimedStep -Label "sidecar-cache-key" -Command {
@@ -4025,8 +4026,17 @@ if ($cacheEnabled) {
         }
     }
     if ($backendCacheValid) {
-        Invoke-TimedStep -Label "sidecar-cache-restore" -Command {
-            Copy-DirectoryContents -SourceDir $cachedSidecarDir -TargetDir (Join-Path $DistRoot "scriber-backend") -TargetLabel "Restored sidecar dist target"
+        if ($CopyToTauriRelease) {
+            Invoke-TimedStep -Label "sidecar-cache-restore" -Command {
+                $targetDir = Join-Path $RepoRoot "Frontend\src-tauri\target\release\backend"
+                Copy-DirectoryContents -SourceDir $cachedSidecarDir -TargetDir $targetDir -TargetLabel "Tauri release backend target"
+                $script:CopiedToTauriRelease = $targetDir
+            }
+            $directCacheToTarget = $true
+        } else {
+            Invoke-TimedStep -Label "sidecar-cache-restore" -Command {
+                Copy-DirectoryContents -SourceDir $cachedSidecarDir -TargetDir (Join-Path $DistRoot "scriber-backend") -TargetLabel "Restored sidecar dist target"
+            }
         }
         $cacheHit = $true
         $runtimeCacheHit = $true
@@ -4338,7 +4348,11 @@ if (-not $cacheHit) {
     }
 }
 
-$sidecarDir = Join-Path $DistRoot "scriber-backend"
+$sidecarDir = if ($directCacheToTarget) {
+    $script:CopiedToTauriRelease
+} else {
+    Join-Path $DistRoot "scriber-backend"
+}
 $sidecarExe = Join-Path $sidecarDir "scriber-backend.exe"
 if (-not (Test-Path $sidecarExe)) {
     $sidecarExe = Join-Path $sidecarDir "scriber-backend"
@@ -4415,15 +4429,19 @@ $rustAudioSidecarCopied = $null
 $rustDiarizationSidecarCopied = $null
 
 if ($CopyToTauriRelease) {
-    Invoke-TimedStep -Label "copy-to-tauri-release" -Command {
-        $targetDir = Join-Path $RepoRoot "Frontend\src-tauri\target\release\backend"
-        Copy-DirectoryContents -SourceDir $sidecarDir -TargetDir $targetDir -TargetLabel "Tauri release backend target"
-        if (-not (Test-BackendRuntimeLayer -RuntimeDir $targetDir -ExpectedCacheKey $runtimeCacheKey)) {
-            throw "The Tauri release backend contains a missing, extra, or modified frozen runtime file."
+    if ($directCacheToTarget) {
+        $copiedTo = $script:CopiedToTauriRelease
+    } else {
+        Invoke-TimedStep -Label "copy-to-tauri-release" -Command {
+            $targetDir = Join-Path $RepoRoot "Frontend\src-tauri\target\release\backend"
+            Copy-DirectoryContents -SourceDir $sidecarDir -TargetDir $targetDir -TargetLabel "Tauri release backend target"
+            if (-not (Test-BackendRuntimeLayer -RuntimeDir $targetDir -ExpectedCacheKey $runtimeCacheKey)) {
+                throw "The Tauri release backend contains a missing, extra, or modified frozen runtime file."
+            }
+            $script:CopiedToTauriRelease = $targetDir
         }
-        $script:CopiedToTauriRelease = $targetDir
+        $copiedTo = $script:CopiedToTauriRelease
     }
-    $copiedTo = $script:CopiedToTauriRelease
 }
 
 if ($BundleRustAudioSidecar) {
@@ -4687,8 +4705,12 @@ if ($CopyToTauriRelease) {
         -RustDiarizationSidecarCopied $rustDiarizationSidecarCopied `
         -LocalPolishingRuntimePrepared $localPolishingRuntimePrepared `
         -CopiedTo $copiedTo
-    if (Test-Path -LiteralPath $copiedTo -PathType Container) {
-        Copy-Item -LiteralPath $metadataPath -Destination (Join-Path $copiedTo "sidecar-build-metadata.json") -Force
+    $targetMetadataPath = Join-Path $copiedTo "sidecar-build-metadata.json"
+    if (
+        (Test-Path -LiteralPath $copiedTo -PathType Container) -and
+        (-not [string]::Equals($metadataPath, $targetMetadataPath, [System.StringComparison]::OrdinalIgnoreCase))
+    ) {
+        Copy-Item -LiteralPath $metadataPath -Destination $targetMetadataPath -Force
     }
 } else {
     $metadataPath = Write-SidecarBuildMetadata `

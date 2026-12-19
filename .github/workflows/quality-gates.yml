@@ -64,8 +64,8 @@ jobs:
         working-directory: Frontend
         run: npm run build
 
-  rust:
-    name: Rust fmt, clippy, and tests
+  rust-desktop:
+    name: Rust desktop fmt, clippy, and tests
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -80,9 +80,12 @@ jobs:
       - name: Build frontend assets for Tauri gates
         working-directory: Frontend
         run: npm run build
-      - name: Create placeholder backend resource directory
+      - name: Create placeholder desktop bundle inputs
         shell: pwsh
-        run: New-Item -ItemType Directory -Force Frontend\src-tauri\target\release\backend | Out-Null
+        run: |
+          New-Item -ItemType Directory -Force Frontend\src-tauri\target\release\backend | Out-Null
+          New-Item -ItemType Directory -Force Frontend\src-tauri\resources\audio-sidecar | Out-Null
+          Set-Content -LiteralPath Frontend\src-tauri\resources\audio-sidecar\scriber-audio-sidecar-x86_64-pc-windows-msvc.exe -Value "" -NoNewline
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@35a842e360814583e976785eeda0bd0655cb8e83 # 1.97.0
         with:
@@ -108,7 +111,7 @@ jobs:
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity)
           $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
           "identity=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-      - name: Restore Rust quality compilation cache
+      - name: Restore Rust desktop quality compilation cache
         id: rust-quality-cache
         uses: actions/cache/restore@v6
         with:
@@ -123,32 +126,17 @@ jobs:
             Frontend/src-tauri/target/debug/build
             Frontend/src-tauri/target/debug/deps
             Frontend/src-tauri/target/debug/incremental
-          key: scriber-rust-quality-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-quality-environment.outputs.identity }}-${{ hashFiles('.node-version', 'Frontend/src-tauri/Cargo.toml', 'Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml', 'Frontend/src-tauri/crates/scriber-shell-core/build.rs', 'Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml', 'Frontend/src-tauri/Cargo.lock', 'Frontend/src-tauri/build.rs', 'Frontend/src-tauri/tauri.conf.json', 'Frontend/src-tauri/capabilities/**', '.cargo/config', '.cargo/config.toml', 'Frontend/src-tauri/.cargo/config', 'Frontend/src-tauri/.cargo/config.toml', 'native/scriber-localvqe/**', 'native/scriber-audio-sidecar/Cargo.toml', 'native/scriber-audio-sidecar/Cargo.lock', 'native/scriber-audio-sidecar/build.rs', 'native/scriber-audio-sidecar/windows-app-manifest.xml', 'scripts/stage_audio_worker.mjs', '.github/workflows/quality-gates.yml') }}
+          key: scriber-rust-desktop-quality-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-quality-environment.outputs.identity }}-${{ hashFiles('.node-version', 'Frontend/src-tauri/Cargo.toml', 'Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml', 'Frontend/src-tauri/crates/scriber-shell-core/build.rs', 'Frontend/src-tauri/crates/scriber-shell-core/windows-test-manifest.xml', 'Frontend/src-tauri/Cargo.lock', 'Frontend/src-tauri/build.rs', 'Frontend/src-tauri/tauri.conf.json', 'Frontend/src-tauri/capabilities/**', '.cargo/config', '.cargo/config.toml', 'Frontend/src-tauri/.cargo/config', 'Frontend/src-tauri/.cargo/config.toml', '.github/workflows/quality-gates.yml') }}
       - name: Check Rust formatting
         working-directory: Frontend/src-tauri
         run: cargo fmt --all -- --check
-      - name: Check standalone audio formatting
-        run: cargo fmt --manifest-path native/scriber-audio-sidecar/Cargo.toml -- --check
-      - name: Build and stage the standalone audio worker
-        shell: pwsh
-        run: |
-          cargo build --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target
-          if ($LASTEXITCODE -ne 0) { throw "Standalone audio worker build failed." }
-          node scripts/stage_audio_worker.mjs --profile debug
-          if ($LASTEXITCODE -ne 0) { throw "Standalone audio worker identity or staging failed." }
       - name: Run Rust clippy
         working-directory: Frontend/src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run Rust tests
         working-directory: Frontend/src-tauri
         run: cargo test --locked --all-targets
-      - name: Run standalone audio clippy
-        run: cargo clippy --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target --all-targets -- -D warnings
-      - name: Run standalone audio tests
-        run: cargo test --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target
-      - name: Verify LocalVQE against pinned upstream reference
-        run: cargo test --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target -p scriber-localvqe
-      - name: Save trusted Rust quality compilation cache
+      - name: Save trusted Rust desktop quality compilation cache
         if: >-
           success() &&
           github.repository == 'MyButtermilk/Scriber' &&
@@ -166,3 +154,86 @@ jobs:
             Frontend/src-tauri/target/debug/deps
             Frontend/src-tauri/target/debug/incremental
           key: ${{ steps.rust-quality-cache.outputs.cache-primary-key }}
+
+  rust-audio:
+    name: Rust audio and LocalVQE fmt, clippy, and tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "1"
+    steps:
+      - name: Checkout exact source revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@35a842e360814583e976785eeda0bd0655cb8e83 # 1.97.0
+        with:
+          components: rustfmt, clippy
+      - name: Identify Rust audio quality compilation environment
+        id: rust-audio-quality-environment
+        shell: pwsh
+        run: |
+          $compiler = (& rustc --version --verbose) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "Could not identify the Rust compiler." }
+          foreach ($value in @($env:ImageOS, $env:ImageVersion, $compiler)) {
+            if ([string]::IsNullOrWhiteSpace($value)) {
+              throw "The Rust audio quality cache requires the exact hosted image and toolchain identity."
+            }
+          }
+          $identity = @(
+            $env:RUNNER_OS, $env:RUNNER_ARCH, $env:ImageOS, $env:ImageVersion,
+            $compiler, $env:CARGO_INCREMENTAL, $env:RUSTFLAGS,
+            $env:CARGO_ENCODED_RUSTFLAGS, $env:RUSTDOCFLAGS
+          ) -join "`n"
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity)
+          $hash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+          "identity=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Restore Rust audio quality compilation cache
+        id: rust-audio-quality-cache
+        uses: actions/cache/restore@v6
+        with:
+          # Compilation state for standalone audio worker and LocalVQE only.
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            Frontend/src-tauri/target/debug/.fingerprint
+            Frontend/src-tauri/target/debug/build
+            Frontend/src-tauri/target/debug/deps
+            Frontend/src-tauri/target/debug/incremental
+          key: scriber-rust-audio-quality-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-audio-quality-environment.outputs.identity }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'native/scriber-localvqe/**', 'native/scriber-audio-sidecar/Cargo.toml', 'native/scriber-audio-sidecar/Cargo.lock', 'native/scriber-audio-sidecar/build.rs', 'native/scriber-audio-sidecar/windows-app-manifest.xml', 'scripts/stage_audio_worker.mjs', '.github/workflows/quality-gates.yml') }}
+      - name: Check standalone audio formatting
+        run: cargo fmt --manifest-path native/scriber-audio-sidecar/Cargo.toml -- --check
+      - name: Build and stage the standalone audio worker
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target
+          if ($LASTEXITCODE -ne 0) { throw "Standalone audio worker build failed." }
+          node scripts/stage_audio_worker.mjs --profile debug
+          if ($LASTEXITCODE -ne 0) { throw "Standalone audio worker identity or staging failed." }
+      - name: Run standalone audio clippy
+        run: cargo clippy --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target --all-targets -- -D warnings
+      - name: Run standalone audio tests
+        run: cargo test --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target
+      - name: Verify LocalVQE against pinned upstream reference
+        run: cargo test --locked --manifest-path native/scriber-audio-sidecar/Cargo.toml --target-dir Frontend/src-tauri/target -p scriber-localvqe
+      - name: Save trusted Rust audio quality compilation cache
+        if: >-
+          success() &&
+          github.repository == 'MyButtermilk/Scriber' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.rust-audio-quality-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            Frontend/src-tauri/target/debug/.fingerprint
+            Frontend/src-tauri/target/debug/build
+            Frontend/src-tauri/target/debug/deps
+            Frontend/src-tauri/target/debug/incremental
+          key: ${{ steps.rust-audio-quality-cache.outputs.cache-primary-key }}

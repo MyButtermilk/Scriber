@@ -1187,7 +1187,12 @@ def test_release_cache_gc_retains_one_main_quality_gate_npm_store() -> None:
     assert "'refs/heads/main'" in non_main
     assert "node-cache-" in non_main
     assert "inaccessible-completed-ref-cache" in non_main
-    for family in ("scriber-rust-quality-v1-", "scriber-python-quality-venv-v1-"):
+    assert "'^scriber-rust-quality-v1-'" in obsolete
+    for family in (
+        "scriber-rust-desktop-quality-v1-",
+        "scriber-rust-audio-quality-v1-",
+        "scriber-python-quality-venv-v1-",
+    ):
         assert f"Pattern = '^{family}'" in rolling
 
 

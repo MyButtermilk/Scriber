@@ -120,10 +120,8 @@ def test_release_quality_suite_blocks_signing_after_parallel_packaging_preparati
     )
     assert names.index("Wait for attested cold backend product") < names.index("Download cold backend product")
     assert names.index("Download cold backend product") < names.index("Import cold backend product")
-    assert names.index("Import cold backend product") < names.index(
-        "Pre-stage cold backend sidecar into Tauri release target"
-    )
-    assert names.index("Pre-stage cold backend sidecar into Tauri release target") < names.index(product_gate["name"])
+    assert names.index("Import cold backend product") < names.index(product_gate["name"])
+    assert "Pre-stage cold backend sidecar into Tauri release target" not in names
     assert names.index(product_gate["name"]) < names.index(download["name"])
     assert names.index(download["name"]) < names.index("Import cold Tauri product")
     assert "--product backend" in next(step for step in steps if step.get("id") == "cold-backend-ready")["run"]

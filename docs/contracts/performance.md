@@ -287,13 +287,19 @@ Already implemented and should not be regressed:
   maintenance retains one active generation per rolling family, including both
   `scriber-frontend-quality-node-modules-v1-*` and
   `node-cache-Windows-x64-npm-*`.
-- `Python full suite` runs as three deterministic whole-file shards
-  (`Python full suite (1/3)`, `(2/3)`, and `(3/3)`) via
+- `Python full suite` runs as four deterministic whole-file shards
+  (`Python full suite (1/4)`–`(4/4)`) via
   `scripts/ci/shard_pytest_suite.py`, verifying partition completeness and
-  disjointness before invoking `pytest -n 4 --dist loadfile`. All three shards
-  are required in `scripts/ci/wait_release_quality_gates.py`. Shard 1 owns the
-  serial Windows host profile smoke and main-only Python quality environment
-  cache publication.
+  disjointness before invoking `pytest -n 4 --dist loadfile`. Rust quality
+  checks run as two parallel jobs with independent compilation caches:
+  `Rust desktop fmt, clippy, and tests` (`scriber-rust-desktop-quality-v1-*`,
+  using a placeholder externalBin path so it never compiles the standalone audio
+  worker) and `Rust audio and LocalVQE fmt, clippy, and tests`
+  (`scriber-rust-audio-quality-v1-*`, with no frontend dependency setup, running
+  real `stage_audio_worker.mjs --profile debug` self-tests plus `scriber-localvqe`).
+  All ten quality jobs are required in `scripts/ci/wait_release_quality_gates.py`.
+  Shard 1 owns the serial Windows host profile smoke and main-only Python
+  quality environment cache publication.
 - `scripts/ci/plan_release_windows_path.py` probes the exact backend sidecar and
   exact Tauri app binary products concurrently over Keep-Alive HTTPS (while
   `scripts/ci/resolve_official_release.py` resolves `commits/main` directly
@@ -301,11 +307,13 @@ Already implemented and should not be regressed:
   two-runner cold split whenever both exact products miss so backend
   recomposition and Tauri compilation run on separate 4-vCPU runners without
   contention; `build-windows` polls cold products every 2 seconds and pipelines
-  cold backend download, import, and `target\release\backend` pre-staging during
-  the Tauri compile wait so `build_windows.ps1` hits `targetCurrent=true` and
-  the final download transfers only the ~18 MiB Tauri binary pair. Single-runner
-  tag fallbacks still export the passive `scriber-release-build-dependencies`
-  snapshot after public release verification.
+  cold backend download and import during the Tauri compile wait so the final
+  download transfers only the ~18 MiB Tauri binary pair, while
+  `scripts/build_tauri_backend_sidecar.ps1` copies a validated backend cache
+  entry directly into `Frontend\src-tauri\target\release\backend` in one pass
+  without an intermediate `dist` copy. Single-runner tag fallbacks still export
+  the passive `scriber-release-build-dependencies` snapshot after public release
+  verification.
 - `release-qualification.yml` binds reused canonical main quality directly in
   `qualification-contract`'s API-owned job name
   `Verify pre-tag quality contract (main <run>/<attempt>)` instead of spawning
@@ -385,13 +393,14 @@ Already implemented and should not be regressed:
   `x86_64-pc-windows-msvc`. `build-windows` restores the `nsis-3.13` Tauri
   bundler cache and `Frontend/node_modules` before waiting on cold producers so
   they overlap producer compilation, polls cold product readiness every 2
-  seconds, and pipelines cold backend download, import, and sidecar pre-staging
-  while `prepare-tauri-cold` finishes.
+  seconds, and pipelines cold backend download and import while
+  `prepare-tauri-cold` finishes.
 - `Frontend\src-tauri\tauri.conf.json` and `-FastLocalInstaller` default to
   efficient NSIS `/SOLID bzip2` compression (`SetCompressor /SOLID "bzip2"` in
-  `installer-template.nsi`), matching the measured signed-tag production
-  variable `SCRIBER_NSIS_COMPRESSION=bzip2` while preserving explicit
-  `lzma`/`zlib`/`none` overrides.
+  `installer-template.nsi`), while signed-tag production releases may set
+  `SCRIBER_NSIS_COMPRESSION=zlib` for faster `makensis` packaging and 3–5×
+  faster NSIS decompression during installed smoke and user updates while
+  preserving explicit `bzip2`/`lzma`/`none` overrides.
 - `scripts/ci/github_release_api.py` uses thread-local HTTP/1.1 Keep-Alive
   connections with zero-timeout socket liveness checks before reuse,
   per-request deadline enforcement across pooled sockets, loopback HTTP

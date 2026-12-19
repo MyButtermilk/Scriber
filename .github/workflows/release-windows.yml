@@ -935,9 +935,8 @@ jobs:
             scriber-npm-package-store-v1-${{ runner.os }}-node-${{ hashFiles('.node-version') }}-
 
       # Pipeline the faster backend producer while Tauri is still compiling:
-      # download, import, and pre-stage target\release\backend during the idle
-      # Tauri wait so the final download transfers only the ~18 MiB Tauri pair
-      # and build_windows.ps1 hits targetCurrent=true.
+      # download and import the cold backend cache during the idle Tauri wait
+      # so the final download transfers only the ~18 MiB Tauri pair.
       - name: Wait for attested cold backend product
         id: cold-backend-ready
         if: >-
@@ -983,33 +982,6 @@ jobs:
             -RuntimeWorkflowFingerprint "${{ hashFiles('build/cache-keys/backend-runtime.txt') }}" `
             -SourceCommit "${{ github.sha }}" `
             -ProductRoot "build\cold-transfer\backend-product"
-
-      - name: Pre-stage cold backend sidecar into Tauri release target
-        id: cold-backend-prestage
-        if: >-
-          steps.cold-backend-import.outputs.usable == 'true' &&
-          steps.smoke-environment.outputs.usable == 'true'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $prestagePython = (Resolve-Path -LiteralPath "venv\Scripts\python.exe" -ErrorAction Stop).Path
-          $mediaToolsDir = "${{ steps.cold-backend-import.outputs.media-tools-dir }}"
-          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_tauri_backend_sidecar.ps1 `
-            -PythonPath $prestagePython `
-            -PythonRuntimeFlavor $env:SCRIBER_RELEASE_PYTHON_RUNTIME_FLAVOR `
-            -PythonJitMode $env:SCRIBER_RELEASE_PYTHON_JIT_MODE `
-            -PythonRuntimeLockPath packaging\cpython-windows-runtime-input-lock-v1.json `
-            -SkipFrontendBuild `
-            -BundleMediaTools `
-            -BundleRustAudioSidecar `
-            -BundleRustDiarizationSidecar `
-            -BundleLocalPolishingRuntime `
-            -CopyToTauriRelease `
-            -InstallPyInstaller `
-            -ValidateSlimMediaTools `
-            -MediaToolsDir $mediaToolsDir `
-            -ReuseSidecarIfUnchanged `
-            -ParallelizeRustDiarizationBuild
 
       - name: Wait for attested cold products
         id: cold-products-ready

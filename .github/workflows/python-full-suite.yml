@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   python-full-suite-1:
-    name: Python full suite (1/3)
+    name: Python full suite (1/4)
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -46,14 +46,14 @@ jobs:
           "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Run Python test suite shard 1/3
+      - name: Run Python test suite shard 1/4
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build\test-results | Out-Null
           .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
             --python .\venv\Scripts\python.exe `
             --shard-index 1 `
-            --shard-count 3 `
+            --shard-count 4 `
             --workers 4 `
             --junitxml build\test-results\python-full-suite-shard-1.xml
 
@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
 
   python-full-suite-2:
-    name: Python full suite (2/3)
+    name: Python full suite (2/4)
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -115,14 +115,14 @@ jobs:
           "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Run Python test suite shard 2/3
+      - name: Run Python test suite shard 2/4
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build\test-results | Out-Null
           .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
             --python .\venv\Scripts\python.exe `
             --shard-index 2 `
-            --shard-count 3 `
+            --shard-count 4 `
             --workers 4 `
             --junitxml build\test-results\python-full-suite-shard-2.xml
 
@@ -136,7 +136,7 @@ jobs:
           retention-days: 14
 
   python-full-suite-3:
-    name: Python full suite (3/3)
+    name: Python full suite (3/4)
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -173,14 +173,14 @@ jobs:
           "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
             Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Run Python test suite shard 3/3
+      - name: Run Python test suite shard 3/4
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force build\test-results | Out-Null
           .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
             --python .\venv\Scripts\python.exe `
             --shard-index 3 `
-            --shard-count 3 `
+            --shard-count 4 `
             --workers 4 `
             --junitxml build\test-results\python-full-suite-shard-3.xml
 
@@ -190,6 +190,64 @@ jobs:
         with:
           name: python-full-suite-shard-3-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/test-results/python-full-suite-shard-3.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+  python-full-suite-4:
+    name: Python full suite (4/4)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Prepare validated Python test environment
+        uses: ./.github/actions/setup-python-quality
+        with:
+          python-version: "3.15.3"
+
+      - name: Restore locked FFmpeg test runtime
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
+            -Repo MyButtermilk/Scriber `
+            -Tag ffmpeg-profile-b-n7.0-v4 `
+            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
+          $mediaTools = (Resolve-Path `
+            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
+          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
+            --media-tools-dir $mediaTools `
+            --profile B `
+            --require-lgpl `
+            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
+          if ($LASTEXITCODE -ne 0) {
+            throw "Locked FFmpeg test runtime validation failed."
+          }
+          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run Python test suite shard 4/4
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build\test-results | Out-Null
+          .\venv\Scripts\python.exe -m scripts.ci.shard_pytest_suite `
+            --python .\venv\Scripts\python.exe `
+            --shard-index 4 `
+            --shard-count 4 `
+            --workers 4 `
+            --junitxml build\test-results\python-full-suite-shard-4.xml
+
+      - name: Upload Python test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-full-suite-shard-4-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/test-results/python-full-suite-shard-4.xml
           if-no-files-found: warn
           retention-days: 14
 

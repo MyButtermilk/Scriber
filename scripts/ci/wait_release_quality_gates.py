@@ -29,10 +29,12 @@ JOB_PREFIXES = ("Exact-revision quality gates", "Reusable quality gates")
 REQUIRED_JOB_SUFFIXES = (
     "Repository-wide Python Ruff",
     "Frontend check, lint, test, and build",
-    "Rust fmt, clippy, and tests",
-    "Python tests and extended mypy / Python full suite (1/3)",
-    "Python tests and extended mypy / Python full suite (2/3)",
-    "Python tests and extended mypy / Python full suite (3/3)",
+    "Rust desktop fmt, clippy, and tests",
+    "Rust audio and LocalVQE fmt, clippy, and tests",
+    "Python tests and extended mypy / Python full suite (1/4)",
+    "Python tests and extended mypy / Python full suite (2/4)",
+    "Python tests and extended mypy / Python full suite (3/4)",
+    "Python tests and extended mypy / Python full suite (4/4)",
     "Python tests and extended mypy / Python real-browser integration",
     "Python tests and extended mypy / Python typecheck",
 )
