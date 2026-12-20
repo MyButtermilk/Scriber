@@ -446,7 +446,7 @@ def test_shell_ipc_does_not_couple_audio_and_overlay_domains(monkeypatch):
     assert max_active == 2
 
 
-def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
+def test_shell_ipc_response_ack_is_restricted_to_lifecycle_start_resources():
     request = json.dumps(
         {
             "apiVersion": "1",
@@ -468,18 +468,49 @@ def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
         newline_received=True,
     )
 
+    assert acknowledgement is not None
     assert json.loads(acknowledgement) == {
         "apiVersion": "1",
         "requestId": "request-123",
         "type": "responseAck",
     }
 
+    demoted_stop_request = json.dumps(
+        {
+            "apiVersion": "1",
+            "requestId": "request-124",
+            "command": "audioCaptureStop",
+        }
+    )
+    demoted_stop_response = json.dumps(
+        {
+            "apiVersion": "1",
+            "requestId": "request-124",
+            "success": True,
+            "payload": {"demotedToPrewarm": True, "prewarmId": "prewarm-124"},
+        }
+    )
+    demoted_ack = shell_ipc._response_ack_line(
+        demoted_stop_request,
+        demoted_stop_response,
+        newline_received=True,
+    )
+    assert demoted_ack is not None
+    assert json.loads(demoted_ack)["requestId"] == "request-124"
+
+    plain_stop_response = json.dumps(
+        {
+            "apiVersion": "1",
+            "requestId": "request-124",
+            "success": True,
+            "payload": {"demotedToPrewarm": False, "stopped": True},
+        }
+    )
+    assert shell_ipc._response_ack_line(demoted_stop_request, plain_stop_response, newline_received=True) is None
+
     failure = success.replace('"success": true', '"success": false')
-    assert json.loads(shell_ipc._response_ack_line(request, failure, newline_received=True)) == {
-        "apiVersion": "1",
-        "requestId": "request-123",
-        "type": "responseAck",
-    }
+    assert shell_ipc._response_ack_line(request, failure, newline_received=True) is None
+
     with pytest.raises(ValueError, match="requestId mismatch"):
         shell_ipc._response_ack_line(
             request,
@@ -495,14 +526,12 @@ def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
 
     non_lifecycle_request = request.replace("audioCaptureStart", "overlayShow")
     assert (
-        json.loads(
-            shell_ipc._response_ack_line(
-                non_lifecycle_request,
-                success,
-                newline_received=True,
-            )
-        )["requestId"]
-        == "request-123"
+        shell_ipc._response_ack_line(
+            non_lifecycle_request,
+            success,
+            newline_received=True,
+        )
+        is None
     )
 
 
@@ -755,7 +784,7 @@ def test_shell_ipc_windows_transport_reads_large_overlapped_response(monkeypatch
     assert json.loads(fake_kernel32.written) == {
         "apiVersion": "1",
         "requestId": "request-id",
-        "type": "responseAck",
+        "command": "ping",
     }
     assert response == response_line.rstrip("\n")
     assert json.loads(response)["payload"]["diagnostics"] == "x" * 5000
@@ -990,3 +1019,418 @@ def test_shell_ipc_windows_transport_drains_timed_out_write_before_cleanup(monke
         ("close", 456),
         ("close", 123),
     ]
+
+
+def test_shell_ipc_windows_transport_reuses_persistent_connection_and_buffer(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    shell_ipc._reset_diagnostics_for_tests()
+
+    class FakeCall:
+        def __init__(self, func):
+            self.func = func
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    class FakeKernel32:
+        def __init__(self):
+            self.create_file_calls = 0
+            self.create_event_calls = 0
+            self.close_calls = 0
+            self.write_calls = 0
+            self.last_request_id = ""
+            self.WaitNamedPipeW = FakeCall(lambda *_args: True)
+            self.CreateFileW = FakeCall(self._create_file)
+            self.CreateEventW = FakeCall(self._create_event)
+            self.WriteFile = FakeCall(self._write_file)
+            self.ReadFile = FakeCall(self._read_file)
+            self.ResetEvent = FakeCall(lambda *_args: True)
+            self.WaitForSingleObject = FakeCall(lambda *_args: 0)
+            self.GetOverlappedResult = FakeCall(lambda *_args: True)
+            self.CancelIoEx = FakeCall(lambda *_args: True)
+            self.CloseHandle = FakeCall(self._close_handle)
+
+        def _create_file(self, *_args):
+            self.create_file_calls += 1
+            return 100 + self.create_file_calls
+
+        def _create_event(self, *_args):
+            self.create_event_calls += 1
+            return 200 + self.create_event_calls
+
+        def _write_file(self, _handle, data, length, written_ptr, _overlapped):
+            self.write_calls += 1
+            n = int(getattr(length, "value", length))
+            req = json.loads(ctypes.string_at(data, n).decode("utf-8"))
+            self.last_request_id = req["requestId"]
+            ctypes.cast(written_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = n
+            return True
+
+        def _read_file(self, _handle, buffer, _buf_len, bytes_read_ptr, _overlapped):
+            resp = (
+                json.dumps(
+                    {
+                        "apiVersion": "1",
+                        "requestId": self.last_request_id,
+                        "success": True,
+                        "payload": {"visible": True},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            ctypes.memmove(buffer, resp, len(resp))
+            ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(resp)
+            return True
+
+        def _close_handle(self, *_args):
+            self.close_calls += 1
+            return True
+
+    large_buffer_allocs = 0
+    original_create_buffer = ctypes.create_string_buffer
+
+    def counting_create_buffer(value, *args):
+        nonlocal large_buffer_allocs
+        if isinstance(value, int) and value >= shell_ipc.MAX_RESPONSE_BYTES:
+            large_buffer_allocs += 1
+        return original_create_buffer(value, *args)
+
+    fake_kernel32 = FakeKernel32()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+    monkeypatch.setattr(ctypes, "create_string_buffer", counting_create_buffer)
+
+    for index in range(10):
+        request_line = (
+            json.dumps(
+                {
+                    "apiVersion": "1",
+                    "requestId": f"reuse-{index}",
+                    "command": "overlayShow",
+                },
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        response = shell_ipc._send_request_over_pipe_windows(
+            r"\\.\pipe\scriber-shell-reuse",
+            request_line,
+            1.0,
+        )
+        assert json.loads(response)["requestId"] == f"reuse-{index}"
+
+    assert fake_kernel32.create_file_calls == 1
+    assert fake_kernel32.create_event_calls == 1
+    assert large_buffer_allocs == 1
+    assert fake_kernel32.write_calls == 10
+    assert fake_kernel32.close_calls == 0
+    shell_ipc._reset_diagnostics_for_tests()
+    assert fake_kernel32.close_calls == 2
+
+
+def test_shell_ipc_windows_transport_reconnects_after_broken_persistent_pipe(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    shell_ipc._reset_diagnostics_for_tests()
+
+    class FakeCall:
+        def __init__(self, func):
+            self.func = func
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    class FakeKernel32:
+        def __init__(self):
+            self.last_error = 0
+            self.create_file_calls = 0
+            self.closed_handles: list[int] = []
+            self.write_calls = 0
+            self.last_request_id = ""
+            self.WaitNamedPipeW = FakeCall(lambda *_args: True)
+            self.CreateFileW = FakeCall(self._create_file)
+            self.CreateEventW = FakeCall(lambda *_args: 400 + self.create_file_calls)
+            self.WriteFile = FakeCall(self._write_file)
+            self.ReadFile = FakeCall(self._read_file)
+            self.ResetEvent = FakeCall(lambda *_args: True)
+            self.WaitForSingleObject = FakeCall(lambda *_args: 0)
+            self.GetOverlappedResult = FakeCall(lambda *_args: True)
+            self.CancelIoEx = FakeCall(lambda *_args: True)
+            self.CloseHandle = FakeCall(self._close_handle)
+
+        def _create_file(self, *_args):
+            self.create_file_calls += 1
+            self.last_error = 0
+            return 100 + self.create_file_calls
+
+        def _write_file(self, handle, data, length, written_ptr, _overlapped):
+            self.write_calls += 1
+            h = int(getattr(handle, "value", handle))
+            # Second write uses the stale pooled handle 101 and hits ERROR_NO_DATA (232).
+            if self.write_calls == 2 and h == 101:
+                self.last_error = 232
+                return False
+            self.last_error = 0
+            n = int(getattr(length, "value", length))
+            self.last_request_id = json.loads(ctypes.string_at(data, n).decode("utf-8"))["requestId"]
+            ctypes.cast(written_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = n
+            return True
+
+        def _read_file(self, _handle, buffer, _buf_len, bytes_read_ptr, _overlapped):
+            resp = (
+                json.dumps(
+                    {
+                        "apiVersion": "1",
+                        "requestId": self.last_request_id,
+                        "success": True,
+                        "payload": {},
+                    },
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            ctypes.memmove(buffer, resp, len(resp))
+            ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(resp)
+            return True
+
+        def _close_handle(self, handle):
+            self.closed_handles.append(int(getattr(handle, "value", handle)))
+            return True
+
+    fake_kernel32 = FakeKernel32()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: fake_kernel32.last_error, raising=False)
+
+    first = shell_ipc._send_request_over_pipe_windows(
+        r"\\.\pipe\scriber-shell-reconnect",
+        '{"apiVersion":"1","requestId":"r1","command":"overlayShow"}\n',
+        1.0,
+    )
+    second = shell_ipc._send_request_over_pipe_windows(
+        r"\\.\pipe\scriber-shell-reconnect",
+        '{"apiVersion":"1","requestId":"r2","command":"overlayHide"}\n',
+        1.0,
+    )
+
+    assert json.loads(first)["requestId"] == "r1"
+    assert json.loads(second)["requestId"] == "r2"
+    assert fake_kernel32.create_file_calls == 2
+    assert fake_kernel32.closed_handles == [401, 101]
+    shell_ipc._reset_diagnostics_for_tests()
+
+
+def test_shell_ipc_windows_transport_evicts_connection_after_framing_error(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    shell_ipc._reset_diagnostics_for_tests()
+
+    class FakeCall:
+        def __init__(self, func):
+            self.func = func
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    class FakeKernel32:
+        def __init__(self):
+            self.create_file_calls = 0
+            self.closed_handles: list[int] = []
+            self.read_calls = 0
+            self.WaitNamedPipeW = FakeCall(lambda *_args: True)
+            self.CreateFileW = FakeCall(self._create_file)
+            self.CreateEventW = FakeCall(lambda *_args: 500 + self.create_file_calls)
+            self.WriteFile = FakeCall(self._write_file)
+            self.ReadFile = FakeCall(self._read_file)
+            self.ResetEvent = FakeCall(lambda *_args: True)
+            self.WaitForSingleObject = FakeCall(lambda *_args: 0)
+            self.GetOverlappedResult = FakeCall(lambda *_args: True)
+            self.CancelIoEx = FakeCall(lambda *_args: True)
+            self.CloseHandle = FakeCall(self._close_handle)
+
+        def _create_file(self, *_args):
+            self.create_file_calls += 1
+            return 200 + self.create_file_calls
+
+        @staticmethod
+        def _write_file(_handle, _data, length, written_ptr, _overlapped):
+            n = int(getattr(length, "value", length))
+            ctypes.cast(written_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = n
+            return True
+
+        def _read_file(self, _handle, buffer, _buf_len, bytes_read_ptr, _overlapped):
+            self.read_calls += 1
+            # First call omits trailing newline -> framing error; second call succeeds.
+            resp = (
+                b'{"apiVersion":"1","requestId":"bad","success":true}'
+                if self.read_calls == 1
+                else b'{"apiVersion":"1","requestId":"good","success":true}\n'
+            )
+            ctypes.memmove(buffer, resp, len(resp))
+            ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(resp)
+            return True
+
+        def _close_handle(self, handle):
+            self.closed_handles.append(int(getattr(handle, "value", handle)))
+            return True
+
+    fake_kernel32 = FakeKernel32()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    with pytest.raises(ValueError, match="not newline delimited"):
+        shell_ipc._send_request_over_pipe_windows(
+            r"\\.\pipe\scriber-shell-framing",
+            '{"apiVersion":"1","requestId":"bad","command":"overlayShow"}\n',
+            1.0,
+        )
+
+    assert fake_kernel32.closed_handles == [501, 201]
+
+    response = shell_ipc._send_request_over_pipe_windows(
+        r"\\.\pipe\scriber-shell-framing",
+        '{"apiVersion":"1","requestId":"good","command":"overlayShow"}\n',
+        1.0,
+    )
+    assert json.loads(response)["requestId"] == "good"
+    assert fake_kernel32.create_file_calls == 2
+    shell_ipc._reset_diagnostics_for_tests()
+
+
+def test_shell_ipc_overlay_show_does_not_wait_on_concurrent_overlay_audio_level(monkeypatch):
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-test")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "secret-token")
+    shell_ipc._reset_diagnostics_for_tests()
+
+    assert shell_ipc._command_serialization_domain("overlayAudioLevel") == "overlay_audio"
+    assert shell_ipc._command_serialization_domain("overlayShow") == "overlay"
+    assert shell_ipc._command_serialization_domain("overlayHide") == "overlay"
+
+    entered = threading.Barrier(2)
+    responses: dict[str, dict] = {}
+    errors: list[BaseException] = []
+
+    def fake_transport(_pipe_name: str, request_line: str, _timeout_seconds: float) -> str:
+        request = json.loads(request_line)
+        entered.wait(timeout=0.4)
+        return json.dumps(
+            {
+                "apiVersion": "1",
+                "requestId": request["requestId"],
+                "success": True,
+                "errorCode": None,
+                "fallbackReason": None,
+                "timingsMs": {"total": 0.5},
+                "payload": {},
+            }
+        )
+
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", fake_transport)
+
+    def invoke(command: str) -> None:
+        try:
+            responses[command] = shell_ipc.call_shell_ipc(command, {"rms": 0.25}, timeout_seconds=0.5)
+        except BaseException as exc:  # pragma: no cover - failure diagnostic
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=invoke, args=("overlayAudioLevel",)),
+        threading.Thread(target=invoke, args=("overlayShow",)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert responses["overlayAudioLevel"]["success"] is True
+    assert responses["overlayShow"]["success"] is True
+    assert responses["overlayShow"]["clientTimingsMs"]["queue"] < 10.0
+
+
+def test_shell_ipc_overlay_audio_level_uses_dedicated_pipe_with_fallback(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    shell_ipc._reset_diagnostics_for_tests()
+
+    class FakeCall:
+        def __init__(self, func):
+            self.func = func
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    class FakeKernel32:
+        def __init__(self, *, audio_pipe_exists: bool):
+            self.audio_pipe_exists = audio_pipe_exists
+            self.last_error = 0
+            self.opened_pipes: list[str] = []
+            self.WaitNamedPipeW = FakeCall(self._wait_named_pipe)
+            self.CreateFileW = FakeCall(self._create_file)
+            self.CreateEventW = FakeCall(lambda *_args: 456)
+            self.WriteFile = FakeCall(self._write_file)
+            self.ReadFile = FakeCall(self._read_file)
+            self.ResetEvent = FakeCall(lambda *_args: True)
+            self.WaitForSingleObject = FakeCall(lambda *_args: 0)
+            self.GetOverlappedResult = FakeCall(lambda *_args: True)
+            self.CancelIoEx = FakeCall(lambda *_args: True)
+            self.CloseHandle = FakeCall(lambda *_args: True)
+
+        def _wait_named_pipe(self, pipe_name, *_args):
+            name = getattr(pipe_name, "value", pipe_name)
+            if not self.audio_pipe_exists and str(name).endswith("-audio"):
+                self.last_error = 2
+                return False
+            self.last_error = 0
+            return True
+
+        def _create_file(self, pipe_name, *_args):
+            name = str(getattr(pipe_name, "value", pipe_name))
+            self.opened_pipes.append(name)
+            self.last_error = 0
+            return 123
+
+        @staticmethod
+        def _write_file(_handle, _data, length, written_ptr, _overlapped):
+            n = int(getattr(length, "value", length))
+            ctypes.cast(written_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = n
+            return True
+
+        @staticmethod
+        def _read_file(_handle, buffer, _buf_len, bytes_read_ptr, _overlapped):
+            resp = b'{"apiVersion":"1","requestId":"audio-1","success":true,"payload":{}}\n'
+            ctypes.memmove(buffer, resp, len(resp))
+            ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(resp)
+            return True
+
+    fake_dedicated = FakeKernel32(audio_pipe_exists=True)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_dedicated, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: fake_dedicated.last_error, raising=False)
+    shell_ipc._send_request_over_pipe_windows(
+        r"\\.\pipe\scriber-shell-test",
+        '{"apiVersion":"1","requestId":"audio-1","command":"overlayAudioLevel","payload":{"rms":0.5}}\n',
+        0.5,
+    )
+    assert fake_dedicated.opened_pipes == [r"\\.\pipe\scriber-shell-test-audio"]
+
+    shell_ipc._reset_diagnostics_for_tests()
+    fake_fallback = FakeKernel32(audio_pipe_exists=False)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_fallback, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: fake_fallback.last_error, raising=False)
+    shell_ipc._send_request_over_pipe_windows(
+        r"\\.\pipe\scriber-shell-test",
+        '{"apiVersion":"1","requestId":"audio-1","command":"overlayAudioLevel","payload":{"rms":0.5}}\n',
+        0.5,
+    )
+    assert fake_fallback.opened_pipes == [r"\\.\pipe\scriber-shell-test"]
+    shell_ipc._reset_diagnostics_for_tests()

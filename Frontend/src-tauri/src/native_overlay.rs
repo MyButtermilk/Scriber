@@ -682,8 +682,9 @@ pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Resu
 fn handle_shell_command_now(command: &str, payload: &Value) -> Result<Value, String> {
     // Showing and hiding a WebView is a multi-step state transition. Shell IPC can serve
     // independent clients concurrently, and audio-level updates intentionally stay off the UI
-    // scheduler, so keep mutations in one owner-level lane instead of relying on transport order.
-    let _mutation_guard = if command == "overlayStatus" {
+    // scheduler and mutation lock because record_audio_level only updates last_rms and wakes
+    // win32_overlay::update_rms.
+    let _mutation_guard = if matches!(command, "overlayStatus" | "overlayAudioLevel") {
         None
     } else {
         Some(overlay_mutation_lock())

@@ -135,8 +135,47 @@ fn successful_lifecycle_start_response_retains_cleanup_ownership() {
         &delivery_request,
         &delivery_response.replace("\"success\":true", "\"success\":false"),
     )
-    .expect("failed responses are acknowledged too");
+    .expect("valid envelopes still produce a delivery record");
     assert_eq!(failure_delivery.lifecycle_start, None);
+    assert!(!failure_delivery.requires_ack());
+    assert!(delivery.requires_ack());
+
+    let demoted_stop_request = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "demoted-stop-1",
+        "command": "audioCaptureStop"
+    })
+    .to_string();
+    let demoted_stop_response = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "demoted-stop-1",
+        "success": true,
+        "payload": {"demotedToPrewarm": true, "prewarmId": "prewarm-demoted"}
+    })
+    .to_string();
+    let demoted_delivery = super::response_delivery(&demoted_stop_request, &demoted_stop_response)
+        .expect("demoted capture stop should retain prewarm ownership");
+    assert_eq!(
+        demoted_delivery.lifecycle_start,
+        Some(LifecycleStartResource::Prewarm(
+            "prewarm-demoted".to_string()
+        ))
+    );
+    assert!(demoted_delivery.requires_ack());
+
+    let ping_request = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "single-pass-ping",
+        "command": "ping",
+        "token": "secret",
+        "payload": {}
+    })
+    .to_string();
+    let (ping_response, ping_delivery) =
+        super::handle_shell_ipc_request_with_delivery(&ping_request, "secret", false);
+    let ping_value: serde_json::Value = serde_json::from_str(ping_response.trim()).unwrap();
+    assert_eq!(ping_value["success"], true);
+    assert!(!ping_delivery.expect("ping delivery").requires_ack());
 }
 
 #[test]
@@ -243,7 +282,7 @@ fn stalled_shell_ipc_client_does_not_block_a_second_request() {
 
 #[cfg(windows)]
 #[test]
-fn non_lifecycle_response_waits_for_request_bound_ack_not_client_close() {
+fn non_lifecycle_response_reuses_persistent_pipe_without_waiting_for_ack() {
     use std::{
         io::{BufRead, BufReader, Write},
         time::Duration,
@@ -253,38 +292,95 @@ fn non_lifecycle_response_waits_for_request_bound_ack_not_client_close() {
     let server = super::start_shell_ipc_server(config.clone(), |_| {})
         .expect("server should start")
         .expect("Windows server should be available");
-    let mut client = open_test_pipe(&config.pipe_name, Duration::from_secs(1));
-    let request = json!({
+    let client = open_test_pipe(&config.pipe_name, Duration::from_secs(1));
+    let mut reader = BufReader::new(client);
+
+    for index in 0..5 {
+        let request = json!({
+            "apiVersion": API_VERSION,
+            "requestId": format!("persistent-ping-{index}"),
+            "command": "ping",
+            "token": config.token,
+            "payload": {}
+        });
+        reader
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .expect("ping should be written on persistent pipe");
+
+        let mut response = String::new();
+        reader
+            .read_line(&mut response)
+            .expect("client should receive response on persistent pipe");
+        let response: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+        assert_eq!(response["requestId"], format!("persistent-ping-{index}"));
+        assert_eq!(response["success"], true);
+        assert_eq!(response["payload"]["pong"], true);
+    }
+
+    // Keeping this persistent client open must not block another concurrent client.
+    let next_client = open_test_pipe(&config.pipe_name, Duration::from_millis(250));
+    drop(next_client);
+    drop(reader);
+    drop(server);
+}
+
+#[cfg(windows)]
+#[test]
+fn audio_lane_pipe_serves_overlay_audio_level_and_rejects_other_commands() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        time::Duration,
+    };
+
+    let config = ShellIpcConfig::new();
+    let server = super::start_shell_ipc_server(config.clone(), |_| {})
+        .expect("server should start")
+        .expect("Windows server should be available");
+    let audio_pipe = super::shell_ipc_audio_lane_pipe_name(&config.pipe_name);
+    let client = open_test_pipe(&audio_pipe, Duration::from_secs(1));
+    let mut reader = BufReader::new(client);
+
+    let audio_request = json!({
         "apiVersion": API_VERSION,
-        "requestId": "slow-reader-ping",
+        "requestId": "audio-lane-1",
+        "command": "overlayAudioLevel",
+        "token": config.token,
+        "payload": {"rms": 0.42}
+    });
+    reader
+        .get_mut()
+        .write_all(format!("{audio_request}\n").as_bytes())
+        .expect("audio level should be written");
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .expect("audio lane should respond");
+    let parsed: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+    assert_eq!(parsed["requestId"], "audio-lane-1");
+    assert_eq!(parsed["success"], true);
+
+    let rejected_request = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "audio-lane-2",
         "command": "ping",
         "token": config.token,
         "payload": {}
     });
-    client
-        .write_all(format!("{request}\n").as_bytes())
-        .expect("ping should be written");
-
-    let mut response = String::new();
-    BufReader::new(&mut client)
+    reader
+        .get_mut()
+        .write_all(format!("{rejected_request}\n").as_bytes())
+        .expect("non-audio request should be written");
+    response.clear();
+    reader
         .read_line(&mut response)
-        .expect("client should receive the response");
-    let response: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
-    assert_eq!(response["requestId"], "slow-reader-ping");
-    assert_eq!(response["success"], true);
+        .expect("audio lane should reject non-audio command");
+    let parsed: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+    assert_eq!(parsed["requestId"], "audio-lane-2");
+    assert_eq!(parsed["success"], false);
+    assert_eq!(parsed["errorCode"], "unsupportedAudioLaneCommand");
 
-    let acknowledgement = json!({
-        "apiVersion": API_VERSION,
-        "requestId": "slow-reader-ping",
-        "type": "responseAck"
-    });
-    client
-        .write_all(format!("{acknowledgement}\n").as_bytes())
-        .expect("response acknowledgement should be written");
-
-    // Keeping this client handle open after ACK must not keep the server worker alive.
-    let next_client = open_test_pipe(&config.pipe_name, Duration::from_millis(250));
-    drop(next_client);
+    drop(reader);
     drop(server);
 }
 
@@ -319,6 +415,33 @@ fn shell_ipc_server_shutdown_does_not_flush_a_stalled_client() {
         .any(|message| message == "shell IPC server stopped"));
 
     drop(stalled_client);
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_ipc_server_shutdown_wakes_idle_workers_via_shutdown_event() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let config = ShellIpcConfig::new();
+    let (log_tx, log_rx) = mpsc::channel();
+    let server = super::start_shell_ipc_server(config, move |message| {
+        let _ = log_tx.send(message);
+    })
+    .expect("server should start")
+    .expect("Windows server should be available");
+
+    let started = Instant::now();
+    drop(server);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "idle overlapped workers should wake promptly via shutdown_event"
+    );
+    assert!(log_rx
+        .try_iter()
+        .any(|message| message == "shell IPC server stopped"));
 }
 
 #[test]

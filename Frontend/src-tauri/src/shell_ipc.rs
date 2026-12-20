@@ -29,10 +29,13 @@ const DEFAULT_CLIPBOARD_RETRY_DELAY_MS: u64 = 5;
 const DEFAULT_RESTORE_DELAY_MS: u64 = 1500;
 const DEFAULT_INJECT_DEADLINE_MS: u64 = 2_000;
 const CLIENT_READ_TIMEOUT_MS: u64 = 750;
+const CLIENT_WRITE_TIMEOUT_MS: u64 = 1_000;
 const CLIENT_RESPONSE_ACK_TIMEOUT_MS: u64 = 1_000;
 const MAX_RESPONSE_ACK_BYTES: usize = 1_024;
 const SHELL_IPC_CLIENT_WORKER_LIMIT: usize = 6;
 const SHELL_IPC_PIPE_INSTANCE_LIMIT: u32 = (SHELL_IPC_CLIENT_WORKER_LIMIT as u32) + 1;
+const SHELL_IPC_AUDIO_LANE_PIPE_SUFFIX: &str = "-audio";
+const SHELL_IPC_AUDIO_LANE_PIPE_INSTANCE_LIMIT: u32 = 2;
 const SHELL_IPC_SHUTDOWN_GRACE_MS: u64 = 1_000;
 const SHELL_IPC_SERVER_JOIN_GRACE_MS: u64 = 1_250;
 
@@ -113,28 +116,39 @@ impl ShellIpcConfig {
     }
 }
 
+#[allow(dead_code)]
+fn shell_ipc_audio_lane_pipe_name(pipe_name: &str) -> String {
+    format!("{pipe_name}{SHELL_IPC_AUDIO_LANE_PIPE_SUFFIX}")
+}
+
 pub struct ShellIpcServerHandle {
+    #[allow(dead_code)]
     pipe_name: String,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Option<Arc<EventHandle>>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for ShellIpcServerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(shutdown_event) = self.shutdown_event.as_ref() {
+            shutdown_event.set();
+        }
         if let Some(join_handle) = self.join_handle.take() {
             let deadline = Instant::now() + Duration::from_millis(SHELL_IPC_SERVER_JOIN_GRACE_MS);
             while !join_handle.is_finished() && Instant::now() < deadline {
-                // Retrying the wake closes the small race where the accept loop is between pipe
-                // instances when shutdown starts. Never turn Drop into an unbounded join.
-                wake_pipe_server(&self.pipe_name);
+                #[cfg(windows)]
+                if let Some(shutdown_event) = self.shutdown_event.as_ref() {
+                    shutdown_event.set();
+                }
                 thread::sleep(Duration::from_millis(5));
             }
             if join_handle.is_finished() {
                 let _ = join_handle.join();
             }
-        } else {
-            wake_pipe_server(&self.pipe_name);
         }
     }
 }
@@ -158,17 +172,21 @@ where
     L: FnMut(String) + Send + 'static,
 {
     let stop = Arc::new(AtomicBool::new(false));
+    let shutdown_event = Arc::new(EventHandle::new_manual_reset()?);
     let stop_for_thread = Arc::clone(&stop);
+    let shutdown_event_for_thread = Arc::clone(&shutdown_event);
     let pipe_name = config.pipe_name.clone();
-    let pipe_name_for_thread = pipe_name.clone();
     let join_handle = thread::Builder::new()
         .name("shell-ipc".to_string())
-        .spawn(move || run_shell_ipc_server(config, stop_for_thread, &mut log))
+        .spawn(move || {
+            run_shell_ipc_server(config, stop_for_thread, shutdown_event_for_thread, &mut log)
+        })
         .map_err(|err| format!("could not spawn shell IPC thread: {err}"))?;
 
     Ok(Some(ShellIpcServerHandle {
-        pipe_name: pipe_name_for_thread,
+        pipe_name,
         stop,
+        shutdown_event: Some(shutdown_event),
         join_handle: Some(join_handle),
     }))
 }
@@ -186,9 +204,20 @@ where
 }
 
 fn handle_shell_ipc_request(raw: &str, expected_token: &str) -> String {
-    contain_shell_ipc_request_panic(raw, || {
-        handle_shell_ipc_request_unchecked(raw, expected_token)
-    })
+    handle_shell_ipc_request_with_delivery(raw, expected_token, false).0
+}
+
+fn handle_shell_ipc_request_with_delivery(
+    raw: &str,
+    expected_token: &str,
+    audio_lane_only: bool,
+) -> (String, Option<ResponseDelivery>) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_shell_ipc_request_unchecked_with_delivery(raw, expected_token, audio_lane_only)
+    })) {
+        Ok(result) => result,
+        Err(_) => (sanitized_panic_response(raw), None),
+    }
 }
 
 fn contain_shell_ipc_request_panic<F>(raw: &str, dispatch: F) -> String
@@ -197,55 +226,103 @@ where
 {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(dispatch)) {
         Ok(response) => response,
-        Err(_) => {
-            let request = serde_json::from_str::<Value>(raw).ok();
-            let request_id = request
-                .as_ref()
-                .and_then(|request| request.get("requestId"))
-                .and_then(Value::as_str)
-                .map(|value| value.chars().take(128).collect::<String>())
-                .unwrap_or_default();
-            let command = request
-                .as_ref()
-                .and_then(|request| request.get("command"))
-                .and_then(Value::as_str)
-                .map(|value| value.chars().take(64).collect::<String>())
-                .unwrap_or_else(|| "unknown".to_string());
-            response_line(
-                &request_id,
-                false,
-                "internalCommandPanic",
-                &format!("shell command failed internally ({command})"),
-                Instant::now(),
-                json!({}),
-            )
+        Err(_) => sanitized_panic_response(raw),
+    }
+}
+
+fn sanitized_panic_response(raw: &str) -> String {
+    let request = serde_json::from_str::<Value>(raw).ok();
+    let request_id = request
+        .as_ref()
+        .and_then(|request| request.get("requestId"))
+        .and_then(Value::as_str)
+        .map(|value| value.chars().take(128).collect::<String>())
+        .unwrap_or_default();
+    let command = request
+        .as_ref()
+        .and_then(|request| request.get("command"))
+        .and_then(Value::as_str)
+        .map(|value| value.chars().take(64).collect::<String>())
+        .unwrap_or_else(|| "unknown".to_string());
+    response_line(
+        &request_id,
+        false,
+        "internalCommandPanic",
+        &format!("shell command failed internally ({command})"),
+        Instant::now(),
+        json!({}),
+    )
+}
+
+struct DispatchResponse {
+    success: bool,
+    error_code: String,
+    fallback_reason: String,
+    payload: Value,
+}
+
+impl DispatchResponse {
+    fn ok(payload: Value) -> Self {
+        Self {
+            success: true,
+            error_code: String::new(),
+            fallback_reason: String::new(),
+            payload,
+        }
+    }
+
+    fn err(code: impl Into<String>, reason: impl Into<String>, payload: Value) -> Self {
+        Self {
+            success: false,
+            error_code: code.into(),
+            fallback_reason: reason.into(),
+            payload,
+        }
+    }
+
+    fn from_sidecar(payload: Value, result: &AudioSidecarCallResult) -> Self {
+        Self {
+            success: result.success,
+            error_code: result.error_code.clone().unwrap_or_default(),
+            fallback_reason: result.fallback_reason.clone().unwrap_or_default(),
+            payload,
         }
     }
 }
 
-fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String {
+fn handle_shell_ipc_request_unchecked_with_delivery(
+    raw: &str,
+    expected_token: &str,
+    audio_lane_only: bool,
+) -> (String, Option<ResponseDelivery>) {
     let started = Instant::now();
     let parsed = serde_json::from_str::<Value>(raw);
     let request = match parsed {
         Ok(Value::Object(map)) => map,
         Ok(_) => {
-            return response_line(
-                "",
-                false,
-                "invalidRequest",
-                "request must be an object",
-                started,
-                json!({}),
+            return (
+                response_line(
+                    "",
+                    false,
+                    "invalidRequest",
+                    "request must be an object",
+                    started,
+                    json!({}),
+                ),
+                None,
             )
         }
         Err(_) => {
-            return response_line(
-                "",
-                false,
-                "invalidJson",
-                "request must be valid JSON",
-                started,
-                json!({}),
+            return (
+                response_line(
+                    "",
+                    false,
+                    "invalidJson",
+                    "request must be valid JSON",
+                    started,
+                    json!({}),
+                ),
+                None,
             )
         }
     };
@@ -259,13 +336,16 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         .and_then(Value::as_str)
         .unwrap_or_default();
     if api_version != API_VERSION {
-        return response_line(
-            request_id,
-            false,
-            "apiVersionMismatch",
-            "unsupported apiVersion",
-            started,
-            json!({}),
+        return (
+            response_line(
+                request_id,
+                false,
+                "apiVersionMismatch",
+                "unsupported apiVersion",
+                started,
+                json!({}),
+            ),
+            None,
         );
     }
 
@@ -274,13 +354,16 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         .and_then(Value::as_str)
         .unwrap_or_default();
     if provided_token != expected_token {
-        return response_line(
-            request_id,
-            false,
-            "unauthorized",
-            "invalid shell IPC token",
-            started,
-            json!({}),
+        return (
+            response_line(
+                request_id,
+                false,
+                "unauthorized",
+                "invalid shell IPC token",
+                started,
+                json!({}),
+            ),
+            build_response_delivery(api_version, request_id, "", false, &json!({})),
         );
     }
 
@@ -288,184 +371,151 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    if audio_lane_only && command != "overlayAudioLevel" {
+        return (
+            response_line(
+                request_id,
+                false,
+                "unsupportedAudioLaneCommand",
+                "audio lane only accepts overlayAudioLevel",
+                started,
+                json!({}),
+            ),
+            build_response_delivery(api_version, request_id, command, false, &json!({})),
+        );
+    }
+
     let payload = request.get("payload").unwrap_or(&Value::Null);
+    let dispatch = dispatch_shell_ipc_command(command, payload);
+    let delivery = build_response_delivery(
+        api_version,
+        request_id,
+        command,
+        dispatch.success,
+        &dispatch.payload,
+    );
+    let line = response_line(
+        request_id,
+        dispatch.success,
+        &dispatch.error_code,
+        &dispatch.fallback_reason,
+        started,
+        dispatch.payload,
+    );
+    (line, delivery)
+}
+
+fn dispatch_shell_ipc_command(command: &str, payload: &Value) -> DispatchResponse {
     match command {
-        "ping" => response_line(
-            request_id,
-            true,
-            "",
-            "",
-            started,
-            json!({
-                "pong": true,
-                "server": "tauri",
-            }),
-        ),
-        "capabilities" => response_line(
-            request_id,
-            true,
-            "",
-            "",
-            started,
-            json!({
-                "commands": [
-                    "ping",
-                    "capabilities",
-                    "benchmarkProviderReplayArm",
-                    "injectText",
-                    "setDiagnosticLoggingEnabled",
-                    "nativeDeviceEventsStatus",
-                    "audioEndpointInventory",
-                    "audioProbe",
-                    "audioCaptureStart",
-                    "audioCaptureStop",
-                    "audioCaptureArtifactRelease",
-                    "audioPrewarmStart",
-                    "audioPrewarmStatus",
-                    "audioPrewarmStop",
-                    "audioMeetingStart",
-                    "audioMeetingStatus",
-                    "audioMeetingPause",
-                    "audioMeetingResume",
-                    "audioMeetingStop",
-                    "meetingDetectionStatus",
-                    "outlookCredentialStore",
-                    "outlookCredentialStatus",
-                    "outlookCredentialDelete",
-                    "outlookAuthorizationCodeExchange",
-                    "outlookTokenAcquire",
-                    "overlayPrepare",
-                    "overlayShow",
-                    "overlayHide",
-                    "overlayAudioLevel",
-                    "overlayStatus",
-                    "postProcessingFallbackNotify",
-                    "liveMicErrorNotify",
-                    "dictationInsertionSkippedNotify",
-                ],
-                "textInjection": true,
-                "nativeDeviceEventsStatus": true,
-                "audioEndpointInventory": true,
-                "audioProbe": true,
-                "audioCapturePrototype": false,
-                "audioPrewarmPrototype": false,
-                "audioMeetingCapture": true,
-                "meetingDetection": cfg!(windows),
-                "audioSidecar": {
-                    "executableAvailable": audio_sidecar_executable_available(),
-                    "stdioProtocolVersion": "1",
-                },
-                "nativeOverlay": {
-                    "renderer": "tauri-webview",
-                    "windowLabel": crate::native_overlay::OVERLAY_WINDOW_LABEL,
-                },
-                "audioFrameProtocol": audio_frame_protocol_payload(),
-            }),
-        ),
+        "ping" => DispatchResponse::ok(json!({
+            "pong": true,
+            "server": "tauri",
+        })),
+        "capabilities" => DispatchResponse::ok(json!({
+            "commands": [
+                "ping",
+                "capabilities",
+                "benchmarkProviderReplayArm",
+                "injectText",
+                "setDiagnosticLoggingEnabled",
+                "nativeDeviceEventsStatus",
+                "audioEndpointInventory",
+                "audioProbe",
+                "audioCaptureStart",
+                "audioCaptureStop",
+                "audioCaptureArtifactRelease",
+                "audioPrewarmStart",
+                "audioPrewarmStatus",
+                "audioPrewarmStop",
+                "audioMeetingStart",
+                "audioMeetingStatus",
+                "audioMeetingPause",
+                "audioMeetingResume",
+                "audioMeetingStop",
+                "meetingDetectionStatus",
+                "outlookCredentialStore",
+                "outlookCredentialStatus",
+                "outlookCredentialDelete",
+                "outlookAuthorizationCodeExchange",
+                "outlookTokenAcquire",
+                "overlayPrepare",
+                "overlayShow",
+                "overlayHide",
+                "overlayAudioLevel",
+                "overlayStatus",
+                "postProcessingFallbackNotify",
+                "liveMicErrorNotify",
+                "dictationInsertionSkippedNotify",
+            ],
+            "textInjection": true,
+            "nativeDeviceEventsStatus": true,
+            "audioEndpointInventory": true,
+            "audioProbe": true,
+            "audioCapturePrototype": false,
+            "audioPrewarmPrototype": false,
+            "audioMeetingCapture": true,
+            "meetingDetection": cfg!(windows),
+            "audioSidecar": {
+                "executableAvailable": audio_sidecar_executable_available(),
+                "stdioProtocolVersion": "1",
+            },
+            "nativeOverlay": {
+                "renderer": "tauri-webview",
+                "windowLabel": crate::native_overlay::OVERLAY_WINDOW_LABEL,
+            },
+            "audioFrameProtocol": audio_frame_protocol_payload(),
+        })),
         "benchmarkProviderReplayArm" => {
             match crate::arm_benchmark_provider_replay_activation(payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(reason) => response_line(
-                    request_id,
-                    false,
-                    "benchmarkActivationArmRejected",
-                    &reason,
-                    started,
-                    json!({}),
-                ),
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(reason) => {
+                    DispatchResponse::err("benchmarkActivationArmRejected", reason, json!({}))
+                }
             }
         }
         "setDiagnosticLoggingEnabled" => match payload.get("enabled").and_then(Value::as_bool) {
             Some(enabled) => {
                 crate::diagnostic_logging::set_enabled(enabled);
-                response_line(
-                    request_id,
-                    true,
-                    "",
-                    "",
-                    started,
-                    json!({"enabled": enabled}),
-                )
+                DispatchResponse::ok(json!({"enabled": enabled}))
             }
-            None => response_line(
-                request_id,
-                false,
+            None => DispatchResponse::err(
                 "invalidDiagnosticLoggingSetting",
                 "enabled must be a boolean",
-                started,
                 json!({}),
             ),
         },
         "injectText" => {
             let _mutation_guard = inject_text_mutation_lock();
             match inject_text(payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(err) => response_line(
-                    request_id,
-                    false,
-                    err.code,
-                    &err.reason,
-                    started,
-                    err.payload,
-                ),
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
             }
         }
-        "nativeDeviceEventsStatus" => response_line(
-            request_id,
-            true,
-            "",
-            "",
-            started,
-            native_device_event_status_payload(),
-        ),
+        "nativeDeviceEventsStatus" => DispatchResponse::ok(native_device_event_status_payload()),
         "meetingDetectionStatus" => match detect_meeting_context() {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(err) => response_line(
-                request_id,
-                false,
-                "meetingDetectionUnavailable",
-                &err,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(err) => DispatchResponse::err("meetingDetectionUnavailable", err, json!({})),
         },
         "audioEndpointInventory" => match collect_native_capture_endpoint_inventory()
             .map_err(|err| ShellCommandError::new("audioEndpointInventoryFailed", err))
         {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioProbe" => match parse_audio_probe_options(payload).and_then(|options| {
             run_passive_audio_probe(options)
                 .map_err(|err| ShellCommandError::new("audioProbeFailed", err))
         }) {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "overlayPrepare" | "overlayShow" | "overlayHide" | "overlayAudioLevel"
         | "overlayStatus" => {
             match crate::native_overlay::handle_shell_command_on_ui_thread(command, payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(err) => response_line(
-                    request_id,
-                    false,
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(err) => DispatchResponse::err(
                     "overlayUnavailable",
-                    &err,
-                    started,
+                    err,
                     json!({
                         "renderer": "tauri-webview",
                         "windowLabel": crate::native_overlay::OVERLAY_WINDOW_LABEL,
@@ -475,39 +525,30 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         }
         "postProcessingFallbackNotify" => {
             match crate::native_overlay::show_post_processing_fallback_notification(payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(err) => response_line(
-                    request_id,
-                    false,
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(err) => DispatchResponse::err(
                     "desktopNotificationUnavailable",
-                    &err,
-                    started,
+                    err,
                     json!({ "accepted": false }),
                 ),
             }
         }
         "liveMicErrorNotify" => {
             match crate::native_overlay::show_live_mic_error_notification(payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(err) => response_line(
-                    request_id,
-                    false,
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(err) => DispatchResponse::err(
                     "desktopNotificationUnavailable",
-                    &err,
-                    started,
+                    err,
                     json!({ "accepted": false }),
                 ),
             }
         }
         "dictationInsertionSkippedNotify" => {
             match crate::native_overlay::show_dictation_insertion_skipped_notification(payload) {
-                Ok(payload) => response_line(request_id, true, "", "", started, payload),
-                Err(_) => response_line(
-                    request_id,
-                    false,
+                Ok(payload) => DispatchResponse::ok(payload),
+                Err(_) => DispatchResponse::err(
                     "desktopNotificationUnavailable",
                     "",
-                    started,
                     json!({ "accepted": false }),
                 ),
             }
@@ -520,23 +561,9 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                 );
                 let payload =
                     audio_capture_shell_payload(&options, result.payload.clone(), &result);
-                response_line(
-                    request_id,
-                    result.success,
-                    result.error_code.as_deref().unwrap_or(""),
-                    result.fallback_reason.as_deref().unwrap_or(""),
-                    started,
-                    payload,
-                )
+                DispatchResponse::from_sidecar(payload, &result)
             }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioCaptureStop" => match parse_audio_capture_stop_payload(payload) {
             Ok((stream_id, demote_to_prewarm)) => {
@@ -549,16 +576,9 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     }),
                 );
                 let payload = audio_capture_stop_shell_payload(result.payload.clone(), &result);
-                audio_sidecar_result_response_line(request_id, started, payload, &result)
+                DispatchResponse::from_sidecar(payload, &result)
             }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioCaptureArtifactRelease" => {
             match parse_audio_capture_artifact_release_payload(payload) {
@@ -567,21 +587,9 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                         "captureArtifactRelease",
                         json!({"leaseId": lease_id}),
                     );
-                    audio_sidecar_result_response_line(
-                        request_id,
-                        started,
-                        result.payload.clone(),
-                        &result,
-                    )
+                    DispatchResponse::from_sidecar(result.payload.clone(), &result)
                 }
-                Err(err) => response_line(
-                    request_id,
-                    false,
-                    err.code,
-                    &err.reason,
-                    started,
-                    err.payload,
-                ),
+                Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
             }
         }
         "audioPrewarmStart" => match parse_audio_capture_start_options(payload) {
@@ -592,23 +600,9 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                 );
                 let payload =
                     audio_prewarm_shell_payload(&options, result.payload.clone(), &result);
-                response_line(
-                    request_id,
-                    result.success,
-                    result.error_code.as_deref().unwrap_or(""),
-                    result.fallback_reason.as_deref().unwrap_or(""),
-                    started,
-                    payload,
-                )
+                DispatchResponse::from_sidecar(payload, &result)
             }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioPrewarmStop" => match parse_audio_prewarm_stop_payload(payload) {
             Ok(prewarm_id) => {
@@ -619,16 +613,9 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     }),
                 );
                 let payload = audio_prewarm_stop_shell_payload(result.payload.clone(), &result);
-                audio_sidecar_result_response_line(request_id, started, payload, &result)
+                DispatchResponse::from_sidecar(payload, &result)
             }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioPrewarmStatus" => match parse_audio_prewarm_stop_payload(payload) {
             Ok(prewarm_id) => {
@@ -639,124 +626,47 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                     }),
                 );
                 let payload = audio_prewarm_status_shell_payload(result.payload.clone(), &result);
-                response_line(
-                    request_id,
-                    result.success,
-                    result.error_code.as_deref().unwrap_or(""),
-                    result.fallback_reason.as_deref().unwrap_or(""),
-                    started,
-                    payload,
-                )
+                DispatchResponse::from_sidecar(payload, &result)
             }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioMeetingStart" | "audioMeetingResume" => match start_meeting_audio(payload) {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioMeetingStatus" => match status_meeting_audio(payload) {
-            Ok((payload, result)) => {
-                audio_sidecar_result_response_line(request_id, started, payload, &result)
-            }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Ok((payload, result)) => DispatchResponse::from_sidecar(payload, &result),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "audioMeetingPause" | "audioMeetingStop" => match stop_meeting_audio(payload) {
-            Ok((payload, result)) => {
-                audio_sidecar_result_response_line(request_id, started, payload, &result)
-            }
-            Err(err) => response_line(
-                request_id,
-                false,
-                err.code,
-                &err.reason,
-                started,
-                err.payload,
-            ),
+            Ok((payload, result)) => DispatchResponse::from_sidecar(payload, &result),
+            Err(err) => DispatchResponse::err(err.code, err.reason, err.payload),
         },
         "outlookCredentialStore" => match outlook_credential_store(payload) {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(reason) => response_line(
-                request_id,
-                false,
-                "outlookCredentialStoreFailed",
-                &reason,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(reason) => DispatchResponse::err("outlookCredentialStoreFailed", reason, json!({})),
         },
         "outlookCredentialStatus" => match outlook_credential_status() {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(reason) => response_line(
-                request_id,
-                false,
-                "outlookCredentialStatusFailed",
-                &reason,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(reason) => {
+                DispatchResponse::err("outlookCredentialStatusFailed", reason, json!({}))
+            }
         },
         "outlookCredentialDelete" => match outlook_credential_delete() {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(reason) => response_line(
-                request_id,
-                false,
-                "outlookCredentialDeleteFailed",
-                &reason,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(reason) => {
+                DispatchResponse::err("outlookCredentialDeleteFailed", reason, json!({}))
+            }
         },
         "outlookAuthorizationCodeExchange" => match outlook_token_request(payload, true) {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(reason) => response_line(
-                request_id,
-                false,
-                "outlookAuthorizationFailed",
-                &reason,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(reason) => DispatchResponse::err("outlookAuthorizationFailed", reason, json!({})),
         },
         "outlookTokenAcquire" => match outlook_token_request(payload, false) {
-            Ok(payload) => response_line(request_id, true, "", "", started, payload),
-            Err(reason) => response_line(
-                request_id,
-                false,
-                "outlookTokenAcquireFailed",
-                &reason,
-                started,
-                json!({}),
-            ),
+            Ok(payload) => DispatchResponse::ok(payload),
+            Err(reason) => DispatchResponse::err("outlookTokenAcquireFailed", reason, json!({})),
         },
-        _ => response_line(
-            request_id,
-            false,
-            "unknownCommand",
-            "unsupported shell IPC command",
-            started,
-            json!({}),
-        ),
+        _ => DispatchResponse::err("unknownCommand", "unsupported shell IPC command", json!({})),
     }
 }
 

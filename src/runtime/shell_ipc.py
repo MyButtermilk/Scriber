@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -20,6 +22,7 @@ DEFAULT_TIMEOUT_SECONDS = 0.75
 LIVE_MIC_START_TIMEOUT_SECONDS = 6.0
 MAX_RESPONSE_BYTES = 512 * 1024
 _RESPONSE_ACK_TYPE = "responseAck"
+_AUDIO_LANE_PIPE_SUFFIX = "-audio"
 _PIPE_NAME_PATTERN = re.compile(
     r"(?:\\\\){1,2}\.(?:\\){1,2}pipe(?:\\){1,2}scriber-shell-[A-Za-z0-9_.-]+",
     re.IGNORECASE,
@@ -43,6 +46,7 @@ _command_domain_locks = {
     "inject": threading.Lock(),
     "outlook": threading.Lock(),
     "overlay": threading.Lock(),
+    "overlay_audio": threading.Lock(),
 }
 
 
@@ -118,7 +122,9 @@ def call_shell_ipc(
         "payload": payload or {},
     }
     request_line = json.dumps(request, separators=(",", ":")) + "\n"
-    client_timings: dict[str, float] | None = {} if cleaned_command == "audioCaptureStart" else None
+    client_timings: dict[str, float] | None = (
+        {} if cleaned_command in {"audioCaptureStart", "overlayShow", "overlayHide"} else None
+    )
     try:
         response_line = _call_shell_ipc_ordered(
             cleaned_command,
@@ -382,6 +388,8 @@ def _command_serialization_domain(command: str) -> str | None:
     normalized = str(command or "").strip().lower()
     if normalized == "injecttext":
         return "inject"
+    if normalized == "overlayaudiolevel":
+        return "overlay_audio"
     if normalized.startswith("overlay"):
         return "overlay"
     if normalized.startswith("outlook"):
@@ -391,6 +399,10 @@ def _command_serialization_domain(command: str) -> str | None:
     if normalized == "audioprobe":
         return "audio"
     return None
+
+
+def _audio_lane_pipe_name(pipe_name: str) -> str:
+    return f"{pipe_name}{_AUDIO_LANE_PIPE_SUFFIX}"
 
 
 def _call_shell_ipc_ordered(
@@ -482,21 +494,47 @@ def _send_request_over_pipe_file(pipe_name: str, request_line: str) -> str:
         return response_line
 
 
+def _bounded_lifecycle_id(payload: dict[str, Any], field: str) -> str | None:
+    raw = payload.get(field)
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > 96:
+        return None
+    return cleaned
+
+
+def _response_requires_ack(request: dict[str, Any], response: dict[str, Any]) -> bool:
+    if response.get("success") is not True:
+        return False
+    payload = response.get("payload")
+    if not isinstance(payload, dict):
+        return False
+    command = request.get("command")
+    if command == "audioCaptureStart":
+        return _bounded_lifecycle_id(payload, "streamId") is not None
+    if command == "audioCaptureStop":
+        return bool(payload.get("demotedToPrewarm") is True and _bounded_lifecycle_id(payload, "prewarmId") is not None)
+    if command == "audioPrewarmStart":
+        return _bounded_lifecycle_id(payload, "prewarmId") is not None
+    if command in {"audioMeetingStart", "audioMeetingResume"}:
+        return _bounded_lifecycle_id(payload, "captureId") is not None
+    return False
+
+
 def _response_ack_line(
     request_line: str,
     response_line: str,
     *,
     newline_received: bool,
-) -> str:
-    """Build the request-bound ACK required by every complete shell response.
+) -> str | None:
+    """Build the request-bound ACK required for responses that allocate lifecycle resources.
 
     A closed pipe is ambiguous: it can mean either that the caller consumed the
     response or that a timed-out OVERLAPPED read was cancelled.  Rust therefore
-    retains cleanup ownership for successful audio starts until this request-bound
-    acknowledgement arrives. Other commands use the same acknowledgement to keep
-    the server from reclaiming a pipe while Python is still consuming the response,
-    but never gain audio rollback semantics. The acknowledgement is created only
-    after the complete newline-delimited response passes the envelope checks.
+    retains cleanup ownership for successful audio lifecycle starts until this
+    request-bound acknowledgement arrives. Non-lifecycle commands skip the extra
+    ACK round-trip so persistent pipes can immediately serve the next request.
     """
 
     request = json.loads(request_line)
@@ -522,6 +560,9 @@ def _response_ack_line(
     if not isinstance(response.get("success"), bool):
         raise ValueError("shell IPC response success must be bool")
 
+    if not _response_requires_ack(request, response):
+        return None
+
     return (
         json.dumps(
             {
@@ -537,6 +578,108 @@ def _response_ack_line(
 
 _WIN_IPC_CACHE: tuple[Any, Any, Any, Any, Any, int] | None = None
 _WIN_IPC_CACHE_LOCK = threading.Lock()
+
+
+class _StalePipeConnectionError(OSError):
+    """Raised when a reused persistent pipe handle has been disconnected by the peer."""
+
+
+class _WindowsPipeConnection:
+    __slots__ = ("event", "handle", "kernel32", "pipe_name", "response_buffer", "wintypes")
+
+    def __init__(
+        self,
+        pipe_name: str,
+        handle: int,
+        event: Any,
+        response_buffer: Any,
+        kernel32: Any,
+        wintypes: Any,
+    ) -> None:
+        self.pipe_name = pipe_name
+        self.handle: int | None = handle
+        self.event: Any = event
+        self.response_buffer = response_buffer
+        self.kernel32 = kernel32
+        self.wintypes = wintypes
+
+    def close(self) -> None:
+        event = self.event
+        handle = self.handle
+        self.event = None
+        self.handle = None
+        try:
+            if event is not None:
+                self.kernel32.CloseHandle(self.wintypes.HANDLE(event))
+        finally:
+            if handle is not None:
+                self.kernel32.CloseHandle(self.wintypes.HANDLE(handle))
+
+
+_WINDOWS_PIPE_POOL: dict[tuple[str, str], list[_WindowsPipeConnection]] = {}
+_WINDOWS_PIPE_POOL_LOCK = threading.Lock()
+
+
+def _checkout_windows_pipe_connection(
+    pool_key: tuple[str, str],
+    kernel32: Any,
+) -> _WindowsPipeConnection | None:
+    stale: list[_WindowsPipeConnection] = []
+    chosen: _WindowsPipeConnection | None = None
+    with _WINDOWS_PIPE_POOL_LOCK:
+        bucket = _WINDOWS_PIPE_POOL.get(pool_key)
+        while bucket:
+            candidate = bucket.pop()
+            if candidate.kernel32 is kernel32 and candidate.handle is not None and candidate.event is not None:
+                chosen = candidate
+                break
+            stale.append(candidate)
+        if bucket is not None and not bucket:
+            _WINDOWS_PIPE_POOL.pop(pool_key, None)
+    for item in stale:
+        item.close()
+    return chosen
+
+
+def _checkin_windows_pipe_connection(
+    pool_key: tuple[str, str],
+    conn: _WindowsPipeConnection,
+) -> None:
+    max_idle = 2 if pool_key[1] == "default" else 1
+    evicted: _WindowsPipeConnection | None = None
+    with _WINDOWS_PIPE_POOL_LOCK:
+        bucket = _WINDOWS_PIPE_POOL.setdefault(pool_key, [])
+        if len(bucket) < max_idle:
+            bucket.append(conn)
+        else:
+            evicted = conn
+    if evicted is not None:
+        evicted.close()
+
+
+def _close_windows_pipe_pool() -> None:
+    with _WINDOWS_PIPE_POOL_LOCK:
+        connections: list[_WindowsPipeConnection] = []
+        for bucket in _WINDOWS_PIPE_POOL.values():
+            connections.extend(bucket)
+        _WINDOWS_PIPE_POOL.clear()
+    for conn in connections:
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
+atexit.register(_close_windows_pipe_pool)
+
+
+def _extract_request_command(request_line: str) -> str:
+    try:
+        parsed = json.loads(request_line)
+    except Exception:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    command = parsed.get("command")
+    return command if isinstance(command, str) else ""
 
 
 def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
@@ -591,13 +734,21 @@ def _send_request_over_pipe_windows(
     open_existing = 3
     file_attribute_normal = 0x80
     file_flag_overlapped = 0x40000000
+    error_file_not_found = 2
+    error_broken_pipe = 109
     error_pipe_busy = 231
+    error_no_data = 232
+    error_pipe_not_connected = 233
     error_io_pending = 997
     error_more_data = 234
+    broken_pipe_errors = {error_broken_pipe, error_no_data, error_pipe_not_connected}
     wait_object_0 = 0
     wait_timeout = 258
     wait_failed = 0xFFFFFFFF
     deadline = time.monotonic() + max(0.05, timeout_seconds)
+    command = _extract_request_command(request_line)
+    domain_key = _command_serialization_domain(command) or "default"
+    preferred_pipe_name = _audio_lane_pipe_name(pipe_name) if domain_key == "overlay_audio" else pipe_name
 
     def remaining_ms() -> int:
         remaining = deadline - time.monotonic()
@@ -658,147 +809,210 @@ def _send_request_over_pipe_windows(
                 wintypes.BOOL(True),
             )
 
-    handle = invalid_handle_value
-    while handle == invalid_handle_value:
-        timeout_ms = remaining_ms()
-        if timeout_ms <= 0 or not kernel32.WaitNamedPipeW(wintypes.LPCWSTR(pipe_name), wintypes.DWORD(timeout_ms)):
-            raise OSError(ctypes.get_last_error(), "WaitNamedPipeW failed")
+    def open_connection(target_pipe: str) -> _WindowsPipeConnection:
+        active_pipe = target_pipe
+        handle = invalid_handle_value
+        while handle == invalid_handle_value:
+            timeout_ms = remaining_ms()
+            if timeout_ms <= 0:
+                raise OSError(ctypes.get_last_error(), "WaitNamedPipeW failed")
+            if not kernel32.WaitNamedPipeW(wintypes.LPCWSTR(active_pipe), wintypes.DWORD(timeout_ms)):
+                wait_error = ctypes.get_last_error()
+                if wait_error == error_file_not_found and active_pipe != pipe_name:
+                    active_pipe = pipe_name
+                    continue
+                raise OSError(wait_error, "WaitNamedPipeW failed")
 
-        handle = kernel32.CreateFileW(
-            wintypes.LPCWSTR(pipe_name),
-            wintypes.DWORD(generic_read | generic_write),
-            wintypes.DWORD(0),
-            None,
-            wintypes.DWORD(open_existing),
-            wintypes.DWORD(file_attribute_normal | file_flag_overlapped),
-            None,
-        )
-        if handle != invalid_handle_value:
-            break
-        create_error = ctypes.get_last_error()
-        if create_error != error_pipe_busy:
-            raise OSError(create_error, "CreateFileW failed")
-        # WaitNamedPipe does not reserve an instance. Another concurrent client
-        # may win between the wait and CreateFile, so retry within this request's
-        # original deadline instead of surfacing a spurious transport failure.
-        if remaining_ms() <= 0:
-            raise OSError(create_error, "CreateFileW remained busy until timeout")
+            handle = kernel32.CreateFileW(
+                wintypes.LPCWSTR(active_pipe),
+                wintypes.DWORD(generic_read | generic_write),
+                wintypes.DWORD(0),
+                None,
+                wintypes.DWORD(open_existing),
+                wintypes.DWORD(file_attribute_normal | file_flag_overlapped),
+                None,
+            )
+            if handle != invalid_handle_value:
+                break
+            create_error = ctypes.get_last_error()
+            if create_error == error_file_not_found and active_pipe != pipe_name:
+                active_pipe = pipe_name
+                continue
+            if create_error != error_pipe_busy:
+                raise OSError(create_error, "CreateFileW failed")
+            # WaitNamedPipe does not reserve an instance. Another concurrent client
+            # may win between the wait and CreateFile, so retry within this request's
+            # original deadline instead of surfacing a spurious transport failure.
+            if remaining_ms() <= 0:
+                raise OSError(create_error, "CreateFileW remained busy until timeout")
 
-    if handle is None:
-        raise OSError(0, "CreateFileW returned a null pipe handle")
-    pipe_handle = int(handle)
-    event = kernel32.CreateEventW(None, wintypes.BOOL(True), wintypes.BOOL(False), None)
-    if not event:
-        kernel32.CloseHandle(wintypes.HANDLE(handle))
-        raise OSError(ctypes.get_last_error(), "CreateEventW failed")
-
-    pending_overlapped: Any = None
-    try:
-        request_bytes = request_line.encode("utf-8")
-        request_buffer = ctypes.create_string_buffer(request_bytes)
-        written = wintypes.DWORD(0)
-        write_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
-        ok = kernel32.WriteFile(
-            wintypes.HANDLE(handle),
-            request_buffer,
-            wintypes.DWORD(len(request_bytes)),
-            ctypes.byref(written),
-            ctypes.byref(write_overlapped),
-        )
-        if not ok:
-            error = ctypes.get_last_error()
-            if error != error_io_pending:
-                raise OSError(error, "WriteFile failed")
-            pending_overlapped = write_overlapped
-            written_count = wait_for_io(pipe_handle, write_overlapped, "write")
-            pending_overlapped = None
-        else:
-            written_count = int(written.value)
-        if written_count != len(request_bytes):
-            raise OSError(0, "WriteFile returned a partial shell IPC request")
-
-        if not kernel32.ResetEvent(wintypes.HANDLE(event)):
-            raise OSError(ctypes.get_last_error(), "ResetEvent failed")
+        if handle is None:
+            raise OSError(0, "CreateFileW returned a null pipe handle")
+        pipe_handle = int(handle)
+        event = kernel32.CreateEventW(None, wintypes.BOOL(True), wintypes.BOOL(False), None)
+        if not event:
+            kernel32.CloseHandle(wintypes.HANDLE(handle))
+            raise OSError(ctypes.get_last_error(), "CreateEventW failed")
         response_buffer = ctypes.create_string_buffer(MAX_RESPONSE_BYTES + 1)
-        bytes_read = wintypes.DWORD(0)
-        read_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
-        ok = kernel32.ReadFile(
-            wintypes.HANDLE(handle),
-            response_buffer,
-            wintypes.DWORD(MAX_RESPONSE_BYTES + 1),
-            ctypes.byref(bytes_read),
-            ctypes.byref(read_overlapped),
+        return _WindowsPipeConnection(
+            pipe_name=active_pipe,
+            handle=pipe_handle,
+            event=event,
+            response_buffer=response_buffer,
+            kernel32=kernel32,
+            wintypes=wintypes,
         )
-        if not ok:
-            error = ctypes.get_last_error()
-            if error == error_more_data:
-                raise ValueError("shell IPC response exceeded maximum size")
-            if error != error_io_pending:
-                raise OSError(error, "ReadFile failed")
-            pending_overlapped = read_overlapped
-            response_size = wait_for_io(pipe_handle, read_overlapped, "response")
-            pending_overlapped = None
-        else:
-            response_size = int(bytes_read.value)
-        if response_size > MAX_RESPONSE_BYTES:
-            raise ValueError("shell IPC response exceeded maximum size")
-        # Slice the ctypes buffer directly. Its .raw property copies all 512 KiB
-        # even for the short status replies used throughout an active recording.
-        response = response_buffer[:response_size]
-        newline_at = response.find(b"\n")
-        if newline_at >= 0:
-            response = response[:newline_at]
-        response_line = response.decode("utf-8", errors="replace")
-        acknowledgement = _response_ack_line(
-            request_line,
-            response_line,
-            newline_received=newline_at >= 0,
-        )
-        if acknowledgement is not None:
-            if not kernel32.ResetEvent(wintypes.HANDLE(event)):
-                raise OSError(ctypes.get_last_error(), "ResetEvent failed")
-            acknowledgement_bytes = acknowledgement.encode("utf-8")
-            acknowledgement_buffer = ctypes.create_string_buffer(acknowledgement_bytes)
-            acknowledgement_written = wintypes.DWORD(0)
-            acknowledgement_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
+
+    request_bytes = request_line.encode("utf-8")
+    request_buffer = ctypes.create_string_buffer(request_bytes)
+
+    for attempt in range(2):
+        pool_key = (preferred_pipe_name, domain_key)
+        conn = _checkout_windows_pipe_connection(pool_key, kernel32) if attempt == 0 else None
+        reused = conn is not None
+        if conn is None:
+            conn = open_connection(preferred_pipe_name)
+            pool_key = (conn.pipe_name, domain_key)
+
+        pipe_handle = conn.handle
+        event = conn.event
+        assert pipe_handle is not None
+        pending_overlapped: Any = None
+        keep_connection = False
+        try:
+            if reused and not kernel32.ResetEvent(wintypes.HANDLE(event)):
+                raise _StalePipeConnectionError(ctypes.get_last_error(), "ResetEvent failed")
+            written = wintypes.DWORD(0)
+            write_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
             ok = kernel32.WriteFile(
-                wintypes.HANDLE(handle),
-                acknowledgement_buffer,
-                wintypes.DWORD(len(acknowledgement_bytes)),
-                ctypes.byref(acknowledgement_written),
-                ctypes.byref(acknowledgement_overlapped),
+                wintypes.HANDLE(pipe_handle),
+                request_buffer,
+                wintypes.DWORD(len(request_bytes)),
+                ctypes.byref(written),
+                ctypes.byref(write_overlapped),
             )
             if not ok:
                 error = ctypes.get_last_error()
                 if error != error_io_pending:
-                    raise OSError(error, "WriteFile failed for shell IPC acknowledgement")
-                pending_overlapped = acknowledgement_overlapped
-                acknowledgement_written_count = wait_for_io(
-                    pipe_handle,
-                    acknowledgement_overlapped,
-                    "acknowledgement",
-                )
+                    if reused and error in broken_pipe_errors:
+                        raise _StalePipeConnectionError(error, "WriteFile hit broken persistent pipe")
+                    raise OSError(error, "WriteFile failed")
+                pending_overlapped = write_overlapped
+                try:
+                    written_count = wait_for_io(pipe_handle, write_overlapped, "write")
+                except OSError as exc:
+                    if reused and exc.errno in broken_pipe_errors:
+                        pending_overlapped = None
+                        raise _StalePipeConnectionError(exc.errno, "WriteFile hit broken persistent pipe") from exc
+                    raise
                 pending_overlapped = None
             else:
-                acknowledgement_written_count = int(acknowledgement_written.value)
-            if acknowledgement_written_count != len(acknowledgement_bytes):
-                raise OSError(
-                    0,
-                    "WriteFile returned a partial shell IPC acknowledgement",
+                written_count = int(written.value)
+            if written_count != len(request_bytes):
+                raise OSError(0, "WriteFile returned a partial shell IPC request")
+
+            if not kernel32.ResetEvent(wintypes.HANDLE(event)):
+                raise OSError(ctypes.get_last_error(), "ResetEvent failed")
+            response_buffer = conn.response_buffer
+            bytes_read = wintypes.DWORD(0)
+            read_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
+            ok = kernel32.ReadFile(
+                wintypes.HANDLE(pipe_handle),
+                response_buffer,
+                wintypes.DWORD(MAX_RESPONSE_BYTES + 1),
+                ctypes.byref(bytes_read),
+                ctypes.byref(read_overlapped),
+            )
+            if not ok:
+                error = ctypes.get_last_error()
+                if error == error_more_data:
+                    raise ValueError("shell IPC response exceeded maximum size")
+                if error != error_io_pending:
+                    if reused and error in broken_pipe_errors:
+                        raise _StalePipeConnectionError(error, "ReadFile hit broken persistent pipe")
+                    raise OSError(error, "ReadFile failed")
+                pending_overlapped = read_overlapped
+                try:
+                    response_size = wait_for_io(pipe_handle, read_overlapped, "response")
+                except OSError as exc:
+                    if reused and exc.errno in broken_pipe_errors:
+                        pending_overlapped = None
+                        raise _StalePipeConnectionError(exc.errno, "ReadFile hit broken persistent pipe") from exc
+                    raise
+                pending_overlapped = None
+            else:
+                response_size = int(bytes_read.value)
+            if response_size == 0 and reused:
+                raise _StalePipeConnectionError(error_broken_pipe, "ReadFile observed closed persistent pipe")
+            if response_size > MAX_RESPONSE_BYTES:
+                raise ValueError("shell IPC response exceeded maximum size")
+            # Slice the ctypes buffer directly. Its .raw property copies all 512 KiB
+            # even for the short status replies used throughout an active recording.
+            response = response_buffer[:response_size]
+            newline_at = response.find(b"\n")
+            if newline_at >= 0:
+                response = response[:newline_at]
+            response_line = response.decode("utf-8", errors="replace")
+            acknowledgement = _response_ack_line(
+                request_line,
+                response_line,
+                newline_received=newline_at >= 0,
+            )
+            if acknowledgement is not None:
+                if not kernel32.ResetEvent(wintypes.HANDLE(event)):
+                    raise OSError(ctypes.get_last_error(), "ResetEvent failed")
+                acknowledgement_bytes = acknowledgement.encode("utf-8")
+                acknowledgement_buffer = ctypes.create_string_buffer(acknowledgement_bytes)
+                acknowledgement_written = wintypes.DWORD(0)
+                acknowledgement_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
+                ok = kernel32.WriteFile(
+                    wintypes.HANDLE(pipe_handle),
+                    acknowledgement_buffer,
+                    wintypes.DWORD(len(acknowledgement_bytes)),
+                    ctypes.byref(acknowledgement_written),
+                    ctypes.byref(acknowledgement_overlapped),
                 )
-        return response_line
-    finally:
-        try:
-            if pending_overlapped is not None:
-                cancel_and_drain_io(pipe_handle, pending_overlapped)
+                if not ok:
+                    error = ctypes.get_last_error()
+                    if error != error_io_pending:
+                        raise OSError(error, "WriteFile failed for shell IPC acknowledgement")
+                    pending_overlapped = acknowledgement_overlapped
+                    acknowledgement_written_count = wait_for_io(
+                        pipe_handle,
+                        acknowledgement_overlapped,
+                        "acknowledgement",
+                    )
+                    pending_overlapped = None
+                else:
+                    acknowledgement_written_count = int(acknowledgement_written.value)
+                if acknowledgement_written_count != len(acknowledgement_bytes):
+                    raise OSError(
+                        0,
+                        "WriteFile returned a partial shell IPC acknowledgement",
+                    )
+            keep_connection = True
+            return response_line
+        except _StalePipeConnectionError:
+            if attempt == 0 and remaining_ms() > 0:
+                continue
+            raise
         finally:
-            kernel32.CloseHandle(wintypes.HANDLE(event))
-            kernel32.CloseHandle(wintypes.HANDLE(handle))
+            if keep_connection:
+                _checkin_windows_pipe_connection(pool_key, conn)
+            else:
+                try:
+                    if pending_overlapped is not None:
+                        cancel_and_drain_io(pipe_handle, pending_overlapped)
+                finally:
+                    conn.close()
+
+    raise OSError(error_broken_pipe, "shell IPC persistent pipe reconnect failed")
 
 
 def _reset_diagnostics_for_tests() -> None:
     global _last_command, _last_error, _last_error_code, _last_fallback_reason
     global _last_success, _last_command_at, _last_response_summary
+    _close_windows_pipe_pool()
     with _lock:
         _last_command = None
         _last_error = None
