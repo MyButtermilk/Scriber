@@ -47,4 +47,3 @@ def test_shell_ipc_isolates_audio_lane_and_exempts_overlay_audio_level_from_muta
     assert "shell-ipc-audio-lane" in shell_ipc_source
     assert "delivery.requires_ack()" in shell_ipc_source
     assert 'matches!(command, "overlayStatus" | "overlayAudioLevel")' in overlay_source
-
