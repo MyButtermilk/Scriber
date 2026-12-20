@@ -241,15 +241,19 @@
   case only to a focused, writable comment editor in the same process under
   that HWND. Use UI Automation to fill an empty draft and position the
   caret at its end. For existing drafts, deliver printable UTF-16 units at
-  the selection with a focus check before each unit. Only confirmed progress
-  renews the COM watchdog. Never replace a populated draft, submit the
-  comment, or retry a lost card in the document or via the clipboard.
+  the selection in bounded surrogate-safe chunks of `PostMessageW(WM_CHAR)`
+  with a focus check before each chunk and a bounded
+  `SendMessageTimeoutW(WM_NULL)` responsiveness barrier after each chunk.
+  Only confirmed chunk progress renews the COM watchdog. Never replace a
+  populated draft, submit the comment, or retry a lost card in the document
+  or via the clipboard.
   By default in a Chromium browser or Electron host, `auto` uses
   `runtime/windows_editor.py` to send printable UTF-16 units directly to the
   original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
   reader HWND on a worker thread. Keep anonymous reads blocked by default. Revalidate
   the target, revocation and focused native control before each bounded
-  `WM_CHAR` call. Send no Enter or Tab commands. Represent line breaks with
+  surrogate-safe chunk of `PostMessageW(WM_CHAR)` calls, followed by a
+  bounded `SendMessageTimeoutW(WM_NULL)` responsiveness barrier. Send no Enter or Tab commands. Represent line breaks with
   U+2028 and tabs with spaces in the editor only. A timeout or partial write
   ends automatic delivery for this dictation. Never also send Ctrl+V. A
   message acknowledgement alone does not establish what a web page displayed.

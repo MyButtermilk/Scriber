@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from ctypes import wintypes
 from enum import Enum
 from functools import cache
@@ -18,10 +18,12 @@ from src.core.logging_setup import emit_event
 if TYPE_CHECKING:
     from src.runtime.dictation_target import DictationInsertion
 
+_WM_NULL = 0x0000
 _WM_CHAR = 0x0102
 _WM_PASTE = 0x0302
 _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020
 _MESSAGE_TIMEOUT_MS = 200
+_CHAR_CHUNK_SIZE = 32
 _CHROMIUM_HOST = "Chrome_WidgetWin_1"
 
 
@@ -56,6 +58,7 @@ def editor_api():
         ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
         ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], wintypes.LONG),
         ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("PostMessageW", [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t], wintypes.BOOL),
         (
             "SendMessageTimeoutW",
             [
@@ -150,14 +153,52 @@ def printable_units(text: str) -> memoryview:
     return memoryview(printable.encode("utf-16-le")).cast("H")
 
 
-def send_character(api, hwnd: int, unit: int) -> bool:
-    """Deliver one printable UTF-16 unit only to the caller's verified HWND."""
+def _surrogate_safe_chunks(
+    units: memoryview | Sequence[int],
+    chunk_size: int = _CHAR_CHUNK_SIZE,
+) -> Iterator[memoryview | Sequence[int]]:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    total = len(units)
+    start = 0
+    while start < total:
+        end = min(start + chunk_size, total)
+        if end < total and 0xD800 <= units[end - 1] <= 0xDBFF:
+            end += 1
+        yield units[start:end]
+        start = end
+
+
+def send_character_chunks(
+    api,
+    hwnd: int,
+    units: memoryview | Sequence[int],
+    *,
+    is_ready: Callable[[], bool],
+    on_first_dispatch: Callable[[], None] | None = None,
+    on_chunk_ack: Callable[[], None] | None = None,
+    chunk_size: int = _CHAR_CHUNK_SIZE,
+) -> DirectInsertOutcome:
+    """Deliver printable UTF-16 units in surrogate-safe WM_CHAR chunks."""
+    dispatched = False
     result = ctypes.c_size_t()
-    return bool(
-        api.SendMessageTimeoutW(
-            hwnd, _WM_CHAR, unit, 1, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, _MESSAGE_TIMEOUT_MS, ctypes.byref(result)
-        )
-    )
+    for chunk in _surrogate_safe_chunks(units, chunk_size):
+        if not is_ready():
+            return DirectInsertOutcome.UNCERTAIN if dispatched else DirectInsertOutcome.CANCELLED
+        for unit in chunk:
+            if not api.PostMessageW(hwnd, _WM_CHAR, unit, 1):
+                return DirectInsertOutcome.UNCERTAIN
+            if not dispatched:
+                dispatched = True
+                if on_first_dispatch is not None:
+                    on_first_dispatch()
+        if not api.SendMessageTimeoutW(
+            hwnd, _WM_NULL, 0, 0, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, _MESSAGE_TIMEOUT_MS, ctypes.byref(result)
+        ):
+            return DirectInsertOutcome.UNCERTAIN
+        if on_chunk_ack is not None:
+            on_chunk_ack()
+    return DirectInsertOutcome.INSERTED
 
 
 def try_insert_chromium_text(
@@ -192,19 +233,28 @@ def try_insert_chromium_text(
             return outcome
         on_marker("injection_target_validated")
         on_marker("paste_requested")
-        for unit in units:
-            if _browser_focus(api, root, target.process_id) != focus or not guard.allows():
-                guard.skip("target_changed")
-                outcome = DirectInsertOutcome.CANCELLED
-                return outcome
-            if not send_character(api, root, unit):
-                return outcome
+
+        def mark_delivered() -> None:
             # A later focus loss is now a partial write, never a clean skip.
             guard.delivered = True
+
+        outcome = send_character_chunks(
+            api,
+            root,
+            units,
+            is_ready=lambda: _browser_focus(api, root, target.process_id) == focus and guard.allows(),
+            on_first_dispatch=mark_delivered,
+        )
+        if outcome is DirectInsertOutcome.CANCELLED:
+            guard.skip("target_changed")
+            return outcome
+        if outcome is not DirectInsertOutcome.INSERTED:
+            guard.skip("insertion_unconfirmed")
+            return outcome
         on_marker("paste")
-        outcome = DirectInsertOutcome.INSERTED
         return outcome
     except OSError:
+        guard.skip("insertion_unconfirmed")
         return outcome
     finally:
         emit_event(

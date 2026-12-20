@@ -1,5 +1,6 @@
 """Windows editor doubles. All messages and focus queries stay inside the test."""
 
+import math
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +26,8 @@ def editor(monkeypatch):
         flags=0,
         revoked=False,
         messages=[],
+        chunks=[],
+        current_chunk=[],
     )
     state.guard.is_revoked = lambda: state.revoked
 
@@ -42,11 +45,19 @@ def editor(monkeypatch):
         info._obj.flags = state.flags
         return True
 
-    def send(root, message, unit, repeat, flags, timeout, _result):
+    def post(root, message, unit, repeat):
         assert root == TARGET.window_handle
         assert message == 0x0102 and repeat == 1
-        assert flags & 0x22 == 0x22 and 0 < timeout <= 250
         state.messages.append(unit)
+        state.current_chunk.append(unit)
+        return 1
+
+    def send(root, message, wparam, lparam, flags, timeout, _result):
+        assert root == TARGET.window_handle
+        assert message == 0x0000 and wparam == 0 and lparam == 0
+        assert flags & 0x22 == 0x22 and 0 < timeout <= 250
+        state.chunks.append(list(state.current_chunk))
+        state.current_chunk.clear()
         return 1
 
     state.api = SimpleNamespace(
@@ -54,14 +65,16 @@ def editor(monkeypatch):
         GetGUIThreadInfo=Mock(side_effect=thread_info),
         GetAncestor=Mock(return_value=TARGET.window_handle),
         GetClassNameW=Mock(side_effect=class_name),
+        PostMessageW=Mock(side_effect=post),
         SendMessageTimeoutW=Mock(side_effect=send),
     )
+    state.capture_target = Mock(side_effect=lambda: state.target)
     state.success = Mock()
     state.paste = Mock(return_value=True)
     state.office = Mock(return_value=OfficeInsertOutcome.UNAVAILABLE)
     monkeypatch.setattr(windows_editor, "editor_api", lambda: state.api)
     monkeypatch.setattr(windows_editor.sys, "platform", "win32")
-    monkeypatch.setattr(dictation_target, "capture_dictation_target", lambda: state.target)
+    monkeypatch.setattr(dictation_target, "capture_dictation_target", state.capture_target)
     monkeypatch.setattr(injector.Config, "DISABLE_TEXT_INJECTION", False)
     monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", False)
     monkeypatch.setattr(injector, "HAS_GUI", True)
@@ -197,17 +210,28 @@ def test_rechecks_window_after_last_marker_before_native_message(editor):
     editor.paste.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["window", "pid", "generation", "focus", "deleted", "menu", "timeout", "error"])
+@pytest.mark.parametrize(
+    "change",
+    ["window", "pid", "generation", "focus", "deleted", "menu", "post_failure", "timeout", "error"],
+)
 def test_interrupted_native_delivery_seals_the_rest_without_retry(editor, change):
+    post = editor.api.PostMessageW.side_effect
     send = editor.api.SendMessageTimeoutW.side_effect
+    chunk_size = windows_editor._CHAR_CHUNK_SIZE
+    text = "H" + ("a" * (chunk_size + 5))
 
-    def interrupt(*args):
-        if editor.messages:
-            if change == "timeout":
-                return 0
-            if change == "error":
-                raise OSError("private input")
-            pytest.fail("another character after the target changed")
+    def interrupt_post(*args):
+        if change == "post_failure" and editor.messages:
+            return 0
+        if len(editor.messages) >= chunk_size:
+            pytest.fail("another character posted after the target changed")
+        return post(*args)
+
+    def interrupt_send(*args):
+        if change == "timeout":
+            return 0
+        if change == "error":
+            raise OSError("private input")
         if change == "window":
             editor.target = replace(TARGET, window_handle=12)
         if change == "pid":
@@ -222,23 +246,57 @@ def test_interrupted_native_delivery_seals_the_rest_without_retry(editor, change
             editor.revoked = True
         return send(*args)
 
-    editor.api.SendMessageTimeoutW.side_effect = interrupt
-    assert not editor.inject()
+    editor.api.PostMessageW.side_effect = interrupt_post
+    editor.api.SendMessageTimeoutW.side_effect = interrupt_send
+    assert not editor.inject(text)
+    assert editor.guard.delivered is True
     assert editor.guard.reason == "insertion_unconfirmed"
     editor.target = TARGET
     editor.focus = TARGET.window_handle
     editor.flags = 0
     editor.revoked = False
-    assert not editor.inject()
-    assert editor.messages == [ord("H")]
+    assert not editor.inject("Retry")
+    expected_count = 1 if change == "post_failure" else chunk_size
+    assert len(editor.messages) == expected_count
+    assert editor.messages[0] == ord("H")
     editor.success.assert_not_called()
     editor.paste.assert_not_called()
 
 
-def test_timeout_on_first_character_never_falls_through_to_paste(editor):
-    editor.api.SendMessageTimeoutW.side_effect = None
-    editor.api.SendMessageTimeoutW.return_value = 0
+@pytest.mark.parametrize("failure", ["post", "timeout"])
+def test_timeout_or_post_failure_on_first_chunk_never_falls_through_to_paste(editor, failure):
+    if failure == "post":
+        editor.api.PostMessageW.side_effect = None
+        editor.api.PostMessageW.return_value = 0
+    else:
+        editor.api.SendMessageTimeoutW.side_effect = None
+        editor.api.SendMessageTimeoutW.return_value = 0
     assert not editor.inject()
     assert editor.guard.reason == "insertion_unconfirmed"
+    assert editor.guard.delivered is (failure == "timeout")
     editor.paste.assert_not_called()
     editor.success.assert_not_called()
+
+
+def test_surrogate_pair_on_chunk_boundary_stays_in_one_chunk(editor):
+    chunk_size = windows_editor._CHAR_CHUNK_SIZE
+    text = ("A" * (chunk_size - 1)) + "😀Z"
+    assert editor.inject(text)
+    actual = b"".join(unit.to_bytes(2, "little") for unit in editor.messages).decode("utf-16-le")
+    assert actual == text
+    assert len(editor.chunks) == 2
+    assert len(editor.chunks[0]) == chunk_size + 1
+    assert editor.chunks[0][-2:] == [0xD83D, 0xDE00]
+    assert editor.chunks[1] == [ord("Z")]
+
+
+def test_150_char_dictation_scales_verification_and_barriers_by_chunk_count(editor):
+    text = "a" * 150
+    expected_chunks = math.ceil(len(text) / windows_editor._CHAR_CHUNK_SIZE)
+    assert editor.inject(text)
+    assert editor.api.PostMessageW.call_count == 150
+    assert editor.api.SendMessageTimeoutW.call_count == expected_chunks
+    # 1 preflight _browser_focus + 1 per chunk
+    assert editor.api.GetGUIThreadInfo.call_count == 1 + expected_chunks
+    # 1 entry guard.allows() in _inject_dictation + 1 per chunk
+    assert editor.capture_target.call_count == 1 + expected_chunks

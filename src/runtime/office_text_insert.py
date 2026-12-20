@@ -26,7 +26,7 @@ from src.runtime.windows_editor import (
     editor_api as _user32,
     focused_control,
     printable_units,
-    send_character,
+    send_character_chunks,
     window_class,
 )
 
@@ -227,12 +227,15 @@ def _insert_word_comment(
             units = printable_units(text)
             if not units or value.CurrentIsReadOnly:
                 return OfficeInsertOutcome.CANCELLED
-            for index, unit in enumerate(units):
-                if not field.CurrentHasKeyboardFocus or not still_focused():
-                    return OfficeInsertOutcome.UNCERTAIN if index else OfficeInsertOutcome.CANCELLED
-                if not send_character(api, editor.focus, unit):
-                    return OfficeInsertOutcome.UNCERTAIN
-                on_progress()
+            outcome = send_character_chunks(
+                api,
+                editor.focus,
+                units,
+                is_ready=lambda: bool(field.CurrentHasKeyboardFocus and still_focused()),
+                on_chunk_ack=on_progress,
+            )
+            if outcome is not OfficeInsertOutcome.INSERTED:
+                return outcome
         if on_marker:
             on_marker("paste")
         return OfficeInsertOutcome.INSERTED
