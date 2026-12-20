@@ -177,19 +177,22 @@ pub(crate) fn on_win32_overlay_click_stop(
 
 #[cfg(all(not(test), windows))]
 #[allow(dead_code)]
-pub fn create_overlay_window(_app: &tauri::App) -> tauri::Result<()> {
+pub fn create_overlay_window(app: &tauri::App) -> tauri::Result<()> {
     // Native Win32 layered overlay is lazily initialized on first prepare/show,
     // avoiding any WebView2 process at startup or in tray-idle.
     if let Err(err) = crate::win32_overlay::ensure_created() {
         crate::write_shell_log(&format!("win32 native overlay init warning: {err}"));
         return Ok(());
     }
-    update_state(|state| {
+    let style = update_state(|state| {
         state.window_created = true;
         state.renderer_ready = true;
         state.position_initialized = true;
         state.cursor_events_ignored = true;
+        state.visualizer_style.clone()
     });
+    let locale = crate::ui_locale_for_app(app.handle());
+    crate::win32_overlay::prewarm(locale, &style);
     Ok(())
 }
 
@@ -831,7 +834,11 @@ fn prepare_overlay_mode(_mode: String) -> Result<Value, String> {
         state.position_initialized = true;
         (state.visualizer_style.clone(), state.visualizer_bar_count)
     });
+    let locale = overlay_app_handle()
+        .map(|app| crate::ui_locale_for_app(&app))
+        .unwrap_or(crate::UiLocale::En);
     crate::win32_overlay::set_visualizer_settings(&style, bar_count);
+    crate::win32_overlay::prewarm(locale, &style);
     Ok(status_payload())
 }
 
