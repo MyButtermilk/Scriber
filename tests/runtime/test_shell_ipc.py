@@ -446,7 +446,7 @@ def test_shell_ipc_does_not_couple_audio_and_overlay_domains(monkeypatch):
     assert max_active == 2
 
 
-def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
+def test_shell_ipc_response_ack_is_request_bound_for_lifecycle_starts_only():
     request = json.dumps(
         {
             "apiVersion": "1",
@@ -468,18 +468,43 @@ def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
         newline_received=True,
     )
 
+    assert acknowledgement is not None
     assert json.loads(acknowledgement) == {
         "apiVersion": "1",
         "requestId": "request-123",
         "type": "responseAck",
     }
 
+    # All other lifecycle-start commands also require a request-bound ACK.
+    for command, payload in (
+        ("audioPrewarmStart", {"prewarmId": "prewarm-1"}),
+        ("audioCaptureStop", {"demotedToPrewarm": True, "prewarmId": "prewarm-2"}),
+        ("audioMeetingStart", {"captureId": "meeting-1"}),
+        ("audioMeetingResume", {"captureId": "meeting-2"}),
+    ):
+        lifecycle_req = json.dumps({"apiVersion": "1", "requestId": "request-123", "command": command})
+        lifecycle_resp = json.dumps(
+            {"apiVersion": "1", "requestId": "request-123", "success": True, "payload": payload}
+        )
+        ack = shell_ipc._response_ack_line(lifecycle_req, lifecycle_resp, newline_received=True)
+        assert ack is not None
+        assert json.loads(ack)["type"] == "responseAck"
+
+    # Failed lifecycle starts and non-demoted stops do not retain cleanup ownership.
     failure = success.replace('"success": true', '"success": false')
-    assert json.loads(shell_ipc._response_ack_line(request, failure, newline_received=True)) == {
-        "apiVersion": "1",
-        "requestId": "request-123",
-        "type": "responseAck",
-    }
+    assert shell_ipc._response_ack_line(request, failure, newline_received=True) is None
+    plain_stop_req = request.replace("audioCaptureStart", "audioCaptureStop")
+    plain_stop_resp = json.dumps(
+        {
+            "apiVersion": "1",
+            "requestId": "request-123",
+            "success": True,
+            "payload": {"demotedToPrewarm": False},
+        }
+    )
+    assert shell_ipc._response_ack_line(plain_stop_req, plain_stop_resp, newline_received=True) is None
+
+    # Envelope validation still runs on all responses.
     with pytest.raises(ValueError, match="requestId mismatch"):
         shell_ipc._response_ack_line(
             request,
@@ -493,17 +518,17 @@ def test_shell_ipc_response_ack_is_request_bound_for_success_and_failure():
             newline_received=False,
         )
 
-    non_lifecycle_request = request.replace("audioCaptureStart", "overlayShow")
-    assert (
-        json.loads(
+    # Non-lifecycle commands skip the extra responseAck round-trip.
+    for non_lifecycle in ("overlayShow", "overlayHide", "overlayAudioLevel", "ping"):
+        non_lifecycle_request = request.replace("audioCaptureStart", non_lifecycle)
+        assert (
             shell_ipc._response_ack_line(
                 non_lifecycle_request,
                 success,
                 newline_received=True,
             )
-        )["requestId"]
-        == "request-123"
-    )
+            is None
+        )
 
 
 def test_shell_ipc_windows_transport_writes_bounded_response_ack(monkeypatch):
@@ -752,10 +777,11 @@ def test_shell_ipc_windows_transport_reads_large_overlapped_response(monkeypatch
         1.0,
     )
 
+    # Non-lifecycle commands skip writing responseAck, so only the request is written.
     assert json.loads(fake_kernel32.written) == {
         "apiVersion": "1",
         "requestId": "request-id",
-        "type": "responseAck",
+        "command": "ping",
     }
     assert response == response_line.rstrip("\n")
     assert json.loads(response)["payload"]["diagnostics"] == "x" * 5000
@@ -990,3 +1016,147 @@ def test_shell_ipc_windows_transport_drains_timed_out_write_before_cleanup(monke
         ("close", 456),
         ("close", 123),
     ]
+
+
+def test_shell_ipc_overlay_audio_level_does_not_block_overlay_show_or_hide(monkeypatch):
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-test")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "secret-token")
+    assert shell_ipc._command_serialization_domain("overlayAudioLevel") is None
+    assert shell_ipc._command_serialization_domain("overlayShow") == "overlay"
+    assert shell_ipc._command_serialization_domain("overlayHide") == "overlay"
+
+    audio_in_transport = threading.Event()
+    release_audio = threading.Event()
+    control_finished: list[str] = []
+
+    def fake_transport(_pipe_name: str, request_line: str, _timeout_seconds: float) -> str:
+        request = json.loads(request_line)
+        command = request["command"]
+        if command == "overlayAudioLevel":
+            audio_in_transport.set()
+            assert release_audio.wait(timeout=1.0), "overlay control commands were blocked by overlayAudioLevel"
+        else:
+            control_finished.append(command)
+        return json.dumps(
+            {
+                "apiVersion": "1",
+                "requestId": request["requestId"],
+                "success": True,
+                "errorCode": None,
+                "fallbackReason": None,
+                "timingsMs": {"total": 0.5},
+                "payload": {},
+            }
+        )
+
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", fake_transport)
+
+    audio_responses: list[dict] = []
+    audio_thread = threading.Thread(
+        target=lambda: audio_responses.append(
+            shell_ipc.call_shell_ipc("overlayAudioLevel", {"rms": 0.5}, timeout_seconds=1.0)
+        )
+    )
+    audio_thread.start()
+    assert audio_in_transport.wait(timeout=0.5)
+
+    try:
+        show_resp = shell_ipc.call_shell_ipc("overlayShow", {"mode": "recording"}, timeout_seconds=0.5)
+        hide_resp = shell_ipc.call_shell_ipc("overlayHide", {}, timeout_seconds=0.5)
+    finally:
+        release_audio.set()
+        audio_thread.join(timeout=1.0)
+
+    assert show_resp["success"] is True
+    assert hide_resp["success"] is True
+    assert control_finished == ["overlayShow", "overlayHide"]
+    assert len(audio_responses) == 1 and audio_responses[0]["success"] is True
+
+
+def test_shell_ipc_windows_transport_reuses_thread_local_buffer_and_event(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    class FakeCall:
+        def __init__(self, func):
+            self.func = func
+            self.restype = None
+
+        def __call__(self, *args):
+            return self.func(*args)
+
+    class FakeKernel32:
+        def __init__(self):
+            self.create_event_calls = 0
+            self.reset_event_calls = 0
+            self.closed_handles: list[int] = []
+            self.writes: list[bytes] = []
+            self.WaitNamedPipeW = FakeCall(lambda *_args: True)
+            self.CreateFileW = FakeCall(lambda *_args: 123)
+            self.CreateEventW = FakeCall(self._create_event)
+            self.WriteFile = FakeCall(self._write_file)
+            self.ReadFile = FakeCall(self._read_file)
+            self.ResetEvent = FakeCall(self._reset_event)
+            self.WaitForSingleObject = FakeCall(lambda *_args: 0)
+            self.GetOverlappedResult = FakeCall(lambda *_args: True)
+            self.CancelIoEx = FakeCall(lambda *_args: True)
+            self.CloseHandle = FakeCall(self._close_handle)
+
+        def _create_event(self, *_args):
+            self.create_event_calls += 1
+            return 456
+
+        def _reset_event(self, *_args):
+            self.reset_event_calls += 1
+            return True
+
+        def _write_file(self, _handle, data, length, written_ptr, _overlapped):
+            length_value = int(getattr(length, "value", length))
+            self.writes.append(ctypes.string_at(data, length_value))
+            ctypes.cast(written_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = length_value
+            return True
+
+        @staticmethod
+        def _read_file(_handle, buffer, _buffer_len, bytes_read_ptr, _overlapped):
+            encoded = b'{"apiVersion":"1","requestId":"reuse-id","success":true,"payload":{}}\n'
+            ctypes.memmove(buffer, encoded, len(encoded))
+            ctypes.cast(bytes_read_ptr, ctypes.POINTER(wintypes.DWORD)).contents.value = len(encoded)
+            return True
+
+        def _close_handle(self, handle):
+            self.closed_handles.append(int(getattr(handle, "value", handle)))
+            return True
+
+    large_buffer_allocations = 0
+    original_create_string_buffer = ctypes.create_string_buffer
+
+    def counting_create_string_buffer(value, *args):
+        nonlocal large_buffer_allocations
+        if value == shell_ipc.MAX_RESPONSE_BYTES + 1:
+            large_buffer_allocations += 1
+        return original_create_string_buffer(value, *args)
+
+    fake_kernel32 = FakeKernel32()
+    monkeypatch.setattr(ctypes, "create_string_buffer", counting_create_string_buffer)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: fake_kernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+
+    request_line = '{"apiVersion":"1","requestId":"reuse-id","command":"overlayAudioLevel"}\n'
+    for _ in range(10):
+        response = shell_ipc._send_request_over_pipe_windows(
+            r"\\.\pipe\scriber-shell-test",
+            request_line,
+            1.0,
+        )
+        assert json.loads(response)["success"] is True
+
+    # 10 calls allocate the 512 KiB buffer and Win32 event only once on this thread.
+    assert large_buffer_allocations == 1
+    assert fake_kernel32.create_event_calls == 1
+    # Only the pipe handles (123) were closed per call; the cached event (456) stayed alive.
+    assert fake_kernel32.closed_handles == [123] * 10
+    # Non-lifecycle overlayAudioLevel skips writing responseAck (1 write per call).
+    assert len(fake_kernel32.writes) == 10
+    # Clean up thread-local resources before monkeypatch teardown.
+    shell_ipc._WIN_IPC_THREAD_LOCAL.resources = None

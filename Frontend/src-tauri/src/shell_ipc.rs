@@ -93,6 +93,25 @@ fn inject_text_mutation_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+static OVERLAY_AUDIO_LEVEL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct OverlayAudioLevelSlotGuard;
+
+impl OverlayAudioLevelSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        OVERLAY_AUDIO_LEVEL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for OverlayAudioLevelSlotGuard {
+    fn drop(&mut self) {
+        OVERLAY_AUDIO_LEVEL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellIpcConfig {
     pub pipe_name: String,
@@ -116,12 +135,21 @@ impl ShellIpcConfig {
 pub struct ShellIpcServerHandle {
     pipe_name: String,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Arc<Win32Event>,
+    #[cfg(windows)]
+    worker_gate: Arc<WorkerSlotGate>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for ShellIpcServerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            self.shutdown_event.set();
+            self.worker_gate.notify_all();
+        }
         if let Some(join_handle) = self.join_handle.take() {
             let deadline = Instant::now() + Duration::from_millis(SHELL_IPC_SERVER_JOIN_GRACE_MS);
             while !join_handle.is_finished() && Instant::now() < deadline {
@@ -158,17 +186,31 @@ where
     L: FnMut(String) + Send + 'static,
 {
     let stop = Arc::new(AtomicBool::new(false));
+    let shutdown_event = Arc::new(Win32Event::new_manual_reset()?);
+    let worker_gate = Arc::new(WorkerSlotGate::new(SHELL_IPC_CLIENT_WORKER_LIMIT));
     let stop_for_thread = Arc::clone(&stop);
+    let shutdown_event_for_thread = Arc::clone(&shutdown_event);
+    let worker_gate_for_thread = Arc::clone(&worker_gate);
     let pipe_name = config.pipe_name.clone();
     let pipe_name_for_thread = pipe_name.clone();
     let join_handle = thread::Builder::new()
         .name("shell-ipc".to_string())
-        .spawn(move || run_shell_ipc_server(config, stop_for_thread, &mut log))
+        .spawn(move || {
+            run_shell_ipc_server(
+                config,
+                stop_for_thread,
+                shutdown_event_for_thread,
+                worker_gate_for_thread,
+                &mut log,
+            )
+        })
         .map_err(|err| format!("could not spawn shell IPC thread: {err}"))?;
 
     Ok(Some(ShellIpcServerHandle {
         pipe_name: pipe_name_for_thread,
         stop,
+        shutdown_event,
+        worker_gate,
         join_handle: Some(join_handle),
     }))
 }
@@ -456,8 +498,36 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
                 err.payload,
             ),
         },
-        "overlayPrepare" | "overlayShow" | "overlayHide" | "overlayAudioLevel"
-        | "overlayStatus" => {
+        "overlayAudioLevel" => {
+            let Some(_audio_level_slot) = OverlayAudioLevelSlotGuard::try_acquire() else {
+                return response_line(
+                    request_id,
+                    true,
+                    "",
+                    "",
+                    started,
+                    json!({
+                        "dropped": true,
+                        "coalesced": true,
+                    }),
+                );
+            };
+            match crate::native_overlay::handle_shell_command_on_ui_thread(command, payload) {
+                Ok(payload) => response_line(request_id, true, "", "", started, payload),
+                Err(err) => response_line(
+                    request_id,
+                    false,
+                    "overlayUnavailable",
+                    &err,
+                    started,
+                    json!({
+                        "renderer": "tauri-webview",
+                        "windowLabel": crate::native_overlay::OVERLAY_WINDOW_LABEL,
+                    }),
+                ),
+            }
+        }
+        "overlayPrepare" | "overlayShow" | "overlayHide" | "overlayStatus" => {
             match crate::native_overlay::handle_shell_command_on_ui_thread(command, payload) {
                 Ok(payload) => response_line(request_id, true, "", "", started, payload),
                 Err(err) => response_line(

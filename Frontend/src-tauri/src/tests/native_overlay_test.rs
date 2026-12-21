@@ -385,3 +385,22 @@ fn overlay_prepare_and_show_persist_visualizer_style_and_bar_count() {
     .unwrap();
     hide_overlay().unwrap();
 }
+
+#[test]
+fn overlay_audio_level_does_not_block_on_overlay_mutation_lock() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let _lane = overlay_mutation_lock();
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || {
+        let result = handle_shell_command_now("overlayAudioLevel", &json!({"rms": 0.65}));
+        let _ = done_tx.send(result);
+    });
+
+    let status = done_rx
+        .recv_timeout(Duration::from_millis(250))
+        .expect("overlayAudioLevel must not wait on overlay_mutation_lock")
+        .expect("overlayAudioLevel should succeed");
+    assert_eq!(status["lastRms"], 0.65);
+    worker.join().unwrap();
+}

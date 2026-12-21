@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -382,6 +383,8 @@ def _command_serialization_domain(command: str) -> str | None:
     normalized = str(command or "").strip().lower()
     if normalized == "injecttext":
         return "inject"
+    if normalized == "overlayaudiolevel":
+        return None
     if normalized.startswith("overlay"):
         return "overlay"
     if normalized.startswith("outlook"):
@@ -482,21 +485,51 @@ def _send_request_over_pipe_file(pipe_name: str, request_line: str) -> str:
         return response_line
 
 
+def _has_bounded_lifecycle_id(payload: Any, field: str) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    value = payload.get(field)
+    if not isinstance(value, str):
+        return False
+    trimmed = value.strip()
+    return bool(trimmed) and len(trimmed) <= 96
+
+
+def _response_requires_ack(request: dict[str, Any], response: dict[str, Any]) -> bool:
+    """Return whether Rust holds lifecycle cleanup ownership until ACK arrives."""
+    if response.get("success") is not True:
+        return False
+    command = request.get("command")
+    payload = response.get("payload")
+    if command == "audioCaptureStart":
+        return _has_bounded_lifecycle_id(payload, "streamId")
+    if command == "audioCaptureStop":
+        return (
+            isinstance(payload, dict)
+            and payload.get("demotedToPrewarm") is True
+            and _has_bounded_lifecycle_id(payload, "prewarmId")
+        )
+    if command == "audioPrewarmStart":
+        return _has_bounded_lifecycle_id(payload, "prewarmId")
+    if command in {"audioMeetingStart", "audioMeetingResume"}:
+        return _has_bounded_lifecycle_id(payload, "captureId")
+    return False
+
+
 def _response_ack_line(
     request_line: str,
     response_line: str,
     *,
     newline_received: bool,
-) -> str:
-    """Build the request-bound ACK required by every complete shell response.
+) -> str | None:
+    """Validate the response envelope and build a request-bound ACK for lifecycle starts.
 
     A closed pipe is ambiguous: it can mean either that the caller consumed the
     response or that a timed-out OVERLAPPED read was cancelled.  Rust therefore
-    retains cleanup ownership for successful audio starts until this request-bound
-    acknowledgement arrives. Other commands use the same acknowledgement to keep
-    the server from reclaiming a pipe while Python is still consuming the response,
-    but never gain audio rollback semantics. The acknowledgement is created only
-    after the complete newline-delimited response passes the envelope checks.
+    retains cleanup ownership for successful audio lifecycle starts until this
+    request-bound acknowledgement arrives. Non-lifecycle commands skip the extra
+    ACK round-trip while still validating the complete newline-delimited response
+    envelope.
     """
 
     request = json.loads(request_line)
@@ -522,6 +555,9 @@ def _response_ack_line(
     if not isinstance(response.get("success"), bool):
         raise ValueError("shell IPC response success must be bool")
 
+    if not _response_requires_ack(request, response):
+        return None
+
     return (
         json.dumps(
             {
@@ -537,6 +573,69 @@ def _response_ack_line(
 
 _WIN_IPC_CACHE: tuple[Any, Any, Any, Any, Any, int] | None = None
 _WIN_IPC_CACHE_LOCK = threading.Lock()
+_WIN_IPC_THREAD_LOCAL = threading.local()
+
+
+class _WinIpcThreadResources:
+    """Thread-local reusable Win32 manual-reset event and 512 KiB response buffer."""
+
+    def __init__(
+        self,
+        kernel32: Any,
+        wintypes: Any,
+        event: int,
+        response_buffer: Any,
+        buffer_factory: Any,
+    ) -> None:
+        self.kernel32 = kernel32
+        self.wintypes = wintypes
+        self.event: int | None = event
+        self.response_buffer = response_buffer
+        self.buffer_factory = buffer_factory
+
+    def close_event(self) -> None:
+        event = self.event
+        if event is not None:
+            self.event = None
+            with contextlib.suppress(Exception):
+                self.kernel32.CloseHandle(self.wintypes.HANDLE(event))
+
+    def __del__(self) -> None:
+        self.close_event()
+
+
+def _acquire_win_ipc_thread_resources(
+    ctypes_mod: Any,
+    wintypes: Any,
+    kernel32: Any,
+) -> tuple[_WinIpcThreadResources, int, Any, bool]:
+    buffer_factory = ctypes_mod.create_string_buffer
+    resources: _WinIpcThreadResources | None = getattr(_WIN_IPC_THREAD_LOCAL, "resources", None)
+    if (
+        resources is not None
+        and resources.kernel32 is kernel32
+        and resources.event is not None
+        and resources.buffer_factory is buffer_factory
+    ):
+        return resources, resources.event, resources.response_buffer, True
+
+    event = kernel32.CreateEventW(None, wintypes.BOOL(True), wintypes.BOOL(False), None)
+    if not event:
+        raise OSError(ctypes_mod.get_last_error(), "CreateEventW failed")
+    response_buffer = (
+        resources.response_buffer
+        if resources is not None and resources.buffer_factory is buffer_factory
+        else buffer_factory(MAX_RESPONSE_BYTES + 1)
+    )
+    new_resources = _WinIpcThreadResources(
+        kernel32,
+        wintypes,
+        int(event),
+        response_buffer,
+        buffer_factory,
+    )
+    _WIN_IPC_THREAD_LOCAL.resources = new_resources
+    return new_resources, int(event), response_buffer, False
 
 
 def _get_win_ipc_bindings() -> tuple[Any, Any, Any, Any, int]:
@@ -687,13 +786,20 @@ def _send_request_over_pipe_windows(
     if handle is None:
         raise OSError(0, "CreateFileW returned a null pipe handle")
     pipe_handle = int(handle)
-    event = kernel32.CreateEventW(None, wintypes.BOOL(True), wintypes.BOOL(False), None)
-    if not event:
+    try:
+        thread_resources, event, response_buffer, event_reused = _acquire_win_ipc_thread_resources(
+            ctypes,
+            wintypes,
+            kernel32,
+        )
+    except Exception:
         kernel32.CloseHandle(wintypes.HANDLE(handle))
-        raise OSError(ctypes.get_last_error(), "CreateEventW failed")
+        raise
 
     pending_overlapped: Any = None
     try:
+        if event_reused and not kernel32.ResetEvent(wintypes.HANDLE(event)):
+            raise OSError(ctypes.get_last_error(), "ResetEvent failed")
         request_bytes = request_line.encode("utf-8")
         request_buffer = ctypes.create_string_buffer(request_bytes)
         written = wintypes.DWORD(0)
@@ -719,7 +825,6 @@ def _send_request_over_pipe_windows(
 
         if not kernel32.ResetEvent(wintypes.HANDLE(event)):
             raise OSError(ctypes.get_last_error(), "ResetEvent failed")
-        response_buffer = ctypes.create_string_buffer(MAX_RESPONSE_BYTES + 1)
         bytes_read = wintypes.DWORD(0)
         read_overlapped = OVERLAPPED(hEvent=wintypes.HANDLE(event))
         ok = kernel32.ReadFile(
@@ -791,8 +896,9 @@ def _send_request_over_pipe_windows(
         try:
             if pending_overlapped is not None:
                 cancel_and_drain_io(pipe_handle, pending_overlapped)
+                thread_resources.close_event()
+                _WIN_IPC_THREAD_LOCAL.resources = None
         finally:
-            kernel32.CloseHandle(wintypes.HANDLE(event))
             kernel32.CloseHandle(wintypes.HANDLE(handle))
 
 

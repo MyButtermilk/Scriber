@@ -79,6 +79,19 @@ fn successful_lifecycle_start_response_retains_cleanup_ownership() {
         Some(LifecycleStartResource::Meeting("meeting-1".to_string()))
     );
 
+    let demoted_stop_request = json!({"command": "audioCaptureStop"}).to_string();
+    let demoted_stop_response = json!({
+        "success": true,
+        "payload": {"demotedToPrewarm": true, "prewarmId": "prewarm-demoted"}
+    })
+    .to_string();
+    assert_eq!(
+        super::lifecycle_start_resource(&demoted_stop_request, &demoted_stop_response),
+        Some(LifecycleStartResource::Prewarm(
+            "prewarm-demoted".to_string()
+        ))
+    );
+
     let failed_response =
         json!({"success": false, "payload": {"streamId": "stream-2"}}).to_string();
     assert_eq!(
@@ -243,7 +256,7 @@ fn stalled_shell_ipc_client_does_not_block_a_second_request() {
 
 #[cfg(windows)]
 #[test]
-fn non_lifecycle_response_waits_for_request_bound_ack_not_client_close() {
+fn non_lifecycle_response_releases_worker_without_waiting_for_ack_or_client_close() {
     use std::{
         io::{BufRead, BufReader, Write},
         time::Duration,
@@ -273,19 +286,40 @@ fn non_lifecycle_response_waits_for_request_bound_ack_not_client_close() {
     assert_eq!(response["requestId"], "slow-reader-ping");
     assert_eq!(response["success"], true);
 
-    let acknowledgement = json!({
-        "apiVersion": API_VERSION,
-        "requestId": "slow-reader-ping",
-        "type": "responseAck"
-    });
-    client
-        .write_all(format!("{acknowledgement}\n").as_bytes())
-        .expect("response acknowledgement should be written");
-
-    // Keeping this client handle open after ACK must not keep the server worker alive.
+    // Keeping this client handle open without sending responseAck must not keep the server worker alive.
     let next_client = open_test_pipe(&config.pipe_name, Duration::from_millis(250));
     drop(next_client);
+    drop(client);
     drop(server);
+}
+
+#[cfg(windows)]
+#[test]
+fn cached_shell_ipc_security_attributes_reuses_single_descriptor() {
+    let first = super::cached_shell_ipc_security_attributes().expect("SDDL should initialize");
+    let second = super::cached_shell_ipc_security_attributes().expect("SDDL should stay cached");
+    assert_eq!(first.as_ptr(), second.as_ptr());
+}
+
+#[test]
+fn overlay_audio_level_drops_when_already_in_flight() {
+    let _busy = super::OverlayAudioLevelSlotGuard::try_acquire()
+        .expect("initial audio-level slot should be free");
+    let request = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "audio-level-busy",
+        "command": "overlayAudioLevel",
+        "token": "secret",
+        "payload": {"rms": 0.42}
+    })
+    .to_string();
+
+    let response = handle_shell_ipc_request(&request, "secret");
+    let value: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+    assert_eq!(value["requestId"], "audio-level-busy");
+    assert_eq!(value["success"], true);
+    assert_eq!(value["payload"]["dropped"], true);
+    assert_eq!(value["payload"]["coalesced"], true);
 }
 
 #[cfg(windows)]
