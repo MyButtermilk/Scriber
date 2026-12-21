@@ -482,6 +482,7 @@ fn lifecycle_start_resource_from_values(
     }
 }
 
+#[cfg(test)]
 fn lifecycle_start_resource(
     request_raw: &str,
     response_raw: &str,
