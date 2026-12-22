@@ -107,8 +107,11 @@ selection with one paste and one input event, without pressing Enter. Read
 back the original Unicode text and DIB from Windows after clearing the local
 snapshot cache. It reports the time from ready text to first and last
 DOM input events separately from dispatcher completion. These measurements
-exclude the provider and do not measure screen paint. The command refuses to
-run on a personal workstation.
+exclude the provider and do not measure screen paint. A composer with its own
+paste handler reads the event data again after 150 ms of work and must still
+receive the text. On a workstation the command requires
+`SCRIBER_RUN_CHROMIUM_DICTATION_SMOKE=1` and five minutes without user input.
+It uses its own browser profile and restores the previous clipboard.
 Use `tests/test_chromium_text_insert.py` locally for window, process,
 revocation, partial-write and timeout behavior without desktop interaction.
 
@@ -583,8 +586,10 @@ with warnings denied.
 
 ### Managed endpoint safety
 
-On enterprise-managed Windows hosts, keep local validation focused and run the
-complete installer/signing/cache-publication graph on GitHub-hosted runners.
+Local builds and full test runs are the default, including on managed Windows
+hosts. `scripts/local_cargo.py` supplies the MSVC linker and a pinned Windows
+SDK per user. Signing and cache publication stay on GitHub-hosted runners.
+If endpoint protection blocks a target, stop local attempts and use CI for it.
 Release automation and tests must not evaluate source strings, execute
 AST-extracted function bodies, use encoded PowerShell commands, or pass
 generated multi-line source through `powershell.exe -Command`. Reusable logic

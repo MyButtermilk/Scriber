@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import web
 
 from src.core.error_diagnostics import exception_diagnostics
+from src.core.logging_setup import emit_event
 from src.core.provider_errors import ProviderUserError, provider_user_error
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import (
@@ -878,6 +879,19 @@ class _WebApiWsPolishingMixin:
             if insertion.delivered:
                 return
             reason = "insertion_unconfirmed" if insertion.target is not None else "target_unavailable"
+        # Without this record a missing text left no trace in the log. Both
+        # labels are fixed identifiers, never a window, process or transcript.
+        emit_event(
+            _wa().logger,
+            "Dictation was not inserted automatically",
+            level="WARNING",
+            event="injector.insertion.skipped",
+            workflow="live_mic",
+            stage="text_injection",
+            outcome="skipped",
+            error_category=reason,
+            meta={"detail": insertion.detail or "unspecified", "partially_delivered": insertion.delivered},
+        )
         notify = getattr(self, "_notify_dictation_insertion_skipped", None)
         if callable(notify):
             try:

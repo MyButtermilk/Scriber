@@ -176,6 +176,9 @@ class RustAudioPrewarmManager:
         self._temporary_idle_prewarm = False
         self._paused_for_active_capture = False
         self._meeting_capture_reserved = False
+        # A webcam's idle client that stays open for the whole Meeting.
+        self._meeting_held_prewarm_id = ""
+        self._held_route_stale = False
         self._paused_for_device_refresh = False
         self._device_refresh_generation = 0
         self._active_capture_attached = False
@@ -264,12 +267,17 @@ class RustAudioPrewarmManager:
     def capture_pause_settled(self) -> bool:
         """A pending native stop still needs the idle watchdog's retry."""
         with self._lock:
+            if self._holds_meeting_prewarm_locked():
+                return True
             return self._paused_for_active_capture and not (
                 self._prewarm_id
                 or self._pending_stop_prewarm_id
                 or self._start_in_progress
                 or self._active_capture_attached
             )
+
+    def _holds_meeting_prewarm_locked(self) -> bool:
+        return bool(self._meeting_held_prewarm_id and self._meeting_held_prewarm_id == self._prewarm_id)
 
     def diagnostic_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -329,6 +337,7 @@ class RustAudioPrewarmManager:
                 "startInProgress": self._start_in_progress,
                 "routeRestartInProgress": self._route_restart_in_progress,
                 "stopPending": bool(self._pending_stop_prewarm_id),
+                "heldForMeeting": self._holds_meeting_prewarm_locked(),
                 "lastStopAgoSeconds": (
                     round(time.monotonic() - self._last_stop_at, 3) if self._last_stop_at > 0 else None
                 ),
@@ -812,6 +821,7 @@ class RustAudioPrewarmManager:
                 self._paused_for_active_capture
                 or self._paused_for_device_refresh
                 or self._route_restart_in_progress
+                or self._held_route_stale
                 or self._pending_stop_prewarm_id
                 or self._active_capture_attached
                 or not self._prewarm_id
@@ -906,6 +916,7 @@ class RustAudioPrewarmManager:
                 self._paused_for_active_capture
                 or self._paused_for_device_refresh
                 or self._route_restart_in_progress
+                or self._held_route_stale
                 or self._pending_stop_prewarm_id
                 or self._active_capture_attached
                 or not self._prewarm_id
@@ -1060,12 +1071,27 @@ class RustAudioPrewarmManager:
             return bool(self._prewarm_id)
 
     def pause_for_meeting_capture(self) -> bool:
-        """Retire the idle client before a separate Meeting worker opens its mic."""
+        """Reserve the input before a separate Meeting worker opens its mic.
+
+        Stopping or starting a webcam's microphone reconfigures its USB device
+        and can break the camera that Teams is already using. Keep a running
+        webcam client open instead: Meeting capture then shares its stream and
+        the device never changes state. Any other idle client is retired first.
+        """
         with self._lock:
             if self._active_capture_attached:
                 return False
             self._meeting_capture_reserved = True
             self._paused_for_active_capture = True
+            if (
+                Config.MIC_ALWAYS_ON
+                and self._prewarm_id
+                and not self._pending_stop_prewarm_id
+                and (self._holds_meeting_prewarm_locked() or self.webcam_mic)
+            ):
+                self._meeting_held_prewarm_id = self._prewarm_id
+                self._record_event_locked("held_for_meeting", "meeting_capture")
+                return True
         self.pause_for_active_capture()
         # A concurrent start may only learn its native ID after the pause.
         # Its finally block signals after cleaning up that late producer.
@@ -1077,10 +1103,53 @@ class RustAudioPrewarmManager:
                 return False
             self._meeting_capture_reserved = False
             self._paused_for_active_capture = False
+            if self._holds_meeting_prewarm_locked() and (
+                str(getattr(Config, "MIC_DEVICE", "default") or "default"),
+                str(getattr(Config, "FAVORITE_MIC", "") or ""),
+            ) != (
+                str(self._stream_signature.get("configured_device") or "default"),
+                str(self._stream_signature.get("favorite_mic") or ""),
+            ):
+                self._held_route_stale = True
+            self._meeting_held_prewarm_id = ""
             return True
+
+    def _revalidate_held_route(self) -> None:
+        """Keep a client held through a Meeting only if its route still applies."""
+        with self._lock:
+            if not self._held_route_stale:
+                return
+            prewarm_id = self._prewarm_id
+            signature = dict(self._stream_signature)
+        payload: dict[str, Any] = {}
+        if prewarm_id:
+            try:
+                payload = self._build_start_payload()
+            except Exception as exc:
+                logger.debug("Held microphone route could not be resolved: {}", type(exc).__name__)
+        with self._lock:
+            self._held_route_stale = False
+            if not prewarm_id or self._prewarm_id != prewarm_id or self._active_capture_attached:
+                return
+            # A PortAudio index can move while the same endpoint stays open. An
+            # unnamed Windows default may now be another device, so reopen it.
+            if payload.get("nativeEndpointIdHash") and self._device_identity_matches(signature, payload):
+                self._route_generation += 1
+                self._stream_signature.update(
+                    device_preference=str(payload.get("devicePreference") or "default"),
+                    port_audio_label=str(payload.get("portAudioLabel") or ""),
+                    configured_device=str(payload.get("_configuredDevice") or "default"),
+                    favorite_mic=str(payload.get("_favoriteMic") or ""),
+                    route_generation=self._route_generation,
+                )
+                return
+        self.stop(reason="meeting_route_changed")
 
     def pause_for_active_capture(self) -> bool:
         with self._lock:
+            # A Settings change during a Meeting must not close the webcam.
+            if self._holds_meeting_prewarm_locked():
+                return True
             # Settings can request another pause after native capture adopted
             # the idle producer but before its first live frame commits it.
             # Only that capture may finish or roll back the handoff.
@@ -1119,6 +1188,7 @@ class RustAudioPrewarmManager:
             self._last_active_capture_resume_attempt_at = time.monotonic()
             self._pending_active_capture_resume_attempt_at = self._last_active_capture_resume_attempt_at
             self._record_event_locked("resume_active_capture", "active_capture")
+        self._revalidate_held_route()
         started = self.start_if_enabled(
             temporary=temporary,
             prebuffer_ms=prebuffer_ms,
@@ -1141,6 +1211,11 @@ class RustAudioPrewarmManager:
             # still awaits its first live frame. Keep that provisional handoff
             # intact; the capture owner performs the eventual idle resume.
             if self._active_capture_attached:
+                return
+            # The held client lives in the native worker, so PortAudio can
+            # refresh without closing it. Check its route after the Meeting.
+            if self._holds_meeting_prewarm_locked():
+                self._held_route_stale = True
                 return
             self._device_refresh_generation += 1
             # A deferred PortAudio refresh can quiesce again before its
@@ -1509,6 +1584,8 @@ class RustAudioPrewarmManager:
             # on another thread must see the producer whose stop is still owed.
             self._pending_stop_prewarm_id = prewarm_id
             self._prewarm_id = ""
+            self._meeting_held_prewarm_id = ""
+            self._held_route_stale = False
             self._prewarm_payload = {}
             self._stream_signature = {}
             self._temporary_idle_prewarm = False

@@ -16,7 +16,7 @@ from src.core.ws_contracts import (
     validate_event_payload,
     version_event_payload,
 )
-from src.runtime import dictation_target as native, windows_clipboard_lease as clipboard
+from src.runtime import dictation_target as native, windows_clipboard_lease as clipboard, windows_editor as editor
 from src.runtime.dictation_target import DictationInsertion, DictationTarget
 from src.runtime.office_text_insert import OfficeInsertOutcome
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
@@ -393,9 +393,90 @@ def test_lease_lost_to_a_new_copy_before_any_paste_is_a_clean_skip(desktop, monk
     assert not desktop.inject()
     assert desktop.guard.reason == "clipboard_changed"
     assert not desktop.inject()  # a later final must not retry
-    desktop.snapshot.assert_called_once()
+    assert desktop.snapshot.call_count == (3 if phase == "before_publish" else 1)
     desktop.user32.SendInput.assert_not_called()
     desktop.user32.SetClipboardData.assert_not_called()
+
+
+def test_a_copy_between_save_and_publish_is_saved_again_and_the_text_still_arrives(desktop, monkeypatch):
+    attempts = []
+
+    def publish(lease):
+        attempts.append(lease)
+        if len(attempts) == 1:
+            lease.status = "clipboardChangedBeforePublish"
+            return False
+        lease._hwnd, lease._sequence = 1000, 13
+        return True
+
+    def dispatch(count, *_):
+        lease = injector._ACTIVE_CLIPBOARD_LEASE
+        assert lease._render(desktop.user32, desktop.kernel32, lambda _: 7, 123, 321)
+        return count
+
+    monkeypatch.setattr(WindowsClipboardLease, "publish", publish)
+    desktop.user32.SendInput.side_effect = dispatch
+    assert desktop.inject()
+    assert desktop.snapshot.call_count == 2
+    desktop.user32.SendInput.assert_called_once()
+    desktop.success.assert_called_once_with("speech")
+
+
+@pytest.mark.parametrize("cause", ["not_saved", "busy"])
+@pytest.mark.parametrize("method, browser", [("auto", True), ("auto", False), ("paste", True)])
+def test_unusable_clipboard_uses_only_the_verified_browser_editor(desktop, monkeypatch, cause, method, browser):
+    def direct(_text, guard, **_kwargs):
+        guard.delivered = browser
+        return OfficeInsertOutcome.INSERTED if browser else OfficeInsertOutcome.UNAVAILABLE
+
+    monkeypatch.setattr(injector.Config, "FAST_CLIPBOARD_PASTE", True)
+    desktop.target = replace(TARGET, focus_handle=101)
+    desktop.guard = DictationInsertion(desktop.target)
+    typed = Mock(side_effect=direct)
+    monkeypatch.setattr(injector, "try_insert_chromium_text", typed)
+    if cause == "not_saved":
+        desktop.snapshot.return_value = injector._CLIPBOARD_ACCESS_FAILED
+    else:
+
+        def publish(lease):
+            lease.status = "clipboardOpenFailed"
+            return False
+
+        monkeypatch.setattr(WindowsClipboardLease, "publish", publish)
+    delivered = method == "auto" and browser
+    assert desktop.inject(injection_method=method) is delivered
+    assert typed.call_count == int(method == "auto")
+    desktop.user32.SendInput.assert_not_called()
+    if not delivered:
+        assert (desktop.guard.reason, desktop.guard.detail) == (
+            "insertion_unconfirmed",
+            "clipboard_not_saved" if cause == "not_saved" else "clipboard_busy",
+        )
+
+
+@pytest.mark.parametrize("returns", [True, False])
+def test_brief_focus_loss_before_the_first_write_is_ridden_out(monkeypatch, returns):
+    seen = iter([None, replace(TARGET, window_handle=5)])
+    monkeypatch.setattr(native, "capture_dictation_target", lambda: next(seen, TARGET if returns else None))
+    monkeypatch.setattr(native, "_TARGET_SETTLE_SECONDS", 0.05)
+    guard = DictationInsertion(TARGET)
+    guard.settle()
+    assert guard.allows() is returns
+    assert guard.detail == ("" if returns else "no_focused_editor")
+
+
+def test_console_window_uses_the_foreground_input_queue_and_never_runs_lines(desktop):
+    def gui(thread, info):
+        info._obj.hwndFocus = TARGET.window_handle
+        return thread == 0
+
+    desktop.user32.GetGUIThreadInfo = gui
+    assert editor.thread_focus(desktop.user32, TARGET.window_handle, 17) == TARGET.window_handle
+    assert editor.thread_focus(desktop.user32, TARGET.window_handle, 0) is None
+    text = "erste Zeile\r\nzweite "
+    assert editor.single_line_for_console(text, desktop.guard) == text
+    desktop.user32.GetClassNameW.side_effect = lambda _hwnd, name, _size: setattr(name, "value", "ConsoleWindowClass")
+    assert editor.single_line_for_console(text, desktop.guard) == "erste Zeile zweite "
 
 
 def test_focus_loss_after_sendinput_during_allocation_never_releases_bytes(desktop):
@@ -459,8 +540,11 @@ def test_opted_in_fast_paste_releases_one_block_and_restores_without_fallback_de
     desktop.user32.SetClipboardData.assert_called_once_with(13, 7)
     lease = injector._ACTIVE_CLIPBOARD_LEASE
     assert not lease._restore_due()
-    assert 0 < lease._compute_wait_timeout_ms(now=clock.now, hard_deadline=3.0, open_clipboard_busy=False) <= 41
-    clock.now += 0.041
+    assert 0 < lease._compute_wait_timeout_ms(now=clock.now, hard_deadline=3.0, open_clipboard_busy=False) <= 301
+    # A page's paste handler may read again while it is busy.
+    clock.now += 0.25
+    assert not lease._restore_due()
+    clock.now += 0.06
     assert lease._restore_due()
 
 
@@ -533,7 +617,7 @@ def test_fast_paste_remains_bound_to_the_accepted_stop(desktop, monkeypatch, cas
     if case != "early":
         lease.arm_for_paste()
     if case == "expired":
-        clock.now += 0.4
+        clock.now += 1.6
     elif case == "focus":
         desktop.target = replace(desktop.target, focus_handle=987)
     elif case == "cancelled":
@@ -895,7 +979,7 @@ def test_fast_paste_waits_for_release_and_restores_image_and_text_unless_replace
             env.sequence += 1
             env.formats = {13: b"new copy"}
         env.open_hwnd = None
-        assert lease.wait(0.25)
+        assert lease.wait(1)
         assert env.formats == ({13: b"new copy"} if user_copy else original)
         assert lease.status == ("clipboardChanged" if user_copy else "fastPaste")
     finally:

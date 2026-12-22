@@ -608,6 +608,23 @@ def test_windows_clipboard_never_saves_partial_image_alongside_text(monkeypatch,
     assert injector._CLIPBOARD_SNAPSHOT_CACHE is None
 
 
+@pytest.mark.parametrize("failure", ["handle", "size"])
+def test_unreadable_application_format_does_not_block_the_users_text(monkeypatch, failure):
+    from src import injector
+
+    windll, _state, _buf = _make_snapshot_windll(b"text")
+    monkeypatch.setattr(injector.sys, "platform", "win32")
+    monkeypatch.setattr(injector.ctypes, "windll", windll, raising=False)
+    injector._clear_clipboard_snapshot_cache()
+    windll.user32.EnumClipboardFormats.func = {0: 0xC123, 0xC123: 13, 13: 0}.__getitem__
+    windll.user32.GetClipboardData.func = lambda fmt: 0 if fmt == 0xC123 and failure == "handle" else fmt
+    windll.kernel32.GlobalSize.func = lambda handle: 0 if handle == 0xC123 else 4
+    snapshot = _windows_clipboard_snapshot()
+    assert [(item.format_id, item.data) for item in snapshot.formats] == [(13, b"text")]
+    assert snapshot.unsupported_format_count == 1
+    injector._clear_clipboard_snapshot_cache()
+
+
 def test_windows_clipboard_snapshot_caches_by_sequence_and_invalidates_on_change_or_ttl():
     from src import injector as injector_mod
 
@@ -694,6 +711,7 @@ def test_dictation_caches_original_only_after_restore_and_reuses_it_on_next_read
             patch("src.runtime.dictation_target.capture_dictation_target", return_value=target),
             patch("src.injector._ACTIVE_CLIPBOARD_LEASE", None),
             patch("src.injector.WindowsClipboardLease") as lease,
+            patch("src.injector._wait_for_hotkey_release"),
             patch("src.injector._send_paste_shortcut", lambda *, before_dispatch: before_dispatch()),
         ):
             assert _paste_text("dictation", target_guard=DictationInsertion(target))

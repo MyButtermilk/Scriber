@@ -79,6 +79,19 @@ fn successful_lifecycle_start_response_retains_cleanup_ownership() {
         Some(LifecycleStartResource::Meeting("meeting-1".to_string()))
     );
 
+    let demoted_stop_request = json!({"command": "audioCaptureStop"}).to_string();
+    let demoted_stop_response = json!({
+        "success": true,
+        "payload": {"demotedToPrewarm": true, "prewarmId": "prewarm-demoted"}
+    })
+    .to_string();
+    assert_eq!(
+        super::lifecycle_start_resource(&demoted_stop_request, &demoted_stop_response),
+        Some(LifecycleStartResource::Prewarm(
+            "prewarm-demoted".to_string()
+        ))
+    );
+
     let failed_response =
         json!({"success": false, "payload": {"streamId": "stream-2"}}).to_string();
     assert_eq!(
@@ -285,7 +298,100 @@ fn non_lifecycle_response_waits_for_request_bound_ack_not_client_close() {
     // Keeping this client handle open after ACK must not keep the server worker alive.
     let next_client = open_test_pipe(&config.pipe_name, Duration::from_millis(250));
     drop(next_client);
+    drop(client);
     drop(server);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_client_that_reads_late_still_receives_a_non_lifecycle_response() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        thread,
+        time::Duration,
+    };
+
+    let config = ShellIpcConfig::new();
+    let server = super::start_shell_ipc_server(config.clone(), |_| {})
+        .expect("server should start")
+        .expect("Windows server should be available");
+    let mut client = open_test_pipe(&config.pipe_name, Duration::from_secs(1));
+    let request = json!({
+        "apiVersion": API_VERSION,
+        "requestId": "late-reader",
+        "command": "ping",
+        "token": config.token,
+        "payload": {}
+    });
+    client
+        .write_all(format!("{request}\n").as_bytes())
+        .expect("ping should be written");
+
+    // The response is already buffered. Disconnecting the pipe now would discard it.
+    thread::sleep(Duration::from_millis(150));
+    let mut response = String::new();
+    BufReader::new(&mut client)
+        .read_line(&mut response)
+        .expect("a late reader should still receive the response");
+    let response: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+    assert_eq!(response["requestId"], "late-reader");
+    drop(client);
+    drop(server);
+}
+
+#[cfg(windows)]
+#[test]
+fn shell_ipc_reuses_its_workers_for_more_requests_than_pipe_instances() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        thread,
+        time::Duration,
+    };
+
+    let config = ShellIpcConfig::new();
+    let server = super::start_shell_ipc_server(config.clone(), |_| {})
+        .expect("server should start")
+        .expect("Windows server should be available");
+    let clients: Vec<_> = (0..4)
+        .map(|client_index| {
+            let config = config.clone();
+            thread::spawn(move || {
+                for call in 0..25 {
+                    let id = format!("client-{client_index}-{call}");
+                    let mut client = open_test_pipe(&config.pipe_name, Duration::from_secs(2));
+                    let request = json!({
+                        "apiVersion": API_VERSION, "requestId": id, "command": "ping",
+                        "token": config.token, "payload": {}
+                    });
+                    client.write_all(format!("{request}\n").as_bytes()).unwrap();
+                    let mut response = String::new();
+                    BufReader::new(&mut client).read_line(&mut response).unwrap();
+                    let response: serde_json::Value =
+                        serde_json::from_str(response.trim()).unwrap();
+                    assert_eq!(response["requestId"], id.as_str());
+                    let ack = json!({
+                        "apiVersion": API_VERSION, "requestId": id, "type": "responseAck"
+                    });
+                    client.write_all(format!("{ack}\n").as_bytes()).unwrap();
+                }
+            })
+        })
+        .collect();
+    for client in clients {
+        client.join().expect("every request should be answered");
+    }
+
+    let started = Instant::now();
+    drop(server);
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[cfg(windows)]
+#[test]
+fn cached_shell_ipc_security_attributes_reuses_single_descriptor() {
+    let first = super::cached_shell_ipc_security_attributes().expect("SDDL should initialize");
+    let second = super::cached_shell_ipc_security_attributes().expect("SDDL should stay cached");
+    assert_eq!(first.as_ptr(), second.as_ptr());
 }
 
 #[cfg(windows)]

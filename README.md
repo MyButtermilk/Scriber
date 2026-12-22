@@ -97,8 +97,8 @@ Use the normal hotkey for fast, faithful speech-to-text. Use the separate post-p
   Scriber. Supported Office editors still receive the block directly. This
   option allows clipboard helpers without an identifiable window to read
   dictated text briefly after Ctrl+V. A clipboard manager may see it.
-  Scriber restores saved text and images after allowing 40 ms for a second
-  read in browsers. If you copy something else, your newer copy wins.
+  Scriber restores saved text and images after allowing 300 ms for further
+  reads in browsers. If you copy something else, your newer copy wins.
 - Searchable recent recordings with useful transcript excerpts
 
 ### ▶️ YouTube captions when possible. Audio when needed.

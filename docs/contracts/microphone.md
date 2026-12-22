@@ -16,11 +16,15 @@
   only for a session that began with a valid target. Never pick an app
   that gains focus while waiting for the transcript.
 - Keep the chosen identity through ordered finalization and polishing.
-  Recheck the window, process and known focus at every handoff. A failed match
+  Recheck the window, process and known focus at every handoff. Only before
+  the first write, allow 250 ms for the same editor to regain focus, for
+  example after a closing menu. A failed match
   seals the rest of that session, even if focus later returns. Keep all words
   in the normal transcript. Never automatically copy skipped text or retry
   an uncertain insertion. Report a clipboard owner or sequence change before
-  the first paste as `clipboard_changed`. A partially delivered dictation
+  the first paste as `clipboard_changed`. Log each skip as
+  `injector.insertion.skipped` with its reason and a fixed detail label,
+  without text, titles or window identity. A partially delivered dictation
   still needs a warning about possible duplication. Disabled insertion and
   empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
@@ -85,7 +89,14 @@
 - Meeting capture and the explicit device test use a separate shared-mode
   microphone client. Reserve the input before opening it, wait for an in-flight
   idle start to settle and require a confirmed stop of any idle producer.
-  Refuse the new capture if release remains uncertain. Delayed idle resumes,
+  Refuse the new capture if release remains uncertain.
+  A running Always On webcam client is the exception: keep it open through
+  the whole Meeting, including pause, Settings updates and device refreshes.
+  Closing or opening that microphone while Teams uses the camera on the same
+  USB device can crash the camera. Meeting capture shares the stream, or uses
+  another microphone without touching the webcam. Afterwards, keep the client
+  only if its endpoint still matches. Turning Always On off still releases it.
+  Delayed idle resumes,
   device refreshes and Settings changes must respect the reservation through
   pause and reconnect. Resume the configured idle policy only after the
   Meeting owner releases capture. The device list itself must stay passive.

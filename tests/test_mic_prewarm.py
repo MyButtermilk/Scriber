@@ -182,6 +182,76 @@ def test_meeting_waits_for_late_webcam_prewarm_and_prevents_reopening(monkeypatc
     assert Config.MIC_ALWAYS_ON and webcam == Config.FAVORITE_MIC
 
 
+def _held_webcam_manager(monkeypatch):
+    webcam = "Mikrofon (Insta360 Link)"
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    monkeypatch.setattr(Config, "FAVORITE_MIC", webcam)
+    commands = []
+
+    def shell_call(command, *_args, **_kwargs):
+        commands.append(command)
+        return {"success": True, "payload": {"prewarmId": "webcam", "stopped": True, "active": True}}
+
+    route = {"devicePreference": "1", "portAudioLabel": webcam, "nativeEndpointIdHash": "camera"}
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    monkeypatch.setattr(manager, "_device_selection_payload", lambda *_args, **_kwargs: dict(route))
+    assert manager.start_if_enabled()
+    return manager, commands, route
+
+
+def test_meeting_never_closes_or_reopens_a_running_webcam_microphone(monkeypatch):
+    manager, commands, route = _held_webcam_manager(monkeypatch)
+    # Start, a Settings update, a device refresh and pause/resume of the Meeting.
+    assert manager.pause_for_meeting_capture()
+    assert manager.capture_pause_settled and manager.diagnostic_snapshot()["heldForMeeting"]
+    manager.pause_for_active_capture()
+    manager.quiesce_for_device_refresh()
+    assert not manager.resume_after_device_refresh()
+    assert not manager.restart_for_route_change()
+    assert not manager.resume_after_active_capture()
+    assert manager.pause_for_meeting_capture()
+    attach = {
+        "sample_rate": Config.SAMPLE_RATE,
+        "target_channels": Config.CHANNELS,
+        "block_size": Config.MIC_BLOCK_SIZE,
+    }
+    assert manager.attach_active_capture(device="1", **attach) is None
+
+    # The refresh moved the PortAudio index but not the endpoint.
+    route["devicePreference"] = "4"
+    assert manager.release_meeting_capture()
+    assert manager.attach_active_capture(device="1", **attach) is None
+    assert manager.resume_after_active_capture()
+    assert commands == ["audioPrewarmStart"]
+    assert not manager.diagnostic_snapshot()["heldForMeeting"]
+    assert manager.attach_active_capture(device="4", **attach)
+
+
+@pytest.mark.parametrize("change", ["settings", "refresh", "unresolved"])
+def test_held_webcam_is_replaced_after_meeting_when_the_route_changed(monkeypatch, change):
+    manager, commands, route = _held_webcam_manager(monkeypatch)
+    assert manager.pause_for_meeting_capture()
+    if change == "settings":
+        monkeypatch.setattr(Config, "FAVORITE_MIC", "Headset")
+    else:
+        manager.quiesce_for_device_refresh()
+    route["nativeEndpointIdHash"] = None if change == "unresolved" else "headset"
+    assert commands == ["audioPrewarmStart"]
+    assert manager.release_meeting_capture()
+    assert manager.resume_after_active_capture()
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop", "audioPrewarmStart"]
+
+
+def test_turning_always_on_off_during_meeting_still_releases_the_webcam(monkeypatch):
+    manager, commands, _route = _held_webcam_manager(monkeypatch)
+    assert manager.pause_for_meeting_capture()
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    manager.stop(reason="settings_disabled")
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
+    assert manager.capture_pause_settled and not manager.is_active
+
+
 def test_default_webcam_yields_to_explicit_headset(monkeypatch):
     monkeypatch.setattr(Config, "FAVORITE_MIC", "")
     monkeypatch.setattr(Config, "MIC_DEVICE", "default")

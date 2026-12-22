@@ -248,8 +248,11 @@
   `runtime/windows_editor.py` to send printable UTF-16 units directly to the
   original `Chrome_WidgetWin_1`. Chromium can open the clipboard without a
   reader HWND on a worker thread. Keep anonymous reads blocked by default. Revalidate
-  the target, revocation and focused native control before each bounded
-  `WM_CHAR` call. Send no Enter or Tab commands. Represent line breaks with
+  the target, revocation and focused native control before each block of up to
+  32 `WM_CHAR` units. Send the block with `SendNotifyMessageW` and its last unit
+  with a bounded `SendMessageTimeoutW`. Windows handles sent messages in order,
+  so that reply confirms the whole block. `PostMessageW` followed by `WM_NULL`
+  does not. Send no Enter or Tab commands. Represent line breaks with
   U+2028 and tabs with spaces in the editor only. A timeout or partial write
   ends automatic delivery for this dictation. Never also send Ctrl+V. A
   message acknowledgement alone does not establish what a web page displayed.
@@ -269,15 +272,27 @@
   focused control. The message carries no text. Other controls and explicit
   `paste` use one Ctrl+V per block. Both paths require the delayed clipboard
   read. A timeout or missing receipt is terminal. Both `auto` and `paste`
-  allow anonymous, embedded child and hidden helper reads for up to 350 ms after dispatch
+  allow anonymous, embedded child and hidden helper reads for up to 1.5 s after dispatch
   only with the original native focus, process generation and window intact.
   A successful delayed render reports a handoff, not proof of editor content.
   Restore verified single-read Edit controls on release. Other readers get
-  40 ms from the first render for a second read, capped by the original deadline.
-  This runs on the clipboard owner thread, outside the delivery wait.
+  300 ms from the first render for further reads. Chromium compares the
+  clipboard sequence of the paste event with each `getData` call and returns
+  an empty string after an early restore. A web editor with its own paste
+  handler then inserts nothing although the handoff succeeded.
+  This runs on the clipboard owner thread, outside the delivery wait. A
+  following paste waits for it.
   Recheck the sequence under lock. Refuse to replace an incomplete snapshot,
-  including a bitmap without a saved DIB or DIBV5. Do not retry unconfirmed
-  writes with keystrokes or another paste.
+  including a bitmap without a saved DIB or DIBV5. An application-registered
+  format that its owner cannot supply is empty for every reader and may be
+  skipped. Before publication, retry a busy clipboard briefly and save a newer
+  copy again. If the clipboard stays unusable and nothing was dispatched,
+  `auto` may deliver directly to a verified Chromium host. Do not retry
+  unconfirmed writes with keystrokes or another paste.
+  Wait up to 500 ms for keys still held from the stop hotkey, then lift Shift,
+  Alt or Win under Ctrl within the same input batch. Classic console windows
+  report their client's thread, so read focus from the foreground queue and
+  join line breaks, which would otherwise run as commands.
   Clipboard-based injection paths, including the default Python
   paste path and Tauri `injectText`, must preserve a bounded snapshot of safe
   HGLOBAL-backed clipboard formats before setting transcript text. This includes
@@ -338,8 +353,14 @@
   ordering for audio, overlay,
   injection, and Outlook mutations without serializing unrelated commands.
   Rust owner-level mutation lanes remain authoritative for audio lifecycle and
-  overlay state, including calls that bypass IPC such as the global hotkey. Do
-  not restore a single process-wide transport lock or a single-instance server.
+  overlay state, including calls that bypass IPC such as the global hotkey.
+  `overlayAudioLevel` is the exception: it stores one atomic value that only a
+  visible recording pill reads, so it takes neither overlay lane. Do not restore
+  a single process-wide transport lock or a single-instance server.
+- Six Rust workers each own one overlapped pipe instance and accept their own
+  clients. Reads, acknowledgement waits and accepts end on data, a deadline or
+  the shared shutdown event. Do not bring back `PeekNamedPipe` polling, and
+  drain a cancelled operation before its buffer or `OVERLAPPED` is dropped.
 - Shell IPC response delivery must remain bounded. Do not add an unbounded
   `FlushFileBuffers`. Every complete response uses a request-ID- and
   API-version-bound `responseAck` before the pipe instance is reclaimed; a

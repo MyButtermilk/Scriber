@@ -11,6 +11,7 @@ import json
 import os
 import statistics
 import sys
+import threading
 import time
 from ctypes import wintypes
 from unittest.mock import Mock
@@ -19,6 +20,7 @@ import pytest
 
 from src import injector
 from src.config import Config
+from src.runtime.dictation_target import DictationInsertion, DictationTarget
 from src.runtime.windows_clipboard_lease import WindowsClipboardLease
 
 pytestmark = pytest.mark.skipif(
@@ -290,3 +292,42 @@ def test_repeated_native_paste_comparison(native_edit, monkeypatch):
     assert results["acknowledged"]["duplicateCount"] == 0
     assert results["acknowledged"]["restoreP95Ms"] < 100
     assert results["acknowledged"]["restoreP50Ms"] < results["legacy"]["restoreP50Ms"] * 0.1
+
+
+@pytest.mark.parametrize("handler_delay", [0.0, 0.12])
+def test_web_paste_handler_reads_text_under_an_unchanged_sequence(native_edit, monkeypatch, handler_delay):
+    """Blink returns an empty string if the sequence moved since the paste event.
+
+    See DataObjectItem::GetAsString. Editors such as chat composers read the
+    event data in their own handler, so a write during that time loses the text.
+    """
+    user32, _ = native_edit
+    old = "SCRIBER_CLIPBOARD_PROBE_OLD"
+    new = "SCRIBER_CLIPBOARD_PROBE_DICTATION"
+    guard = DictationInsertion(DictationTarget(os.getpid(), 1, 1, 1))
+    monkeypatch.setattr(DictationInsertion, "allows", lambda _self: True)
+    monkeypatch.setattr(Config, "FAST_CLIPBOARD_PASTE", True)
+    assert injector._windows_clipboard_set_text(old)
+    received = []
+
+    def web_editor():
+        event_sequence = user32.GetClipboardSequenceNumber()
+        # A first access may be a type probe. The handler reads again later.
+        for delay in (0.0, handler_delay):
+            time.sleep(delay)
+            text = injector._windows_clipboard_get_text()
+            received.append(text if user32.GetClipboardSequenceNumber() == event_sequence else "")
+
+    editor = threading.Thread(target=web_editor)
+
+    def dispatch(*, before_dispatch):
+        assert before_dispatch()
+        editor.start()
+
+    monkeypatch.setattr(injector, "_send_paste_shortcut", dispatch)
+    assert injector._paste_text(new, target_guard=guard)
+    editor.join(3)
+    print(json.dumps({"received": [text == new for text in received], "delay": handler_delay}))
+    assert received == [new, new]
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(3)
+    assert injector._windows_clipboard_get_text() == old
