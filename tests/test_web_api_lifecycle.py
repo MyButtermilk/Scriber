@@ -939,6 +939,10 @@ def test_segmented_live_providers_use_async_finalization_timeout(monkeypatch):
         "mistral",
         "modulate_async",
         "openai",
+        "deepgram_async",
+        "gladia_async",
+        "openai_async",
+        "speechmatics_async",
     ):
         assert web_api._live_pipeline_uses_async_finalization(types.SimpleNamespace(service_name=service_name)) is True
 
@@ -1654,6 +1658,7 @@ async def test_favorite_restore_reconciles_inflight_prewarm_route_before_hotkey(
     ctl = ScriberWebController.__new__(ScriberWebController)
     ctl._is_listening = False
     ctl._is_stopping = False
+    ctl._live_mic_start_in_progress_generation = None
     ctl._meeting_store = types.SimpleNamespace(active=lambda: None)
     ctl._mic_prewarm = _FakeMicPrewarmManager()
     ctl._start_mic_watchdog = MagicMock()
@@ -1687,6 +1692,7 @@ async def test_route_restart_cancellation_waits_for_native_worker(monkeypatch):
     ctl = ScriberWebController.__new__(ScriberWebController)
     ctl._is_listening = False
     ctl._is_stopping = False
+    ctl._live_mic_start_in_progress_generation = None
     ctl._meeting_store = types.SimpleNamespace(active=lambda: None)
     ctl._mic_prewarm = types.SimpleNamespace(restart_for_route_change=restart)
     ctl._start_mic_watchdog = MagicMock()
@@ -2495,6 +2501,47 @@ async def test_post_recording_prewarm_expires_when_always_on_disabled(
     assert "post_recording_idle_expired" in manager.stop_reasons
 
     ctl.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
+async def test_mic_watchdog_leaves_its_idle_sleep_when_a_recording_starts(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setenv("SCRIBER_MIC_WATCHDOG_INTERVAL_SEC", "0")
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True, raising=False)
+    monkeypatch.setattr(web_api, "RustAudioPrewarmManager", _FakeRustMicPrewarmManager)
+    _FakeRustMicPrewarmManager.instances.clear()
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    await _wait_for_prewarm_task(ctl)
+    ctl._mic_watchdog_interval_seconds = 1.0  # Idle, this becomes 60 seconds.
+    checked = asyncio.Event()
+    monkeypatch.setattr(ctl, "_run_mic_watchdog_check", AsyncMock(side_effect=checked.set))
+    try:
+        ctl._start_mic_watchdog()
+        await asyncio.sleep(0.05)
+        ctl._is_listening = True
+        ctl._start_mic_watchdog()
+        await asyncio.wait_for(checked.wait(), 3)
+    finally:
+        ctl._is_listening = False
+        ctl.shutdown()
+
+
+def test_locked_log_file_does_not_keep_the_backend_from_starting(monkeypatch, capsys):
+    from src import web_api_server
+
+    started = []
+
+    async def run_server(host, port):
+        started.append((host, port))
+
+    monkeypatch.setattr(web_api_server, "setup_logging", MagicMock(side_effect=PermissionError("latest.log")))
+    monkeypatch.setattr(web_api, "run_server", run_server)
+    web_api_server.main()
+
+    assert len(started) == 1
+    assert "PermissionError" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio

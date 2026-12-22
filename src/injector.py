@@ -1097,8 +1097,11 @@ def _publish_dictation_lease(text: str, guard: DictationInsertion) -> tuple[Wind
             snap, sequence_number=restored_seq, unsupported_format_count=0
         ),
     )
+    # Always hand the lease to its owner thread. It checks the guard again before
+    # touching the clipboard, and only it can mark the lease as finished. A lease
+    # registered here but never published would block every later paste.
     _ACTIVE_CLIPBOARD_LEASE = lease
-    published = guard.allows() and lease.publish()
+    published = lease.publish()
     if not published and lease.status in {"clipboardOpenFailed", "clipboardEmptyFailed"} and guard.allows():
         raise _ClipboardUnusable("clipboard_busy")
     return lease, published

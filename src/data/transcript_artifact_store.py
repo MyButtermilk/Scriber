@@ -350,16 +350,20 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
                         ),
                     )
                 segment_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments").fetchone()[0])
-                fts_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts").fetchone()[0])
+                # FTS5 keeps one small _docsize row per document. The virtual table
+                # itself would load the text of every segment just to compare ids.
+                fts_count = int(
+                    conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts_docsize").fetchone()[0]
+                )
                 needs_fts_rebuild = segment_count != fts_count
                 if not needs_fts_rebuild:
                     missing_fts = conn.execute(
                         """
                         SELECT 1
                         FROM canonical_transcript_segments s
-                        LEFT JOIN canonical_transcript_segments_fts f
-                          ON f.rowid = s.rowid
-                        WHERE f.rowid IS NULL
+                        LEFT JOIN canonical_transcript_segments_fts_docsize f
+                          ON f.id = s.rowid
+                        WHERE f.id IS NULL
                         LIMIT 1
                         """
                     ).fetchone()

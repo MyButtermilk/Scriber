@@ -54,6 +54,11 @@ POLISHING_INSTRUCTION = (
 )
 
 
+# Polishing also turns number words into digits and removes fillers, so a text
+# slightly above the output cap can still fit. Far above it never does.
+_HOPELESS_LENGTH_FACTOR = 1.5
+
+
 def _validate_or_repair_numeric_anchors(source: str, candidate: str) -> str:
     """Accept a proven candidate first; repair only a numeric mismatch."""
 
@@ -679,13 +684,26 @@ class LocalPolishing:
             return False
         async with self._runtime_lock:
             try:
+                cached = self._runtime
                 runtime = await self._ensure_runtime_locked(selected, installation)
-                await runtime.wake()
+                try:
+                    await runtime.wake()
+                except LocalPolishingError:
+                    raise
+                except Exception:
+                    # A crashed process must not wait for the next polish. Replace
+                    # it while the user is still speaking.
+                    await self._close_runtime_locked()
+                    if runtime is not cached:
+                        raise
+                    runtime = await self._ensure_runtime_locked(selected, installation)
+                    await runtime.wake()
             except LocalPolishingError as error:
                 self._runtime_ready_by_variant[selected] = False
                 self._runtime_error_by_variant[selected] = error.code
                 return False
             except Exception:
+                await self._close_runtime_locked()
                 self._runtime_ready_by_variant[selected] = False
                 self._runtime_error_by_variant[selected] = "runtime_unavailable"
                 return False
@@ -715,6 +733,15 @@ class LocalPolishing:
             if installation is None:
                 return _fallback("model_not_installed")
             descriptor = self.catalog.variants[selected]
+            output_cap = descriptor.generation_max_new_tokens
+            if (
+                descriptor.prompt_contract == "plain_completion_v1"
+                and output_cap is not None
+                and len(transcript.split()) > output_cap * _HOPELESS_LENGTH_FACTOR
+            ):
+                # Every word needs at least one token, and polishing removes only
+                # a few. The model would run into its cap, so do not wait for it.
+                return _fallback("transcript_too_long")
             assert descriptor.protection_policy_relative_path is not None
             policy_artifact = descriptor.artifact(descriptor.protection_policy_relative_path)
             policy_path = _safe_artifact_path(installation, descriptor.protection_policy_relative_path)
@@ -797,9 +824,11 @@ class LocalPolishing:
                             return _fallback("prompt_contract_error")
                         restored = restore_protected_values(protected, completion.content.strip())
                         output = render_plain_sst(restored)
-                    output = _validate_or_repair_numeric_anchors(transcript, output)
+                    output = await asyncio.to_thread(_validate_or_repair_numeric_anchors, transcript, output)
                 except SafetyError as error:
                     return _fallback(error.code)
+                except Exception:
+                    return _fallback("validation_failed")
                 return PolishOutcome(
                     text=output,
                     variant=selected,

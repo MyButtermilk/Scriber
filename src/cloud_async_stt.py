@@ -47,7 +47,7 @@ from src.runtime.audio_spool import (
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
-from src.runtime.provider_progress import report_progress
+from src.runtime.provider_progress import job_poll_delay, report_progress
 
 OPENROUTER_STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 _OPENROUTER_STT_MAX_ATTEMPTS = 3
@@ -343,8 +343,8 @@ async def transcribe_with_deepgram_pre_recorded(
         ("diarize", "true" if diarize else "false"),
     ]
     language_code = provider_language_code(language)
-    if language_code:
-        params.append(("language", language_code))
+    # Without either parameter Deepgram transcribes every language as English.
+    params.append(("language", language_code) if language_code else ("detect_language", "true"))
     vocab_param = _deepgram_custom_vocab_param(model)
     for term in vocabulary_terms(custom_vocab, limit=100):
         params.append((vocab_param, term))
@@ -1183,7 +1183,7 @@ async def transcribe_with_speechmatics_batch(
     diarize: bool = True,
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
-    poll_interval_secs: float = 1.0,
+    poll_interval_secs: float | None = None,
     base_url: str | None = None,
     raw_transport: Callable[..., Any] | None = None,
     on_response_complete: Callable[[], None] | None = None,
@@ -1220,7 +1220,7 @@ async def transcribe_with_speechmatics_batch(
             content_type=content_type,
             config=config,
             timeout_secs=timeout_secs,
-            poll_interval_secs=poll_interval_secs,
+            poll_interval_secs=1.0 if poll_interval_secs is None else poll_interval_secs,
             audio_preparation_implementation=(audio_preparation_implementation),
         )
         if not isinstance(payload, dict):
@@ -1299,7 +1299,7 @@ async def transcribe_with_speechmatics_batch(
                     "batch_transcription",
                     code=status,
                 )
-            await asyncio.sleep(max(0.25, poll_interval_secs))
+            await asyncio.sleep(job_poll_delay(asyncio.get_running_loop().time() - started_at, poll_interval_secs))
 
         report_progress(on_progress, "Retrieving transcript...")
         async with session.get(

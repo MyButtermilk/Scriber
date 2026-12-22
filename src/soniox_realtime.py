@@ -15,18 +15,86 @@ import json
 from contextlib import suppress
 
 from loguru import logger
+from pipecat.frames.frames import EndFrame, Frame, TranscriptionFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.soniox.stt import (
+    FINALIZED_TOKEN,
     SonioxContextObject,
     SonioxSTTService as PipecatSonioxSTTService,
+    _language_from_tokens,
     _prepare_language_hints,
 )
+from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import assert_given
 from websockets.protocol import State
 
+from src.pipeline_processors import _ProviderCommitResults
 from src.soniox_websocket import connect_soniox_websocket
+
+_END_FRAME_ANSWER_SECONDS = 3.0
 
 
 class SonioxSTTService(PipecatSonioxSTTService):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Settles once per answer to a manual finalize request, and when a
+        # connection ends. An ordinary semantic endpoint never settles it.
+        self.manual_finalize_results = _ProviderCommitResults()
+        # Lets a stop wait until every final has reached the transcript.
+        self.finals_pushed = 0
+        self.manual_stop_requested = False
+
+    async def stop(self, frame: EndFrame):
+        """Wait briefly for the last words when no manual finalize has done so.
+
+        A short dictation can be stopped before the handshake has completed. Its
+        queued audio is sent only now, and the inherited stop would close the
+        socket before the transcript arrives.
+        """
+        if self._websocket and self._websocket.state is State.OPEN and not self.manual_stop_requested:
+            settled = self.manual_finalize_results.settled
+            await self._send_stop_recording()
+            if not await self.manual_finalize_results.wait_for(settled + 1, idle_timeout=_END_FRAME_ANSWER_SECONDS):
+                logger.warning("Soniox did not finish the transcript before the connection was closed")
+        await super().stop(frame)
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        if isinstance(frame, TranscriptionFrame) and frame.text:
+            self.finals_pushed += 1
+        await super().push_frame(frame, direction)
+
+    async def _receive_messages(self):
+        """Keep confirmed words when a connection ends in the middle of a sentence.
+
+        The inherited loop emits final tokens only at an endpoint and starts each
+        connection with an empty buffer, so a reconnect would drop them silently.
+        """
+        interruption: Exception | None = None
+        try:
+            await super()._receive_messages()
+        except Exception as exc:
+            interruption = exc
+        tokens, self._final_transcription_buffer = self._final_transcription_buffer, []
+        text = "".join(token["text"] for token in tokens)
+        if text.strip():
+            # Not an ErrorFrame: that would stop the microphone although the
+            # reconnect may well succeed.
+            logger.warning("Soniox connection ended inside a sentence; keeping its confirmed words")
+            await self.push_frame(
+                TranscriptionFrame(
+                    text=text,
+                    user_id=self._user_id,
+                    timestamp=time_now_iso8601(),
+                    language=_language_from_tokens(tokens),
+                    result=tokens,
+                    finalized=True,
+                )
+            )
+            await self._user_turn_stopped()
+        self.manual_finalize_results.settle()
+        if interruption is not None:
+            raise interruption
+
     async def _connect_websocket(self):
         """Establish the websocket connection to Soniox."""
         websocket = None
@@ -115,3 +183,6 @@ class SonioxSTTService(PipecatSonioxSTTService):
                 }
                 message = json.dumps(content)
             yield message
+            # Resumes only after the inherited parser has pushed this message.
+            if any(token.get("text") == FINALIZED_TOKEN for token in content.get("tokens") or ()):
+                self.manual_finalize_results.settle()

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -753,6 +754,31 @@ def test_persist_to_env_file_includes_meta_model_api_key(monkeypatch, tmp_path):
     contents = target.read_text(encoding="utf-8")
     assert contents.count("MODEL_API_KEY=") == 1
     assert "MODEL_API_KEY=meta-secret" in contents
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Ticket #42, Scriber",
+        "Müller # intern",
+        "Preis ${HOME} x",
+        " padded ",
+        r"C:\Data #1\key.json",
+        'it\'s "new"\nline',
+    ],
+)
+def test_env_file_keeps_special_characters_across_a_restart(monkeypatch, tmp_path, value):
+    from dotenv import load_dotenv
+
+    target = tmp_path / ".env"
+    monkeypatch.setattr(Config, "CUSTOM_VOCAB", value)
+    Config.persist_to_env_file(str(target))
+
+    monkeypatch.delenv("SCRIBER_CUSTOM_VOCAB", raising=False)
+    with patch.dict(os.environ):
+        load_dotenv(target, interpolate=False)
+        assert os.environ["SCRIBER_CUSTOM_VOCAB"] == value
+    assert "load_dotenv(env_path(), interpolate=False)" in Path(config_module.__file__).read_text(encoding="utf-8")
 
 
 def test_persist_to_env_file_includes_celeris_api_key(monkeypatch, tmp_path):

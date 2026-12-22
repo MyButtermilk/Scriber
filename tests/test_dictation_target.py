@@ -398,6 +398,40 @@ def test_lease_lost_to_a_new_copy_before_any_paste_is_a_clean_skip(desktop, monk
     desktop.user32.SetClipboardData.assert_not_called()
 
 
+def test_focus_loss_while_saving_the_clipboard_does_not_block_later_pastes(desktop, monkeypatch):
+    leases = []
+
+    def publish(lease):
+        # The real owner thread also checks the guard and always finishes.
+        leases.append(lease)
+        if not lease._dictation.allows():
+            lease._finished.set()
+            return False
+        lease._hwnd, lease._sequence = 1000, 13
+        return True
+
+    def lose_focus(**_kwargs):
+        desktop.target = replace(TARGET, window_handle=999)
+        return injector._ClipboardSnapshot([], sequence_number=12)
+
+    def dispatch(count, *_):
+        assert leases[-1]._render(desktop.user32, desktop.kernel32, lambda _: 7, 123, 321)
+        return count
+
+    monkeypatch.setattr(WindowsClipboardLease, "publish", publish)
+    desktop.snapshot.side_effect = lose_focus
+    assert not desktop.inject()
+    assert desktop.guard.reason == "target_changed"
+    assert injector._ACTIVE_CLIPBOARD_LEASE is None or injector._ACTIVE_CLIPBOARD_LEASE.wait(0)
+
+    desktop.snapshot.side_effect = None
+    desktop.target = TARGET
+    desktop.guard = DictationInsertion(TARGET)
+    desktop.user32.SendInput.side_effect = dispatch
+    assert desktop.inject()
+    desktop.success.assert_called_once_with("speech")
+
+
 def test_a_copy_between_save_and_publish_is_saved_again_and_the_text_still_arrives(desktop, monkeypatch):
     attempts = []
 

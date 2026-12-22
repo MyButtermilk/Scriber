@@ -26,6 +26,43 @@ end-to-end verification of real press/release races remains outstanding. The
 observed local user configuration uses toggle mode, so this was never evidence
 for the reported popup symptom.
 
+## Code sweep of 2026-12-22
+
+A multi-agent source sweep ended early. Confirmed defects with a contained fix
+were fixed together with regression tests. The items below remain open.
+
+Confirmed by a second reader, not implemented:
+
+- Local polishing has no overall deadline. A hung `llama-server` can hold back a
+  dictation for minutes. The limit must not cancel a cold start or cache a hung
+  runtime (`src/local_polishing/manager.py`).
+- AssemblyAI, Gladia, Speechmatics and Gemini wait for the provider-side DELETE
+  before they return a finished transcript. Deletion needs a supervised task that
+  shutdown still joins.
+- Speechmatics transcribes with English when the language is set to auto-detect.
+- Dictation is refused while a stopped Meeting is transcribed and analysed,
+  although the microphone is free. Changing this also changes the tray and Live
+  Mic controls, so it is a product decision.
+- Each local-polishing cold start copies and hashes the runtime up to three
+  times, and every backend start hashes it on the event loop.
+- Meeting transcription waits for the playback mix. Live preview timestamps are
+  early by the connection time.
+- Source cleanup writes to SQLite on the event loop.
+
+Reported by one reader, not yet confirmed:
+
+- With Always On, the first dictation after a backend start can lose words spoken
+  while Pipecat loads.
+- Coalesced device events can lose the "default device changed" reason, so a
+  running Meeting keeps the old microphone.
+- MP3 splitting trusts an estimated duration and can drop the end of a file.
+- Deleting a transcript during its podcast summary ends that podcast worker.
+- One inaccessible shared calendar fails the complete Outlook sync.
+- Quit, restart and update end the Python backend without its graceful shutdown.
+- A failed hotkey refresh outside the supervisor is not retried.
+- Opening Live Mic during a dictation can hide earlier text in the preview.
+- Closing to the tray discards queued file imports.
+
 ## Azure MAI-2 native diarization availability
 
 On 2026-09-08, full-length native diarization requests for podcasts #93 (33:57)
@@ -638,6 +675,10 @@ paths; installed-app and physical-device evidence remains part of release QA.
 - **Required regression gate:** clock-controlled initial/delta pagination across
   a window rollover must issue a new bounded Graph query and expose the new next
   Meeting.
+- **Correction (2026-12-22):** the first fix worked only after a pause of more
+  than 23 days. Every regular sync moved the stored `window_end` forward while
+  the cursor kept its original window. The stored window now changes only
+  together with the cursor, and existing installations request a new one once.
 
 ### `BUG-MTG-012` - Resolved P1 - Outlook UTC event times are stored without timezone identity
 

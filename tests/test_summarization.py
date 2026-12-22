@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock
 import pytest
 from aiohttp import ClientPayloadError
 
-from src import summarization
+from src import summarization, summarization_providers
 from src.celeris import CelerisOutputLimitError
+from src.config import Config
 from src.summary_html import normalize_summary_html
 
 
@@ -1404,6 +1405,51 @@ def test_openrouter_empty_response_detail_includes_provider_diagnostics():
     assert detail["choice"]["reasoning_chars"] == 14
     assert detail["usage"]["completion_tokens"] == 12
     assert detail["usage"]["reasoning_tokens"] == 12
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        {"finish_reason": "error"},
+        {"finish_reason": "content_filter"},
+        {"finish_reason": "stop", "native_finish_reason": "ERROR"},
+        {"finish_reason": None, "error": {"code": "provider_error"}},
+    ],
+)
+def test_fragment_of_an_aborted_response_counts_as_no_text(stop):
+    choice = {"message": {"content": "Erster Satz. Zwei"}, **stop}
+    assert summarization_providers._extract_openrouter_response_text({"choices": [choice]}) == ""
+    complete = {"message": {"content": "Erster Satz."}, "finish_reason": "stop"}
+    assert summarization_providers._extract_openrouter_response_text({"choices": [complete]}) == "Erster Satz."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", [None, 0])
+@pytest.mark.parametrize(
+    ("reason", "accepted"), [("STOP", True), (None, True), ("SAFETY", False), ("RECITATION", False)]
+)
+async def test_gemini_accepts_only_complete_text_and_honours_the_live_retry_limit(
+    monkeypatch, reason, accepted, override
+):
+    retries = []
+
+    async def respond(_session, _url, _payload, *, retries: int, _seen=retries):
+        _seen.append(retries)
+        return {"candidates": [{"content": {"parts": [{"text": "Erster Satz. Zwei"}]}, "finishReason": reason}]}
+
+    monkeypatch.setenv("SCRIBER_SUMMARY_GEMINI_RETRIES", "2")
+    monkeypatch.setattr(Config, "GOOGLE_API_KEY", "test-key", raising=False)
+    monkeypatch.setattr(summarization, "_post_gemini_generate_content", respond)
+    token = summarization._summary_payload_retries_override.set(override)
+    try:
+        if accepted:
+            assert await summarization_providers._summarize_gemini("p", "gemini-test", None) == "Erster Satz. Zwei"
+        else:
+            with pytest.raises(Exception, match="(?i)gemini"):
+                await summarization_providers._summarize_gemini("p", "gemini-test", None)
+    finally:
+        summarization._summary_payload_retries_override.reset(token)
+    assert retries == [2 if override is None else 0]
 
 
 def test_openrouter_empty_response_detail_excludes_provider_error_message():

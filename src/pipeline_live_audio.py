@@ -36,6 +36,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
 
+_UNANSWERED_COMMIT_GRACE_SECONDS = 0.5
+
+
 def _pipeline_mod() -> Any:
     return sys.modules.get("src.pipeline")
 
@@ -84,67 +87,54 @@ class _ScriberPipelineLiveAudioMixin:
             value = 3.0
         return min(10.0, max(0.25, value))
 
-    async def _wait_for_soniox_realtime_final_or_receive_done(
+    async def _wait_for_soniox_manual_finalize(
         self,
+        service: Any,
         receive_task: asyncio.Task | None,
         *,
-        after_generation: int,
+        settled_before: int,
         timeout_seconds: float,
     ) -> str:
-        if self._final_transcription_generation > after_generation:
-            return "final"
+        """Wait for the answer to the stop's finalize request.
 
-        # This event is shared across the session. A final token from an older
-        # semantic endpoint must never satisfy the explicit hotkey-stop wait.
-        self._final_transcription_received.clear()
-        if self._final_transcription_generation > after_generation:
-            return "final"
-
-        if receive_task and receive_task.done():
+        A semantic endpoint of an earlier sentence can still be in flight at the
+        stop. It produces a final too, but the last words are only in the answer
+        to the request. The answer may also contain no text at all.
+        """
+        results = service.manual_finalize_results
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout_seconds)
+        while True:
+            answered = results.settled > settled_before
+            # The caller cancels the pipeline next, and a cancel overtakes finals
+            # that are still queued between the service and the transcript.
+            if answered and self._final_transcription_generation >= service.finals_pushed:
+                return "final"
+            if not answered and receive_task is not None and receive_task.done():
+                if receive_task.cancelled():
+                    return "cancelled"
+                if (exc := receive_task.exception()) is not None:
+                    logger.debug("Soniox receive task completed with error: {}", type(exc).__name__)
+                    return "error"
+                return "receive_done"
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "timeout"
+            results._changed.clear()
+            self._final_transcription_received.clear()
+            signals = [
+                asyncio.create_task(results._changed.wait()),
+                asyncio.create_task(self._final_transcription_received.wait()),
+            ]
+            watched: list[asyncio.Task] = list(signals)
+            if not answered and receive_task is not None:
+                watched.append(receive_task)
             try:
-                await receive_task
-            except asyncio.CancelledError:
-                return "cancelled"
-            except Exception as exc:
-                logger.debug(f"Soniox receive task completed with error: {exc}")
-                return "error"
-            return "receive_done"
-
-        final_task = asyncio.create_task(
-            self._final_transcription_received.wait(),
-            name="soniox_rt_final_transcription_wait",
-        )
-        waitables: set[asyncio.Future] = {final_task}
-        receive_wait: asyncio.Future | None = None
-        if receive_task is not None:
-            receive_wait = asyncio.shield(receive_task)
-            waitables.add(receive_wait)
-
-        try:
-            done, _pending = await asyncio.wait(
-                waitables,
-                timeout=timeout_seconds,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-        finally:
-            if not final_task.done():
-                final_task.cancel()
-                await asyncio.gather(final_task, return_exceptions=True)
-
-        if final_task in done and self._final_transcription_generation > after_generation:
-            return "final"
-        if receive_wait is not None and receive_wait in done:
-            try:
-                await receive_wait
-            except asyncio.CancelledError:
-                return "cancelled"
-            except Exception as exc:
-                logger.debug(f"Soniox receive task completed with error: {exc}")
-                return "error"
-            return "receive_done"
-        if self._final_transcription_generation > after_generation:
-            return "final"
-        return "timeout"
+                await asyncio.wait(watched, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for signal in signals:
+                    signal.cancel()
+                await asyncio.gather(*signals, return_exceptions=True)
 
     async def _prepare_mic_prewarm_for_capture_stop_locked(self) -> bool:
         """Start idle prewarm before the active WASAPI client is stopped.
@@ -577,21 +567,23 @@ class _ScriberPipelineLiveAudioMixin:
         commit_results: _ProviderCommitResults | None = None,
         settled_before: int = 0,
     ) -> str:
-        if self._final_transcription_generation > after_generation:
-            return "final"
-        if commit_results is not None and commit_results.settled > settled_before:
-            return "settled"
         self._final_transcription_received.clear()
         if commit_results is not None:
             commit_results._changed.clear()
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, timeout_seconds)
+        started = loop.time()
+        deadline = started + max(0.0, timeout_seconds)
+        # A provider that counts its answers can still deliver the final of an
+        # earlier phrase after the commit, so such a final must not end the wait
+        # at once. It does after a short grace period, because Deepgram may send
+        # no answer when nothing is left to finalize.
+        final_counts_from = started + (_UNANSWERED_COMMIT_GRACE_SECONDS if commit_results is not None else 0.0)
         poll_seconds = 0.25
         while True:
-            if self._final_transcription_generation > after_generation:
-                return "final"
             if commit_results is not None and commit_results.settled > settled_before:
                 return "settled"
+            if self._final_transcription_generation > after_generation and loop.time() >= final_counts_from:
+                return "final"
             if self._terminal_error:
                 return "error"
             if self.task and self.task.has_finished():
@@ -600,6 +592,8 @@ class _ScriberPipelineLiveAudioMixin:
             if remaining <= 0:
                 return "timeout"
             wait_budget = min(poll_seconds, remaining)
+            if self._final_transcription_generation > after_generation:
+                wait_budget = min(wait_budget, max(0.0, final_counts_from - loop.time()))
             if commit_results is None:
                 try:
                     await asyncio.wait_for(
@@ -627,8 +621,6 @@ class _ScriberPipelineLiveAudioMixin:
                 if commit_results.settled > settled_before:
                     return "settled"
                 commit_results._changed.clear()
-            if self._final_transcription_generation > after_generation:
-                return "final"
             self._final_transcription_received.clear()
 
     async def _await_async_vad_commit_final(

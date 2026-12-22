@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -231,6 +232,54 @@ async def test_generate_text_routes_directly_to_celeris(
     )
     assert result == "ok"
     assert calls == [("Return one word.", 777)]
+
+
+@pytest.mark.asyncio
+async def test_live_dictation_does_not_retry_celeris(monkeypatch: pytest.MonkeyPatch) -> None:
+    received: list[int | None] = []
+
+    async def fake(_prompt: str, *, max_retries: int | None = None, **_kwargs: Any) -> str:
+        received.append(max_retries)
+        return "ready"
+
+    monkeypatch.setattr(summarization, "celeris_chat_completion", fake)
+    await summarization._summarize_with_model("prompt", "celeris-1", 256)
+    token = summarization._summary_payload_retries_override.set(0)
+    try:
+        await summarization._summarize_with_model("prompt", "celeris-1", 256)
+    finally:
+        summarization._summary_payload_retries_override.reset(token)
+    assert received == [None, 0]
+
+    session = _FakeSession([_FakeResponse(status=429, payload={"error": {}})])
+    with pytest.raises(Exception, match="(?i)celeris"):
+        await celeris_chat_completion(
+            "prompt", max_output_tokens=256, timeout_seconds=30, api_key="key", session=session, max_retries=0
+        )
+    assert len(session.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_celeris_part_stops_the_remaining_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    async def fake(*_args: Any, **_kwargs: Any) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("first part failed")
+        await asyncio.sleep(0.01)
+        return "notes"
+
+    monkeypatch.setattr(summarization, "_summarize_with_model", fake)
+    text = " ".join(f"Wort{index}" for index in range(6_000))
+    with pytest.raises(RuntimeError, match="first part failed"):
+        await summarization._summarize_celeris_document(
+            text, base_prompt="Fasse zusammen.", language_instruction="", length_instruction="", output_tokens=1024
+        )
+    calls_at_failure = calls
+    await asyncio.sleep(0.05)
+    assert calls == calls_at_failure
 
 
 @pytest.mark.asyncio

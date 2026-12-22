@@ -1221,10 +1221,11 @@ fn run_wasapi_prewarm_worker_inner(
             .map_err(|err| format!("GetMixFormat failed: {err}"))?;
         let mix_format = unsafe { wasapi_mix_format_from_ptr(mix_format_ptr) };
         let initialize_args = wasapi_shared_initialize_args("microphone");
-        // Shared-mode WASAPI event-driven streams require hnsBufferDuration=0 and
-        // hnsPeriodicity=0 per Microsoft's IAudioClient::Initialize contract.
-        // Drivers that reject EVENTCALLBACK or SetEventHandle fall back to a
-        // fresh IAudioClient using buffered polling (450 ms, then 100 ms).
+        // Event-driven shared mode needs hnsPeriodicity=0, but it accepts a larger
+        // buffer. With hnsBufferDuration=0 Windows allocates only about 22 ms. The
+        // idle pump wakes far less often, so almost half of the prebuffered speech
+        // was overwritten. Drivers that reject EVENTCALLBACK or SetEventHandle fall
+        // back to a fresh IAudioClient using buffered polling (450 ms, then 100 ms).
         const PREWARM_IDLE_BUFFER_DURATION_100NS: i64 = 4_500_000;
         let audio_event = Win32WakeEvent::new();
         let mut event_driven_audio = false;
@@ -1234,7 +1235,7 @@ fn run_wasapi_prewarm_worker_inner(
                 client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     initialize_args.stream_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    0,
+                    PREWARM_IDLE_BUFFER_DURATION_100NS,
                     0,
                     mix_format_ptr,
                     None,

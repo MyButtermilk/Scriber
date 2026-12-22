@@ -357,12 +357,19 @@ async def _background_init(controller: ScriberWebController) -> None:
         except Exception as e:
             _wa().logger.warning(f"Background transcript load failed: {e}")
 
-        try:
-            resumed = await controller.resume_pending_jobs(limit=25, recover_running=True)
-            if resumed:
-                _wa().logger.info(f"Resumed {resumed} pending background job(s)")
-        except Exception as e:
-            _wa().logger.warning(f"Background job resume failed: {e}")
+        # Only this scan recovers jobs that were running when Scriber stopped. A
+        # short database lock must not leave them in "processing" until a restart.
+        for retry_delay in (*_STARTUP_JOB_SCAN_RETRY_SECONDS, None):
+            try:
+                resumed = await controller.resume_pending_jobs(limit=25, recover_running=True)
+                if resumed:
+                    _wa().logger.info(f"Resumed {resumed} pending background job(s)")
+                break
+            except Exception as e:
+                _wa().logger.warning("Background job resume failed ({})", type(e).__name__)
+            if retry_delay is None or controller._shutting_down:
+                break
+            await asyncio.sleep(retry_delay)
 
     background_tasks = [
         _sync_idle_mic_prewarm(),
@@ -381,6 +388,8 @@ async def _background_init(controller: ScriberWebController) -> None:
 
     await asyncio.gather(*background_tasks)
 
+
+_STARTUP_JOB_SCAN_RETRY_SECONDS = (2.0, 10.0, 30.0)
 
 _PREWARM_RUNTIME_MODULES: dict[str, str] = {
     "soniox": "pipecat.services.soniox.stt",
@@ -437,7 +446,12 @@ def main() -> None:
         "off",
         "no",
     }
-    setup_logging(component="web_api", force=True, add_stderr=add_stderr)
+    try:
+        setup_logging(component="web_api", force=True, add_stderr=add_stderr)
+    except OSError as exc:
+        # Another program may hold a log file open. Diagnostics are optional, and
+        # setup_logging has already switched them off cleanly.
+        print(f"Diagnostic logging unavailable ({type(exc).__name__}); starting without it", file=sys.stderr)
     host = _wa().os.getenv("SCRIBER_WEB_HOST", "127.0.0.1")
     port = env_int("SCRIBER_WEB_PORT", 8765, minimum=1, maximum=65535)
     asyncio.run(_wa().run_server(host, port))

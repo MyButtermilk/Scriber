@@ -235,9 +235,11 @@
   explicit `vad_flush_before_end` stop capability may enter pre-EndFrame
   finalization; realtime OpenAI, Deepgram, and ElevenLabs use the latter path.
   Completion is event-driven with no fixed settle sleep: capture the final
-  generation before issuing the commit, continue immediately when a newer
-  final arrives, and do not let a stale earlier final satisfy the last commit.
-  OpenAI, ElevenLabs and Deepgram count one answer per commit; an answer
+  generation before issuing the commit, and do not let a stale earlier final
+  satisfy the last commit. OpenAI, ElevenLabs and Deepgram count one answer per
+  commit, and that answer ends the wait at once. A newer final without an answer
+  ends it only 0.5 seconds after the commit, because it can belong to an earlier
+  phrase. An answer
   without new text (silence, or Deepgram's empty reply to a Finalize after its
   endpointing already finalized the words) also completes the wait instead of
   failing the recording. Count answers right before the commit is issued.
@@ -254,13 +256,16 @@
   Rust prewarm, then import Pipecat off the aiohttp event loop; do not submit
   both to the same executor concurrently because a one-worker executor can run
   the heavy import
-  first. The prewarm retains up to six seconds of post-hotkey audio. This
+  first. The prewarm retains up to six seconds of post-hotkey audio. A device
+  refresh or settings sync must not stop it before the recording adopts it. This
   capture-first buffer is never started before provider validation and explicit
   user intent; construction failure/cancellation must retain it only under the
   normal bounded post-recording prewarm policy. Live Mic start owns an explicit
   generation: a second toggle, explicit stop, or shutdown cancels that exact
   generation after ownership-changing waits finish, releases the persistent
-  audio claim, and prevents late provider activation. Recheck cancellation
+  audio claim, and prevents late provider activation. A prewarm ID is valid for
+  one capture start, so a watchdog restart opens a fresh stream. The prewarm
+  WASAPI buffer must be larger than the idle drain interval. Recheck cancellation
   immediately after acquiring the claim, before starting the cold prebuffer
   or importing the pipeline. The Rust prewarm path is the app
   default. When no

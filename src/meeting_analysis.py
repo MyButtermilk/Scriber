@@ -732,6 +732,12 @@ async def _generate_validated_analysis(
     return result
 
 
+def _interleaved(groups: list[list[Any]]) -> list[Any]:
+    """The first item of every group, then the second of every group, and so on."""
+    longest = max((len(group) for group in groups), default=0)
+    return [group[index] for index in range(longest) for group in groups if index < len(group)]
+
+
 def _merge_validated_analyses(
     partials: list[dict[str, Any]],
     *,
@@ -745,6 +751,10 @@ def _merge_validated_analyses(
     """
 
     language_weights: dict[str, int] = {}
+    # The output limits keep only the first items. Take them in turn from each
+    # part, or a long meeting would lose everything from its later parts.
+    evidence: dict[str, list[list[dict[str, Any]]]] = {field: [] for field in _EVIDENCE_FIELDS}
+    keywords: list[list[Any]] = []
     summaries: list[str] = []
     seen_summaries: set[str] = set()
     merged: dict[str, Any] = {
@@ -771,14 +781,21 @@ def _merge_validated_analyses(
         for field in _EVIDENCE_FIELDS:
             values = partial.get(field)
             if isinstance(values, list):
-                merged[field].extend(dict(item) for item in values if isinstance(item, dict))
+                evidence[field].append([dict(item) for item in values if isinstance(item, dict)])
         values = partial.get("keywords")
         if isinstance(values, list):
-            merged["keywords"].extend(values)
+            keywords.append(values)
+
+    for field, groups in evidence.items():
+        merged[field] = _interleaved(groups)
+    merged["keywords"] = _interleaved(keywords)
 
     if language_weights:
         merged["outputLanguage"] = max(language_weights, key=language_weights.__getitem__)
-    merged["executiveSummary"] = _bounded_text("\n\n".join(summaries))
+    separator = "\n\n"
+    available = _ANALYSIS_EXECUTIVE_SUMMARY_MAX_CHARS - len(separator) * max(0, len(summaries) - 1)
+    share = max(1, available // max(1, len(summaries)))
+    merged["executiveSummary"] = separator.join(_bounded_text(summary, maximum=share) for summary in summaries)
 
     # The allowed IDs come exclusively from citations in validated inputs.
     return parse_and_validate_analysis(

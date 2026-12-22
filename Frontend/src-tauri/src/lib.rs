@@ -344,6 +344,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 desktop_update::release_window(window.app_handle(), window.label());
+                release_hotkey_capture_of_destroyed_window(window.app_handle(), window.label());
             }
             if should_hide_window_instead_of_closing(window.label())
                 && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {

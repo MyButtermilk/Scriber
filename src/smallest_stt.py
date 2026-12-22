@@ -209,6 +209,8 @@ class SmallestRealtimeSTTService(FrameProcessor):
         self._encoding = encoding
         self._close_sent = False
         self._connect_failed = False
+        self._unconfirmed_speech = False
+        self._lost_speech = False
 
     def _ws_url(self) -> str:
         params = {
@@ -238,6 +240,11 @@ class SmallestRealtimeSTTService(FrameProcessor):
             return True
         if self._connect_failed:
             return False
+        if self._unconfirmed_speech:
+            # Keep recording over the new connection and report the loss at stop.
+            logger.warning("Smallest AI realtime connection closed before it confirmed the last words")
+            self._unconfirmed_speech = False
+            self._lost_speech = True
 
         try:
             session = await self._get_session()
@@ -327,6 +334,10 @@ class SmallestRealtimeSTTService(FrameProcessor):
             return False
 
         text = str(payload.get("transcript") or payload.get("transcription") or "").strip()
+        if payload.get("is_final") or payload.get("is_last"):
+            self._unconfirmed_speech = False
+        elif text:
+            self._unconfirmed_speech = True
         if text:
             frame_cls = (
                 TranscriptionFrame if payload.get("is_final") or payload.get("is_last") else InterimTranscriptionFrame
@@ -407,6 +418,12 @@ class SmallestRealtimeSTTService(FrameProcessor):
 
         if isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
             await self._close_stream(direction, wait_for_last=not isinstance(frame, CancelFrame))
+            if (self._unconfirmed_speech or self._lost_speech) and not isinstance(frame, CancelFrame):
+                self._unconfirmed_speech = self._lost_speech = False
+                await self.push_frame(
+                    ErrorFrame(error="smallest realtime error: some spoken words were not confirmed by the provider"),
+                    direction,
+                )
             await self.push_frame(frame, direction)
             return
 

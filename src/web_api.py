@@ -905,6 +905,7 @@ class ScriberWebController(
         self._mic_post_recording_prewarm_handle: asyncio.TimerHandle | None = None
         self._mic_post_recording_prewarm_stop_task: asyncio.Task | None = None
         self._mic_watchdog_task: asyncio.Task | None = None
+        self._mic_watchdog_wake = asyncio.Event()
         self._last_mic_watchdog_warning_at = 0.0
         self._last_mic_watchdog_warning_snapshot: dict[str, Any] | None = None
         try:
@@ -1090,6 +1091,8 @@ class ScriberWebController(
         interrupted_meetings = self._meeting_store.recover_interrupted()
         if interrupted_meetings:
             logger.warning("Recovered {} interrupted meeting workflow(s)", interrupted_meetings)
+        # Must run before imports are rescheduled below.
+        self._transcript_artifacts.release_interrupted_meeting_leases()
         self._meeting_recorders: dict[str, MeetingAudioRecorder] = {}
         self._meeting_device_test_active = False
         self._voice_enrollment_active = False

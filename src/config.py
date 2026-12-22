@@ -42,7 +42,8 @@ migrate_legacy_runtime_data()
 # generated legacy defaults should follow the app, while an explicit process
 # override remains available for temporary provider compatibility.
 _PROCESS_ENV_KEYS_BEFORE_DOTENV = frozenset(os.environ)
-load_dotenv(env_path())
+# Scriber writes these values itself. "${...}" in one of them is ordinary text.
+load_dotenv(env_path(), interpolate=False)
 
 # JSON settings file for complex values (multi-line prompts, etc.)
 _JSON_SETTINGS_PATH = settings_path()
@@ -1129,7 +1130,8 @@ ${output}"""
         def add(k, v):
             # Escape newlines and quote values with special characters for python-dotenv
             v_str = str(v) if v is not None else ""
-            if "\n" in v_str or "\r" in v_str or '"' in v_str or "'" in v_str:
+            # Unquoted, dotenv drops everything after " #" and outer spaces.
+            if any(character in v_str for character in "\n\r\"'#") or v_str != v_str.strip():
                 # Replace newlines with escaped version and wrap in quotes
                 v_str = v_str.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
                 lines.append(f'{k}="{v_str}"')

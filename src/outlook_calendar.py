@@ -180,6 +180,13 @@ class OutlookCalendarService:
                 conn.execute(
                     "ALTER TABLE outlook_calendar_state ADD COLUMN selected_calendar_id TEXT NOT NULL DEFAULT ''"
                 )
+            if "delta_window_version" not in state_columns:
+                # Earlier versions moved the stored window without a new cursor.
+                # Clear it once, so that the next sync requests a current window.
+                conn.execute(
+                    "ALTER TABLE outlook_calendar_state ADD COLUMN delta_window_version INTEGER NOT NULL DEFAULT 1"
+                )
+                conn.execute("UPDATE outlook_calendar_state SET window_start='',window_end=''")
             event_columns = {row["name"] for row in conn.execute("PRAGMA table_info(outlook_calendar_events)")}
             for name, declaration in (
                 ("calendar_id", "TEXT NOT NULL DEFAULT ''"),
@@ -716,13 +723,16 @@ class OutlookCalendarService:
                 for stale_id in cached_ids - current_ids:
                     conn.execute("DELETE FROM outlook_calendar_events WHERE id=?", (stale_id,))
             conn.execute(
-                """UPDATE outlook_calendar_state SET delta_link=?,window_start=?,window_end=?,
+                """UPDATE outlook_calendar_state SET delta_link=?,
+                   window_start=COALESCE(?,window_start),window_end=COALESCE(?,window_end),
                    last_sync_at=?,last_error='',account_json=?,calendars_json=?,
                    selected_calendar_id=? WHERE id=1""",
                 (
                     delta_link,
-                    start.isoformat(),
-                    end.isoformat(),
+                    # A delta cursor stays bound to the window it was created with.
+                    # Moving only the stored end would prevent every new window.
+                    start.isoformat() if reseeding else None,
+                    end.isoformat() if reseeding else None,
                     now.isoformat(),
                     json.dumps(account or {}, ensure_ascii=False),
                     json.dumps(calendar_catalog, ensure_ascii=False),

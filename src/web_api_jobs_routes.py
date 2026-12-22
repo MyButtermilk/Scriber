@@ -653,7 +653,8 @@ class _WebApiJobsRoutesMixin:
                 snapshot.diarization_mode == route.diarization_mode,
                 snapshot.parser_id == route.parser_id,
                 snapshot.parser_version == route.parser_version,
-                snapshot.local_worker_manifest == dict(route.local_worker_manifest or {}),
+                # The local worker manifest is not compared. The job never froze it,
+                # and it follows a setting and a status that change across restarts.
             )
         )
         if not core_matches:

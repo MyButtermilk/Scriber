@@ -1450,6 +1450,35 @@ fn desktop_hotkey_state_recovers_after_lock_poisoning() {
 }
 
 #[test]
+fn desktop_push_to_talk_accepts_a_hold_right_after_a_short_tap() {
+    let state = DesktopHotkeyState::new();
+    let id = shortcut_id_for_hotkey("ctrl+alt+s").unwrap();
+    let register = |mode: &str| {
+        state.set_registered(
+            "ctrl+alt+s".to_string(),
+            String::new(),
+            false,
+            String::new(),
+            mode.to_string(),
+            "registered".to_string(),
+        )
+    };
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    register("push_to_talk");
+    assert!(state.action_for_event(id, ShortcutState::Pressed, at(0)).is_some());
+    assert!(state.action_for_event(id, ShortcutState::Released, at(80)).is_some());
+    assert!(state.action_for_event(id, ShortcutState::Pressed, at(200)).is_some());
+    assert!(state.action_for_event(id, ShortcutState::Pressed, at(210)).is_none());
+    assert!(state.action_for_event(id, ShortcutState::Released, at(900)).is_some());
+
+    // A toggle still ignores a bouncing key.
+    register("toggle");
+    assert!(state.action_for_event(id, ShortcutState::Pressed, at(2_000)).is_some());
+    assert!(state.action_for_event(id, ShortcutState::Pressed, at(2_100)).is_none());
+}
+
+#[test]
 fn desktop_push_to_talk_keeps_ordered_gesture_identity_across_delayed_dispatch() {
     let state = DesktopHotkeyState::new();
     let primary_id = shortcut_id_for_hotkey("ctrl+alt+s").unwrap();

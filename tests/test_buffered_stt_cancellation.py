@@ -1,6 +1,9 @@
 import asyncio
+import contextlib
 import threading
 import wave
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -152,24 +155,30 @@ async def test_silent_stop_drops_audio_and_releases_the_lease_once_before_forwar
 
 
 @pytest.mark.asyncio
-async def test_modulate_rejects_entire_oversize_recording_then_accepts_exact_limit(monkeypatch):
+@pytest.mark.parametrize(("prepared_bytes", "submitted"), [(48, True), (49, False)])
+async def test_modulate_limits_the_uploaded_file_and_not_the_raw_recording(monkeypatch, prepared_bytes, submitted):
     monkeypatch.setattr("src.modulate_stt.MODULATE_BATCH_MAX_BYTES", 48)
-    processor = ModulateAsyncProcessor(api_key="test-key")
+
+    @contextlib.asynccontextmanager
+    async def prepare(source, **_kwargs):
+        yield source, SimpleNamespace(byte_length=prepared_bytes, path=Path("audio.mp3"), content_type="audio/mpeg")
+
+    submit = AsyncMock(return_value={"text": "OK"})
+    monkeypatch.setattr("src.modulate_stt.prepare_provider_wav_stream", prepare)
+    monkeypatch.setattr("src.modulate_stt.transcribe_with_modulate_multilingual", submit)
+    monkeypatch.setattr("src.modulate_stt.modulate_transcript_payload_to_text", lambda payload: payload["text"])
+    processor = ModulateAsyncProcessor(api_key="test-key", session=object())
     processor.push_frame = AsyncMock()
-    processor._transcribe_wav = AsyncMock(return_value="OK")
     direction = FrameDirection.DOWNSTREAM
     try:
-        for _ in range(4):
+        for _ in range(4):  # Larger than the limit as raw audio.
             await processor.process_frame(
-                InputAudioRawFrame(audio=bytes(2), sample_rate=16000, num_channels=1), direction
+                InputAudioRawFrame(audio=bytes(320), sample_rate=16000, num_channels=1), direction
             )
-        await processor.process_frame(StopFrame(), direction)
-        processor._transcribe_wav.assert_not_awaited()
-        frames = [call.args[0] for call in processor.push_frame.call_args_list]
-        assert sum(isinstance(frame, ErrorFrame) for frame in frames) == 1
-        await processor.process_frame(InputAudioRawFrame(audio=bytes(4), sample_rate=16000, num_channels=1), direction)
         await processor.process_frame(EndFrame(), direction)
-        processor._transcribe_wav.assert_awaited_once()
+        frames = [call.args[0] for call in processor.push_frame.call_args_list]
+        assert submit.await_count == int(submitted)
+        assert sum(isinstance(frame, ErrorFrame) for frame in frames) == int(not submitted)
     finally:
         processor._buffer.close()
 

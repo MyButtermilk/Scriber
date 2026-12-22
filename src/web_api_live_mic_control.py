@@ -129,6 +129,21 @@ class _WebApiLiveMicControlMixin:
             self._schedule_state_snapshot_broadcast()
         return pending
 
+    def _settle_pending_live_mic_start(self) -> None:
+        """After an emergency stop, start the queued dictation or drop it.
+
+        No later callback looks at a command queued during an emergency stop. Left
+        alone, it records nothing and the next press only cancels it.
+        """
+        if self._pending_live_mic_start is None or self._shutting_down:
+            return
+        if self._is_listening or self._is_stopping:
+            return  # Another owner is active and settles the command itself.
+        if _wa()._audio_admission_owner(self).current is None:
+            self._spawn_detached(self._start_pending_live_mic(), name="live_mic_continuation_start")
+        else:
+            self._cancel_pending_live_mic_start()
+
     async def _start_pending_live_mic(self) -> None:
         command = self._pending_live_mic_start
         if command is not None and not self._shutting_down:

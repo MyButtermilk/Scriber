@@ -449,6 +449,42 @@ async def test_soniox_meeting_stream_retries_connect_without_duplicate_gap_marke
 
 
 @pytest.mark.asyncio
+async def test_soniox_meeting_stream_backs_off_when_every_session_is_rejected():
+    attempts = 0
+    gaps = []
+    statuses = []
+
+    async def connect(_url, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        websocket = FakeWebSocket()
+        await websocket.push({"tokens": [], "error_code": 402, "error_message": "balance exhausted"})
+        return websocket
+
+    stream = SonioxMeetingStream(
+        meeting_id="meeting-rejected",
+        source="system",
+        api_key="secret",
+        model="stt-rt-v5",
+        language="en",
+        diarization=False,
+        on_segment=lambda segment: _append([], segment),
+        on_gap=lambda source, reason: _append(gaps, (source, reason)),
+        on_status=lambda source, status, count: _append(statuses, (source, status, count)),
+        connect_factory=connect,
+        reconnect_initial_delay_s=0.05,
+        reconnect_max_delay_s=0.2,
+    )
+    await stream.start()
+    await asyncio.sleep(0.6)
+    await stream.stop()
+
+    assert 2 <= attempts <= 7
+    assert gaps == [("system", "live_stt_reconnect")]
+    assert statuses == [("system", "reconnecting", 1)]
+
+
+@pytest.mark.asyncio
 async def test_soniox_meeting_stream_reports_live_queue_backpressure_immediately_once():
     gaps = []
     statuses = []

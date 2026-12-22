@@ -2380,6 +2380,39 @@ def test_stale_prewarm_health_response_cannot_interrupt_new_owner(monkeypatch, t
         assert commands == expected
 
 
+def test_device_refresh_keeps_the_buffer_that_holds_the_first_words(monkeypatch):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    monkeypatch.setattr(Config, "MIC_DEVICE", "default")
+    monkeypatch.setattr(Config, "FAVORITE_MIC", "")
+    monkeypatch.setattr(Config, "SAMPLE_RATE", 16000)
+    monkeypatch.setattr(Config, "CHANNELS", 1)
+    monkeypatch.setattr(Config, "MIC_BLOCK_SIZE", 160)
+    commands = []
+
+    def shell_call(command, payload=None, **_kwargs):
+        commands.append(command)
+        if command == "audioPrewarmStart":
+            return {"success": True, "payload": {"prewarmId": f"producer-{len(commands)}"}}
+        return {"success": True, "payload": {"stopped": True}}
+
+    manager = RustAudioPrewarmManager(shell_call=shell_call)
+    # A dictation was requested and Pipecat is still loading.
+    assert manager.resume_after_active_capture(temporary=True, prebuffer_ms=6000)
+    manager.quiesce_for_device_refresh()
+    manager.resume_after_device_refresh()
+    adopted = manager.attach_active_capture(sample_rate=16000, target_channels=1, block_size=160, device="default")
+    assert adopted is not None and adopted["prewarmId"] == "producer-1"
+    assert commands == ["audioPrewarmStart"]
+
+    # An idle stream after a dictation is still replaced as before.
+    manager.detach_active_capture()
+    manager.stop(reason="capture_finished")
+    commands.clear()
+    assert manager.resume_after_active_capture(temporary=True)
+    manager.quiesce_for_device_refresh()
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
+
+
 def test_device_refresh_preserves_native_adoption_until_python_commit(monkeypatch):
     import src.device_monitor as device_monitor
 

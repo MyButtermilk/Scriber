@@ -603,8 +603,11 @@ Delivery never changes the clipboard or overlay.
   Soniox owns semantic endpoint detection; local VAD may support diagnostics
   but must not force provider turn endpoints or transcript commits. A Live Mic
   hotkey stop must send Soniox manual finalization before ending the websocket
-  stream and must wait only for a final generation produced after that stop, not
-  a stale earlier endpoint.
+  stream and must wait for the answer to that request (`<fin>` or `finished`),
+  with or without text. A final from an earlier endpoint that was still in flight
+  does not end the wait. Finals already pushed must reach the transcript before
+  the pipeline is cancelled. If a connection ends inside a sentence, its
+  confirmed words are kept before the reconnect.
 - Interactive Live Mic stop controls use the token-protected
   `POST /api/live-mic/stop-request` acknowledgement path. It must return a
   bounded `202` without awaiting provider finalization, remain idempotent for

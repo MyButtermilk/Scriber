@@ -272,6 +272,80 @@ async def test_prewarm_wakes_reused_sleeping_runtime_without_generating_text(tmp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement_works", [True, False])
+async def test_prewarm_replaces_a_crashed_runtime_before_the_user_stops(tmp_path: Path, replacement_works) -> None:
+    payloads: dict[str, bytes] = {}
+
+    class CrashableRuntime(FakeRuntime):
+        crashed = False
+
+        async def wake(self):
+            await super().wake()
+            if self.crashed:
+                raise RuntimeError("llama-server is not running")
+
+    first, second = CrashableRuntime(), CrashableRuntime()
+    second.crashed = not replacement_works
+    factory = FakeRuntimeFactory(first)
+    manager = LocalPolishing(
+        root=tmp_path,
+        catalog=_catalog(payloads, plain_completion=True),
+        downloader=FakeDownloader(payloads),
+        token_provider=lambda: "read-token",
+        runtime_factories=(factory,),
+    )
+    try:
+        operation = await manager.install("q8_0")
+        assert (await manager.wait_for_operation(operation)).status == "ready"
+        assert await manager.prewarm("q8_0") is True
+        first.crashed = True
+        factory.runtime = second
+
+        assert await manager.prewarm("q8_0") is replacement_works
+        assert first.closed
+        assert factory.calls == 2
+        assert second.closed is not replacement_works
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_far_too_long_transcript_returns_raw_without_starting_the_model(tmp_path: Path) -> None:
+    payloads: dict[str, bytes] = {}
+    catalog = _catalog(payloads, plain_completion=True)
+    runtime = FakeRuntime(output="Hallo Welt.")
+    factory = FakeRuntimeFactory(runtime)
+    manager = LocalPolishing(
+        root=tmp_path,
+        catalog=catalog,
+        downloader=FakeDownloader(payloads),
+        token_provider=lambda: "read-token",
+        runtime_factories=(factory,),
+    )
+    try:
+        operation = await manager.install("q8_0")
+        assert (await manager.wait_for_operation(operation)).status == "ready"
+        limit = int((catalog.variants["q8_0"].generation_max_new_tokens or 0) * 1.5)
+        calls_after_install = factory.calls
+        transcript = "wort " * (limit + 1)
+        outcome = await manager.polish(transcript, "q8_0")
+        assert (outcome.text, outcome.reason_codes) == (transcript, ("transcript_too_long",))
+        assert factory.calls == calls_after_install
+        await manager.polish("wort " * limit, "q8_0")
+        assert len(runtime.prompts) == 1
+    finally:
+        await manager.close()
+
+
+@pytest.mark.parametrize("text", ["1,5-2 Prozent", "8.30-12 Uhr", "1.5-2 Meter", "1,5/2 Liter"])
+def test_ranges_with_decimals_are_compared_instead_of_failing(text: str) -> None:
+    source = f"Der Wert liegt bei {text}."
+    validate_plain_text_content(source, source)
+    with pytest.raises(SafetyError):
+        validate_plain_text_content(source, source.replace("2", "3", 1))
+
+
+@pytest.mark.asyncio
 async def test_hugging_face_stream_cancel_is_immediate_and_resumable(tmp_path: Path) -> None:
     payload = b"0123456789abcdef"
     first_chunk_written = asyncio.Event()

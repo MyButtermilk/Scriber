@@ -198,6 +198,8 @@ class SonioxMeetingStream:
         self.turn_index = 0
         self.dropped_frames = 0
         self.reconnect_count = 0
+        self._outage_reported = False
+        self._connection_proven = False
         self.reconnect_attempts = 0
         self._reconnect_initial_delay_s = max(0.01, reconnect_initial_delay_s)
         self._reconnect_max_delay_s = max(self._reconnect_initial_delay_s, reconnect_max_delay_s)
@@ -451,11 +453,11 @@ class SonioxMeetingStream:
             raise task_error
 
     async def _connection_loop(self, websocket: Any) -> None:
-        outage_reported = False
         delay = self._reconnect_initial_delay_s
         try:
             while True:
                 self.websocket = websocket
+                self._connection_proven = False
                 self._connection_timeline_offset_ms = int(self._next_timeline_ms)
                 self._provider_audio_cursor_ms = 0.0
                 self._sent_timeline_spans = []
@@ -505,12 +507,21 @@ class SonioxMeetingStream:
                 # Provider IDs are scoped to this socket. Keep the next
                 # anonymous number, never the disconnected speaker map.
                 self._speaker_numbers.clear()
-                if not outage_reported:
+                if not self._outage_reported:
+                    self._outage_reported = True
                     await self.on_gap(self.source, "live_stt_reconnect")
-                    outage_reported = True
                     self.reconnect_count += 1
                     if self.on_status is not None:
                         await self.on_status(self.source, "reconnecting", self.reconnect_count)
+
+                if self._connection_proven:
+                    delay = self._reconnect_initial_delay_s
+                else:
+                    # The provider accepted the socket but not the session, for
+                    # example because of a quota. Do not reconnect in a tight loop.
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                    delay = min(delay * 2.0, self._reconnect_max_delay_s)
 
                 websocket = None
                 while websocket is None and not self._stopping:
@@ -523,10 +534,6 @@ class SonioxMeetingStream:
                         delay = min(delay * 2.0, self._reconnect_max_delay_s)
                 if websocket is None:
                     return
-                if self.on_status is not None:
-                    await self.on_status(self.source, "recovered", self.reconnect_count)
-                outage_reported = False
-                delay = self._reconnect_initial_delay_s
         finally:
             for pending_task in (self.send_task, self.receive_task):
                 if pending_task is not None and not pending_task.done():
@@ -645,6 +652,12 @@ class SonioxMeetingStream:
         if content.get("error_code") or content.get("error_message"):
             await self._emit_final()
             raise RuntimeError(str(content.get("error_code") or "soniox_live_error"))
+        if not self._connection_proven:
+            self._connection_proven = True
+            if self._outage_reported:
+                self._outage_reported = False
+                if self.on_status is not None:
+                    await self.on_status(self.source, "recovered", self.reconnect_count)
         if content.get("finished"):
             await self._emit_final()
             return True

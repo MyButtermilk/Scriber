@@ -530,7 +530,8 @@ def test_expected_native_disconnect_clears_only_pipe_errors(tmp_path):
     assert snapshot["system"]["errorCode"] == "disk_full"
 
 
-def test_expected_windows_pipe_disconnect_commits_partial_before_resume(monkeypatch, tmp_path):
+@pytest.mark.parametrize("expected", [True, False])
+def test_windows_pipe_disconnect_commits_partial_before_resume(monkeypatch, tmp_path, expected):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "pause-resume.db")
     database.init_database()
@@ -584,8 +585,17 @@ def test_expected_windows_pipe_disconnect_commits_partial_before_resume(monkeypa
 
     # The backend arms this boundary before asking Rust to pause. Windows then
     # reports EINVAL instead of a clean EOF as the named pipe disappears.
-    recorder.prepare_for_expected_disconnect()
-    disconnect.set()
+    if expected:
+        recorder.prepare_for_expected_disconnect()
+        disconnect.set()
+    else:
+        # A lost source, such as an unplugged headset, arms nothing. The watchdog
+        # still has to see the error, but the recorded audio must survive.
+        disconnect.set()
+        deadline = time.monotonic() + 1
+        while not recorder.snapshot()["microphone"]["errorCode"] and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert recorder.snapshot()["microphone"]["errorCode"] == "OSError"
     first = recorder.stop(expected_disconnect=True)
 
     assert first["microphone"]["errorCode"] == ""
@@ -593,6 +603,9 @@ def test_expected_windows_pipe_disconnect_commits_partial_before_resume(monkeypa
     assert not list(recorder.root.glob("*.partial.wav"))
     assert [row["sequence"] for row in store.audio_chunks(meeting_id, "microphone")] == [0]
 
+    # An earlier storage error can leave a partial without a database row. It is
+    # moved aside, never overwritten, and does not block the resumed recording.
+    (recorder.root / "microphone-000001.partial.wav").write_bytes(b"unfinished")
     # A resumed native session must publish the next deterministic sequence,
     # rather than collide with the partial left by the pause boundary.
     recorder.start(meeting_capture_sources("second-pipe"))
@@ -604,6 +617,8 @@ def test_expected_windows_pipe_disconnect_commits_partial_before_resume(monkeypa
     assert second["microphone"]["errorCode"] == ""
     assert [row["sequence"] for row in store.audio_chunks(meeting_id, "microphone")] == [0, 1]
     assert not list(recorder.root.glob("*.partial.wav"))
+    kept = list((recorder.root / "quarantine").iterdir())
+    assert [path.read_bytes() for path in kept] == [b"unfinished"]
     database._close_all_connections()
 
 

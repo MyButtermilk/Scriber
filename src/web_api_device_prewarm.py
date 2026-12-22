@@ -500,6 +500,8 @@ class _WebApiDevicePrewarmMixin:
         if self._loop.is_closed() or not self._loop.is_running():
             return
         if self._mic_watchdog_task is not None and not self._mic_watchdog_task.done():
+            # It may be in its long idle sleep. A recording needs the short one.
+            self._mic_watchdog_wake.set()
             return
         self._mic_watchdog_task = self._loop.create_task(
             self._mic_watchdog_loop(),
@@ -520,7 +522,12 @@ class _WebApiDevicePrewarmMixin:
                 interval = self._mic_watchdog_interval_seconds
                 if not self._is_listening and not self._is_stopping and interval >= 1.0:
                     interval = max(60.0, interval)
-                await asyncio.sleep(interval)
+                self._mic_watchdog_wake.clear()
+                try:
+                    await asyncio.wait_for(self._mic_watchdog_wake.wait(), timeout=interval)
+                    continue
+                except TimeoutError:
+                    pass
                 try:
                     await self._run_mic_watchdog_check()
                 except asyncio.CancelledError:
@@ -1019,11 +1026,9 @@ class _WebApiDevicePrewarmMixin:
         *,
         force_route_restart: bool = False,
     ) -> bool:
-        if (
-            getattr(self._mic_prewarm, "webcam_mic", False) is True
-            and self._live_mic_start_in_progress_generation is not None
-        ):
-            # A user-requested cold-start buffer belongs to this recording.
+        if self._live_mic_start_in_progress_generation is not None:
+            # A user-requested cold-start buffer belongs to this recording. It may
+            # already hold the first words. The next idle start uses the new route.
             return False
         if not _wa().Config.MIC_ALWAYS_ON:
             self._cancel_post_recording_mic_prewarm_timer()

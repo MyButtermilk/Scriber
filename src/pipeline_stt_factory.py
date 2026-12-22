@@ -494,7 +494,10 @@ class _ScriberPipelineSttFactoryMixin:
             deepgram_keyterms = build_keyterms_from_vocab(self._execution_custom_vocab())
             deepgram_settings_values = {
                 "model": bound_model,
-                "language": self._execution_pipecat_language(),
+                # Deepgram transcribes everything as English without a language.
+                # Streaming has no detection, but nova-3 has a multilingual mode.
+                "language": self._execution_pipecat_language()
+                or ("multi" if bound_model.startswith("nova-3") else None),
                 "interim_results": True,
                 "smart_format": True,
                 "punctuate": True,

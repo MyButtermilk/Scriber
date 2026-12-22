@@ -98,13 +98,14 @@ class _MeetingStoreSchemaMixin:
             )
 
         segment_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments").fetchone()[0])
-        fts_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments_fts").fetchone()[0])
+        # One small _docsize row per document, without loading the segment text.
+        fts_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments_fts_docsize").fetchone()[0])
         needs_rebuild = segment_count != fts_count
         if not needs_rebuild:
             missing = conn.execute(
                 """SELECT 1 FROM meeting_segments s
-                   LEFT JOIN meeting_segments_fts f ON f.rowid=s.rowid
-                   WHERE f.rowid IS NULL LIMIT 1"""
+                   LEFT JOIN meeting_segments_fts_docsize f ON f.id=s.rowid
+                   WHERE f.id IS NULL LIMIT 1"""
             ).fetchone()
             # Both tables have unique integer primary keys (rowid). When counts
             # match and every base rowid exists in FTS, no orphaned FTS rowid can

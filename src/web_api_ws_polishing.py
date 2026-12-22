@@ -184,6 +184,12 @@ class _WebApiWsPolishingMixin:
                 targets.append(("https://api.cerebras.ai/v1/chat/completions", "cerebras"))
             elif "/" in pp_model:
                 targets.append((_OPENROUTER_CHAT_URL, "openrouter"))
+            elif pp_model.startswith("gpt-"):
+
+                def load_openai_sdk() -> None:
+                    import_module("src.summarization_providers")._load_openai_sdk()
+
+                spawn(asyncio.to_thread(load_openai_sdk), name="live-mic-openai-sdk-import")
             elif pp_model.startswith("gemini"):
                 targets.append(("https://generativelanguage.googleapis.com/", "gemini"))
 

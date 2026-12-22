@@ -917,6 +917,42 @@ def test_slow_rust_capture_start_keeps_one_request_through_sidecar_deadline(monk
     assert source.diagnostic_snapshot()["captureStartTransportMs"] == 5190.0
 
 
+def test_restart_after_a_lost_device_does_not_reuse_the_consumed_prewarm(monkeypatch):
+    starts = []
+    monkeypatch.setattr(microphone.Config, "MIC_PREBUFFER_MS", 400, raising=False)
+    monkeypatch.setattr(
+        microphone,
+        "_rust_audio_device_selection_payload",
+        lambda *_args, **_kwargs: {"devicePreference": "fresh", "portAudioLabel": "", "nativeEndpointIdHash": None},
+    )
+
+    def shell_call(command, payload=None, **_kwargs):
+        if command != "audioCaptureStart":
+            return {"success": True, "payload": {"stopped": True}}
+        starts.append((payload["prewarmId"], payload["prebufferMs"], payload["devicePreference"]))
+        # The shell removes a prewarm on first use and rejects its ID afterwards.
+        if len(starts) > 1 and payload["prewarmId"]:
+            return {"success": False, "errorCode": "audioCaptureUnavailable"}
+        return {"success": True, "payload": {"streamId": f"stream-{len(starts)}", "framePipe": "pipe"}}
+
+    source = RustPrototypeFrameSource(
+        sample_rate=16000,
+        target_channels=1,
+        block_size=512,
+        device="default",
+        shell_call=shell_call,
+        prewarm_id="prewarm-1",
+        capture_route={"devicePreference": "leased"},
+    )
+    source.open(lambda *_args: None)
+    assert source.diagnostic_snapshot()["requestedPrewarmIdHash"]
+    source.stop(close=False)
+    source.open(lambda *_args: None)
+    source.stop(close=True)
+
+    assert starts == [("prewarm-1", 400, "leased"), ("", 0, "fresh")]
+
+
 @pytest.mark.parametrize(("prewarm_id", "prebuffer_ms"), [("prewarm-1", 400), ("", 0)])
 def test_rust_prototype_frame_source_reads_binary_frame_pipe(monkeypatch, prewarm_id, prebuffer_ms):
     audio = np.full((512, 1), 321, dtype=np.int16)

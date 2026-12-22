@@ -595,6 +595,40 @@ async def test_expired_delta_window_reseeds_and_reconciles_cache(service):
 
 
 @pytest.mark.asyncio
+async def test_regular_syncs_request_a_new_window_before_the_first_one_ends(service, monkeypatch):
+    from datetime import datetime, timedelta
+
+    calendar, _calls = service
+    clock = {"now": datetime(2026, 11, 1, 8, tzinfo=UTC)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"].astimezone(tz)
+
+    monkeypatch.setattr("src.outlook_calendar.datetime", Clock)
+    seeds = []
+
+    async def graph_json(_session, url, _token, **_kwargs):
+        if "/calendarView/delta?" not in url:
+            return {"value": [], "displayName": "Alex Example", "mail": "alex@example.com"}
+        if "startDateTime=" in url:
+            seeds.append(clock["now"])
+        return {
+            "value": [],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=current",
+        }
+
+    monkeypatch.setattr(calendar, "_graph_json", graph_json)
+    for _day in range(45):
+        await calendar._sync_with_token(object(), "token")
+        clock["now"] += timedelta(days=1)
+
+    assert len(seeds) == 2
+    assert (seeds[1] - seeds[0]).days == 23  # A week before the 30 day window ends.
+
+
+@pytest.mark.asyncio
 async def test_sync_defaults_to_primary_calendar_and_can_select_another_calendar(service):
     from datetime import datetime, timedelta
 

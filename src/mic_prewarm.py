@@ -173,6 +173,8 @@ class RustAudioPrewarmManager:
         self._available_inputs: set[str] = set()
         self._default_input = ""
         self._resolved_webcam_route: tuple[str, str] | None = None
+        # Set while a prewarm buffers a dictation that has already been requested.
+        self._recording_prebuffer = False
         self._temporary_idle_prewarm = False
         self._paused_for_active_capture = False
         self._meeting_capture_reserved = False
@@ -465,6 +467,7 @@ class RustAudioPrewarmManager:
             if self._start_in_progress:
                 return False
             self._start_in_progress = True
+            self._recording_prebuffer = recording_start
             self._start_settled.clear()
             start_generation = self._start_generation
             active_resume_started_at = self._pending_active_capture_resume_attempt_at
@@ -1212,6 +1215,10 @@ class RustAudioPrewarmManager:
             # intact; the capture owner performs the eventual idle resume.
             if self._active_capture_attached:
                 return
+            # The same applies to the buffer of a dictation that is still loading:
+            # it already contains the user's first words.
+            if self._recording_prebuffer and (self._prewarm_id or self._start_in_progress):
+                return
             # The held client lives in the native worker, so PortAudio can
             # refresh without closing it. Check its route after the Meeting.
             if self._holds_meeting_prewarm_locked():
@@ -1589,6 +1596,7 @@ class RustAudioPrewarmManager:
             self._prewarm_payload = {}
             self._stream_signature = {}
             self._temporary_idle_prewarm = False
+            self._recording_prebuffer = False
             self._pending_adoption_prewarm_id = ""
             if reason in {"disabled", "settings_disabled", "shutdown"}:
                 self._paused_for_active_capture = self._meeting_capture_reserved

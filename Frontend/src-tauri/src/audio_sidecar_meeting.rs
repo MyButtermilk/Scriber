@@ -291,6 +291,35 @@ struct WasapiPrewarmPumpContext<'a> {
     native_stopped: &'a mut bool,
 }
 
+/// Drain well before the WASAPI buffer is full, whatever size Windows granted.
+fn prewarm_idle_poll_ms(buffer_frames: u32, sample_rate: u32) -> u32 {
+    if buffer_frames == 0 || sample_rate == 0 {
+        return 5;
+    }
+    let buffer_ms = (u64::from(buffer_frames) * 1000) / u64::from(sample_rate);
+    (buffer_ms / 3).clamp(5, 150) as u32
+}
+
+/// Counts whole output blocks across idle batches that can be shorter than one
+/// block. Dropping the rest made a healthy microphone look stalled.
+#[derive(Default)]
+struct IdleBlockProgress {
+    scaled_remainder: u64,
+    output_frame_remainder: u64,
+}
+
+impl IdleBlockProgress {
+    fn advance(&mut self, mix_frames: u64, output_rate: u64, mix_rate: u64, block: u64) -> u64 {
+        let scaled = self
+            .scaled_remainder
+            .saturating_add(mix_frames.saturating_mul(output_rate));
+        self.scaled_remainder = scaled % mix_rate;
+        let output_frames = self.output_frame_remainder.saturating_add(scaled / mix_rate);
+        self.output_frame_remainder = output_frames % block;
+        output_frames / block
+    }
+}
+
 #[cfg(windows)]
 fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), String> {
     let WasapiPrewarmPumpContext {
@@ -308,19 +337,14 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
         microphone_channel_selection,
         native_stopped,
     } = context;
-    let idle_poll_ms: u32 = if actual_buffer_frames > 0 && mix_format.sample_rate > 0 {
-        let buf_ms = (u64::from(actual_buffer_frames) * 1000) / u64::from(mix_format.sample_rate);
-        (buf_ms / 3).clamp(40, 150) as u32
-    } else {
-        40
-    };
+    let idle_poll_ms = prewarm_idle_poll_ms(actual_buffer_frames, mix_format.sample_rate);
     let mut raw_ring = RawWasapiPrewarmRing::new(&mix_format, request.prebuffer_ms);
     let mix_sample_rate = u64::from(mix_format.sample_rate.max(1));
     let output_sample_rate = u64::from(request.sample_rate.max(1));
     let block_size_u64 = u64::from(request.block_size.max(1));
     let bytes_per_out_block =
         block_size_u64.saturating_mul(u64::from(request.channels.max(1)) * 2);
-    let mut idle_mix_frame_remainder: u64 = 0;
+    let mut idle_progress = IdleBlockProgress::default();
     let mut converter = WasapiPcmConverter::with_channel_selection(
         mix_format,
         request,
@@ -634,7 +658,7 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                                 let _ = buf.abort_handoff();
                             }
                             raw_ring.clear();
-                            idle_mix_frame_remainder = 0;
+                            idle_progress = IdleBlockProgress::default();
                             drop(state);
                             let _ = reply_tx.send(capture_stats);
                         } else {
@@ -722,10 +746,10 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
                         .unwrap_or(false);
                 let mut wait_handles: [HANDLE; 2] = [null_mut(), null_mut()];
                 let mut handle_count: u32 = 0;
-                // While idle and unpromoted, wait ONLY on wake_event with a
-                // ~250 ms timeout (~4 wakes/sec instead of 100 Hz WASAPI
-                // audio_event wakes). WASAPI's 1 s shared buffer absorbs audio
-                // cleanly, and wake_event wakes Promote/Stop in < 0.1 ms.
+                // While idle and unpromoted, wait ONLY on wake_event and drain at
+                // a third of the real WASAPI buffer (about 7 wakes/sec instead of
+                // 100 Hz audio_event wakes). wake_event wakes Promote/Stop in
+                // < 0.1 ms.
                 if !idle_unpromoted {
                     if let Some(ev) = audio_event {
                         wait_handles[handle_count as usize] = ev.raw();
@@ -832,11 +856,12 @@ fn pump_wasapi_prewarm(context: WasapiPrewarmPumpContext<'_>) -> Result<(), Stri
             }
 
             if idle_raw_mode && batch_idle_mix_frames > 0 {
-                let total_scaled = idle_mix_frame_remainder
-                    .saturating_add(batch_idle_mix_frames.saturating_mul(output_sample_rate));
-                let out_frames = total_scaled / mix_sample_rate;
-                idle_mix_frame_remainder = total_scaled % mix_sample_rate;
-                let observed_blocks = out_frames / block_size_u64;
+                let observed_blocks = idle_progress.advance(
+                    batch_idle_mix_frames,
+                    output_sample_rate,
+                    mix_sample_rate,
+                    block_size_u64,
+                );
                 let buffered_out_frames =
                     raw_ring.total_frames.saturating_mul(output_sample_rate) / mix_sample_rate;
                 let buffered_blocks = buffered_out_frames / block_size_u64;

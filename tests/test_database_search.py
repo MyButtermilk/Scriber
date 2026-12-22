@@ -5,6 +5,7 @@ import pytest
 
 from src import database
 from src.database import _build_fts_query
+from src.summary_html import SUMMARY_VISIBLE_TEXT_VERSION, summary_visible_text
 
 
 def _search_count(text: str, query: str) -> int:
@@ -775,6 +776,8 @@ def test_database_init_repairs_equal_count_fts_summary_projection(monkeypatch, t
             "UPDATE transcripts_fts SET summary = ? WHERE id = ?",
             (html, "repair-html"),
         )
+        # An older version wrote this index with another projection.
+        conn.execute("DELETE FROM search_index_metadata")
         conn.commit()
         assert database.search_transcript_metadata("section")["total"] == 1
 
@@ -782,6 +785,11 @@ def test_database_init_repairs_equal_count_fts_summary_projection(monkeypatch, t
 
         assert database.search_transcript_metadata("section")["total"] == 0
         assert database.search_transcript_metadata("Visible")["total"] == 1
+
+        # Once checked, a normal start does not parse every summary again.
+        monkeypatch.setattr(database, "summary_visible_text", lambda *_: pytest.fail("summary parsed at startup"))
+        database._close_all_connections()
+        database.init_database()
     finally:
         database._close_all_connections()
 
@@ -802,3 +810,10 @@ def test_summary_state_failure_preserves_existing_format(monkeypatch, tmp_path):
         assert persisted["summaryFormat"] == "markdown"
     finally:
         database._close_all_connections()
+
+
+def test_summary_projection_change_needs_a_new_version():
+    # If this output changes on purpose, increase SUMMARY_VISIBLE_TEXT_VERSION.
+    html = "<section><h2>Plan &amp; Kosten</h2><ul><li>Erstens</li><li>Zweitens</li></ul></section>"
+    projection = (summary_visible_text(html, "html"), summary_visible_text("## Plan\n\n- **Erstens**", "markdown"))
+    assert (SUMMARY_VISIBLE_TEXT_VERSION, projection) == ("1", ("Plan & Kosten\nErstens\nZweitens", "Plan\nErstens"))
