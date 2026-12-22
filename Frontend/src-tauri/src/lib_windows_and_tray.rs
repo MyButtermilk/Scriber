@@ -487,7 +487,10 @@ fn build_native_tray_menu<R: Runtime>(
             MENU_ITEM_START_LIVE
         },
         live_label,
-        status.recording_active || status.meeting_state.is_none(),
+        status.recording_active
+            || !status
+                .meeting_state
+                .is_some_and(TrayMeetingState::uses_microphone),
         None::<&str>,
     )?)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;

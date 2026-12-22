@@ -40,7 +40,12 @@ export function activeMeetingQuery(client: QueryClient) {
 // without refetching or reacting to every change in the meeting metadata.
 function selectActiveMeeting({ activeMeeting }: MeetingsResponse) {
   if (!activeMeeting || !isActiveMeetingState(activeMeeting.state)) return null;
-  return { path: `/meetings/${encodeURIComponent(activeMeeting.id)}`, state: activeMeeting.state };
+  return {
+    path: `/meetings/${encodeURIComponent(activeMeeting.id)}`,
+    state: activeMeeting.state,
+    // Transcription and analysis use saved audio, so dictation can run then.
+    usesMicrophone: !["finalizing", "analyzing"].includes(activeMeeting.state),
+  };
 }
 
 export function useActiveMeeting() {

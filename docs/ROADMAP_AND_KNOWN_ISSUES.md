@@ -40,9 +40,6 @@ Confirmed by a second reader, not implemented:
   before they return a finished transcript. Deletion needs a supervised task that
   shutdown still joins.
 - Speechmatics transcribes with English when the language is set to auto-detect.
-- Dictation is refused while a stopped Meeting is transcribed and analysed,
-  although the microphone is free. Changing this also changes the tray and Live
-  Mic controls, so it is a product decision.
 - Each local-polishing cold start copies and hashes the runtime up to three
   times, and every backend start hashes it on the event loop.
 - Meeting transcription waits for the playback mix. Live preview timestamps are

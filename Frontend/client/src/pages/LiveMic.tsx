@@ -552,7 +552,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
 
   const clock = formatTime(elapsed);
   const canStop = isMicCaptureActive || micStartPending;
-  const meetingInUse = !canStop && !toggleAction && meeting;
+  const meetingInUse = !canStop && !toggleAction && meeting?.usesMicrophone && meeting;
   const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
   const controlBusy = toggleAction !== null || micStartPending || isPreparing;
 

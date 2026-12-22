@@ -95,8 +95,12 @@ function state(overrides: Partial<Extract<ScriberWebSocketMessage, { type: "stat
   });
 }
 
-function mount(withMeeting = false, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
-  if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "current", state: "paused" } });
+function mount(
+  withMeeting: boolean | string = false,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
+  const meetingState = withMeeting === true ? "paused" : withMeeting;
+  if (meetingState) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "current", state: meetingState } });
   return render(
     <QueryClientProvider client={client}>
       <LocaleProvider>
@@ -128,6 +132,13 @@ describe("Live Mic consecutive recordings", () => {
     state({ recordingState: "idle", nativeCleanupPending: true });
     expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
     expect(start).not.toHaveBeenCalled();
+  });
+
+  it.each(["finalizing", "analyzing"])("allows dictation while a finished meeting is %s", (phase) => {
+    mount(phase);
+    state({ recordingState: "idle", transcribing: false });
+    expect(screen.queryByRole("link", { name: "Open meeting" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
   });
 
   it("starts another recording while the previous transcript is being processed", async () => {

@@ -5474,7 +5474,8 @@ async def test_live_mic_audio_conflict_combines_sqlite_reads_and_preserves_prece
 
         tracked_hops.clear()
         with (
-            patch.object(ctl._meeting_store, "active", return_value=None),
+            # A Meeting that is only transcribed does not hide a real owner.
+            patch.object(ctl._meeting_store, "active", return_value={"id": "meeting-local", "state": "finalizing"}),
             patch("src.web_api_meeting_helpers.asyncio.to_thread", side_effect=counting_to_thread),
         ):
             info = await web_api._live_mic_audio_conflict(ctl)
@@ -5486,6 +5487,33 @@ async def test_live_mic_audio_conflict_combines_sqlite_reads_and_preserves_prece
             assert await web_api._live_mic_audio_conflict(ctl, include_foreign_claim=False) is None
 
         assert ctl._audio_admission_store.release(foreign) is True
+    finally:
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_foreign_claim", [True, False])
+@pytest.mark.parametrize(
+    ("state", "blocked"),
+    [
+        ("starting", True),
+        ("recording", True),
+        ("paused", True),
+        ("stopping", True),
+        ("finalizing", False),
+        ("analyzing", False),
+    ],
+)
+async def test_dictation_waits_only_for_a_meeting_that_uses_the_microphone(state, blocked, include_foreign_claim):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    try:
+        with patch.object(ctl._meeting_store, "active", return_value={"id": "meeting", "state": state}):
+            info = await web_api._live_mic_audio_conflict(ctl, include_foreign_claim=include_foreign_claim)
+            # Starting another Meeting still has to wait for the open one.
+            assert await web_api._active_meeting_audio_conflict(ctl) is not None
+        assert (info is not None and info.code == "meeting_active") is blocked
+        assert blocked or info is None
     finally:
         await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
         ctl.shutdown()

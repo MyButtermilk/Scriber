@@ -454,6 +454,7 @@ class RustAudioPrewarmManager:
             ):
                 return False
             if self._prewarm_id:
+                self._recording_prebuffer = recording_start
                 self._temporary_idle_prewarm = bool(temporary and not Config.MIC_ALWAYS_ON)
                 # In-place demotion already returned the live stream. Close
                 # the resume timer here so a later device refresh cannot
@@ -867,6 +868,9 @@ class RustAudioPrewarmManager:
 
             prewarm_id = self._prewarm_id
             self._temporary_idle_prewarm = False
+            # From here on the attached capture protects the stream. Afterwards it
+            # is an ordinary idle stream that a device refresh has to replace.
+            self._recording_prebuffer = False
             self._active_capture_attached = True
             self._paused_for_active_capture = True
             self._pending_adoption_prewarm_id = prewarm_id

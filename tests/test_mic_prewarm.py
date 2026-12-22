@@ -2404,6 +2404,17 @@ def test_device_refresh_keeps_the_buffer_that_holds_the_first_words(monkeypatch)
     assert adopted is not None and adopted["prewarmId"] == "producer-1"
     assert commands == ["audioPrewarmStart"]
 
+    # Always On was enabled meanwhile, so the same stream becomes the idle one.
+    # Once the recording is over, a device refresh must replace it.
+    assert manager.commit_active_capture(adopted["prewarmId"])
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+    assert manager.adopt_demoted_prewarm("producer-demoted")
+    assert manager.resume_after_active_capture()
+    manager.quiesce_for_device_refresh()
+    assert commands == ["audioPrewarmStart", "audioPrewarmStop"]
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    manager.resume_after_device_refresh()
+
     # An idle stream after a dictation is still replaced as before.
     manager.detach_active_capture()
     manager.stop(reason="capture_finished")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -63,6 +64,15 @@ ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "ready": frozenset({"analyzing", "discarded"}),
     "discarded": frozenset(),
 }
+
+
+def meeting_owns_audio(meeting: Mapping[str, Any] | None) -> bool:
+    """Whether an open Meeting still uses the microphone.
+
+    Transcription and analysis work on saved audio, so dictation may run then. A
+    stopping Meeting can still hold its capture and therefore counts.
+    """
+    return meeting is not None and meeting.get("state") not in {"finalizing", "analyzing"}
 
 
 class MeetingStoreError(RuntimeError):

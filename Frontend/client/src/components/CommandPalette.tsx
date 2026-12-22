@@ -155,7 +155,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     phase === "queued" ? t("Cancel next recording") : isRecording ? t("Stop recording") : t("Start recording");
   const showRecordingAction =
     phase !== null &&
-    (isRecording || !meeting) &&
+    (isRecording || !meeting?.usesMicrophone) &&
     matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
   const handleToggleRecording = async () => {

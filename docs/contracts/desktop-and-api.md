@@ -111,7 +111,10 @@
   and Settings. Keep the menu IDs, action IDs and destination paths together
   in `TRAY_PAGES`. Opening a workspace does not start recording or submit a
   transcription. During a meeting, its action opens the current session and
-  dictation stays unavailable while it owns audio.
+  dictation stays unavailable while it owns audio. A Meeting that is only
+  finalizing or analyzing works on saved audio, so dictation is available on
+  every surface. Starting another Meeting still waits for the open one, and
+  installing an update waits for both.
 - The separate tray WebView fallback keeps all actions visible without a scroll
   container. Create it asynchronously and serialize competing show requests.
   Rows share available height and supplementary descriptions collapse first.
