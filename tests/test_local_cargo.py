@@ -1,6 +1,7 @@
 import hashlib
 import os
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +30,8 @@ def test_incomplete_toolsets_and_kits_are_not_used(tmp_path):
     assert environment["PATH"].split(os.pathsep)[0] == str(msvc / "bin/Hostx64/x64")
     assert environment["PATH"].endswith(os.pathsep + "before")
     assert "stale" not in environment["LIB"]
+    workflow = Path(local_cargo.__file__).parents[1] / ".github/workflows/quality-gates.yml"
+    assert f"# {environment['RUSTUP_TOOLCHAIN']}\n" in workflow.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("tampered", [False, True])

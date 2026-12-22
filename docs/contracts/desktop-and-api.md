@@ -358,7 +358,9 @@
   visible recording pill reads, so it takes neither overlay lane. Do not restore
   a single process-wide transport lock or a single-instance server.
 - Six Rust workers each own one overlapped pipe instance and accept their own
-  clients. Reads, acknowledgement waits and accepts end on data, a deadline or
+  clients. Several instances therefore stay open between short requests. With a
+  single accepting thread the pipe name could vanish for a moment, and a client
+  failed with "file not found". Reads, acknowledgement waits and accepts end on data, a deadline or
   the shared shutdown event. Do not bring back `PeekNamedPipe` polling, and
   drain a cancelled operation before its buffer or `OVERLAPPED` is dropped.
 - Shell IPC response delivery must remain bounded. Do not add an unbounded

@@ -19,6 +19,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+# Same compiler and lints as .github/workflows/quality-gates.yml.
+RUST_TOOLCHAIN = "1.97.0"
 SDK_PACKAGE_VERSION = "10.0.26100.9457"
 SDK_VERSION = "10.0.26100.0"
 SDK_PACKAGES = {
@@ -112,6 +114,9 @@ def build_environment(msvc: Path, sdk: dict[str, list[Path]], base: dict[str, st
         environment[name] = os.pathsep.join([*map(str, folders), *previous])
     # Tauri's resource compiler otherwise looks only in the registry.
     environment.setdefault("RC", str(sdk["PATH"][0] / "rc.exe"))
+    # CMake's Visual Studio generator needs a registered SDK. NMake uses these paths.
+    environment.setdefault("CMAKE_GENERATOR", "NMake Makefiles")
+    environment.setdefault("RUSTUP_TOOLCHAIN", RUST_TOOLCHAIN)
     return environment
 
 

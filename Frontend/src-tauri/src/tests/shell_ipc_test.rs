@@ -341,7 +341,7 @@ fn a_client_that_reads_late_still_receives_a_non_lifecycle_response() {
 
 #[cfg(windows)]
 #[test]
-fn shell_ipc_reuses_its_workers_for_more_requests_than_pipe_instances() {
+fn shell_ipc_stays_reachable_while_several_clients_send_short_requests() {
     use std::{
         io::{BufRead, BufReader, Write},
         thread,
@@ -352,13 +352,29 @@ fn shell_ipc_reuses_its_workers_for_more_requests_than_pipe_instances() {
     let server = super::start_shell_ipc_server(config.clone(), |_| {})
         .expect("server should start")
         .expect("Windows server should be available");
+    drop(open_test_pipe(&config.pipe_name, Duration::from_secs(1)));
+    // A busy pipe is normal. A missing one means that no instance existed for a moment,
+    // and the backend would report the command as failed.
+    fn open_running_server(pipe_name: &str) -> std::fs::File {
+        const ERROR_PIPE_BUSY: i32 = 231;
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(pipe_name)
+            {
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => thread::yield_now(),
+                result => return result.expect("a running server must always have a pipe"),
+            }
+        }
+    }
     let clients: Vec<_> = (0..4)
         .map(|client_index| {
             let config = config.clone();
             thread::spawn(move || {
-                for call in 0..25 {
+                for call in 0..250 {
                     let id = format!("client-{client_index}-{call}");
-                    let mut client = open_test_pipe(&config.pipe_name, Duration::from_secs(2));
+                    let mut client = open_running_server(&config.pipe_name);
                     let request = json!({
                         "apiVersion": API_VERSION, "requestId": id, "command": "ping",
                         "token": config.token, "payload": {}
