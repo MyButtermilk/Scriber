@@ -33,10 +33,15 @@ _INFINITE = 0xFFFFFFFF
 _CF_UNICODETEXT = 13
 _SINGLE_READ_CONTROL_CLASSES = {"edit"}
 _HANDOFF_GRACE_SECONDS = 0.1
-_FAST_PASTE_WINDOW_SECONDS = 0.35
-# Chrome/WebView can close and reopen the clipboard between DOM paste and
-# the actual edit. Restoring on the first close loses that second read.
-_PASTE_REREAD_SECONDS = 0.04
+# A busy editor may handle Ctrl+V late. Restoring first would paste old content.
+_FAST_PASTE_WINDOW_SECONDS = 1.5
+# Blink compares the clipboard sequence of the paste event with every later
+# read in a page's own handler. An early restore makes that read return an
+# empty string, so the editor inserts nothing although we saw a reader.
+_PASTE_REREAD_SECONDS = 0.3
+_MIN_PASTE_REREAD_SECONDS = 0.04
+# Another program may briefly hold the clipboard. Nothing was dispatched yet.
+CLIPBOARD_OPEN_ATTEMPTS = 40
 
 _WIN32_LOCK = threading.Lock()
 _WIN32_APIS: tuple[Any, Any, type[ctypes.Structure], Any, tuple[int, ...]] | None = None
@@ -395,6 +400,7 @@ class WindowsClipboardLease:
         self._restore_delay = max(0, restore_delay_ms) / 1000
         if self._fast_paste:
             self._restore_delay = min(self._restore_delay, _FAST_PASTE_WINDOW_SECONDS)
+        self._reread_delay = max(_MIN_PASTE_REREAD_SECONDS, min(self._restore_delay, _PASTE_REREAD_SECONDS))
         self._expected_initial_sequence = expected_sequence
         self._ready = threading.Event()
         self._finished = threading.Event()
@@ -472,9 +478,9 @@ class WindowsClipboardLease:
         if deadline is None or self._rendered_at is None:
             return deadline
         if self._fast_paste:
-            # Only the owner thread waits. Never hold the injection worker
-            # after delivery, or extend the deadline for a late reader.
-            return min(deadline, self._rendered_at + _PASTE_REREAD_SECONDS)
+            # Only the owner thread waits, never the injection worker. A late
+            # first reader still gets the whole interval for its next read.
+            return self._rendered_at + self._reread_delay
         return deadline if self._restore_delay else self._rendered_at
 
     def _restore_due(self) -> bool:
@@ -615,7 +621,7 @@ class WindowsClipboardLease:
         try:
             if self._cancelled.is_set():
                 return
-            for _ in range(5):
+            for _ in range(CLIPBOARD_OPEN_ATTEMPTS):
                 if user32.OpenClipboard(self._hwnd):
                     break
                 time.sleep(0.005)

@@ -382,6 +382,9 @@ def _command_serialization_domain(command: str) -> str | None:
     normalized = str(command or "").strip().lower()
     if normalized == "injecttext":
         return "inject"
+    if normalized == "overlayaudiolevel":
+        # A level is one atomic value. It must never delay a show or hide.
+        return None
     if normalized.startswith("overlay"):
         return "overlay"
     if normalized.startswith("outlook"):

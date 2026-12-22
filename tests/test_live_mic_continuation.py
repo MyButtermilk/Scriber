@@ -1452,6 +1452,36 @@ async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("claim_retained", [False, True])
+async def test_hotkey_pressed_during_an_emergency_stop_records_or_is_dropped(continuation, claim_retained):
+    ctl = continuation.controller
+    pipeline, record = await continuation.start("hello")
+    pipeline.native_gate.clear()
+    stopping = asyncio.create_task(
+        ctl._emergency_stop_pipeline(session_id=record.id, release_audio_claim=not claim_retained)
+    )
+    await asyncio.wait_for(pipeline.stop_started.wait(), 2)
+    pressed = await ctl.start_live_mic(
+        LiveMicStartCommand(post_process=False, tauri_hotkey_marker=None, provider_replay_activation=False)
+    )
+    assert pressed.payload["micStartPending"]
+    pipeline.native_gate.set()
+    pipeline.provider_gate.set()
+    await stopping
+
+    if claim_retained:
+        # The microphone is not free. The next press must start, not cancel.
+        assert ctl._pending_live_mic_start is None
+        assert not ctl._is_listening
+        return
+    async with asyncio.timeout(2):
+        while not ctl._is_listening:
+            await asyncio.sleep(0.01)
+    assert ctl._pending_live_mic_start is None
+    assert len(continuation.pipelines) == 2
+
+
+@pytest.mark.asyncio
 async def test_emergency_stop_orders_real_injector_drain_before_successor_and_shutdown(continuation, monkeypatch):
     import threading
 

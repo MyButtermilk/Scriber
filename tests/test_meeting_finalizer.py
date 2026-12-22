@@ -10,11 +10,12 @@ from array import array
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
 from src import database
+from src.config import Config
 from src.core.provider_audio_formats import AudioInputFormat, AudioSelectionMode
 from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import AttemptState, StageUnit
@@ -23,6 +24,11 @@ from src.meeting_audio_retention import compact_ready_meeting_audio
 from src.meeting_finalizer import MeetingFinalizer, PreparedMeetingTrack
 from src.provider_transcript import has_speaker_evidence
 from src.runtime.media_tools import require_media_tool
+
+
+@pytest.fixture(autouse=True)
+def _local_speakers_enabled(monkeypatch):
+    monkeypatch.setattr(Config, "SPEAKER_DIARIZATION_FALLBACK_ENABLED", True)
 
 
 class FakePipeline:
@@ -1381,6 +1387,128 @@ async def test_finalizer_uses_local_diarization_when_claimed_native_response_has
         .fetchall()
     }
     assert "track_derivation" in input_kinds
+    database._close_all_connections()
+
+
+def _meeting_with_two_tracks(monkeypatch, tmp_path, provider="gladia_async"):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "two-tracks.db")
+    database.init_database()
+    store = MeetingStore()
+    store.initialize()
+    meeting = store.create(
+        MeetingCreate(title="Two tracks", final_provider=provider, consent_confirmed=True, auto_analyze=False)
+    )
+    store.transition(meeting["id"], "finalizing")
+    audio_root = tmp_path / "audio"
+    for source in ("microphone", "system"):
+        relative = f"{meeting['id']}/audio/{source}-000000.wav"
+        path = audio_root / relative
+        _write_meeting_wav(path, frames=16_000)
+        store.add_audio_chunk(
+            meeting["id"],
+            source=source,
+            sequence=0,
+            relative_path=relative,
+            started_at_ms=0,
+            ended_at_ms=1_000,
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        )
+    return store, meeting["id"], audio_root
+
+
+async def _no_progress(_status, _amount):
+    return None
+
+
+def _counting_finalizer(store, audio_root, calls, *, silent=(), diarizer=None):
+    class Pipeline(FakePipeline):
+        last_structured_transcript_payload = {"words": [{"text": "Hello", "start": 0.1, "end": 0.4}]}
+
+        async def transcribe_file_direct(self, path: str):
+            source = "system" if "system" in Path(path).name else "microphone"
+            calls.append(source)
+            if source in silent:
+                self.last_structured_transcript_payload = {"words": []}
+            else:
+                await super().transcribe_file_direct(path)
+
+    return MeetingFinalizer(
+        store,
+        audio_root,
+        lambda *, on_transcription, **_kwargs: Pipeline("Hello", on_transcription),
+        lambda *_args, **_kwargs: None,
+        speaker_diarizer=diarizer,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_failing_or_disabled_local_speakers_never_cost_the_meeting_transcript(monkeypatch, tmp_path, enabled):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    monkeypatch.setattr(Config, "SPEAKER_DIARIZATION_FALLBACK_ENABLED", enabled)
+    diarizer = SimpleNamespace(
+        status=lambda: {"installed": True, "workerVersion": "test"},
+        transcribe_with_fallback_speakers=AsyncMock(side_effect=RuntimeError("no speaker turns")),
+    )
+    calls: list[str] = []
+
+    result = await _counting_finalizer(store, audio_root, calls, diarizer=diarizer).run(meeting_id, _no_progress)
+
+    assert result["state"] == "ready"
+    assert calls == ["microphone", "system"]
+    assert diarizer.transcribe_with_fallback_speakers.await_count == (2 if enabled else 0)
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_failed_commit_with_a_silent_track_does_not_repeat_the_provider_calls(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    calls: list[str] = []
+    first = _counting_finalizer(store, audio_root, calls, silent={"system"})
+    monkeypatch.setattr(
+        first.artifact_store, "commit_canonical_artifact", MagicMock(side_effect=RuntimeError("database is locked"))
+    )
+    with pytest.raises(RuntimeError, match="database is locked"):
+        await first.run(meeting_id, _no_progress)
+    assert calls == ["microphone", "system"]
+
+    result = await _counting_finalizer(store, audio_root, calls, silent={"system"}).run(meeting_id, _no_progress)
+
+    assert result["state"] == "ready"
+    assert calls == ["microphone", "system"]
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_retry_after_a_killed_process_transcribes_only_missing_tracks(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    calls: list[str] = []
+    killed = _counting_finalizer(store, audio_root, calls)
+    transcribe = killed._transcribe_track
+
+    async def die_on_system(source, *args, **kwargs):
+        if source == "system":
+            raise RuntimeError("process killed")
+        return await transcribe(source, *args, **kwargs)
+
+    monkeypatch.setattr(killed, "_transcribe_track", die_on_system)
+    # A killed process never gets to release its 30 minute lease.
+    monkeypatch.setattr(killed.artifact_store, "release_attempt_lease", MagicMock())
+    with pytest.raises(RuntimeError, match="process killed"):
+        await killed.run(meeting_id, _no_progress)
+    assert calls == ["microphone"]
+    database._close_all_connections()
+
+    store.recover_interrupted()
+    restarted = _counting_finalizer(store, audio_root, calls)
+    assert restarted.artifact_store.release_interrupted_meeting_leases() == 1
+    assert restarted.artifact_store.release_interrupted_meeting_leases() == 0
+    store.transition(meeting_id, "finalizing")
+    result = await restarted.run(meeting_id, _no_progress)
+
+    assert result["state"] == "ready"
+    assert calls == ["microphone", "system"]
     database._close_all_connections()
 
 

@@ -29,7 +29,7 @@ from src.data.transcript_index import (
 )
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import GuardedConnection, ensure_wal
-from src.summary_html import summary_visible_text
+from src.summary_html import SUMMARY_VISIBLE_TEXT_VERSION, summary_visible_text
 
 _DB_PATH = database_path()
 
@@ -213,7 +213,7 @@ def init_database() -> None:
         # when row counts match and every base (rowid, id) exists in FTS, the
         # unique rowid mapping is a bijection so no orphan FTS row can exist.
         total_rows = conn.execute("SELECT COUNT(*) AS c FROM transcripts").fetchone()["c"]
-        total_fts = conn.execute("SELECT COUNT(*) AS c FROM transcripts_fts").fetchone()["c"]
+        total_fts = conn.execute("SELECT COUNT(*) AS c FROM transcripts_fts_docsize").fetchone()["c"]
         needs_fts_rebuild = total_rows != total_fts
         if not needs_fts_rebuild:
             fts_missing_row = conn.execute(
@@ -226,7 +226,16 @@ def init_database() -> None:
                 """
             ).fetchone()
             needs_fts_rebuild = fts_missing_row is not None
-        if not needs_fts_rebuild:
+        # Writers keep the summary projection current. Comparing it parses the HTML
+        # of every summary, so do that only once per projection version.
+        conn.execute("CREATE TABLE IF NOT EXISTS search_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        stored_projection = conn.execute(
+            "SELECT value FROM search_index_metadata WHERE key = 'summary_projection_version'"
+        ).fetchone()
+        projection_is_current = (
+            stored_projection is not None and stored_projection["value"] == SUMMARY_VISIBLE_TEXT_VERSION
+        )
+        if not needs_fts_rebuild and not projection_is_current:
             fts_content_mismatch = conn.execute(
                 """
                 SELECT 1
@@ -248,6 +257,12 @@ def init_database() -> None:
                        scriber_summary_text(summary, summary_format), channel
                 FROM transcripts
                 """
+            )
+        if not projection_is_current:
+            conn.execute(
+                """INSERT INTO search_index_metadata(key, value) VALUES ('summary_projection_version', ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (SUMMARY_VISIBLE_TEXT_VERSION,),
             )
         conn.commit()
     logger.info(f"Database initialized at {_DB_PATH}")

@@ -961,9 +961,11 @@ class _WebApiLiveMicStartMixin:
     ) -> bool:
         """Stop capture promptly; retain ordered output until its runner is done."""
         if self._pending_live_mic_native_cleanup is not None:
-            return await self._retry_live_mic_native_cleanup(
+            cleaned_up = await self._retry_live_mic_native_cleanup(
                 session_id=session_id, release_audio_claim=release_audio_claim
             )
+            self._settle_pending_live_mic_start()
+            return cleaned_up
         _wa().logger.warning("Emergency pipeline stop triggered")
         self._emit_workflow_event(
             message="Emergency pipeline stop triggered",
@@ -1153,6 +1155,8 @@ class _WebApiLiveMicStartMixin:
                             # leaving the next hotkey on a cold WASAPI route and
                             # prone to a first-live-frame timeout.
                             self._resume_idle_mic_prewarm_after_capture()
+                        if resume_idle_prewarm:
+                            self._settle_pending_live_mic_start()
                 finally:
                     try:
                         if failed_record is not None:

@@ -17,6 +17,7 @@ from src.core.provider_errors import ProviderUserError
 from src.core.ws_contracts import meeting_live_status_event, meeting_state_event
 from src.data.audio_admission_store import AudioAdmissionClaim
 from src.data.meeting_store import MeetingStore
+from src.data.meeting_store_models import meeting_owns_audio
 from src.meeting_audio_retention import mix_covers_sources, retained_mix_path, retained_mix_source
 from src.runtime.audio_admission import AudioAdmissionLossHandler, AudioAdmissionOwner
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
@@ -1180,7 +1181,7 @@ async def _live_mic_audio_conflict(
     wa = _wa()
     meeting_conflict_fn = wa._active_meeting_audio_conflict
     if not include_foreign_claim:
-        if await meeting_conflict_fn(controller) is not None:
+        if meeting_owns_audio(await meeting_conflict_fn(controller)):
             return _meeting_active_conflict_error()
         return None
 
@@ -1198,7 +1199,7 @@ async def _live_mic_audio_conflict(
 
             def _read_live_mic_conflicts() -> tuple[dict[str, Any] | None, AudioAdmissionClaim | None]:
                 active_meeting = controller._meeting_store.active()
-                if active_meeting is not None:
+                if meeting_owns_audio(active_meeting):
                     return active_meeting, None
                 active_claim = owner.store.active()
                 if active_claim is None or active_claim.controller_id == owner.controller_id:
@@ -1212,7 +1213,7 @@ async def _live_mic_audio_conflict(
                 return None
             return wa._live_mic_admission_conflict_info(controller, foreign)
 
-    if await meeting_conflict_fn(controller) is None:
+    if not meeting_owns_audio(await meeting_conflict_fn(controller)):
         foreign = await foreign_claim_fn(controller)
         if foreign is None:
             return None

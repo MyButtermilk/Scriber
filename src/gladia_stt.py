@@ -14,7 +14,7 @@ from pipecat.transcriptions.language import Language
 from src.core.provider_errors import provider_transport_error
 from src.core.provider_text import format_utterances, transcript_text
 from src.runtime.http_response import read_response_text_limited
-from src.runtime.provider_progress import report_progress
+from src.runtime.provider_progress import job_poll_delay, report_progress
 
 _GLADIA_BASE_URL = "https://api.gladia.io/v2"
 
@@ -123,7 +123,7 @@ async def transcribe_with_gladia_pre_recorded(
     diarize: bool = True,
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
-    poll_interval_secs: float = 1.0,
+    poll_interval_secs: float | None = None,
 ) -> dict[str, Any]:
     """Transcribe complete audio with Gladia's pre-recorded REST API."""
     headers = _gladia_headers(api_key)
@@ -224,7 +224,7 @@ async def transcribe_with_gladia_pre_recorded(
                     code=status,
                 )
 
-            await asyncio.sleep(max(0.25, poll_interval_secs))
+            await asyncio.sleep(job_poll_delay(asyncio.get_running_loop().time() - started_at, poll_interval_secs))
     finally:
         try:
             async with session.delete(

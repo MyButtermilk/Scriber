@@ -15,6 +15,7 @@ from typing import Any
 from src.audio_devices import build_input_endpoint_mappings, input_endpoint_mapping_diagnostics, match_input_endpoint
 from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import meeting_detected_event, meeting_state_event
+from src.data.meeting_store_models import meeting_owns_audio
 from src.data.transcript_artifact_store import SourceAssetState
 from src.device_monitor import get_device_guard_lock
 from src.meeting_audio_retention import compact_ready_meeting_audio
@@ -500,6 +501,8 @@ class _WebApiDevicePrewarmMixin:
         if self._loop.is_closed() or not self._loop.is_running():
             return
         if self._mic_watchdog_task is not None and not self._mic_watchdog_task.done():
+            # It may be in its long idle sleep. A recording needs the short one.
+            self._mic_watchdog_wake.set()
             return
         self._mic_watchdog_task = self._loop.create_task(
             self._mic_watchdog_loop(),
@@ -520,7 +523,12 @@ class _WebApiDevicePrewarmMixin:
                 interval = self._mic_watchdog_interval_seconds
                 if not self._is_listening and not self._is_stopping and interval >= 1.0:
                     interval = max(60.0, interval)
-                await asyncio.sleep(interval)
+                self._mic_watchdog_wake.clear()
+                try:
+                    await asyncio.wait_for(self._mic_watchdog_wake.wait(), timeout=interval)
+                    continue
+                except TimeoutError:
+                    pass
                 try:
                     await self._run_mic_watchdog_check()
                 except asyncio.CancelledError:
@@ -1019,11 +1027,9 @@ class _WebApiDevicePrewarmMixin:
         *,
         force_route_restart: bool = False,
     ) -> bool:
-        if (
-            getattr(self._mic_prewarm, "webcam_mic", False) is True
-            and self._live_mic_start_in_progress_generation is not None
-        ):
-            # A user-requested cold-start buffer belongs to this recording.
+        if self._live_mic_start_in_progress_generation is not None:
+            # A user-requested cold-start buffer belongs to this recording. It may
+            # already hold the first words. The next idle start uses the new route.
             return False
         if not _wa().Config.MIC_ALWAYS_ON:
             self._cancel_post_recording_mic_prewarm_timer()
@@ -1035,7 +1041,7 @@ class _WebApiDevicePrewarmMixin:
             force_route_restart
             and not self._is_listening
             and not self._is_stopping
-            and self._meeting_store.active() is None
+            and not meeting_owns_audio(self._meeting_store.active())
         ):
             # A route change must rebuild the native idle stream immediately.
             # Merely calling resume used to keep the old prewarm ID alive, so
@@ -1044,7 +1050,7 @@ class _WebApiDevicePrewarmMixin:
             active = await to_thread_cancellation_barrier(self._mic_prewarm.restart_for_route_change)
             self._start_mic_watchdog()
             return active
-        if self._is_listening or self._is_stopping or self._meeting_store.active() is not None:
+        if self._is_listening or self._is_stopping or meeting_owns_audio(self._meeting_store.active()):
             await asyncio.to_thread(self._mic_prewarm.pause_for_active_capture)
         else:
             active = bool(await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture))

@@ -45,7 +45,13 @@ def editor(monkeypatch):
     def send(root, message, unit, repeat, flags, timeout, _result):
         assert root == TARGET.window_handle
         assert message == 0x0102 and repeat == 1
-        assert flags & 0x22 == 0x22 and 0 < timeout <= 250
+        assert flags & 0x22 == 0x22 and 0 < timeout <= 1000
+        state.messages.append(unit)
+        return 1
+
+    def notify(root, message, unit, repeat):
+        assert root == TARGET.window_handle
+        assert message == 0x0102 and repeat == 1
         state.messages.append(unit)
         return 1
 
@@ -55,6 +61,7 @@ def editor(monkeypatch):
         GetAncestor=Mock(return_value=TARGET.window_handle),
         GetClassNameW=Mock(side_effect=class_name),
         SendMessageTimeoutW=Mock(side_effect=send),
+        SendNotifyMessageW=Mock(side_effect=notify),
     )
     state.success = Mock()
     state.paste = Mock(return_value=True)
@@ -100,7 +107,7 @@ def test_other_windows_keep_the_existing_guarded_paste(editor, root_class):
     editor.root_class = root_class
     assert editor.inject()
     editor.paste.assert_called_once()
-    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert not editor.messages
 
 
 def test_explicit_paste_does_not_change_methods(editor):
@@ -141,7 +148,7 @@ def test_fast_paste_sends_one_block_and_never_retypes_an_uncertain_paste(editor,
     editor.paste.assert_called_once()
     assert editor.paste.call_args.args == (text,)
     assert editor.paste.call_args.kwargs["target_guard"] is editor.guard
-    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert not editor.messages
     assert editor.guard.reason == (None if delivered else "insertion_unconfirmed")
 
 
@@ -162,7 +169,7 @@ def test_focus_change_inside_native_inspection_stops_before_first_character(edit
     editor.api.GetGUIThreadInfo.side_effect = switch_after_preflight
     assert not editor.inject()
     assert editor.guard.reason == "target_changed"
-    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert not editor.messages
     editor.paste.assert_not_called()
 
 
@@ -183,7 +190,7 @@ def test_no_browser_write_when_focused_control_is_not_the_verified_editor(editor
     assert not editor.inject()
     assert editor.guard.reason == "target_unavailable"
     editor.paste.assert_not_called()
-    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert not editor.messages
 
 
 def test_rechecks_window_after_last_marker_before_native_message(editor):
@@ -193,21 +200,22 @@ def test_rechecks_window_after_last_marker_before_native_message(editor):
 
     assert not editor.inject(marker=marker)
     assert editor.guard.reason == "target_changed"
-    editor.api.SendMessageTimeoutW.assert_not_called()
+    assert not editor.messages
     editor.paste.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["window", "pid", "generation", "focus", "deleted", "menu", "timeout", "error"])
 def test_interrupted_native_delivery_seals_the_rest_without_retry(editor, change):
+    block = windows_editor._CHARACTER_BLOCK
     send = editor.api.SendMessageTimeoutW.side_effect
 
     def interrupt(*args):
-        if editor.messages:
+        if len(editor.messages) >= block:
             if change == "timeout":
                 return 0
             if change == "error":
                 raise OSError("private input")
-            pytest.fail("another character after the target changed")
+            pytest.fail("another block after the target changed")
         if change == "window":
             editor.target = replace(TARGET, window_handle=12)
         if change == "pid":
@@ -223,16 +231,46 @@ def test_interrupted_native_delivery_seals_the_rest_without_retry(editor, change
         return send(*args)
 
     editor.api.SendMessageTimeoutW.side_effect = interrupt
-    assert not editor.inject()
+    # The second block has one character, so only its confirmation is outstanding.
+    assert not editor.inject("H" * (block + 1))
     assert editor.guard.reason == "insertion_unconfirmed"
     editor.target = TARGET
     editor.focus = TARGET.window_handle
     editor.flags = 0
     editor.revoked = False
     assert not editor.inject()
-    assert editor.messages == [ord("H")]
+    assert editor.messages == [ord("H")] * block
     editor.success.assert_not_called()
     editor.paste.assert_not_called()
+
+
+def test_a_rejected_character_ends_the_block_without_retry_or_paste(editor):
+    editor.api.SendNotifyMessageW.side_effect = None
+    editor.api.SendNotifyMessageW.return_value = 0
+    assert not editor.inject()
+    assert editor.guard.reason == "insertion_unconfirmed"
+    editor.api.SendNotifyMessageW.assert_called_once()
+    editor.api.SendMessageTimeoutW.assert_not_called()
+    editor.paste.assert_not_called()
+    editor.success.assert_not_called()
+
+
+def test_long_text_is_confirmed_per_block_and_keeps_surrogate_pairs_together(editor):
+    block = windows_editor._CHARACTER_BLOCK
+    confirmed = []
+    send = editor.api.SendMessageTimeoutW.side_effect
+
+    def confirm(*args):
+        result = send(*args)
+        confirmed.append(len(editor.messages))
+        return result
+
+    editor.api.SendMessageTimeoutW.side_effect = confirm
+    text = "A" * (block - 1) + "😀" + "B" * (2 * block)
+    assert editor.inject(text)
+    actual = b"".join(unit.to_bytes(2, "little") for unit in editor.messages).decode("utf-16-le")
+    assert actual == text
+    assert confirmed == [block + 1, 2 * block + 1, 3 * block + 1]
 
 
 def test_timeout_on_first_character_never_falls_through_to_paste(editor):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from datetime import UTC
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from src.api.meeting_capture_routes import MeetingCaptureOutcome, MeetingStartCommand
@@ -568,12 +568,19 @@ class _WebApiMeetingCaptureMixin:
                         if response.get("errorCode") == "meeting_storage_full"
                         else "A meeting audio source stopped unexpectedly. The durable audio recorded so far was preserved."
                     )
+                    # A lost source, such as an unplugged headset, can be resumed.
+                    # Failed storage would only fail again.
+                    failure_state: Literal["capture_failed", "interrupted"] = (
+                        "capture_failed"
+                        if {"disk_full", "audio_storage_error"} & set(recorder_errors.values())
+                        else "interrupted"
+                    )
                     meeting_claim = _wa()._meeting_audio_claim(self, meeting_id)
                     registry = _wa()._meeting_capture_ownership_registry(self)
                     ownership = registry.get(meeting_id)
                     if ownership is None:
                         ownership = _MeetingCaptureOwnership(
-                            failure_state="capture_failed",
+                            failure_state=failure_state,
                             meeting_id=meeting_id,
                             capture_id=capture_id,
                             native_capture_started=True,
@@ -583,7 +590,7 @@ class _WebApiMeetingCaptureMixin:
                         )
                         ownership.identity_settled.set()
                         registry[meeting_id] = ownership
-                    ownership.failure_state = "capture_failed"
+                    ownership.failure_state = failure_state
 
                     async def settle_failed_capture(
                         ownership: _MeetingCaptureOwnership,

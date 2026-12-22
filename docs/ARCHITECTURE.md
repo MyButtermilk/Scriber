@@ -1045,7 +1045,9 @@ Every transcription/finalization attempt receives a persisted attempt id,
 monotonic state version, lease owner, and bounded lease expiry. State changes
 use compare-and-swap on attempt id plus version. A second controller may renew
 or take over only an expired lease; a CAS loser exits as `superseded` and must
-never mark the winner's job failed. Analysis and canonical commit retain their
+never mark the winner's job failed. At startup, after interrupted Meetings were
+recovered, the leases of unfinished Meeting attempts are released with a version
+bump. Their owners are gone, and a retry must find the stored provider results. Analysis and canonical commit retain their
 distinct phases so recovery after a canonical transcript never repeats STT.
 The persistent File/YouTube job queue uses status-qualified SQL updates for
 claims and terminal transitions. Exactly one worker can claim a queued job, and

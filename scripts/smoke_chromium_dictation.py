@@ -1,17 +1,19 @@
 """Verify Live Mic against an isolated, headed Chromium on a disposable Windows runner.
 
-Only the hosted CI runner may publish the synthetic delayed clipboard format.
-Local tests use in-process doubles and never replace the user's clipboard.
+A workstation needs SCRIBER_RUN_CHROMIUM_DICTATION_SMOKE=1 and five minutes
+without user input. The previous clipboard is saved first and restored last.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
 import struct
 import sys
 import tempfile
 import time
+from ctypes import wintypes
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,8 +34,50 @@ from src.runtime.windows_clipboard_lease import WindowsClipboardLease  # noqa: E
 from src.runtime.windows_editor import editor_api, focused_control, window_class  # noqa: E402
 
 
+def _set_foreground(hwnd: int | None) -> None:
+    """A workstation can keep another window in front of a newly started browser."""
+    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    user32.SetForegroundWindow.argtypes = user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    if not hwnd:
+        return
+    front = editor_api().GetForegroundWindow()
+    thread = editor_api().GetWindowThreadProcessId(front, None) if front else 0
+    own = kernel32.GetCurrentThreadId()
+    attached = bool(thread and user32.AttachThreadInput(own, thread, True))
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(own, thread, False)
+
+
+def _browser_window(pid: int) -> int | None:
+    user32 = ctypes.WinDLL("user32")
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    found: list[int] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd, _parameter):
+        owner = wintypes.DWORD()
+        editor_api().GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if (
+            owner.value == pid
+            and user32.IsWindowVisible(hwnd)
+            and window_class(editor_api(), hwnd) == "Chrome_WidgetWin_1"
+        ):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return found[0] if found else None
+
+
 async def _select(cdp: CdpClient, pid: int, field: str) -> DictationTarget:
     await cdp.call("Page.bringToFront")
+    window = _browser_window(pid)
+    if window and editor_api().GetForegroundWindow() != window:
+        _set_foreground(window)
     for _ in range(50):
         focused = await cdp.evaluate(
             f"""(() => {{
@@ -113,7 +157,7 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> 
     text = "Grüße aus Köln – 42 😀"
     if field == "chat":
         text = "Köln, Öl und Grüße aus Bayern. " * 4 + text
-    if field != "single":
+    if field not in {"single", "composer"}:
         text += "\r\nZweite Zeile"
     expected = text.replace("\r\n", "\n" if fast else "\u2028")
     injector.Config.FAST_CLIPBOARD_PASTE = fast
@@ -185,13 +229,38 @@ async def _check_editor(cdp: CdpClient, pid: int, field: str, *, fast: bool) -> 
     )
 
 
+def _seconds_without_input() -> float:
+    class LastInput(ctypes.Structure):
+        _fields_ = (("size", ctypes.c_uint), ("tick", ctypes.c_uint))
+
+    info = LastInput(ctypes.sizeof(LastInput))
+    assert ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
+    ctypes.windll.kernel32.GetTickCount.restype = ctypes.c_uint
+    return ((ctypes.windll.kernel32.GetTickCount() - info.tick) & 0xFFFFFFFF) / 1000
+
+
 async def main() -> None:
-    if (
-        sys.platform != "win32"
-        or os.getenv("GITHUB_ACTIONS") != "true"
-        or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-    ):
-        raise RuntimeError("Requires a disposable GitHub-hosted Windows runner")
+    if sys.platform != "win32":
+        raise RuntimeError("Requires Windows")
+    if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("RUNNER_ENVIRONMENT") == "github-hosted":
+        await run_smoke()
+        return
+    if os.getenv("SCRIBER_RUN_CHROMIUM_DICTATION_SMOKE") != "1":
+        raise RuntimeError("Set SCRIBER_RUN_CHROMIUM_DICTATION_SMOKE=1 to run on a workstation")
+    if _seconds_without_input() < 300:
+        raise RuntimeError("The workstation is in use; try again after five minutes without input")
+    original = injector._windows_clipboard_snapshot()
+    if not isinstance(original, injector._ClipboardSnapshot):
+        raise RuntimeError("The current clipboard cannot be saved")
+    foreground = editor_api().GetForegroundWindow()
+    try:
+        await run_smoke()
+    finally:
+        _set_foreground(foreground)
+        assert injector._windows_clipboard_restore_snapshot(original, retries=100)
+
+
+async def run_smoke() -> None:
     with tempfile.TemporaryDirectory(prefix="scriber-dictation-", ignore_cleanup_errors=True) as temp:
         port = find_free_port()
         browser = start_browser(resolve_browser_path(), port, Path(temp), headed=True)
@@ -201,7 +270,16 @@ async def main() -> None:
             print("Fixture browser:", (await cdp.call("Browser.getVersion"))["product"])
             await cdp.evaluate(
                 """document.body.innerHTML = '<input id="probe"><input id="single" value="replace">'
-                    + '<textarea id="multi">replace</textarea><div id="chat" contenteditable>replace</div>';"""
+                    + '<textarea id="multi">replace</textarea><div id="chat" contenteditable>replace</div>'
+                    + '<div id="composer" contenteditable>replace</div>';
+                   // Chat composers read the event data in a handler, often after other work.
+                   document.getElementById('composer').addEventListener('paste', e => {
+                     e.preventDefault();
+                     e.clipboardData.getData('text/plain');
+                     const until = performance.now() + 150;
+                     while (performance.now() < until);
+                     document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+                   });"""
             )
             await _probe_guarded_paste(cdp, await _select(cdp, browser.pid, "probe"))
             await cdp.evaluate(
@@ -215,7 +293,7 @@ async def main() -> None:
                    document.addEventListener('keydown', e => { if(e.key === 'Enter') window.submits++; });"""
             )
             for fast in (False, True):
-                for field in ("single", "multi", "chat"):
+                for field in ("single", "multi", "chat", *(("composer",) if fast else ())):
                     await _check_editor(cdp, browser.pid, field, fast=fast)
         finally:
             if cdp:

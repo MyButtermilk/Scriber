@@ -374,9 +374,8 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if not self._route_snapshot_matches(route, expected):
             return None
         stage = self.artifact_store.get_stage_result(attempt.id)
-        source_audio = stage.evidence.get("sourceAudio") if stage is not None else None
-        if source_audio is not None:
-            if source_audio != {source: self._track_audio_evidence(track) for source, track in tracks.items()}:
+        if (same_audio := self._stage_binds_audio(stage, tracks)) is not None:
+            if not same_audio:
                 return None
         else:
             # Older commits bind audio through their individual provider results.
@@ -387,6 +386,16 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             ):
                 return None
         return artifact.segments
+
+    def _stage_binds_audio(self, stage: Any, tracks: dict[str, Any]) -> bool | None:
+        """Whether a stored stage covers exactly these tracks, silent ones included.
+
+        ``None`` means that an older stage did not record its input audio.
+        """
+        source_audio = stage.evidence.get("sourceAudio") if stage is not None else None
+        if source_audio is None:
+            return None
+        return bool(source_audio == {source: self._track_audio_evidence(track) for source, track in tracks.items()})
 
     async def _begin_artifact_attempt_async(
         self, meeting: dict[str, Any]
@@ -778,7 +787,13 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 track_derivations = list(recovery.track_derivations) if recovery else []
 
             by_source = {item.source_track: item for item in track_results}
-            if (recovered_stage is None or by_source.keys() == transcription_tracks.keys()) and all(
+            stage_is_current = recovered_stage is None
+            if recovered_stage is not None:
+                # A silent track has no result of its own, so comparing only the
+                # stored track results would discard a complete, paid stage.
+                same_audio = self._stage_binds_audio(recovered_stage, transcription_tracks)
+                stage_is_current = by_source.keys() == transcription_tracks.keys() if same_audio is None else same_audio
+            if stage_is_current and all(
                 source in transcription_tracks
                 and self._track_result_matches_audio(result, transcription_tracks[source])
                 for source, result in by_source.items()
@@ -859,6 +874,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     not native_speaker_evidence
                     and track_result.evidence.get("diarizationFallback") != "diarization_unavailable"
                     and self.speaker_diarizer is not None
+                    and Config.SPEAKER_DIARIZATION_FALLBACK_ENABLED
                     and await diarization_component_installed(self.speaker_diarizer)
                 ):
                     speaker_progress = max(speaker_start, 0.25 + index * 0.25)
@@ -895,6 +911,14 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                             "Local speaker separation skipped above 60 minutes; use native diarization",
                             speaker_progress,
                         )
+                    except Exception as exc:
+                        # Optional post-processing must never cost the finished
+                        # provider transcript.
+                        logger.warning(
+                            "Local Meeting speaker separation failed; keeping the provider transcript (error_type={})",
+                            type(exc).__name__,
+                        )
+                        fallback_segments = []
                     if fallback_segments:
                         selected_units = list(stage_units_from_local_segments(fallback_segments, source_track=source))
                         diarizer_status = self.speaker_diarizer.status()

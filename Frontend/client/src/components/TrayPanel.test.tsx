@@ -491,14 +491,19 @@ it("keeps meetings distinct from dictation even across pause, processing and an 
       );
       expect(install).toBeDisabled();
       expect(view.getByRole("status")).toHaveTextContent(meetingState === "paused" ? "Paused" : "Processing");
-      expect(start).toBeDisabled();
+      if (meetingState === "paused") expect(start).toBeDisabled();
     }
+    // A finished meeting is only transcribed. The microphone is free again.
+    expect(view.queryByRole("button", { name: /Dictation after meeting/ })).toBeNull();
+    const ready = view.getByRole("button", { name: /Start dictation/ });
+    expect(ready).toBeEnabled();
+    expect(view.getByRole("button", { name: /Open meeting/ })).toBeEnabled();
     await act(async () =>
       mocks.listeners.get("scriber-tray-status")?.({
         payload: { ...mocks.ready, meetingState: "processing", recordingActive: true, recordingMode: "recording" },
       }),
     );
-    expect(start.isConnected).toBe(false);
+    expect(ready.isConnected).toBe(false);
     await act(async () => fireEvent.click(view.getByRole("button", { name: /Stop dictation/ })));
     expect(mocks.action.mock.calls).toEqual([["open_meetings"], ["stop_live"]]);
   } finally {

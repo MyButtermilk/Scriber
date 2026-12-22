@@ -10,9 +10,12 @@ the changed behavior.
 - Use `scripts\project-python.cmd` for local Python. It selects the project's
   virtual environment and validates the Pipecat pin. For setup, see the
   [test handbook](docs/TESTING_AND_RELEASE.md#core-test-commands).
-- For Windows Rust builds use the configured MSVC toolchain. A missing SDK or
-  linker, a denied executable launch, or a Falcon quarantine triggers the
-  [endpoint security procedure](#endpoint-security-safe-automation).
+- Build and test on this workstation by default, without asking first. That
+  includes full suites, Rust, frontend and staged or unsigned installer builds
+  and opt-in desktop smokes. See [local builds and tests](#local-builds-and-tests).
+- For Windows Rust builds run `scripts\local_cargo.py`. It supplies the MSVC
+  linker and Windows SDK. A denied executable launch or a Falcon quarantine
+  triggers the [endpoint security procedure](#endpoint-security-safe-automation).
 - Before local-polishing training, corpus work, evaluation or export anywhere
   in this repo, including `ml/`, read the [PRAXIST input and release boundaries](praxist_task/AGENTS.md).
   For product inference, preserve the raw dictation on failure and keep local
@@ -76,6 +79,23 @@ historical build with Python capture. The historical
 See the [README](README.md) for setup and user workflows and the
 [roadmap](docs/ROADMAP_AND_KNOWN_ISSUES.md) for outstanding work.
 
+## Local builds and tests
+
+- Use `scripts\project-python.cmd scripts\local_cargo.py <cargo arguments>` for
+  Cargo. Run it once with `--install-sdk` if no complete Windows SDK exists.
+  This needs no administrator rights.
+- Run independent checks side by side, but only one heavy Rust or installer
+  build at a time. Keep pytest at four workers. Repeat an expensive build only
+  after a relevant change.
+- Tests that take the foreground, send input or use the real clipboard,
+  microphone or camera run serially. Start them only after five minutes
+  without user input. Use synthetic text and windows or browser profiles
+  created by the test, and restore the clipboard and the previous foreground.
+- Paid provider calls, commits, pushes, releases and replacing the installed
+  app still need a request from the user.
+- Use CI for signing, publication, shared caches and clean-machine evidence,
+  or when endpoint protection blocks a local target.
+
 ## Endpoint-Security-Safe Automation
 
 - Treat enterprise EDR visibility as a design constraint. Never use
@@ -92,12 +112,10 @@ See the [README](README.md) for setup and user workflows and the
 - Do not routinely add `-ExecutionPolicy Bypass` to new local commands. It is
   not an EDR bypass or a security boundary. Existing documented invocations
   may retain it for compatibility until they are deliberately migrated.
-- Keep full installer builds, parallel cache publication, and large process
-  trees on GitHub-hosted runners unless the user explicitly requests a local
-  build. Locally, run the smallest focused gate once and avoid repeatedly
-  replaying an EDR-sensitive command while debugging.
-- Run focused Rust tests locally by default. If the standard Windows MSVC
-  toolchain cannot build the tests (for example, the SDK lacks `kernel32.lib`),
+- Local installer builds and large test runs are allowed. Keep parallel cache
+  publication on GitHub-hosted runners, and do not repeatedly replay a command
+  that endpoint protection has flagged.
+- If the MSVC toolchain cannot build a target even with `local_cargo.py`,
   use the Windows Rust job from [Quality Gates](.github/workflows/quality-gates.yml)
   through [Hybrid PR Checks](.github/workflows/hybrid-pr-checks.yml) for the
   same revision instead of switching local toolchains.

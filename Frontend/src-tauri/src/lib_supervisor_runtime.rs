@@ -1114,7 +1114,14 @@ impl DesktopHotkeyState {
         }
         match event_state {
             ShortcutState::Pressed => {
-                if state
+                // In push-to-talk a new press after a release is a new dictation,
+                // however soon it follows. A repeated press of a held key is
+                // rejected below by the gesture that is still active.
+                let new_push_to_talk_press = is_primary
+                    && state.mode == "push_to_talk"
+                    && state.push_to_talk_gesture.is_none();
+                if !new_push_to_talk_press
+                    && state
                     .last_dispatched_at
                     .map(|last| now.duration_since(last) < HOTKEY_DISPATCH_DEBOUNCE)
                     .unwrap_or(false)

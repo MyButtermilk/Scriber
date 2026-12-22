@@ -557,7 +557,9 @@ export default function TrayPanel() {
   };
 
   const micAction = status.recordingActive ? "stop_live" : "start_live";
-  const meetingOwnsMic = Boolean(status.meetingState) && !status.recordingActive;
+  // While a meeting is only being processed, its microphone is free again.
+  const meetingOwnsMic =
+    Boolean(status.meetingState) && status.meetingState !== "processing" && !status.recordingActive;
   const liveBusy =
     Boolean(status.meetingState) || status.recordingActive || status.recordingMode !== "idle" || micPending;
   const updating = installing || status.updateInstalling;

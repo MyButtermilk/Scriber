@@ -258,7 +258,8 @@ Validate accepted authentication with a real download before reporting sign-in r
   recovery. Missing credentials, provider initialization failures, and later
   disconnects must leave capture in `recording` with a visible degraded preview,
   not fail or backpressure the recorder. Retain bounded preview queues, one
-  `live_stt_reconnect` gap per outage, bounded exponential reconnect,
+  `live_stt_reconnect` gap per outage, bounded exponential reconnect (an outage
+  ends only with the first valid provider message, not with an open socket),
   shared-timeline timestamp rebasing, and versioned `meeting_live_status`
   reconnect/recovery/degraded events. Report the first preview-queue overflow
   immediately; durable recorder loss must remain zero. Meeting realtime

@@ -398,6 +398,11 @@ class _VisibleTextExtractor(HTMLParser):
             self.parts.append(data)
 
 
+# Increase this whenever the output of summary_visible_text changes. The search
+# index then compares and repairs its stored summaries once at the next start.
+SUMMARY_VISIBLE_TEXT_VERSION = "1"
+
+
 def summary_visible_text(value: str, summary_format: str = "markdown") -> str:
     """Return only human-visible text for search indexing and previews."""
     if not value:

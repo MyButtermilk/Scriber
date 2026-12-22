@@ -595,7 +595,11 @@ fn main_actions(model: &TrayPanelModel) -> Vec<PanelRow> {
     };
     let mut meetings = PanelRow::new("open_meetings", Calendar, meeting_label);
     meetings.shortcut = format_shortcut_label(&model.meeting_shortcut, de);
-    if model.meeting_state.is_some() && !model.recording_active {
+    if model
+        .meeting_state
+        .is_some_and(TrayMeetingState::uses_microphone)
+        && !model.recording_active
+    {
         live.enabled = false;
         live.label = if de {
             "Diktat nach dem Meeting"
@@ -1640,8 +1644,16 @@ mod tests {
             assert_eq!(model.status_label(), label);
             let layout = build_layout(&model, TrayPanelView::Main, MAIN_HEIGHT);
             assert_eq!(layout.rows[0].action, "start_live");
-            assert_eq!(layout.target_for("start_live"), HoverTarget::None);
-            assert_eq!(layout.rows[1].variant, RowVariant::Primary);
+            let dictation_free = phase == TrayMeetingState::Processing;
+            assert_eq!(
+                layout.target_for("start_live") != HoverTarget::None,
+                dictation_free
+            );
+            assert_eq!(layout.rows[0].enabled, dictation_free);
+            assert_eq!(
+                layout.rows[1].variant == RowVariant::Primary,
+                !dictation_free
+            );
             assert_eq!(layout.rows[1].action, "open_meetings");
             assert_eq!(layout.rows[1].label, "Zum Meeting");
             assert_eq!(layout.target_for("install_update"), HoverTarget::None);

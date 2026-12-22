@@ -555,6 +555,26 @@ class _TranscriptArtifactAttemptsMixin:
                 raise ArtifactConflict("Attempt lease release CAS lost.")
             return self._attempt_from_row(persisted)
 
+    def release_interrupted_meeting_leases(self) -> int:
+        """Free Meeting attempts whose owner died with the previous backend.
+
+        Call only at startup, after interrupted Meetings were recovered. Otherwise
+        a retry within the lease time overlooks stored provider results and pays
+        for the same transcription again. The version bump fences a late old owner.
+        """
+        placeholders = ",".join("?" for _ in TERMINAL_ATTEMPT_STATES)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                f"""
+                UPDATE transcription_attempts
+                SET lease_owner = '', lease_expires_at = '', state_version = state_version + 1
+                WHERE workload = 'meeting' AND lease_owner <> '' AND state NOT IN ({placeholders})
+                """,
+                tuple(state.value for state in TERMINAL_ATTEMPT_STATES),
+            )
+            return int(cursor.rowcount)
+
     def claim_recovery_bundle(
         self,
         attempt_id: str,

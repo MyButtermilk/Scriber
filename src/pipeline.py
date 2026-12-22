@@ -1144,6 +1144,8 @@ class ScriberPipeline(
                             # WebSocket ordering guarantees the provider sees
                             # both in this order.
                             final_generation_before_stop = self._final_transcription_generation
+                            settled_before_stop = step.manual_finalize_results.settled
+                            step.manual_stop_requested = True
                             logger.debug("Requesting manual finalization from Soniox")
                             await websocket.send(_SONIOX_MANUAL_FINALIZE_MESSAGE)
                             logger.debug("Sending stop_recording to Soniox")
@@ -1153,9 +1155,10 @@ class ScriberPipeline(
                             receive_task = getattr(step, "_receive_task", None)
                             if receive_task and not receive_task.done():
                                 final_timeout = self._soniox_realtime_stop_final_timeout_seconds()
-                                wait_result = await self._wait_for_soniox_realtime_final_or_receive_done(
+                                wait_result = await self._wait_for_soniox_manual_finalize(
+                                    step,
                                     receive_task,
-                                    after_generation=final_generation_before_stop,
+                                    settled_before=settled_before_stop,
                                     timeout_seconds=final_timeout,
                                 )
                                 if wait_result in {"final", "receive_done"}:
@@ -1165,10 +1168,11 @@ class ScriberPipeline(
                                     )
                                 elif wait_result == "timeout":
                                     ws_state = websocket.state if websocket else "no websocket"
+                                    final_received = self._final_transcription_generation > final_generation_before_stop
                                     logger.warning(
                                         f"Soniox realtime stop wait timeout ({final_timeout:g}s) - "
                                         f"ws_state={ws_state}, audio_bytes_sent={audio_bytes_sent}, "
-                                        f"final_received={self._final_transcription_received.is_set()}"
+                                        f"final_received={final_received}"
                                     )
                                     if websocket and websocket.state is State.OPEN:
                                         logger.debug("Retrying stop_recording signal to Soniox")
@@ -1176,7 +1180,7 @@ class ScriberPipeline(
                                             await websocket.send("")
                                         except Exception as retry_err:
                                             logger.debug(f"Soniox retry send error: {retry_err}")
-                                    if self._final_transcription_received.is_set():
+                                    if final_received:
                                         soniox_manual_stop_done = True
                                 elif wait_result == "cancelled":
                                     logger.debug("Soniox receive task was cancelled during stop")
@@ -1186,9 +1190,10 @@ class ScriberPipeline(
                                     )
                             else:
                                 if receive_task and receive_task.done():
-                                    wait_result = await self._wait_for_soniox_realtime_final_or_receive_done(
+                                    wait_result = await self._wait_for_soniox_manual_finalize(
+                                        step,
                                         receive_task,
-                                        after_generation=final_generation_before_stop,
+                                        settled_before=settled_before_stop,
                                         timeout_seconds=0.25,
                                     )
                                     soniox_manual_stop_done = wait_result in {"final", "receive_done"}

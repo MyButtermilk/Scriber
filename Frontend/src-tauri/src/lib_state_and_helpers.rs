@@ -275,6 +275,13 @@ pub(crate) enum TrayMeetingState {
     Processing,
 }
 
+impl TrayMeetingState {
+    /// While a finished meeting is transcribed, its microphone is free again.
+    pub(crate) fn uses_microphone(self) -> bool {
+        self != Self::Processing
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TrayStatusInner {
     recording_active: bool,

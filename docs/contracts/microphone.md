@@ -16,11 +16,15 @@
   only for a session that began with a valid target. Never pick an app
   that gains focus while waiting for the transcript.
 - Keep the chosen identity through ordered finalization and polishing.
-  Recheck the window, process and known focus at every handoff. A failed match
+  Recheck the window, process and known focus at every handoff. Only before
+  the first write, allow 250 ms for the same editor to regain focus, for
+  example after a closing menu. A failed match
   seals the rest of that session, even if focus later returns. Keep all words
   in the normal transcript. Never automatically copy skipped text or retry
   an uncertain insertion. Report a clipboard owner or sequence change before
-  the first paste as `clipboard_changed`. A partially delivered dictation
+  the first paste as `clipboard_changed`. Log each skip as
+  `injector.insertion.skipped` with its reason and a fixed detail label,
+  without text, titles or window identity. A partially delivered dictation
   still needs a warning about possible duplication. Disabled insertion and
   empty sessions stay quiet.
   See [desktop insertion](desktop-and-api.md) and
@@ -85,7 +89,14 @@
 - Meeting capture and the explicit device test use a separate shared-mode
   microphone client. Reserve the input before opening it, wait for an in-flight
   idle start to settle and require a confirmed stop of any idle producer.
-  Refuse the new capture if release remains uncertain. Delayed idle resumes,
+  Refuse the new capture if release remains uncertain.
+  A running Always On webcam client is the exception: keep it open through
+  the whole Meeting, including pause, Settings updates and device refreshes.
+  Closing or opening that microphone while Teams uses the camera on the same
+  USB device can crash the camera. Meeting capture shares the stream, or uses
+  another microphone without touching the webcam. Afterwards, keep the client
+  only if its endpoint still matches. Turning Always On off still releases it.
+  Delayed idle resumes,
   device refreshes and Settings changes must respect the reservation through
   pause and reconnect. Resume the configured idle policy only after the
   Meeting owner releases capture. The device list itself must stay passive.
@@ -224,9 +235,11 @@
   explicit `vad_flush_before_end` stop capability may enter pre-EndFrame
   finalization; realtime OpenAI, Deepgram, and ElevenLabs use the latter path.
   Completion is event-driven with no fixed settle sleep: capture the final
-  generation before issuing the commit, continue immediately when a newer
-  final arrives, and do not let a stale earlier final satisfy the last commit.
-  OpenAI, ElevenLabs and Deepgram count one answer per commit; an answer
+  generation before issuing the commit, and do not let a stale earlier final
+  satisfy the last commit. OpenAI, ElevenLabs and Deepgram count one answer per
+  commit, and that answer ends the wait at once. A newer final without an answer
+  ends it only 0.5 seconds after the commit, because it can belong to an earlier
+  phrase. An answer
   without new text (silence, or Deepgram's empty reply to a Finalize after its
   endpointing already finalized the words) also completes the wait instead of
   failing the recording. Count answers right before the commit is issued.
@@ -243,13 +256,16 @@
   Rust prewarm, then import Pipecat off the aiohttp event loop; do not submit
   both to the same executor concurrently because a one-worker executor can run
   the heavy import
-  first. The prewarm retains up to six seconds of post-hotkey audio. This
+  first. The prewarm retains up to six seconds of post-hotkey audio. A device
+  refresh or settings sync must not stop it before the recording adopts it. This
   capture-first buffer is never started before provider validation and explicit
   user intent; construction failure/cancellation must retain it only under the
   normal bounded post-recording prewarm policy. Live Mic start owns an explicit
   generation: a second toggle, explicit stop, or shutdown cancels that exact
   generation after ownership-changing waits finish, releases the persistent
-  audio claim, and prevents late provider activation. Recheck cancellation
+  audio claim, and prevents late provider activation. A prewarm ID is valid for
+  one capture start, so a watchdog restart opens a fresh stream. The prewarm
+  WASAPI buffer must be larger than the idle drain interval. Recheck cancellation
   immediately after acquiring the claim, before starting the cold prebuffer
   or importing the pipeline. The Rust prewarm path is the app
   default. When no

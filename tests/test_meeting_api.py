@@ -458,7 +458,7 @@ async def test_meeting_capture_watchdog_fails_after_three_status_errors_and_rele
     assert transitions == [
         (
             meeting_id,
-            "capture_failed",
+            "interrupted",
             {
                 "error_code": "meeting_capture_status_unavailable",
                 "error_message": (
@@ -576,7 +576,7 @@ async def test_meeting_capture_watchdog_retains_every_claim_until_reader_join(
 
     async def release_audio(changed_controller, released_claim):
         assert changed_controller is controller
-        assert transitions[-1][1] == "capture_failed"
+        assert transitions[-1][1] in {"capture_failed", "interrupted"}
         released.append(released_claim)
         if changed_controller._persistent_audio_claim is released_claim:
             changed_controller._persistent_audio_claim = None

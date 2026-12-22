@@ -215,6 +215,45 @@ async def test_runtime_retry_scan_does_not_reset_active_running_jobs(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_startup_scan_can_be_repeated_after_a_database_error(monkeypatch, tmp_path):
+    store = JobStore(db_path=tmp_path / "jobs.db")
+    jobs = [
+        store.enqueue(transcript_id=name, job_type=JobType.FILE, payload={"path": str(tmp_path / f"{name}.wav")})
+        for name in ("tx-interrupted", "tx-restarted")
+    ]
+    assert all(store.mark_running(job.id) for job in jobs)
+    ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
+    ctl._startup_running_job_ids = frozenset(job.id for job in jobs)
+    reset = store.reset_running_to_queued
+    seen = []
+
+    def flaky_reset(*, eligible_job_ids):
+        seen.append(set(eligible_job_ids))
+        if len(seen) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return reset(eligible_job_ids=eligible_job_ids)
+
+    monkeypatch.setattr(store, "reset_running_to_queued", flaky_reset)
+    monkeypatch.setattr(store, "list_pending", lambda **_kwargs: [])
+    with pytest.raises(sqlite3.OperationalError):
+        await ctl.resume_pending_jobs(recover_running=True)
+
+    # Meanwhile, an ordinary scan started one of the two jobs again.
+    running = asyncio.create_task(asyncio.sleep(30))
+    ctl._running_tasks["tx-restarted"] = running
+    ctl._job_ids_by_transcript["tx-restarted"] = jobs[1].id
+    try:
+        await ctl.resume_pending_jobs(recover_running=True)
+    finally:
+        running.cancel()
+        ctl._running_tasks.pop("tx-restarted", None)
+
+    assert seen == [{job.id for job in jobs}, {jobs[0].id}]
+    assert store.get(jobs[0].id).status == JobStatus.QUEUED
+    assert store.get(jobs[1].id).status == JobStatus.RUNNING
+
+
+@pytest.mark.asyncio
 async def test_due_job_backlog_refills_without_exceeding_concurrency(monkeypatch, tmp_path):
     monkeypatch.setenv("SCRIBER_JOB_CONCURRENCY", "2")
     store = JobStore(db_path=tmp_path / "jobs.db")
@@ -439,6 +478,7 @@ async def test_resume_reconciles_terminal_file_job_and_cleans_owned_upload(isola
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("provider", "legacy_contract"), [("soniox", False), ("openrouter_stt", True)])
 async def test_startup_recovers_exact_durable_result_with_failed_projection_and_missing_source(
+    monkeypatch,
     isolated_recovery_database,
     provider,
     legacy_contract,
@@ -489,6 +529,11 @@ async def test_startup_recovers_exact_durable_result_with_failed_projection_and_
     )
     assert store.mark_provider_result_durable(job.id, attempt_id=attempt.id)
     ctl._startup_running_job_ids = frozenset({job.id})
+    # The local speaker component and its setting may look different after a
+    # restart. That must not hide a transcript that was already paid for.
+    installed = not route.local_worker_manifest["componentPresent"]
+    monkeypatch.setattr(ctl._speaker_diarizer, "_cached_status", {"installed": installed, "workerVersion": "other"})
+    monkeypatch.setattr(Config, "SPEAKER_DIARIZATION_FALLBACK_ENABLED", not Config.SPEAKER_DIARIZATION_FALLBACK_ENABLED)
 
     prepare_audio = MagicMock(side_effect=AssertionError("durable recovery must not inspect the missing source"))
     try:

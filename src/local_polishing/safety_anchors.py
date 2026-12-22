@@ -516,6 +516,12 @@ def _digit_values(value: str) -> tuple[str, ...]:
             whole = grouped_decimal.group("whole").replace(grouping_separator, "")
             fraction = grouped_decimal.group("fraction").rstrip("0") or "0"
             return (f"{sign}{int(whole)}.{fraction}",)
+    if re.search(r"[:/-]", normalized) and re.search(r"[.,]", normalized):
+        # "1,5-2" and "8.30-12" are ranges of numbers with their own separators.
+        values: list[str] = []
+        for index, part in enumerate(re.split(r"[:/-]", normalized)):
+            values.extend(_digit_values(f"{sign if index == 0 else ''}{part}"))
+        return tuple(values)
     if "." in normalized and "," in normalized:
         raise SafetyError("changed_number")
     if "," in normalized and all(separator not in normalized for separator in ".:/-"):

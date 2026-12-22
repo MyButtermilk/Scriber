@@ -404,6 +404,10 @@ class MeetingAudioRecorder:
                         final_path = path.with_name(path.name.removesuffix(".partial.wav") + ".wav")
                         if final_path.exists():
                             raise FileExistsError(f"Meeting audio destination already exists: {final_path.name}")
+                        if path.exists():
+                            # A storage error left it without a database row, so its
+                            # number is used again. Keep the audio out of the way.
+                            MeetingStore._quarantine_audio_file(path)
                         writer_handle = path.open("xb")
                         try:
                             # The writer spans frames and is closed at the chunk boundary.
@@ -457,7 +461,10 @@ class MeetingAudioRecorder:
                     type(exc).__name__,
                 )
             else:
-                failed = True
+                # A lost audio source must still reach the watchdog, but every frame
+                # already written was complete. Publish them, or up to 30 seconds of
+                # speech are lost and the next resume collides with the partial file.
+                failed = not reading_pipe
                 self._record_error(source, exc, reading_pipe=reading_pipe)
                 logger.warning(
                     "Meeting {} frame reader stopped: {} errno={} winerror={}",

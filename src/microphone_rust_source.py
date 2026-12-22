@@ -420,6 +420,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
         self.frame_pipe_first_live_sequence = None
         self.requested_prebuffer_ms = 0
         self.requested_prewarm_id = str(prewarm_id or "")
+        self._opened_with_prewarm_id = ""
         self.capture_route = dict(capture_route) if isinstance(capture_route, dict) else None
         self.audio_preparation = dict(audio_preparation) if isinstance(audio_preparation, dict) else None
         self.capture_route_source = "freshResolution"
@@ -597,6 +598,11 @@ class RustPrototypeFrameSource(AudioFrameSource):
         # would tag newly captured audio as prebuffer, delaying readiness by
         # the entire configured window. Replay also starts at byte zero.
         prewarm_id = "" if provider_replay_capture else self.requested_prewarm_id
+        # The shell accepts each prewarm ID once. A watchdog restart after a lost
+        # device must open a fresh stream, or no restart could ever succeed.
+        self._opened_with_prewarm_id = prewarm_id
+        self.requested_prewarm_id = ""
+        self.capture_route = None
         self.requested_prebuffer_ms = _mic()._rust_audio_prebuffer_ms() if prewarm_id else 0
         payload = {
             "sampleRate": self.sample_rate,
@@ -957,7 +963,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
             "blockSize": self.block_size,
             "device": str(self.device),
             "requestedPrebufferMs": self.requested_prebuffer_ms,
-            "requestedPrewarmIdHash": _hash_private_hint(self.requested_prewarm_id),
+            "requestedPrewarmIdHash": _hash_private_hint(self.requested_prewarm_id or self._opened_with_prewarm_id),
             "captureRouteSource": self.capture_route_source,
             "deviceSelectionMs": self.device_selection_ms,
             "captureStartResponseMs": self.capture_start_response_ms,

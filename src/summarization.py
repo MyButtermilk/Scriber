@@ -12,7 +12,7 @@ import json
 import math
 import os
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from typing import Any, Literal
 
 import aiohttp
@@ -644,6 +644,17 @@ def _gemini_thinking_level_for_model(model: str) -> str | None:
     return raw.upper()
 
 
+async def _gather_or_cancel(requests: Iterable[Coroutine[Any, Any, str]]) -> list[str]:
+    """Gather requests, but send no further ones after the first failure."""
+    tasks = [asyncio.create_task(request) for request in requests]
+    try:
+        return list(await asyncio.gather(*tasks))
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _summarize_with_model(prompt: str, model: str, max_output_tokens: int | None) -> str:
     if is_celeris_model(model):
         provider_http_transport = _live_mic_provider_http_transport_override.get()
@@ -652,11 +663,13 @@ async def _summarize_with_model(prompt: str, model: str, max_output_tokens: int 
             if provider_http_transport is not None
             else None
         )
+        retries_override = _summary_payload_retries_override.get()
         result = await celeris_chat_completion(
             prompt,
             max_output_tokens=max_output_tokens,
             timeout_seconds=_summary_timeout_seconds(),
             session=session,
+            **({} if retries_override is None else {"max_retries": max(0, int(retries_override))}),
         )
     elif model.startswith("gpt-"):
         result = await _summarize_openai(prompt, model, max_output_tokens)
@@ -800,7 +813,7 @@ async def _summarize_celeris_document(
                 None,
             )
 
-    partials = list(await asyncio.gather(*(summarize_part(index, chunk) for index, chunk in enumerate(chunks))))
+    partials = await _gather_or_cancel(summarize_part(index, chunk) for index, chunk in enumerate(chunks))
 
     async def reduce_group(group: list[str]) -> str:
         if len(group) == 1:
@@ -836,7 +849,7 @@ async def _summarize_celeris_document(
             partials[index : index + _CELERIS_REDUCE_FAN_IN]
             for index in range(0, len(partials), _CELERIS_REDUCE_FAN_IN)
         ]
-        partials = list(await asyncio.gather(*(reduce_group(group) for group in groups)))
+        partials = await _gather_or_cancel(reduce_group(group) for group in groups)
 
     synthesis_prompt = (
         f"{base_prompt}\n\n{language_instruction}\n\n{length_instruction}\n\n"

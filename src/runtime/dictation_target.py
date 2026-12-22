@@ -10,6 +10,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from functools import cache
 from threading import Lock
+from time import monotonic, sleep
 from typing import Literal, get_args
 
 from src.runtime.windows_editor import editor_api, thread_focus
@@ -18,6 +19,8 @@ InsertionSkipReason = Literal[
     "target_unavailable", "target_changed", "clipboard_changed", "insertion_unconfirmed", "method_unsupported"
 ]
 INSERTION_SKIP_REASONS = frozenset(get_args(InsertionSkipReason))
+# A closing menu or window switch can leave no focused editor for a moment.
+_TARGET_SETTLE_SECONDS = 0.25
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -128,6 +131,8 @@ class DictationInsertion:
     target: DictationTarget | None
     delivered: bool = False
     reason: InsertionSkipReason | None = None
+    # A fixed diagnostic label. Never a title, handle, process or any text.
+    detail: str = ""
     is_revoked: Callable[[], bool] | None = field(default=None, compare=False)
     _target_fixed: bool = field(default=False, init=False)
     _target_lock: Lock = field(default_factory=Lock, init=False, compare=False)
@@ -140,9 +145,27 @@ class DictationInsertion:
             self.target = target
             self._target_fixed = True
 
-    def skip(self, reason: InsertionSkipReason) -> None:
+    def skip(self, reason: InsertionSkipReason, detail: str = "") -> None:
         if self.reason is None:
             self.reason = "insertion_unconfirmed" if self.delivered else reason
+            self.detail = detail
+
+    def settle(self) -> None:
+        """Before the first write only, ride out a brief loss of the chosen editor.
+
+        This never picks another target. A lasting change still ends in allows().
+        """
+        with self._target_lock:
+            self._target_fixed = True
+        deadline = monotonic() + _TARGET_SETTLE_SECONDS
+        while (
+            self.target is not None
+            and self.reason is None
+            and not (self.is_revoked is not None and self.is_revoked())
+            and not self.target.matches(capture_dictation_target())
+            and monotonic() < deadline
+        ):
+            sleep(0.01)
 
     def allows(self) -> bool:
         # Emergency drains can begin on the injection worker without a stop gesture.
@@ -152,15 +175,19 @@ class DictationInsertion:
         if self.reason is not None:
             return False
         if self.target is None:
-            self.skip("target_unavailable")
+            self.skip("target_unavailable", "no_editor_at_stop")
             return False
         current = capture_dictation_target()
         # A failed recording can already be visible (and deleted) while an
         # ordered worker, Office or the delayed clipboard reader is waiting.
         if self.is_revoked is not None and self.is_revoked():
-            self.skip("insertion_unconfirmed")
+            self.skip("insertion_unconfirmed", "revoked")
             return False
         if not self.target.matches(current):
-            self.skip("target_changed" if current is not None else "target_unavailable")
+            if current is None:
+                self.skip("target_unavailable", "no_focused_editor")
+            else:
+                same_window = self.target.window_handle == current.window_handle
+                self.skip("target_changed", "control_changed" if same_window else "window_changed")
             return False
         return True

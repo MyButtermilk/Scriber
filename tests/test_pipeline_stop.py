@@ -1,8 +1,10 @@
 import asyncio
+import contextlib
 import gc
 import hashlib
 import inspect
 import io
+import json
 import threading
 import weakref
 from contextlib import nullcontext
@@ -4010,6 +4012,8 @@ async def test_soniox_realtime_stop_does_not_wait_for_reconnecting_receive_task(
             self._websocket = _FakeWebSocket()
             self._receive_task = receive_task
             self._audio_bytes_sent = 0
+            self.manual_finalize_results = pipeline_module._ProviderCommitResults()
+            self.finals_pushed = 0
 
     async def _never_finishes():
         await asyncio.Event().wait()
@@ -4026,6 +4030,9 @@ async def test_soniox_realtime_stop_does_not_wait_for_reconnecting_receive_task(
 
     async def _mark_final_after_stop_signal():
         await asyncio.sleep(0.2)
+        soniox.finals_pushed = 2
+        soniox.manual_finalize_results.settle()
+        await asyncio.sleep(0.05)
         pipeline._mark_final_transcription_received()
 
     marker_task = asyncio.create_task(_mark_final_after_stop_signal())
@@ -4038,6 +4045,218 @@ async def test_soniox_realtime_stop_does_not_wait_for_reconnecting_receive_task(
     assert pipeline.task.stop_when_done_called is False
     assert receive_task.cancelled()
     await marker_task
+
+
+class _ScriptedSonioxSocket:
+    """Real parser input: each step is a delay and a message, or an exception."""
+
+    def __init__(self, before_stop=(), after_stop=()):
+        self.state = State.OPEN
+        self.sent = []
+        self._messages = asyncio.Queue()
+        self._after_stop = after_stop
+        for item in before_stop:
+            self._messages.put_nowait(item)
+
+    async def send(self, data):
+        self.sent.append(data)
+        if data == "":
+            self._reply = asyncio.create_task(self._answer())
+
+    async def _answer(self):
+        for delay, item in self._after_stop:
+            await asyncio.sleep(delay)
+            self._messages.put_nowait(item)
+
+    async def ping(self):
+        return None
+
+    async def close(self, *_args, **_kwargs):
+        self.state = State.CLOSED
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        item = await self._messages.get()
+        if isinstance(item, Exception):
+            self.state = State.CLOSED
+            raise item
+        return json.dumps(item)
+
+
+def _soniox_tokens(*texts, finished=False, interim=""):
+    tokens = [{"text": text, "is_final": True} for text in texts]
+    if interim:
+        tokens.append({"text": interim, "is_final": False})
+    return {"tokens": tokens, "finished": finished}
+
+
+@contextlib.asynccontextmanager
+async def _running_soniox_pipeline(monkeypatch, *sockets):
+    from src.pipeline import Pipeline, PipelineParams, PipelineWorker, WorkerRunner
+    from src.pipeline_processors import TranscriptionCallbackProcessor
+    from src.soniox_realtime import SonioxSTTService
+
+    monkeypatch.setattr(Config, "SONIOX_MODE", "realtime")
+    remaining = iter(sockets)
+
+    async def connect(self):
+        self._websocket = next(remaining)
+
+    monkeypatch.setattr(SonioxSTTService, "_connect_websocket", connect)
+    service = SonioxSTTService(api_key="test", sample_rate=16000, vad_force_turn_endpoint=False)
+    received = []
+    pipeline = ScriberPipeline(service_name="soniox", on_status_change=None)
+    callback = TranscriptionCallbackProcessor(
+        lambda text, final: received.append(text) if final else None,
+        on_final_transcription=pipeline._mark_final_transcription_received,
+    )
+    pipeline.pipeline = Pipeline([service, callback])
+    pipeline.task = PipelineWorker(
+        pipeline.pipeline,
+        params=PipelineParams(),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+        idle_timeout_secs=None,
+        check_dangling_tasks=False,
+    )
+    pipeline.runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
+    await pipeline.runner.add_workers(pipeline.task)
+    pipeline.is_active = True
+    pipeline._start_done.clear()
+
+    async def run():
+        try:
+            await pipeline.runner.run()
+        finally:
+            pipeline._start_done.set()
+
+    running = asyncio.create_task(run())
+    async with asyncio.timeout(10):
+        while service._receive_task is None:
+            await asyncio.sleep(0.01)
+        try:
+            yield pipeline, received
+        finally:
+            await pipeline.task.cancel()
+            await running
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished_only", [False, True])
+async def test_soniox_stop_waits_past_an_endpoint_that_was_still_in_flight(monkeypatch, finished_only):
+    last = _soniox_tokens(" Second sentence.", *(() if finished_only else ("<fin>",)), finished=finished_only)
+    socket = _ScriptedSonioxSocket(
+        after_stop=[(0.03, _soniox_tokens("First sentence.", "<end>", interim=" Second")), (0.15, last)]
+    )
+    async with _running_soniox_pipeline(monkeypatch, socket) as (pipeline, received):
+        await pipeline.stop(timeout_secs=5)
+
+    assert received == ["First sentence.", " Second sentence."]
+
+
+@pytest.mark.asyncio
+async def test_soniox_stop_after_a_pause_does_not_wait_for_text(monkeypatch):
+    # Everything is already final, so the answer to finalize has no words.
+    socket = _ScriptedSonioxSocket(
+        before_stop=[_soniox_tokens("All said.", "<end>")], after_stop=[(0.02, _soniox_tokens("<fin>"))]
+    )
+    async with _running_soniox_pipeline(monkeypatch, socket) as (pipeline, received):
+        while not received:
+            await asyncio.sleep(0.01)
+        started = asyncio.get_running_loop().time()
+        await pipeline.stop(timeout_secs=5)
+        elapsed = asyncio.get_running_loop().time() - started
+
+    assert received == ["All said."]
+    assert elapsed < 1.5
+
+
+@pytest.mark.asyncio
+async def test_soniox_dictation_stopped_while_connecting_still_gets_its_words(monkeypatch):
+    # stop() found no socket yet, so only the ordered EndFrame reaches the service.
+    socket = _ScriptedSonioxSocket(after_stop=[(0.2, _soniox_tokens("Short answer.", finished=True))])
+    async with _running_soniox_pipeline(monkeypatch, socket) as (pipeline, received):
+        await pipeline.task.stop_when_done()
+        async with asyncio.timeout(5):
+            await pipeline._start_done.wait()
+
+    assert received == ["Short answer."]
+
+
+@pytest.mark.asyncio
+async def test_soniox_reconnect_keeps_the_confirmed_words_of_the_open_sentence(monkeypatch):
+    dropped = _ScriptedSonioxSocket(
+        before_stop=[_soniox_tokens("Please pay ", "the rent ", interim="by"), ConnectionError("dropped")]
+    )
+    reconnected = _ScriptedSonioxSocket(before_stop=[_soniox_tokens("Friday.", "<end>")])
+    async with _running_soniox_pipeline(monkeypatch, dropped, reconnected) as (pipeline, received):
+        while len(received) < 2:
+            await asyncio.sleep(0.01)
+        assert pipeline._terminal_error is None
+
+    assert received == ["Please pay the rent ", "Friday."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_after_commit", [False, True])
+async def test_live_stop_ignores_a_final_of_an_earlier_phrase(monkeypatch, stale_after_commit):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False, raising=False)
+    events: list[str] = []
+    pipeline = ScriberPipeline(service_name="deepgram", on_status_change=None)
+    pipeline.is_active = True
+    pipeline._start_done.clear()
+    pipeline.task = _RecordingStopTask(pipeline._start_done, events)
+
+    class _Audio(_SegmentedFinalizationAudioInput):
+        async def stop_capture_for_finalization(self, *, close_stream=None):
+            await super().stop_capture_for_finalization(close_stream=close_stream)
+            if not stale_after_commit:
+                pipeline._mark_final_transcription_received()
+
+    pipeline.audio_input = _Audio(events)
+
+    class _Service:
+        reports_provider_commit_results = True
+
+    service = _Service()
+
+    class _CommittingGate(SegmentedSTTRecordingGate):
+        async def flush_segment(self, *, direction=FrameDirection.DOWNSTREAM) -> bool:
+            async def _answer():
+                if stale_after_commit:
+                    pipeline._mark_final_transcription_received()
+                await asyncio.sleep(0.15)
+                events.append("last_words")
+                pipeline._mark_final_transcription_received()
+                pipeline_module._provider_commit_results(service).settle()
+
+            self._answer_task = asyncio.create_task(_answer())
+            return True
+
+    pipeline.pipeline = _DummyRuntimePipelineGraph(
+        [_CommittingGate(vad_segmentation_enabled=False, stop_strategy=LIVE_STT_STOP_VAD_FLUSH_BEFORE_END), service]
+    )
+    await pipeline.stop(timeout_secs=1.0)
+
+    assert pipeline._terminal_error is None
+    assert events.index("last_words") < events.index("task_stop_when_done")
+
+
+@pytest.mark.asyncio
+async def test_live_stop_accepts_a_final_when_the_provider_never_answers_the_commit():
+    pipeline = ScriberPipeline(service_name="deepgram", on_status_change=None)
+    results = pipeline_module._ProviderCommitResults()
+    pipeline._mark_final_transcription_received()
+
+    started = asyncio.get_running_loop().time()
+    outcome = await pipeline._wait_for_new_final_transcription_or_done(
+        after_generation=0, timeout_seconds=5, commit_results=results, settled_before=0
+    )
+
+    assert outcome == "final"
+    assert 0.4 < asyncio.get_running_loop().time() - started < 2
 
 
 @pytest.mark.asyncio

@@ -119,6 +119,7 @@ async def celeris_chat_completion(
     timeout_seconds: float,
     api_key: str | None = None,
     session: Any | None = None,
+    max_retries: int = 2,
 ) -> str:
     """Generate one complete Celeris response with bounded retries."""
 
@@ -159,7 +160,7 @@ async def celeris_chat_completion(
         client = owned_session
 
     try:
-        for attempt in range(3):
+        for attempt in range(max_retries + 1):
             try:
                 async with client.post(
                     CELERIS_CHAT_COMPLETIONS_URL,
@@ -172,7 +173,7 @@ async def celeris_chat_completion(
                         CELERIS_RESPONSE_LIMIT_BYTES,
                     )
                     if response.status >= 400:
-                        if response.status in _RETRYABLE_STATUSES and attempt < 2:
+                        if response.status in _RETRYABLE_STATUSES and attempt < max_retries:
                             await asyncio.sleep(_retry_after_seconds(response, attempt))
                             continue
                         raise provider_transport_error(
@@ -198,8 +199,8 @@ async def celeris_chat_completion(
                         raise CelerisOutputLimitError(
                             "Celeris reached its native output limit before completing the response."
                         )
-                    if not content:
-                        raise RuntimeError("Celeris returned an empty response.")
+                    if not content or finish_reason in {"error", "content_filter"}:
+                        raise RuntimeError("Celeris returned an empty or incomplete response.")
                     logger.info(
                         "Celeris generation complete: {} chars (model={}, provider_output_limit={})",
                         len(content),

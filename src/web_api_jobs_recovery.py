@@ -1335,6 +1335,12 @@ class _WebApiJobsRecoveryMixin:
         )
         startup_running_job_ids = self._startup_running_job_ids if recover_running else frozenset()
         if recover_running:
+            # After a failed scan, a job may already run again in this process.
+            startup_running_job_ids -= {
+                self._job_ids_by_transcript.get(transcript_id, "")
+                for transcript_id, task in self._running_tasks.items()
+                if not task.done()
+            }
             provider_outcome_count = await self._reconcile_running_provider_outcomes(
                 limit=max(25, int(limit)),
                 eligible_job_ids=startup_running_job_ids,

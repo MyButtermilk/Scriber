@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from ctypes import wintypes
 from enum import Enum
 from functools import cache
@@ -22,7 +22,11 @@ _WM_CHAR = 0x0102
 _WM_PASTE = 0x0302
 _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT = 0x0001 | 0x0002 | 0x0020
 _MESSAGE_TIMEOUT_MS = 200
+# One target check and one confirmation cover this many characters.
+_CHARACTER_BLOCK = 32
+_BLOCK_TIMEOUT_MS = 1000
 _CHROMIUM_HOST = "Chrome_WidgetWin_1"
+_CONSOLE_HOST = "ConsoleWindowClass"
 
 
 class DirectInsertOutcome(Enum):
@@ -56,6 +60,7 @@ def editor_api():
         ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
         ("GetWindowLongW", [wintypes.HWND, ctypes.c_int], wintypes.LONG),
         ("GetAncestor", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("SendNotifyMessageW", [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t], wintypes.BOOL),
         (
             "SendMessageTimeoutW",
             [
@@ -84,7 +89,11 @@ def window_class(api, hwnd: int) -> str:
 def thread_focus(api, root: int, tid: int) -> int | None:
     """Return the focused HWND only while this root owns an ordinary input surface."""
     info = _GUIThreadInfo(cbSize=ctypes.sizeof(_GUIThreadInfo))
-    if not tid or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
+    if not tid:
+        return None
+    # Windows reports the client program's thread for a classic console window.
+    # That thread has no input queue, so ask for the foreground queue instead.
+    if not api.GetGUIThreadInfo(tid, ctypes.byref(info)) and not api.GetGUIThreadInfo(0, ctypes.byref(info)):
         return None
     # Moving, sizing and menu loops must not type through to a background editor.
     if info.flags & 0x1E or not info.hwndFocus or api.GetAncestor(info.hwndFocus, 2) != root:
@@ -97,6 +106,14 @@ def focused_control(api, root: int) -> tuple[int, int] | None:
     tid = api.GetWindowThreadProcessId(root, ctypes.byref(pid))
     focus = thread_focus(api, root, tid)
     return (focus, int(pid.value)) if focus is not None else None
+
+
+def single_line_for_console(text: str, guard: DictationInsertion) -> str:
+    """A pasted line break would run the dictation as a command in a classic console."""
+    target = guard.target
+    if target is None or window_class(editor_api(), target.window_handle) != _CONSOLE_HOST:
+        return text
+    return " ".join(text.split()) + (" " if text[-1:].isspace() else "")
 
 
 def standard_edit_paste_target(guard: DictationInsertion) -> int | None:
@@ -150,12 +167,36 @@ def printable_units(text: str) -> memoryview:
     return memoryview(printable.encode("utf-16-le")).cast("H")
 
 
-def send_character(api, hwnd: int, unit: int) -> bool:
+def character_blocks(units: memoryview) -> Iterator[memoryview]:
+    """Split text into bounded blocks without separating a surrogate pair."""
+    start = 0
+    while start < len(units):
+        end = min(start + _CHARACTER_BLOCK, len(units))
+        if end < len(units) and 0xD800 <= units[end - 1] <= 0xDBFF:
+            end += 1
+        yield units[start:end]
+        start = end
+
+
+def send_character_block(api, hwnd: int, units: memoryview) -> bool:
+    """Send one block and return only after the window has handled all of it.
+
+    Windows handles sent messages in order, and before posted ones. The last
+    character is therefore acknowledged after every earlier one. A block of
+    posted characters with a synchronous WM_NULL would not prove that.
+    """
+    for unit in units[:-1]:
+        if not api.SendNotifyMessageW(hwnd, _WM_CHAR, unit, 1):
+            return False
+    return send_character(api, hwnd, units[-1], timeout_ms=_BLOCK_TIMEOUT_MS)
+
+
+def send_character(api, hwnd: int, unit: int, *, timeout_ms: int = _MESSAGE_TIMEOUT_MS) -> bool:
     """Deliver one printable UTF-16 unit only to the caller's verified HWND."""
     result = ctypes.c_size_t()
     return bool(
         api.SendMessageTimeoutW(
-            hwnd, _WM_CHAR, unit, 1, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, _MESSAGE_TIMEOUT_MS, ctypes.byref(result)
+            hwnd, _WM_CHAR, unit, 1, _SMTO_BLOCK_ABORTIFHUNG_ERRORONEXIT, timeout_ms, ctypes.byref(result)
         )
     )
 
@@ -192,15 +233,15 @@ def try_insert_chromium_text(
             return outcome
         on_marker("injection_target_validated")
         on_marker("paste_requested")
-        for unit in units:
+        for block in character_blocks(units):
             if _browser_focus(api, root, target.process_id) != focus or not guard.allows():
                 guard.skip("target_changed")
                 outcome = DirectInsertOutcome.CANCELLED
                 return outcome
-            if not send_character(api, root, unit):
-                return outcome
             # A later focus loss is now a partial write, never a clean skip.
             guard.delivered = True
+            if not send_character_block(api, root, block):
+                return outcome
         on_marker("paste")
         outcome = DirectInsertOutcome.INSERTED
         return outcome

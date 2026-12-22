@@ -43,7 +43,6 @@ from pipecat.utils.time import time_now_iso8601
 from src.audio_prepare import prepare_provider_wav_stream
 from src.buffered_stt import BufferedWavProcessor
 from src.core.provider_errors import ProviderTransportError, provider_transport_error
-from src.runtime.audio_spool import WAV_PCM16_HEADER_BYTES, close_pcm_spool
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
@@ -212,26 +211,6 @@ class ModulateAsyncProcessor(BufferedWavProcessor):
         super().__init__(session=session, on_progress=on_progress)
         self._api_key = str(api_key or "").strip()
         self._language = language
-        self._oversized = False
-
-    def _reset_buffer(self) -> None:
-        super()._reset_buffer()
-        self._oversized = False
-
-    async def _append_audio(self, frame: AudioRawFrame, direction: FrameDirection) -> None:
-        if self._oversized:
-            return
-        if self._buffer_size + len(frame.audio) + WAV_PCM16_HEADER_BYTES > MODULATE_BATCH_MAX_BYTES:
-            # Drop the entire recording. Never submit the prefix as a complete transcript.
-            self._oversized = True
-            close_pcm_spool(self._buffer)
-            self._buffer_size = 0
-            await self.push_frame(
-                ErrorFrame(error="modulate async error: recording exceeds the 100MB batch upload limit"),
-                direction,
-            )
-            return
-        await super()._append_audio(frame, direction)
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
@@ -241,6 +220,10 @@ class ModulateAsyncProcessor(BufferedWavProcessor):
             ),
             self._client() as session,
         ):
+            # Check the file that is really sent. The recording itself is far
+            # larger, and a truncated prefix must never be submitted.
+            if prepared.byte_length > MODULATE_BATCH_MAX_BYTES:
+                raise RuntimeError("The recording exceeds Modulate's 100MB batch upload limit.")
             payload = await transcribe_with_modulate_multilingual(
                 session=session,
                 api_key=self._api_key,

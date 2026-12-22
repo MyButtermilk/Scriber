@@ -364,7 +364,9 @@ def test_local_reducer_fallback_enforces_serialized_budget_with_long_items_and_c
     assert len(partials[0]["actionItems"][0]["text"]) == 400
     assert len(partials[0]["actionItems"][0]["segmentIds"]) == 12
     assert len(merged["title"]) == 160
-    assert len(merged["executiveSummary"]) == 1_200
+    assert 1_100 < len(merged["executiveSummary"]) <= 1_200
+    # The last part must be represented, not only the first ones.
+    assert "Summary 19" in merged["executiveSummary"]
     assert len(merged["topics"]) <= 10
     assert len(merged["decisions"]) <= 12
     assert 0 < len(merged["actionItems"]) <= 12
@@ -396,6 +398,23 @@ def test_local_reducer_fallback_enforces_serialized_budget_with_long_items_and_c
     assert len(finalized["title"]) <= 160
     for field in ("topics", "decisions", "actionItems", "openQuestions", "risks", "chapters"):
         assert all(len(item["segmentIds"]) <= 12 for item in finalized[field])
+
+
+def test_local_reducer_fallback_keeps_decisions_and_tasks_from_every_part():
+    partials = []
+    for part in range(6):
+        ids = [f"seg-{part}-{item}" for item in range(6)]
+        payload = json.loads(_analysis_json(ids, summary=f"Part {part} " + "x" * 900))
+        payload["decisions"] = [
+            {"id": f"d-{part}-{i}", "text": f"Decision {part}-{i}", "owner": None, "segmentIds": [ids[i]]}
+            for i in range(6)
+        ]
+        partials.append(parse_and_validate_analysis(json.dumps(payload), set(ids)))
+
+    merged = _merge_validated_analyses(partials, title="Long meeting")
+
+    assert {item["segmentIds"][0].split("-")[1] for item in merged["decisions"]} == set("012345")
+    assert all(f"Part {part} " in merged["executiveSummary"] for part in range(6))
 
 
 def test_local_reducer_fallback_unions_duplicate_citations_before_bounding_them():

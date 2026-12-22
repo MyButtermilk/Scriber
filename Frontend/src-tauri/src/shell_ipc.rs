@@ -34,6 +34,8 @@ const MAX_RESPONSE_ACK_BYTES: usize = 1_024;
 const SHELL_IPC_CLIENT_WORKER_LIMIT: usize = 6;
 const SHELL_IPC_PIPE_INSTANCE_LIMIT: u32 = (SHELL_IPC_CLIENT_WORKER_LIMIT as u32) + 1;
 const SHELL_IPC_SHUTDOWN_GRACE_MS: u64 = 1_000;
+#[cfg(windows)]
+const SHELL_IPC_ACCEPT_RETRY_MS: u32 = 250;
 const SHELL_IPC_SERVER_JOIN_GRACE_MS: u64 = 1_250;
 
 #[derive(Debug, Clone)]
@@ -114,27 +116,27 @@ impl ShellIpcConfig {
 }
 
 pub struct ShellIpcServerHandle {
-    pipe_name: String,
     stop: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Arc<Win32Event>,
     join_handle: Option<JoinHandle<()>>,
 }
 
 impl Drop for ShellIpcServerHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // The manual-reset event stays set, so it also stops a worker that is between two
+        // pipe instances. Never turn Drop into an unbounded join.
+        #[cfg(windows)]
+        self.shutdown_event.set();
         if let Some(join_handle) = self.join_handle.take() {
             let deadline = Instant::now() + Duration::from_millis(SHELL_IPC_SERVER_JOIN_GRACE_MS);
             while !join_handle.is_finished() && Instant::now() < deadline {
-                // Retrying the wake closes the small race where the accept loop is between pipe
-                // instances when shutdown starts. Never turn Drop into an unbounded join.
-                wake_pipe_server(&self.pipe_name);
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
             if join_handle.is_finished() {
                 let _ = join_handle.join();
             }
-        } else {
-            wake_pipe_server(&self.pipe_name);
         }
     }
 }
@@ -152,23 +154,25 @@ where
 #[cfg(windows)]
 fn start_shell_ipc_server_impl<L>(
     config: ShellIpcConfig,
-    mut log: L,
+    log: L,
 ) -> Result<Option<ShellIpcServerHandle>, String>
 where
     L: FnMut(String) + Send + 'static,
 {
     let stop = Arc::new(AtomicBool::new(false));
+    let shutdown_event = Arc::new(Win32Event::new_manual_reset()?);
     let stop_for_thread = Arc::clone(&stop);
-    let pipe_name = config.pipe_name.clone();
-    let pipe_name_for_thread = pipe_name.clone();
+    let shutdown_event_for_thread = Arc::clone(&shutdown_event);
     let join_handle = thread::Builder::new()
         .name("shell-ipc".to_string())
-        .spawn(move || run_shell_ipc_server(config, stop_for_thread, &mut log))
+        .spawn(move || {
+            run_shell_ipc_server(config, stop_for_thread, shutdown_event_for_thread, log)
+        })
         .map_err(|err| format!("could not spawn shell IPC thread: {err}"))?;
 
     Ok(Some(ShellIpcServerHandle {
-        pipe_name: pipe_name_for_thread,
         stop,
+        shutdown_event,
         join_handle: Some(join_handle),
     }))
 }

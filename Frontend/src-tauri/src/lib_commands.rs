@@ -164,6 +164,24 @@ fn set_global_hotkey_capture_active_blocking<R: Runtime>(
     refresh_global_hotkey_for_app_locked(app, &hotkey_state)
 }
 
+/// The shortcut recorder lives in the main window and normally ends its own
+/// suspension. When the window is destroyed first, nothing else would, and every
+/// hotkey would stay off until Scriber restarts.
+fn release_hotkey_capture_of_destroyed_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    if label != MAIN_WINDOW_LABEL || !app.state::<DesktopHotkeyState>().is_capture_suspended() {
+        return;
+    }
+    let app = app.clone();
+    // Registration waits for the backend, so keep it off the window event loop.
+    std::thread::spawn(move || {
+        if let Err(error) = set_global_hotkey_capture_active_blocking(&app, false) {
+            write_shell_log(&format!(
+                "global hotkey refresh after window close failed: {error}"
+            ));
+        }
+    });
+}
+
 #[tauri::command]
 fn initialize_desktop_window_frame(app: AppHandle) -> Result<(), String> {
     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {

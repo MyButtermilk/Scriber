@@ -42,7 +42,9 @@ pub(crate) fn capture(expected_window: Option<usize>) -> Option<DictationTarget>
             ..Default::default()
         };
         // Exclude menu loops, moving/sizing and controls owned by another root.
-        if GetGUIThreadInfo(thread_id, &mut info) == 0
+        // A classic console window reports its client program's thread, which
+        // has no input queue. Read the foreground queue for that case.
+        if (GetGUIThreadInfo(thread_id, &mut info) == 0 && GetGUIThreadInfo(0, &mut info) == 0)
             || info.flags & 0x1e != 0
             || info.hwndFocus.is_null()
             || GetAncestor(info.hwndFocus, GA_ROOT) != window

@@ -2676,3 +2676,25 @@ fn read_test_audio_frame<R: std::io::Read>(reader: &mut R) -> (AudioFrameHeader,
     reader.read_exact(&mut frame_payload).unwrap();
     (header, frame_payload)
 }
+
+#[test]
+fn prewarm_idle_poll_drains_before_the_wasapi_buffer_overflows() {
+    // 450 ms as requested, and 22 ms as Windows grants without a duration.
+    assert_eq!(prewarm_idle_poll_ms(21_600, 48_000), 150);
+    assert_eq!(prewarm_idle_poll_ms(1_056, 48_000), 7);
+    assert_eq!(prewarm_idle_poll_ms(0, 48_000), 5);
+    for frames in [480, 1_056, 4_800, 21_600, 96_000] {
+        let buffer_ms = frames * 1_000 / 48_000;
+        assert!(prewarm_idle_poll_ms(frames, 48_000) <= buffer_ms / 2);
+    }
+}
+
+#[test]
+fn idle_progress_counts_batches_shorter_than_one_block() {
+    let mut progress = IdleBlockProgress::default();
+    // 1056 frames at 48 kHz are 352 frames at 16 kHz, less than one block.
+    let blocks: u64 = (0..100)
+        .map(|_| progress.advance(1_056, 16_000, 48_000, 512))
+        .sum();
+    assert_eq!(blocks, 100 * 352 / 512);
+}

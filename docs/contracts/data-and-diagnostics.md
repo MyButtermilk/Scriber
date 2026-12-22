@@ -80,7 +80,10 @@
   commit a valid partial WAV before resume, while a failed native command must
   disarm it. Never let resume reuse a deterministic sequence still occupied by
   the preceding pause's partial file. Unexpected reader/storage failures remain
-  watchdog failures and must not be reclassified as intentional stops.
+  watchdog failures and must not be reclassified as intentional stops. A lost
+  pipe still publishes the frames already written, and the Meeting becomes
+  `interrupted` so that it can be resumed. Only storage failures leave the chunk
+  unpublished and end in `capture_failed`.
 - Parse the complete Meeting-start command before audio admission. Boolean and
   integer JSON fields are type-strict. Start/resume cleanup and device-test
   cleanup must settle every native/local owner plus the audio lease inside one

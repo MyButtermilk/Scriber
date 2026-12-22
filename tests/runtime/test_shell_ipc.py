@@ -990,3 +990,59 @@ def test_shell_ipc_windows_transport_drains_timed_out_write_before_cleanup(monke
         ("close", 456),
         ("close", 123),
     ]
+
+
+def test_shell_ipc_overlay_audio_level_does_not_block_overlay_show_or_hide(monkeypatch):
+    monkeypatch.setattr(shell_ipc.sys, "platform", "win32")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_PIPE_ENV, r"\\.\pipe\scriber-shell-test")
+    monkeypatch.setenv(shell_ipc.SHELL_IPC_TOKEN_ENV, "secret-token")
+    assert shell_ipc._command_serialization_domain("overlayAudioLevel") is None
+    assert shell_ipc._command_serialization_domain("overlayShow") == "overlay"
+    assert shell_ipc._command_serialization_domain("overlayHide") == "overlay"
+
+    audio_in_transport = threading.Event()
+    release_audio = threading.Event()
+    control_finished: list[str] = []
+
+    def fake_transport(_pipe_name: str, request_line: str, _timeout_seconds: float) -> str:
+        request = json.loads(request_line)
+        command = request["command"]
+        if command == "overlayAudioLevel":
+            audio_in_transport.set()
+            assert release_audio.wait(timeout=1.0), "overlay control commands were blocked by overlayAudioLevel"
+        else:
+            control_finished.append(command)
+        return json.dumps(
+            {
+                "apiVersion": "1",
+                "requestId": request["requestId"],
+                "success": True,
+                "errorCode": None,
+                "fallbackReason": None,
+                "timingsMs": {"total": 0.5},
+                "payload": {},
+            }
+        )
+
+    monkeypatch.setattr(shell_ipc, "_call_shell_ipc_windows", fake_transport)
+
+    audio_responses: list[dict] = []
+    audio_thread = threading.Thread(
+        target=lambda: audio_responses.append(
+            shell_ipc.call_shell_ipc("overlayAudioLevel", {"rms": 0.5}, timeout_seconds=1.0)
+        )
+    )
+    audio_thread.start()
+    assert audio_in_transport.wait(timeout=0.5)
+
+    try:
+        show_resp = shell_ipc.call_shell_ipc("overlayShow", {"mode": "recording"}, timeout_seconds=0.5)
+        hide_resp = shell_ipc.call_shell_ipc("overlayHide", {}, timeout_seconds=0.5)
+    finally:
+        release_audio.set()
+        audio_thread.join(timeout=1.0)
+
+    assert show_resp["success"] is True
+    assert hide_resp["success"] is True
+    assert control_finished == ["overlayShow", "overlayHide"]
+    assert len(audio_responses) == 1 and audio_responses[0]["success"] is True

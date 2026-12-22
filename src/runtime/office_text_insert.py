@@ -123,6 +123,10 @@ def prepare_office_insert(root: int) -> None:
         editor = _focused_editor(_user32())
         if editor is not None and editor.root == root:
             _native_bindings()
+            if editor.host_class == "opusapp":
+                # Word comments need the UI Automation wrapper. Generating it for
+                # the first time can use up most of the 750 ms write deadline.
+                _automation_interfaces()
     except Exception as exc:
         # Optional preparation must never turn a valid recording into a failure.
         logger.debug("Office insertion preparation unavailable ({})", type(exc).__name__)

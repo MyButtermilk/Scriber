@@ -979,6 +979,10 @@ def _live_pipeline_uses_async_finalization(pipeline: Any | None) -> bool:
         "meta_stt_async",
         "azure_mai",
         "assemblyai",
+        "deepgram_async",
+        "gladia_async",
+        "openai_async",
+        "speechmatics_async",
     } or (service_name == "soniox" and _wa().Config.SONIOX_MODE == "async")
 
 

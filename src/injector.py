@@ -30,10 +30,11 @@ from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion
 from src.runtime.office_text_insert import prepare_office_insert, try_insert_office_text
 from src.runtime.shell_ipc import call_shell_ipc, record_command_diagnostic
-from src.runtime.windows_clipboard_lease import WindowsClipboardLease
+from src.runtime.windows_clipboard_lease import CLIPBOARD_OPEN_ATTEMPTS, WindowsClipboardLease
 from src.runtime.windows_editor import (
     DirectInsertOutcome,
     send_edit_paste,
+    single_line_for_console,
     standard_edit_paste_target,
     try_insert_chromium_text,
 )
@@ -109,6 +110,15 @@ class _ClipboardAccessFailed:
 
 
 _CLIPBOARD_ACCESS_FAILED = _ClipboardAccessFailed()
+
+
+class _ClipboardUnusable(Exception):
+    """The clipboard could not be saved or taken over. Nothing was dispatched."""
+
+
+def _refuse_clipboard_snapshot(cause: str) -> _ClipboardAccessFailed:
+    logger.warning("Clipboard cannot be saved; refusing to overwrite it ({})", cause)
+    return _CLIPBOARD_ACCESS_FAILED
 
 
 _CLIPBOARD_SNAPSHOT_CACHE_MAX_BYTES = 4 * 1024 * 1024
@@ -310,7 +320,8 @@ class _ForegroundTargetSnapshot:
     window_handle: int
 
 
-_MAX_CLIPBOARD_SNAPSHOT_BYTES = 64 * 1024 * 1024
+# A 4K screenshot already takes over 64 MiB as CF_DIB plus CF_DIBV5.
+_MAX_CLIPBOARD_SNAPSHOT_BYTES = 256 * 1024 * 1024
 _MAX_CLIPBOARD_SNAPSHOT_FORMATS = 64
 
 # Only these standard clipboard formats are HGLOBAL-backed and safe to copy
@@ -419,6 +430,8 @@ def _configure_windows_clipboard_api(user32: object, kernel32: object) -> None:
 INPUT_KEYBOARD = 1
 KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_KEYUP = 0x0002
+_FOREIGN_PASTE_MODIFIERS = (0x10, 0x12, 0x5B, 0x5C)  # Shift, Alt, left and right Win
+_HOTKEY_RELEASE_SECONDS = 0.5
 
 
 class KEYBDINPUT(ctypes.Structure):
@@ -456,15 +469,30 @@ class INPUT(ctypes.Structure):
     ]
 
 
+def _held_keys(user32: Any, keys: tuple[int, ...]) -> list[int]:
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
+    return [key for key in keys if user32.GetAsyncKeyState(key) & 0x8000]
+
+
+def _wait_for_hotkey_release() -> None:
+    """Keys still held from the stop hotkey would turn Ctrl+V into another command."""
+    user32 = ctypes.windll.user32
+    deadline = time.monotonic() + _HOTKEY_RELEASE_SECONDS
+    while _held_keys(user32, (0x11, *_FOREIGN_PASTE_MODIFIERS)) and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
 def _send_paste_shortcut(*, before_dispatch: Callable[[], bool] | None = None) -> None:
     """Dispatch one indivisible Ctrl+V chord with no legacy GUI import."""
     user32 = ctypes.windll.user32
-    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-    user32.GetAsyncKeyState.restype = wintypes.SHORT
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
-    control_held = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-    events = [(0x56, 0), (0x56, KEYEVENTF_KEYUP)]
+    control_held = bool(_held_keys(user32, (0x11,)))
+    # Lift a modifier that is still down while Ctrl is held, so that releasing
+    # Alt or Win on its own cannot open a menu or Start.
+    lifted = [(key, KEYEVENTF_KEYUP) for key in _held_keys(user32, _FOREIGN_PASTE_MODIFIERS)]
+    events = [*lifted, (0x56, 0), (0x56, KEYEVENTF_KEYUP)]
     if not control_held:
         events = [(0x11, 0), *events, (0x11, KEYEVENTF_KEYUP)]
     inputs = (INPUT * len(events))()
@@ -871,33 +899,33 @@ def _windows_clipboard_snapshot(
                 format_id = int(user32.EnumClipboardFormats(format_id))
                 if not format_id:
                     if hasattr(kernel32, "GetLastError") and kernel32.GetLastError():
-                        return _CLIPBOARD_ACCESS_FAILED
+                        return _refuse_clipboard_snapshot("enumeration_failed")
                     break
                 if format_id in seen_formats:
-                    logger.warning("Clipboard format enumeration repeated a format; stopping snapshot")
-                    return _CLIPBOARD_ACCESS_FAILED
+                    return _refuse_clipboard_snapshot("repeated_format")
                 if len(seen_formats) >= _MAX_CLIPBOARD_SNAPSHOT_FORMATS:
-                    logger.warning("Clipboard format enumeration exceeded snapshot limit; stopping snapshot")
-                    return _CLIPBOARD_ACCESS_FAILED
+                    return _refuse_clipboard_snapshot("too_many_formats")
                 seen_formats.add(format_id)
                 if not _windows_clipboard_format_is_restorable(format_id):
                     snapshot.unsupported_format_count += 1
                     continue
 
                 handle = user32.GetClipboardData(format_id)
-                if not handle:
-                    return _CLIPBOARD_ACCESS_FAILED
-
-                byte_len = int(kernel32.GlobalSize(handle))
+                byte_len = int(kernel32.GlobalSize(handle)) if handle else 0
                 if byte_len <= 0:
-                    return _CLIPBOARD_ACCESS_FAILED
+                    # An application format its owner can no longer supply is
+                    # empty for every program, so nothing is lost with it. A
+                    # Windows text, image or file format still blocks us.
+                    if format_id >= _REGISTERED_CLIPBOARD_FORMAT_FIRST:
+                        snapshot.unsupported_format_count += 1
+                        continue
+                    return _refuse_clipboard_snapshot("unreadable_format")
                 if snapshot.total_bytes + byte_len > _MAX_CLIPBOARD_SNAPSHOT_BYTES:
-                    logger.warning("Clipboard snapshot too large; refusing to overwrite clipboard")
-                    return _CLIPBOARD_ACCESS_FAILED
+                    return _refuse_clipboard_snapshot("too_large")
 
                 ptr = kernel32.GlobalLock(handle)
                 if not ptr:
-                    return _CLIPBOARD_ACCESS_FAILED
+                    return _refuse_clipboard_snapshot("lock_failed")
                 try:
                     data = ctypes.string_at(ptr, byte_len)
                 finally:
@@ -909,10 +937,9 @@ def _windows_clipboard_snapshot(
             # Windows can recreate CF_BITMAP from CF_DIB or CF_DIBV5.
             # A bitmap handle itself is not a movable memory block.
             if 2 in seen_formats and not seen_formats.intersection({8, 17}):
-                return _CLIPBOARD_ACCESS_FAILED
+                return _refuse_clipboard_snapshot("bitmap_only")
             if not snapshot.formats and snapshot.unsupported_format_count:
-                logger.warning("Clipboard contains only unsupported formats; refusing to overwrite clipboard")
-                return _CLIPBOARD_ACCESS_FAILED
+                return _refuse_clipboard_snapshot("unsupported_formats_only")
             snapshot.sequence_number = _windows_clipboard_sequence_number()
             if cache_on_read:
                 _store_clipboard_snapshot_cache(snapshot)
@@ -1034,11 +1061,29 @@ def _paste_dictation_locked(
     global _ACTIVE_CLIPBOARD_LEASE
     if sys.platform != "win32" or not guard.allows() or guard.target is None:
         return False
+    text = single_line_for_console(text, guard)
+    edit = standard_edit_paste_target(guard) if prefer_native_edit and Config.FAST_CLIPBOARD_PASTE else None
+    if edit is None:
+        _wait_for_hotkey_release()
+    if not guard.allows():
+        return False
     if on_marker:
         on_marker("injection_target_validated")
-    snapshot = _windows_clipboard_snapshot(cache_on_read=False)
-    if not isinstance(snapshot, _ClipboardSnapshot) or not snapshot.sequence_number or not guard.allows():
-        return False
+    # A copy made between saving and taking over the clipboard is safe to save
+    # again. After publication, a newer copy always ends this insertion.
+    for remaining in (2, 1, 0):
+        lease, published = _publish_dictation_lease(text, guard)
+        if lease.status != "clipboardChangedBeforePublish" or not remaining:
+            break
+    return _dispatch_dictation_lease(lease, guard, on_marker, edit, published=published)
+
+
+def _publish_dictation_lease(text: str, guard: DictationInsertion) -> tuple[WindowsClipboardLease, bool]:
+    global _ACTIVE_CLIPBOARD_LEASE
+    assert guard.target is not None
+    snapshot = _windows_clipboard_snapshot(cache_on_read=False, retries=CLIPBOARD_OPEN_ATTEMPTS)
+    if not isinstance(snapshot, _ClipboardSnapshot) or not snapshot.sequence_number:
+        raise _ClipboardUnusable("clipboard_not_saved")
     lease = WindowsClipboardLease(
         text,
         [(item.format_id, item.data) for item in snapshot.formats],
@@ -1052,15 +1097,31 @@ def _paste_dictation_locked(
             snap, sequence_number=restored_seq, unsupported_format_count=0
         ),
     )
+    # Always hand the lease to its owner thread. It checks the guard again before
+    # touching the clipboard, and only it can mark the lease as finished. A lease
+    # registered here but never published would block every later paste.
     _ACTIVE_CLIPBOARD_LEASE = lease
+    published = lease.publish()
+    if not published and lease.status in {"clipboardOpenFailed", "clipboardEmptyFailed"} and guard.allows():
+        raise _ClipboardUnusable("clipboard_busy")
+    return lease, published
 
+
+def _dispatch_dictation_lease(
+    lease: WindowsClipboardLease,
+    guard: DictationInsertion,
+    on_marker: Callable[[str], None] | None,
+    edit: int | None,
+    *,
+    published: bool,
+) -> bool:
     def declined_before_dispatch() -> bool:
         # The owner thread may already have exited and cleared its guard.
         if lease.status in {"clipboardChangedBeforePublish", "clipboardChanged"}:
-            guard.skip("clipboard_changed")
+            guard.skip("clipboard_changed", "newer_copy")
         return False
 
-    if not lease.publish():
+    if not published:
         return declined_before_dispatch()
     dispatched = False
 
@@ -1078,7 +1139,6 @@ def _paste_dictation_locked(
             return False
         if on_marker:
             on_marker("paste_requested")
-        edit = standard_edit_paste_target(guard) if prefer_native_edit and Config.FAST_CLIPBOARD_PASTE else None
         if edit is None:
             _send_paste_shortcut(before_dispatch=before_dispatch)
         elif before_dispatch():
@@ -1089,7 +1149,7 @@ def _paste_dictation_locked(
             on_marker("paste")
     except Exception:
         # An uncertain dispatch is terminal. Do not retry even on a later final.
-        guard.skip("insertion_unconfirmed")
+        guard.skip("insertion_unconfirmed", "dispatch_uncertain")
         return False
     finally:
         lease.finish(dispatched=dispatched)
@@ -1586,6 +1646,8 @@ class TextInjector(FrameProcessor):
             return False
 
     def _inject_dictation(self, text: str, method: str, guard: DictationInsertion) -> None:
+        if not guard.delivered:
+            guard.settle()
         if not guard.allows():
             return
         if method not in {"auto", "paste"}:
@@ -1608,12 +1670,24 @@ class TextInjector(FrameProcessor):
                 self._notify_injected(text)
                 return
             if result is not DirectInsertOutcome.UNAVAILABLE:
-                guard.skip("insertion_unconfirmed")
+                guard.skip("insertion_unconfirmed", "direct_write_uncertain")
                 return
-        if not _paste_text(
-            text, on_marker=self._notify_injection_marker, target_guard=guard, prefer_native_edit=method == "auto"
-        ):
-            guard.skip("insertion_unconfirmed")
+        try:
+            pasted = _paste_text(
+                text, on_marker=self._notify_injection_marker, target_guard=guard, prefer_native_edit=method == "auto"
+            )
+        except _ClipboardUnusable as exc:
+            # No paste was sent, so a verified browser editor can still take
+            # the text directly. An explicit paste choice is never replaced.
+            pasted = (
+                method == "auto"
+                and try_insert_chromium_text(text, guard, on_marker=self._notify_injection_marker)
+                is DirectInsertOutcome.INSERTED
+            )
+            if not pasted:
+                guard.skip("insertion_unconfirmed", str(exc))
+        if not pasted:
+            guard.skip("insertion_unconfirmed", "no_reader")
             return
         guard.delivered = True
         self._notify_injected(text)

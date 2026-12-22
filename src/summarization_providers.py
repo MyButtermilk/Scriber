@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import importlib
 import json
 import math
 import os
@@ -121,6 +123,25 @@ def _env_float(*args: Any, **kwargs: Any) -> float:
     return float(_sm()._env_float(*args, **kwargs))
 
 
+def _load_openai_sdk() -> Any:
+    """Import the SDK and its lazily loaded Responses module, which takes seconds."""
+    import openai
+
+    with contextlib.suppress(ImportError):
+        importlib.import_module("openai.resources.responses")
+    return openai
+
+
+def _stopped_abnormally(choice: dict[str, Any]) -> bool:
+    """Whether the model stopped partway for a reason other than its length limit.
+
+    The visible text is then only a fragment. Callers treat it as empty, so the
+    fallback model or the raw dictation is used instead.
+    """
+    reasons = {str(choice.get(key) or "").strip().lower() for key in ("finish_reason", "native_finish_reason")}
+    return bool(reasons & {"error", "content_filter"}) or isinstance(choice.get("error"), dict)
+
+
 async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | None) -> str:
     """Summarize using OpenAI API."""
     api_key = _sm().Config.OPENAI_API_KEY
@@ -128,13 +149,16 @@ async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | No
         raise ValueError("OpenAI API key not configured. Please add it in Settings.")
 
     try:
-        import openai
+        openai = await asyncio.to_thread(_load_openai_sdk)
     except ImportError as exc:
         raise RuntimeError("openai library not installed. Run: pip install openai") from exc
 
     timeout_seconds = _sm()._summary_timeout_seconds()
+    client_options: dict[str, Any] = {}
+    if (retries_override := _sm()._summary_payload_retries_override.get()) is not None:
+        client_options["max_retries"] = max(0, int(retries_override))
     try:
-        client = openai.AsyncOpenAI(api_key=api_key, timeout=timeout_seconds)
+        client = openai.AsyncOpenAI(api_key=api_key, timeout=timeout_seconds, **client_options)
     except TypeError:
         # Older SDK versions may not expose timeout in the constructor.
         client = openai.AsyncOpenAI(api_key=api_key)
@@ -181,6 +205,8 @@ async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | No
                 "OpenAI reached its native output limit before completing the response. "
                 "The partial response was discarded to avoid saving truncated content."
             )
+        if _stopped_abnormally({"finish_reason": getattr(choice, "finish_reason", "")}):
+            content = ""
         _sm().logger.info(f"OpenAI summarization complete: {len(content or '')} chars")
         return content or ""
 
@@ -396,7 +422,7 @@ def _extract_openrouter_response_text(data: dict[str, Any]) -> str:
     if not isinstance(choices, list) or not choices:
         return ""
     for choice in choices:
-        if not isinstance(choice, dict):
+        if not isinstance(choice, dict) or _stopped_abnormally(choice):
             continue
         message = choice.get("message")
         if not isinstance(message, dict):
@@ -1074,7 +1100,12 @@ async def _summarize_gemini(prompt: str, model: str, _max_output_tokens: int | N
 
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-        http_retries = _env_int("SCRIBER_SUMMARY_GEMINI_RETRIES", 2, min_value=0)
+        retries_override = _sm()._summary_payload_retries_override.get()
+        http_retries = (
+            max(0, int(retries_override))
+            if retries_override is not None
+            else _env_int("SCRIBER_SUMMARY_GEMINI_RETRIES", 2, min_value=0)
+        )
         async with _summary_http_session("gemini") as session:
             payload = _build_gemini_payload(prompt, model, None)
             data = await _sm()._post_gemini_generate_content(
@@ -1099,6 +1130,10 @@ async def _summarize_gemini(prompt: str, model: str, _max_output_tokens: int | N
                     f"(candidate_tokens={candidate_tokens}, total_tokens={total_tokens}). "
                     "The partial summary was discarded to avoid saving truncated content."
                 )
+
+            if finish_reason not in {None, "STOP", "FINISH_REASON_UNSPECIFIED"}:
+                # A safety or recitation stop leaves only the beginning.
+                content = ""
 
             if not content:
                 feedback = data.get("promptFeedback") if isinstance(data, dict) else None

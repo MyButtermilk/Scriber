@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from aiohttp import web
 
 from src.core.error_diagnostics import exception_diagnostics
+from src.core.logging_setup import emit_event
 from src.core.provider_errors import ProviderUserError, provider_user_error
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import (
@@ -183,6 +184,12 @@ class _WebApiWsPolishingMixin:
                 targets.append(("https://api.cerebras.ai/v1/chat/completions", "cerebras"))
             elif "/" in pp_model:
                 targets.append((_OPENROUTER_CHAT_URL, "openrouter"))
+            elif pp_model.startswith("gpt-"):
+
+                def load_openai_sdk() -> None:
+                    import_module("src.summarization_providers")._load_openai_sdk()
+
+                spawn(asyncio.to_thread(load_openai_sdk), name="live-mic-openai-sdk-import")
             elif pp_model.startswith("gemini"):
                 targets.append(("https://generativelanguage.googleapis.com/", "gemini"))
 
@@ -878,6 +885,19 @@ class _WebApiWsPolishingMixin:
             if insertion.delivered:
                 return
             reason = "insertion_unconfirmed" if insertion.target is not None else "target_unavailable"
+        # Without this record a missing text left no trace in the log. Both
+        # labels are fixed identifiers, never a window, process or transcript.
+        emit_event(
+            _wa().logger,
+            "Dictation was not inserted automatically",
+            level="WARNING",
+            event="injector.insertion.skipped",
+            workflow="live_mic",
+            stage="text_injection",
+            outcome="skipped",
+            error_category=reason,
+            meta={"detail": insertion.detail or "unspecified", "partially_delivered": insertion.delivered},
+        )
         notify = getattr(self, "_notify_dictation_insertion_skipped", None)
         if callable(notify):
             try:
