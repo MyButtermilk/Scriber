@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src import web_api
+from src import web_api, web_api_server
 from src.core.provider_errors import provider_transport_error
 from src.web_api import ScriberWebController, TranscriptRecord
 
@@ -798,6 +798,42 @@ async def test_run_server_cancellation_restores_signals_and_cleans_up(monkeypatc
     ]
     for sig_value, previous_handler in previous_handlers.items():
         assert (sig_value, previous_handler) in signal_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running_step", ["transcripts", "artifacts", "timings"])
+async def test_canceled_database_maintenance_finishes_the_running_step(monkeypatch, running_step):
+    started, release = threading.Event(), threading.Event()
+    finished: list[str] = []
+
+    def step(name: str):
+        def run() -> int:
+            if name == running_step:
+                started.set()
+                release.wait(5)
+            finished.append(name)
+            return 0
+
+        return run
+
+    monkeypatch.setattr(web_api_server, "_DATABASE_MAINTENANCE_DELAY_SECONDS", 0)
+    monkeypatch.setattr(web_api.db, "verify_search_index", step("transcripts"))
+    controller = types.SimpleNamespace(
+        _shutting_down=False,
+        _transcript_artifacts=types.SimpleNamespace(verify_search_index=step("artifacts")),
+        _latency_metrics_store=types.SimpleNamespace(compact_expanded_reports=step("timings")),
+    )
+    task = asyncio.create_task(web_api_server._maintain_database(controller))
+    assert await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    # run_server closes the stores as soon as this task has ended.
+    await asyncio.sleep(0.05)
+    ended_early = task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not ended_early
+    assert finished[-1] == running_step
 
 
 def _install_fake_sounddevice_module(
