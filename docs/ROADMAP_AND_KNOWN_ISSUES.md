@@ -41,10 +41,8 @@ Confirmed by a second reader, not implemented:
   shutdown still joins.
 - Speechmatics transcribes with English when the language is set to auto-detect.
 - Each local-polishing cold start copies and hashes the runtime up to three
-  times, and every backend start hashes it on the event loop.
-- Meeting transcription waits for the playback mix. Live preview timestamps are
-  early by the connection time.
-- Source cleanup writes to SQLite on the event loop.
+  times.
+- Live preview timestamps of a Meeting are early by the connection time.
 
 Reported by one reader, not yet confirmed:
 

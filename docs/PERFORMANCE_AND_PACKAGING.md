@@ -2708,6 +2708,26 @@ route remains below its documented 2-GB boundary and has no audio-duration cap.
   encoder profile, command schema, probe, and current file hash all match.
 - Decide recovery/reuse before starting expensive regeneration.
 
+**Implemented (2026-12-23)**
+
+- Transcription starts when the verified FLAC tracks exist. The playback mix and
+  the encoding of later provider uploads run in parallel; provider requests stay
+  sequential.
+- Source registration and cleanup of File and YouTube jobs left the event loop.
+
+Synthetic two-track Meetings with a fake provider, 24 logical cores, medians of
+three alternating runs (the baseline was noisy, 52 to 75 s in the first row):
+
+| Case | Transcript saved | Ready without analysis |
+| --- | ---: | ---: |
+| 60 min, no provider latency | 66.3 to 22.4 s | 66.9 to 26.8 s |
+| 60 min, 20 s per provider call | 93.0 to 61.5 s | 93.5 to 62.2 s |
+| 10 min, no provider latency | 11.1 to 4.7 s | 11.2 to 5.8 s |
+
+While another writer held the database for about 300 ms, the event-loop gap fell
+from 265-325 to 16-17 ms. Up to three FFmpeg processes now run at once; the effect
+on a small laptop or a parallel dictation is not measured.
+
 **Benchmark and acceptance gate**
 
 - Run 15-, 60-, and 120-minute dual-track fixtures. Record phase wall time,

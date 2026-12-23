@@ -420,11 +420,7 @@ class _WebApiJobsRecoveryMixin:
                 return False
             if not file_dir.exists():
                 return False
-            if transcript_id:
-                self._mark_source_assets_purge_pending(transcript_id)
-            await _wa().remove_tree_if_exists(file_dir)
-            if transcript_id:
-                self._mark_source_assets_purged(transcript_id, reason=f"file_{reason}_task_released")
+            await self._release_source_directory(transcript_id, file_dir, reason=f"file_{reason}_task_released")
             emit_event(
                 _wa().logger.bind(component="web_api"),
                 "Owned file source removed",

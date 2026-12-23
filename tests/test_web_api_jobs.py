@@ -6081,3 +6081,64 @@ async def test_file_scheduler_does_not_double_count_handled_provider_failure(
     assert persisted is not None
     assert persisted.status == JobStatus.FAILED
     provider_failure.assert_called_once_with("soniox", "provider failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_purge", [False, True])
+async def test_source_asset_writes_never_wait_for_the_database_on_the_event_loop(
+    monkeypatch, tmp_path, cancel_during_purge
+):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    ctl._downloads_dir = tmp_path / "downloads"
+    source = ctl._downloads_dir / "files" / "asset-owner" / "source.wav"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"owned source")
+    rec = _completed_record(transcript_type="file", tmp_path=tmp_path)
+    rec.id, rec.source_url = "asset-owner", str(source)
+    web_api.db.save_transcript(rec.to_public(include_content=True))
+
+    async def run_while_another_writer_holds_the_lock(operation, *, cancel=False):
+        locked, release = threading.Event(), threading.Event()
+
+        def hold_write_lock():
+            with web_api.db._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                locked.set()
+                assert release.wait(20)
+
+        holder = asyncio.create_task(asyncio.to_thread(hold_write_lock))
+        try:
+            assert await asyncio.to_thread(locked.wait, 5)
+            task = asyncio.create_task(operation)
+            # A blocked loop would never reach the release below in time.
+            started = time.perf_counter()
+            await asyncio.sleep(0.1)
+            assert time.perf_counter() - started < 2
+            assert not task.done()
+            if cancel:
+                task.cancel()
+                await asyncio.sleep(0.05)
+                assert not task.done()
+        finally:
+            release.set()
+            await holder
+        return await task
+
+    asset_id = await run_while_another_writer_holds_the_lock(
+        ctl._register_transcript_source_asset(rec, source, asset_kind="file_source")
+    )
+    cleanup = run_while_another_writer_holds_the_lock(
+        ctl._cleanup_owned_file_source(source, reason="completed", transcript_id=rec.id), cancel=cancel_during_purge
+    )
+    if cancel_during_purge:
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+    else:
+        assert await cleanup is True
+
+    # Cancellation must not strand the directory between the two durable states.
+    assert not source.parent.exists()
+    (asset,) = ctl._transcript_artifacts.list_source_assets(rec.id)
+    assert asset.id == asset_id
+    assert asset.state.value == "purged"
