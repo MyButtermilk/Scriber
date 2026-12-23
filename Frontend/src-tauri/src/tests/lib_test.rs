@@ -145,6 +145,25 @@ fn early_start_thread_and_tauri_state_share_one_backend() {
 }
 
 #[test]
+fn device_event_monitor_does_not_keep_the_backend_alive() {
+    let manager = BackendManager::new(None);
+    let access = manager.weak_access();
+    assert!(access().is_some());
+    drop(manager);
+    assert!(access().is_none());
+}
+
+#[test]
+fn device_event_monitor_starts_before_python_and_the_desktop() {
+    let source = include_str!("../lib.rs");
+    let position = |needle: &str| source.find(needle).expect(needle);
+    let monitor = position("start_native_device_event_monitor(&backend_manager)");
+    assert!(position("start_shell_ipc_server(") < monitor);
+    assert!(monitor < position("early_manager.ensure_started()"));
+    assert!(monitor < position("tauri::Builder::default()"));
+}
+
+#[test]
 fn tray_action_blocks_on_backend_classifies_blocking_actions() {
     assert!(super::tray_action_blocks_on_backend("restart_backend"));
     assert!(super::tray_action_blocks_on_backend(" toggle_live "));

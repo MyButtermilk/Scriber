@@ -63,6 +63,10 @@
   before backend/audio side effects but signals the primary instance to show,
   unminimize, and focus its main window. A mutex-only early return is a UX
   regression for tray-hidden starts.
+- The shell starts Python before Tauri builds the first window, so the backend can
+  be ready seconds before `setup` runs. Start anything the backend queries through
+  shell IPC, such as the native device-event monitor, before Python. Such a thread
+  may hold only weak backend access.
 - The backend supervisor must also recover a managed process that stays alive but fails `/api/health`:
   allow the bounded unhealthy window (`SCRIBER_BACKEND_UNHEALTHY_TIMEOUT_MS`,
   30 seconds by default), then use the authenticated graceful shutdown path
