@@ -76,7 +76,8 @@ part of the workflow. Python-versus-Rust capture comparisons require a
 historical build with Python capture. The historical
 `-RequireRustAudioPromotionReadiness` switch still requires that comparison.
 
-See the [README](README.md) for setup and user workflows and the
+See the [README](README.md) for setup, the [user guide](docs/USER_GUIDE.md) for
+feature details and user workflows, and the
 [roadmap](docs/ROADMAP_AND_KNOWN_ISSUES.md) for outstanding work.
 
 ## Local builds and tests
