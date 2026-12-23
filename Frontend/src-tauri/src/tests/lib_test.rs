@@ -127,6 +127,24 @@ fn backend_launch_configuration_binds_package_version_and_resources_once() {
 }
 
 #[test]
+fn early_start_thread_and_tauri_state_share_one_backend() {
+    let managed = BackendManager::new(None);
+    let early = managed.clone();
+    managed
+        .configure_launch("9.8.7".to_string(), None)
+        .expect("configure before the desktop is built");
+
+    // A second handle must never own a second launch or a second process.
+    assert!(early.is_configured());
+    assert!(early.configure_launch("0.1.0".to_string(), None).is_err());
+    assert!(std::ptr::eq(&early.state, &managed.state));
+    thread::spawn(move || drop(early))
+        .join()
+        .expect("early start thread");
+    assert!(managed.is_configured());
+}
+
+#[test]
 fn tray_action_blocks_on_backend_classifies_blocking_actions() {
     assert!(super::tray_action_blocks_on_backend("restart_backend"));
     assert!(super::tray_action_blocks_on_backend(" toggle_live "));

@@ -18,6 +18,7 @@ from src.api.http_security import origin_allowed
 from src.api.live_mic_routes import LiveMicOutcome, PushToTalkCommand
 from src.core.logging_setup import setup_logging
 from src.core.ws_contracts import error_event
+from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.env_values import env_int
 from src.runtime.provider_replay import ProviderReplayExecution
 
@@ -376,6 +377,7 @@ async def _background_init(controller: ScriberWebController) -> None:
         _load_startup_data(),
         _prewarm_overlay(),
         _prewarm_provider_http_transport(),
+        _maintain_database(controller),
     ]
     if _wa()._prewarm_models_on_startup():
         background_tasks.append(_prewarm_models())
@@ -390,6 +392,33 @@ async def _background_init(controller: ScriberWebController) -> None:
 
 
 _STARTUP_JOB_SCAN_RETRY_SECONDS = (2.0, 10.0, 30.0)
+_DATABASE_MAINTENANCE_DELAY_SECONDS = 60.0
+
+
+async def _maintain_database(controller: ScriberWebController) -> None:
+    # Nothing here is a prerequisite: writers keep the search indexes in step.
+    # The checks read tens of megabytes, so leave the first recordings and
+    # history pages alone and run one step after the other.
+    await asyncio.sleep(_DATABASE_MAINTENANCE_DELAY_SECONDS)
+    # Shutdown cancels this task and then closes the stores. The barrier lets a
+    # step already running in its thread finish before that.
+    for verify in (_wa().db.verify_search_index, controller._transcript_artifacts.verify_search_index):
+        if controller._shutting_down:
+            return
+        try:
+            await to_thread_cancellation_barrier(verify)
+        except Exception as e:
+            _wa().logger.warning("Search index check failed ({})", type(e).__name__)
+    try:
+        compact = controller._latency_metrics_store.compact_expanded_reports
+        while not controller._shutting_down:
+            if not await to_thread_cancellation_barrier(compact):
+                break
+            # Small transactions leave the writer lock to a dictation in between.
+            await asyncio.sleep(0.05)
+    except Exception as e:
+        _wa().logger.warning("Timing report compaction failed ({})", type(e).__name__)
+
 
 _PREWARM_RUNTIME_MODULES: dict[str, str] = {
     "soniox": "pipecat.services.soniox.stt",

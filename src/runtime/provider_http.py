@@ -17,7 +17,7 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -31,6 +31,12 @@ from src.runtime.env_values import env_float, env_int
 _TRACE_LIMIT = 128
 _PROVIDER_LIMIT = 48
 _MARKER_LIMIT = 64
+# Renew an idle socket well before the pool drops it.
+_KEEP_WARM_FRACTION = 0.75
+
+
+def _keepalive_seconds_setting() -> float:
+    return env_float("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", 60.0, minimum=5.0, maximum=300.0)
 
 
 class ProviderRequestAcceptanceUnknown(RuntimeError):
@@ -215,7 +221,7 @@ class ProviderHttpTransport:
             return self._session
 
         self._loop = loop
-        self._keepalive_seconds = env_float("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", 60.0, minimum=5.0, maximum=300.0)
+        self._keepalive_seconds = _keepalive_seconds_setting()
         connector = aiohttp.TCPConnector(
             family=socket.AF_UNSPEC,
             happy_eyeballs_delay=env_float(
@@ -269,12 +275,9 @@ class ProviderHttpTransport:
         )
         return self._session
 
-    def can_refresh_prewarm(self, url: str) -> bool:
-        """Only refresh a previously warmed origin when both requests have room."""
-        last = self._prewarmed_origins.get(url)
-        if last is None or self._close_requested or not self.is_open:
-            return False
-        if time.monotonic() - last < self._keepalive_seconds:
+    def has_room_for_prewarm(self) -> bool:
+        """Only add an optional request when the provider requests keep their room."""
+        if self._close_requested or not self.is_open:
             return False
         connector = self._session.connector if self._session is not None else None
         if connector is None or connector.limit_per_host == 1:
@@ -289,11 +292,14 @@ class ProviderHttpTransport:
         provider: str,
         timeout_seconds: float = 2.0,
         min_interval_seconds: float = 30.0,
+        api_key: str = "",
     ) -> bool:
         """Open a keep-alive TCP+TLS connection in the pool during recording.
 
         Sends an unauthenticated zero-body OPTIONS request so no credentials,
-        audio, or billable API work cross the wire before user stop.
+        audio, or billable API work cross the wire before user stop. After stop,
+        ``api_key`` turns it into a GET of a free, authenticated ``url``. The
+        response is discarded.
         """
         if self._close_requested or not url.startswith("https://"):
             return False
@@ -306,8 +312,9 @@ class ProviderHttpTransport:
             async with self.borrow() as borrow:
                 session = await self._session_for_borrow(borrow)
                 async with session.request(
-                    "OPTIONS",
+                    "GET" if api_key else "OPTIONS",
                     url,
+                    headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=max(0.25, float(timeout_seconds))),
                     trace_request_ctx=self.trace_request_context(provider=f"{provider}_prewarm"),
@@ -320,6 +327,29 @@ class ProviderHttpTransport:
             # Allow retry on next dictation if prewarm failed transiently.
             self._prewarmed_origins.pop(url, None)
             return False
+
+    async def keep_origins_warm(
+        self,
+        origins: Sequence[tuple[str, str]],
+        *,
+        until: asyncio.Future[Any],
+        active: Callable[[], bool],
+    ) -> None:
+        """Renew prewarmed sockets during a recording that outlasts the keep-alive.
+
+        Ends with ``until`` or as soon as ``active`` turns false. Each renewal is
+        the same unauthenticated, empty request as :meth:`prewarm_origin`.
+        """
+        interval = _keepalive_seconds_setting() * _KEEP_WARM_FRACTION
+        while origins:
+            now = time.monotonic()
+            oldest = min(self._prewarmed_origins.get(url, now) for url, _provider in origins)
+            done, _pending = await asyncio.wait((until,), timeout=max(0.0, oldest + interval - now))
+            if done or self._close_requested or not active():
+                return
+            await asyncio.gather(
+                *(self.prewarm_origin(url, provider=provider, min_interval_seconds=0.0) for url, provider in origins)
+            )
 
     async def session_view(
         self,

@@ -1310,7 +1310,7 @@ def test_bfloat16_compatibility_retry_requires_exact_extension_evidence() -> Non
     assert not local_runtime._is_bfloat16_extension_failure(b"vk::PhysicalDevice::createDevice: ErrorFeatureNotPresent")
 
 
-def test_packaged_runtime_manifest_produces_vulkan_then_cpu_factories(tmp_path: Path) -> None:
+def test_packaged_runtime_manifest_produces_vulkan_then_cpu_factories(tmp_path: Path, monkeypatch) -> None:
     runtime_root = tmp_path / "local-polishing"
     runtime_root.mkdir()
     server = runtime_root / "llama-server.exe"
@@ -1333,6 +1333,9 @@ def test_packaged_runtime_manifest_produces_vulkan_then_cpu_factories(tmp_path: 
         ),
         encoding="utf-8",
     )
+
+    # Backend startup only lists the runtime; hashing belongs to each spawn.
+    monkeypatch.setattr(local_runtime, "_file_sha256", lambda _path: pytest.fail("startup hashed the runtime"))
 
     factories = packaged_runtime_factories(runtime_root)
 

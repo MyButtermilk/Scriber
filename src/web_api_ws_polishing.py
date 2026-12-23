@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 _WS_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False)
 _OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+_OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 
 def _wa() -> Any:
@@ -138,7 +139,13 @@ class _WebApiWsPolishingMixin:
         await self.broadcast(local_polishing_model_progress_event(model))
         return model
 
-    def _schedule_live_provider_tls_prewarm(self, provider: str | None, *, post_process: bool) -> None:
+    def _schedule_live_provider_tls_prewarm(
+        self,
+        provider: str | None,
+        *,
+        post_process: bool,
+        recording: asyncio.Task[Any] | None = None,
+    ) -> None:
         """Warm keep-alive TCP+TLS sockets in the background while the user speaks."""
         if self._shutting_down or self._loop.is_closed():
             return
@@ -201,6 +208,16 @@ class _WebApiWsPolishingMixin:
             spawn(
                 prewarm_origin(url, provider=label),
                 name=f"live-tls-prewarm-{label}",
+            )
+        if recording is not None and targets:
+            # Stop clears the pipeline task before the provider request starts.
+            spawn(
+                transport.keep_origins_warm(
+                    targets,
+                    until=recording,
+                    active=lambda: self._pipeline_task is recording,
+                ),
+                name="live-tls-keep-warm",
             )
 
     def _schedule_local_polishing_prewarm(self, variant: str) -> None:
@@ -971,15 +988,19 @@ class _WebApiWsPolishingMixin:
         )
 
     def _refresh_live_polishing_connection(self) -> None:
-        # A long recording can outlive the socket opened at start. The
-        # unauthenticated OPTIONS request can finish while Azure transcribes.
+        # OpenRouter forgets a verified key after about a minute, and the next
+        # request pays for the lookup. This free request can finish while Azure
+        # transcribes. It also opens the socket if a long recording lost it.
         transport = self._provider_http_transport
-        if self._shutting_down or not transport.can_refresh_prewarm(_OPENROUTER_CHAT_URL):
+        if self._shutting_down or not transport.has_room_for_prewarm():
             return
-        if self._uses_openrouter_live_polishing():
+        api_key = _wa().Config.get_api_key("openrouter")
+        if api_key and self._uses_openrouter_live_polishing():
             self._spawn_detached(
-                transport.prewarm_origin(_OPENROUTER_CHAT_URL, provider="openrouter"),
-                name="live-tls-refresh-openrouter",
+                transport.prewarm_origin(
+                    _OPENROUTER_KEY_URL, provider="openrouter", min_interval_seconds=15.0, api_key=api_key
+                ),
+                name="live-key-refresh-openrouter",
             )
 
     def _uses_openrouter_live_polishing(self) -> bool:

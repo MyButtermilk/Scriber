@@ -115,6 +115,107 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Backend startup and timing reports (2026-12-23)
+
+Measured on one Windows 11 workstation with a copy of a real library (635 MB,
+6,956 transcripts, 5,000 timing reports). Process start to `/api/health`, through
+the layered launcher in the development virtual environment, old and new
+alternating, medians of seven:
+
+| Start | Before | After |
+| --- | ---: | ---: |
+| Database not in the file cache | 3,930 ms | 1,450 ms |
+| Database cached | 2,234 ms | 1,415 ms |
+
+- Startup compared every search row with its transcript and paged through the
+  complete file/YouTube history. It now reads index pages only; the full
+  comparison runs 60 seconds later.
+- The application layer was recompiled on each start because its directory may not
+  receive `.pyc` files. A cache in the data directory saves about 460 ms per start
+  (1,521 to 1,060 ms) and costs about 400 ms once after an update. In a locally
+  frozen backend with an empty library the medians were 1,597 ms without and
+  1,246 ms with the cache, and 2,355 ms for the start that fills it (5 MB).
+- Hashing the 88 MB local-polishing runtime took about 150 ms of each start. Every
+  spawn verifies it anyway. This is not part of the table.
+- The first start with a new version builds three partial indexes. It took 5,277 ms
+  instead of 2,873 ms in this comparison.
+- Timing reports shrank from 256.9 to 8.6 MB. About 246 MB become free pages that
+  later transcripts reuse; the file itself does not shrink. During this maintenance
+  1,370 health requests stayed below 30 ms.
+- The shell now starts Python before it builds the desktop and polls a starting
+  backend with a 50 ms connect limit. This gain and the start of the
+  complete installed app are not measured yet.
+
+Use a short connect timeout when timing a start. Windows retries a refused loopback
+connection every 500 ms, which rounds results to half seconds.
+
+### First search and first history page (2026-12-23)
+
+Most list columns follow the transcript body in the row, so SQLite walked every
+overflow page of a transcript to read them. A search for "di" read 29 MB to show
+50 rows. Lists now pick the page from the narrow history index and read the
+visible columns from `idx_transcripts_metadata`.
+
+Database call on a copy of a real library (635 MB, 6,982 transcripts), file cache
+purged, medians of nine alternating fresh processes:
+
+| Call | Before | After |
+| --- | ---: | ---: |
+| Search "di" | 705 ms / 29.0 MB read | 82 ms / 1.4 MB |
+| Search "%" | 1,292 ms / 52.6 MB | 734 ms / 28.2 MB |
+| First file page | 65 ms / 3.1 MB | 3 ms / 0.05 MB |
+| First dictation page | 26 ms / 0.77 MB | 37 ms / 0.77 MB |
+
+The dictation page does not improve because its exact total dominates. All 4,456
+compared results were identical. The index adds 2.0 MB and about 0.5 s to the first
+start with a new version. Saving a dictation takes 0.63 instead of 0.49 ms.
+
+### Dictations longer than the provider keep-alive (2026-12-23)
+
+Recordings longer than the 60-second provider keep-alive lost their prewarmed
+socket. Of 737 dictations from 14 to 23 December 2026, 31 paid 133 ms at the
+median and up to 1,174 ms for a new speech-to-text connection after stop. The
+sockets are now renewed every 45 seconds while recording. In nine alternating runs
+with a 10-second keep-alive and a 12-second recording, no run opened a new
+connection, and the median time to response headers fell from 233 to 51 ms (Azure)
+and from 95 to 30 ms (OpenRouter). This measures empty requests, not a physical
+dictation, and does not change the median of all dictations.
+
+OpenRouter also forgets a verified API key after about a minute. After 70 seconds
+without a request, the first authenticated one took 179 to 225 ms and the next
+about 35 ms. A free `GET /api/v1/key` immediately before brought the first chat
+request to 41 to 80 ms (three rounds, deliberately invalid chat requests, so
+nothing was generated). Scriber now sends it at stop while Azure transcribes. In
+past dictations, polishing took about 700 ms after a pause and 400 ms without one;
+how much of that gap this removes needs real dictations to confirm.
+
+In the last 400 dictations, local work between stop and paste took about 35 ms at
+the median; the rest was provider time and the target app reading the clipboard.
+
+### First paint and long transcripts in the desktop UI (2026-12-23)
+
+Production builds of `821b095e` and the changed frontend, alternating in a real
+headless browser with a synthetic backend. The transcript has 4,000 segments
+(about 35,000 DOM nodes). Medians on an unthrottled workstation:
+
+| Interaction | Before | After |
+| --- | ---: | ---: |
+| Navigation and recorder visible | 726 ms | 446 ms |
+| First history rows visible | 828 ms | 556 ms |
+| Open the transcript | 2,016 ms | 1,072 ms |
+| Key press in transcript search | 441 ms | 72 ms |
+| Leave the transcript | 432 ms | 116 ms |
+
+- React kept a loading fallback for 300 ms although the code was already loaded.
+- One `:has()` rule ended in a bare `div`, so each change restyled every `div` of
+  the transcript. Restyling during the search fell from 4,620 to 69 ms.
+- The accordion no longer publishes measured panel sizes that nothing uses.
+- The reader's code (197 kB) now loads after the primary tabs instead of on the
+  first open.
+
+With four times CPU throttling the order was the same, but single runs varied by up
+to a factor of eight. This does not measure the installed WebView2 app.
+
 ### History, live capture and transcript review (2026-12-12)
 
 Compared the application at `e98a1105` with the refactored working tree on
@@ -1000,7 +1101,7 @@ SQLite history indexes now include the `id DESC` pagination tie-breaker and
 `status`, avoiding large sorts for equal timestamps and allowing counts to read
 the covering index rather than transcript bodies. Existing app-owned indexes
 are replaced once in the schema transaction; unchanged definitions are reused.
-Punctuation-only search reads the already-normalized visible summary text from
+Punctuation-only search reads title, text, visible summary and channel from
 FTS. Missing/mismatched FTS rows retain a lazy projection fallback; hidden HTML
 attributes and script contents remain unsearchable.
 
@@ -2638,6 +2739,26 @@ route remains below its documented 2-GB boundary and has no audio-duration cap.
   jobs. Reuse a verified asset on retry only when its source PCM fingerprints,
   encoder profile, command schema, probe, and current file hash all match.
 - Decide recovery/reuse before starting expensive regeneration.
+
+**Implemented (2026-12-23)**
+
+- Transcription starts when the verified FLAC tracks exist. The playback mix and
+  the encoding of later provider uploads run in parallel; provider requests stay
+  sequential.
+- Source registration and cleanup of File and YouTube jobs left the event loop.
+
+Synthetic two-track Meetings with a fake provider, 24 logical cores, medians of
+three alternating runs (the baseline was noisy, 52 to 75 s in the first row):
+
+| Case | Transcript saved | Ready without analysis |
+| --- | ---: | ---: |
+| 60 min, no provider latency | 66.3 to 22.4 s | 66.9 to 26.8 s |
+| 60 min, 20 s per provider call | 93.0 to 61.5 s | 93.5 to 62.2 s |
+| 10 min, no provider latency | 11.1 to 4.7 s | 11.2 to 5.8 s |
+
+While another writer held the database for about 300 ms, the event-loop gap fell
+from 265-325 to 16-17 ms. Up to three FFmpeg processes now run at once; the effect
+on a small laptop or a parallel dictation is not measured.
 
 **Benchmark and acceptance gate**
 

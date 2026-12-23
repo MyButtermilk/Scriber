@@ -46,10 +46,11 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
+import { loadedRoute } from "@/lib/route-preload";
 import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled } from "@/lib/frontend-performance";
 import { ToastAction } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
@@ -64,10 +65,21 @@ import FileTranscribe from "@/pages/FileTranscribe";
 import Meetings from "@/pages/Meetings";
 import Settings from "@/pages/Settings";
 import Podcasts from "@/pages/Podcasts";
-const DebugConsole = lazy(() => import("@/pages/DebugConsole"));
 
-// Lazy load only rarely accessed pages for slightly smaller initial bundle
-const TranscriptDetail = lazy(() => import("@/pages/TranscriptDetail"));
+// Lazy load only rarely accessed pages for slightly smaller initial bundle.
+// React.lazy suspends on its first render even when the chunk is already
+// loaded, and React then keeps the fallback for 300 ms. Render a preloaded page
+// directly, and keep that choice for the lifetime of the visit.
+const LazyDebugConsole = lazy(() => import("@/pages/DebugConsole"));
+const LazyTranscriptDetail = lazy(() => import("@/pages/TranscriptDetail"));
+function DebugConsole() {
+  const [Page] = useState<ComponentType>(() => loadedRoute("/debug") ?? LazyDebugConsole);
+  return <Page />;
+}
+function TranscriptDetail() {
+  const [Page] = useState<ComponentType>(() => loadedRoute("/transcript") ?? LazyTranscriptDetail);
+  return <Page />;
+}
 const NotFound = lazy(() => import("@/pages/not-found"));
 
 // Loading fallback component - only needed for lazy-loaded pages

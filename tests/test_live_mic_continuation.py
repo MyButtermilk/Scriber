@@ -481,30 +481,41 @@ async def test_openrouter_can_prepare_the_next_draft_but_inserts_in_order(contin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("age", "limit", "expected"), [(5, 32, False), (61, 32, True), (61, 1, False)])
-async def test_only_refresh_expired_polishing_connection_while_azure_transcribes(
-    continuation, monkeypatch, age, limit, expected
+@pytest.mark.parametrize(
+    ("key", "model", "limit", "expected"),
+    [
+        ("test-key", "openai/gpt-oss-120b:cerebras", 32, True),
+        ("test-key", "openai/gpt-oss-120b:cerebras", 1, False),
+        ("", "openai/gpt-oss-120b:cerebras", 32, False),
+        ("test-key", "gemini-3-flash", 32, False),
+    ],
+)
+async def test_openrouter_key_is_refreshed_only_while_azure_transcribes(
+    continuation, monkeypatch, key, model, limit, expected
 ):
     ctl = continuation.controller
     transport = ctl._provider_http_transport
-    url = "https://openrouter.ai/api/v1/chat/completions"
-    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", model)
+    monkeypatch.setattr(web_api.Config, "OPENROUTER_API_KEY", key)
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTION_LIMIT", str(limit))
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTIONS_PER_HOST", "8")
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", "60")
     await transport.session()
-    transport._prewarmed_origins[url] = time.monotonic() - age
     refresh = AsyncMock()
     monkeypatch.setattr(transport, "prewarm_origin", refresh)
     polish = AsyncMock(return_value="Fertig.")
     monkeypatch.setattr("src.post_processing.post_process_live_transcript", polish)
     try:
         pipeline, _ = await continuation.start("Entwurf.", post_process=True)
+        # The key must never leave the device before the user stops.
+        refresh.assert_not_awaited()
         task = continuation.stop()
         await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
         polish.assert_not_awaited()
         if expected:
-            refresh.assert_awaited_once_with(url, provider="openrouter")
+            refresh.assert_awaited_once_with(
+                "https://openrouter.ai/api/v1/key", provider="openrouter", min_interval_seconds=15.0, api_key=key
+            )
         else:
             refresh.assert_not_awaited()
         pipeline.provider_gate.set()
@@ -513,6 +524,45 @@ async def test_only_refresh_expired_polishing_connection_while_azure_transcribes
         assert continuation.injected == ["Fertig."]
     finally:
         await transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("post_process", [False, True])
+async def test_provider_sockets_stay_warm_only_while_recording(continuation, monkeypatch, post_process):
+    ctl = continuation.controller
+    transport = ctl._provider_http_transport
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    monkeypatch.setattr(
+        ctl,
+        "_schedule_live_provider_tls_prewarm",
+        web_api.ScriberWebController._schedule_live_provider_tls_prewarm.__get__(ctl),
+    )
+    monkeypatch.setattr("src.runtime.provider_http._keepalive_seconds_setting", lambda: 0.04)
+    renewed = []
+    renewed_twice = asyncio.Event()
+
+    async def prewarm(url, *, provider, min_interval_seconds=30.0):
+        transport._prewarmed_origins[url] = time.monotonic()
+        if min_interval_seconds == 0.0:
+            renewed.append(provider)
+            if renewed.count("azure_mai") == 2:
+                renewed_twice.set()
+        return True
+
+    monkeypatch.setattr(transport, "prewarm_origin", prewarm)
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", AsyncMock(return_value="Fertig."))
+    pipeline, _ = await continuation.start("Entwurf.", post_process=post_process)
+    await asyncio.wait_for(renewed_twice.wait(), 2)
+    assert set(renewed) == ({"azure_mai", "openrouter"} if post_process else {"azure_mai"})
+
+    stop = continuation.stop()
+    await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+    count = len(renewed)
+    await asyncio.sleep(0.1)
+    assert len(renewed) == count
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(stop, 2)
+    assert await ctl._wait_for_detached_tasks() == 0
 
 
 @pytest.mark.asyncio

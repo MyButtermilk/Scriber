@@ -398,7 +398,15 @@ class JobStore(ThreadLocalSQLiteStore):
             )
             # Older builds could persist offset-aware retry timestamps. Normalize
             # them once at startup so due-job queries stay indexable in SQLite.
-            retry_rows = conn.execute("SELECT id, next_retry_at FROM jobs WHERE next_retry_at != ''").fetchall()
+            # Find them in the index; a table scan would read every stored payload.
+            retry_rows = conn.execute(
+                """
+                    SELECT id, next_retry_at FROM jobs WHERE rowid IN (
+                        SELECT rowid FROM jobs INDEXED BY idx_jobs_status_next_retry_at
+                        WHERE next_retry_at != ''
+                    )
+                    """
+            ).fetchall()
             retry_updates = []
             for row in retry_rows:
                 raw_retry_at = str(row["next_retry_at"] or "")

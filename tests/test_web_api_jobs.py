@@ -2334,37 +2334,23 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
         source.unlink()
         upload_dir.rmdir()
     parent_present = crash_after != "parent"
-    ordinary_id = f"ordinary-completed-{crash_after}"
     events: list[str] = []
     parent_deletes: list[str] = []
     real_delete_jobs = store.delete_by_transcript_id
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        assert include_incomplete is True
-        items = []
-        if transcript_type == "file":
-            if parent_present:
-                items.append(
-                    {
-                        "id": transcript_id,
-                        "title": "sample.wav",
-                        "status": "stopped",
-                        "type": "file",
-                        "step": "Deleting",
-                        "sourceUrl": str(source),
-                    }
-                )
-            items.append(
-                {
-                    "id": ordinary_id,
-                    "title": "keep.txt",
-                    "status": "completed",
-                    "type": "file",
-                    "step": "Completed",
-                    "sourceUrl": "",
-                }
-            )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        if not parent_present:
+            return []
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "stopped",
+                "type": "file",
+                "step": "Deleting",
+                "sourceUrl": str(source),
+            }
+        ]
 
     def delete_jobs(value):
         events.append("job")
@@ -2391,7 +2377,7 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
             "sourceUrl": str(source),
         }
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "get_transcript", get_parent)
     monkeypatch.setattr(web_api.db, "transcript_exists_or_raise", lambda _value: parent_present)
     monkeypatch.setattr(web_api.db, "delete_transcript", delete_parent)
@@ -2417,7 +2403,7 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
     assert store.get_by_transcript_id(transcript_id) is None
     assert not source.exists()
     assert parent_present is False
-    assert ordinary_id not in parent_deletes
+    assert set(parent_deletes) <= {transcript_id}
     assert transcript_id not in ctl._startup_orphan_admissions
     assert transcript_id not in ctl._running_tasks
     file_provider.assert_not_awaited()
@@ -2900,28 +2886,19 @@ async def test_startup_resume_sweeps_file_parent_without_any_job(monkeypatch, tm
     sample_file.write_bytes(b"RIFF....WAVEfmt ")
     deleted_parents: list[str] = []
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        assert offset == 0
-        assert limit > 0
-        assert include_incomplete is True
-        assert exclude_ids == ()
-        items = (
-            [
-                {
-                    "id": transcript_id,
-                    "title": "sample.wav",
-                    "status": "processing",
-                    "type": "file",
-                    "step": "Queued",
-                    "sourceUrl": str(sample_file),
-                }
-            ]
-            if transcript_type == "file"
-            else []
-        )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "processing",
+                "type": "file",
+                "step": "Queued",
+                "sourceUrl": str(sample_file),
+            }
+        ]
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda value: deleted_parents.append(value) or True)
 
     await ctl.resume_pending_jobs(recover_running=True)
@@ -3051,22 +3028,17 @@ async def test_startup_orphan_read_failure_is_retried_until_absence_is_confirmed
     deleted_parents: list[str] = []
     lookups = 0
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        items = (
-            [
-                {
-                    "id": transcript_id,
-                    "title": "sample.wav",
-                    "status": "processing",
-                    "type": "file",
-                    "step": "Queued",
-                    "sourceUrl": str(sample_file),
-                }
-            ]
-            if transcript_type == "file"
-            else []
-        )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "processing",
+                "type": "file",
+                "step": "Queued",
+                "sourceUrl": str(sample_file),
+            }
+        ]
 
     def transient_lookup(_transcript_id):
         nonlocal lookups
@@ -3075,7 +3047,7 @@ async def test_startup_orphan_read_failure_is_retried_until_absence_is_confirmed
             raise OSError("read unavailable")
         return None
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda value: deleted_parents.append(value) or True)
     monkeypatch.setattr(store, "get_by_transcript_id", transient_lookup)
 
@@ -6109,3 +6081,64 @@ async def test_file_scheduler_does_not_double_count_handled_provider_failure(
     assert persisted is not None
     assert persisted.status == JobStatus.FAILED
     provider_failure.assert_called_once_with("soniox", "provider failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_purge", [False, True])
+async def test_source_asset_writes_never_wait_for_the_database_on_the_event_loop(
+    monkeypatch, tmp_path, cancel_during_purge
+):
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    ctl._downloads_dir = tmp_path / "downloads"
+    source = ctl._downloads_dir / "files" / "asset-owner" / "source.wav"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"owned source")
+    rec = _completed_record(transcript_type="file", tmp_path=tmp_path)
+    rec.id, rec.source_url = "asset-owner", str(source)
+    web_api.db.save_transcript(rec.to_public(include_content=True))
+
+    async def run_while_another_writer_holds_the_lock(operation, *, cancel=False):
+        locked, release = threading.Event(), threading.Event()
+
+        def hold_write_lock():
+            with web_api.db._get_connection() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                locked.set()
+                assert release.wait(20)
+
+        holder = asyncio.create_task(asyncio.to_thread(hold_write_lock))
+        try:
+            assert await asyncio.to_thread(locked.wait, 5)
+            task = asyncio.create_task(operation)
+            # A blocked loop would never reach the release below in time.
+            started = time.perf_counter()
+            await asyncio.sleep(0.1)
+            assert time.perf_counter() - started < 2
+            assert not task.done()
+            if cancel:
+                task.cancel()
+                await asyncio.sleep(0.05)
+                assert not task.done()
+        finally:
+            release.set()
+            await holder
+        return await task
+
+    asset_id = await run_while_another_writer_holds_the_lock(
+        ctl._register_transcript_source_asset(rec, source, asset_kind="file_source")
+    )
+    cleanup = run_while_another_writer_holds_the_lock(
+        ctl._cleanup_owned_file_source(source, reason="completed", transcript_id=rec.id), cancel=cancel_during_purge
+    )
+    if cancel_during_purge:
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+    else:
+        assert await cleanup is True
+
+    # Cancellation must not strand the directory between the two durable states.
+    assert not source.parent.exists()
+    (asset,) = ctl._transcript_artifacts.list_source_assets(rec.id)
+    assert asset.id == asset_id
+    assert asset.state.value == "purged"

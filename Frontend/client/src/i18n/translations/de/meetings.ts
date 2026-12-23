@@ -782,6 +782,9 @@ export const meetingsTranslations = {
   "Upload safely stored": "Upload sicher gespeichert",
   "Inspecting media": "Medien werden geprüft",
   "Preparing durable audio": "Gesichertes Audio wird vorbereitet",
+  "Finishing playback audio": "Wiedergabe-Audio wird fertiggestellt",
+  "The transcript is saved, but the playback recording could not be created. Try again to finish it.":
+    "Das Transkript ist gespeichert, aber die Aufnahme zum Anhören konnte nicht erstellt werden. Versuche es erneut, um sie fertigzustellen.",
   "Waiting for Meeting workspace": "Wartet auf den Meeting-Arbeitsbereich",
   "Creating Meeting workspace": "Meeting-Arbeitsbereich wird erstellt",
   "Final transcription running": "Endgültige Transkription läuft",

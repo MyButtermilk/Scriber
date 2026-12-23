@@ -1260,3 +1260,18 @@ def test_source_assets_reject_absolute_or_escaping_local_paths(artifact_store, p
             sha256=SHA_A,
             byte_count=1,
         )
+
+
+def test_search_index_check_runs_on_request_and_repairs_drift(artifact_store):
+    conn = artifact_store._connect()
+    assert artifact_store.verify_search_index() is False
+    with conn:
+        conn.execute(
+            "INSERT INTO canonical_transcript_segments_fts(rowid, text) VALUES (?, ?)",
+            (987654, "orphaned words"),
+        )
+
+    assert artifact_store.verify_search_index() is True
+
+    assert conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts_docsize").fetchone()[0] == 0
+    assert artifact_store.verify_search_index() is False

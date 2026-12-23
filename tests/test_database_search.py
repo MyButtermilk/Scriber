@@ -188,7 +188,7 @@ def test_punctuation_search_reuses_indexed_visible_text_and_falls_back_for_missi
         conn.execute("DELETE FROM transcripts_fts WHERE id = 'visible'")
         conn.commit()
         assert database.search_transcript_metadata("%", transcript_type="file", limit=1) == result
-        assert len(projections) == 2  # count and page, only for the missing row
+        assert len(projections) == 1  # one pass for page and count, only for the missing row
     finally:
         database._close_all_connections()
 
@@ -731,6 +731,7 @@ def test_database_adds_separate_media_error_without_rewriting_old_speech(monkeyp
         database.save_transcript(record)
         database._close_all_connections()
         with sqlite3.connect(path) as conn:
+            conn.execute("DROP INDEX idx_transcripts_metadata")
             conn.execute("ALTER TABLE transcripts DROP COLUMN media_error")
         database.init_database()
         item = database.get_transcript("older")
@@ -755,6 +756,8 @@ def test_database_migrates_existing_nonempty_summary_to_markdown(monkeypatch, tm
         database.save_transcript(_summary_record("legacy", "## Legacy summary", "markdown"))
         database._close_all_connections()
         with sqlite3.connect(db_path) as conn:
+            conn.execute("DROP INDEX idx_transcripts_legacy_summary_format")
+            conn.execute("DROP INDEX idx_transcripts_metadata")
             conn.execute("ALTER TABLE transcripts DROP COLUMN summary_format")
 
         database.init_database()
@@ -817,3 +820,127 @@ def test_summary_projection_change_needs_a_new_version():
     html = "<section><h2>Plan &amp; Kosten</h2><ul><li>Erstens</li><li>Zweitens</li></ul></section>"
     projection = (summary_visible_text(html, "html"), summary_visible_text("## Plan\n\n- **Erstens**", "markdown"))
     assert (SUMMARY_VISIBLE_TEXT_VERSION, projection) == ("1", ("Plan & Kosten\nErstens\nZweitens", "Plan\nErstens"))
+
+
+@pytest.fixture
+def startup_db(monkeypatch, tmp_path):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    database.init_database()
+    yield tmp_path / "transcripts.db"
+    database._close_all_connections()
+
+
+def _save(record_id: str, **fields) -> None:
+    record = {"id": record_id, "title": record_id, "status": "completed", "type": "file", "content": record_id}
+    database.save_transcript({**record, **fields})
+
+
+def test_startup_does_not_scan_the_transcript_table(startup_db):
+    for index in range(20):
+        _save(f"record-{index}")
+    conn = database._get_connection()
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        database.init_database()
+    finally:
+        conn.set_trace_callback(None)
+
+    scans = []
+    for statement in statements:
+        if statement.lstrip().split(None, 1)[0].upper() not in {"SELECT", "UPDATE", "DELETE", "INSERT"}:
+            continue
+        for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}"):
+            detail = str(row[-1])
+            if detail in {"SCAN transcripts", "SCAN t"}:
+                scans.append((detail, statement))
+    assert scans == []
+
+
+def test_startup_still_upgrades_summaries_of_older_versions(startup_db):
+    _save("old", summary="Old summary")
+    _save("plain")
+    conn = database._get_connection()
+    with conn:
+        conn.execute("UPDATE transcripts SET summary_format = '', summary_status = 'idle' WHERE id = 'old'")
+
+    database.init_database()
+
+    row = conn.execute("SELECT summary_format, summary_status FROM transcripts WHERE id = 'old'").fetchone()
+    assert row["summary_format"] != ""
+    assert row["summary_status"] == "completed"
+    assert conn.execute("SELECT summary_status FROM transcripts WHERE id = 'plain'").fetchone()[0] == "idle"
+
+
+def test_search_index_check_repairs_swapped_ids_that_startup_skips(startup_db):
+    _save("first")
+    _save("second")
+    assert database.verify_search_index() is False
+    conn = database._get_connection()
+    with conn:
+        conn.execute("UPDATE transcripts_fts SET id = 'foreign', content = 'foreign' WHERE id = 'second'")
+
+    assert database.verify_search_index() is True
+
+    assert [item["id"] for item in database.search_transcript_metadata("second")["items"]] == ["second"]
+    assert database.verify_search_index() is False
+
+
+def test_interrupted_imports_exclude_ordinary_history(startup_db):
+    _save("queued-file", status="processing", step="Queued")
+    _save("queued-youtube", type="youtube", status="processing", step="Queued (2 ahead)")
+    _save("half-deleted", status="stopped", step="Deleting")
+    _save("completed", step="Completed")
+    _save("transcribing", status="processing", step="Transcribing")
+    _save("dictation", type="mic", status="processing", step="Queued")
+
+    found = {item["id"] for item in database.load_interrupted_imports()}
+
+    assert found == {"queued-file", "queued-youtube", "half-deleted"}
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda: database.load_transcript_metadata_page(transcript_type="file", limit=2),
+        lambda: database.search_transcript_metadata("needle", limit=2),
+        lambda: database.search_transcript_metadata("ne", transcript_type="file", limit=2),
+    ],
+    ids=["history", "search", "typed-search"],
+)
+def test_lists_read_no_transcript_bodies(startup_db, read):
+    for index in range(5):
+        _save(f"record-{index}", content="needle " * 5_000, step="Completed")
+    conn = database._get_connection()
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        page = read()
+    finally:
+        conn.set_trace_callback(None)
+
+    assert page["total"] == 5 and len(page["items"]) == 2
+    plan = [
+        str(row[-1])
+        for statement in statements
+        if "transcripts t" in statement
+        for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}")
+    ]
+    # List columns follow the body in the table. Reaching them there costs one read
+    # per 4 KB of transcript, so a new list column belongs in the index as well.
+    assert any("COVERING INDEX idx_transcripts_metadata" in step for step in plan)
+    assert [step for step in plan if step.startswith(("SCAN t ", "SEARCH t ")) and "COVERING INDEX" not in step] == []
+
+
+def test_search_orders_by_rank_then_newest_across_types(startup_db):
+    _save("weak", type="mic", content="needle " + "filler " * 200, createdAt="2026-12-03")
+    _save("old", type="youtube", content="needle", createdAt="2026-12-01")
+    _save("new", type="file", content="needle", createdAt="2026-12-02")
+
+    first = database.search_transcript_metadata("needle", limit=2)
+    second = database.search_transcript_metadata("needle", offset=2, limit=2)
+
+    assert [item["id"] for item in first["items"] + second["items"]] == ["new", "old", "weak"]
+    assert (first["total"], first["hasMore"], second["total"], second["hasMore"]) == (3, True, 3, False)
+    assert set(first["items"][0]) == set(database.load_transcript_metadata()[0])

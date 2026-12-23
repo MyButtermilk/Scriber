@@ -1002,6 +1002,11 @@ class LlamaServerRuntimeFactory:
 
 
 def packaged_runtime_factories(root: Path | None = None) -> tuple[LlamaServerRuntimeFactory, ...]:
+    """Describe the packaged runtime; its contents are hashed before each spawn.
+
+    Every start of the backend runs this, also without local polishing. Hashing
+    the 80 MB here delayed the server for a result that no spawn relies on.
+    """
     runtime_source = root or (app_root() / "tools" / "local-polishing")
     try:
         root_metadata = os.lstat(runtime_source)
@@ -1057,7 +1062,7 @@ def packaged_runtime_factories(root: Path | None = None) -> tuple[LlamaServerRun
         }
         if actual != set(declared) or "llama-server.exe" not in declared:
             raise LlamaRuntimeError("packaged runtime file set differs from its manifest")
-        for name, (byte_size, file_sha) in declared.items():
+        for name, (byte_size, _file_sha) in declared.items():
             source_path = runtime_root / name
             metadata = os.lstat(source_path)
             path = source_path.resolve(strict=True)
@@ -1068,7 +1073,7 @@ def packaged_runtime_factories(root: Path | None = None) -> tuple[LlamaServerRun
                 or metadata.st_nlink != 1
             ):
                 raise LlamaRuntimeError("packaged runtime escaped its root")
-            if metadata.st_size != byte_size or _file_sha256(path) != file_sha:
+            if metadata.st_size != byte_size:
                 raise LlamaRuntimeError("packaged runtime file differs from its manifest")
         platform = value["platform"]
         if platform.get("primaryBackend") != "vulkan" or platform.get("cpuFallback") is not True:

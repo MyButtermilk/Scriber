@@ -7,6 +7,7 @@ import hashlib
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -70,9 +71,14 @@ from src.transcript_artifacts import (
 ProgressCallback = Callable[[str, float], Awaitable[None]]
 
 
+_DERIVATIVE_TRANSPORTS = frozenset({"webm_opus_task_derivative", "mp3_task_derivative"})
 _ATTEMPT_LEASE_TTL_SECONDS = 1_800.0
 _ATTEMPT_LEASE_HEARTBEAT_SECONDS = 300.0
 _ATTEMPT_LEASE_RETRY_DELAYS_SECONDS = (0.0, 0.5, 2.0)
+
+
+class MeetingPlaybackError(RuntimeError):
+    """The transcript is durable, but its playback mix could not be completed."""
 
 
 class MeetingFinalizer(_MeetingFinalizerAudioMixin):
@@ -97,6 +103,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         self.artifact_store = artifact_store or TranscriptArtifactStore(Path(database._DB_PATH))
         self._active_attempt_lease: tuple[str, str] | None = None
         self._attempt_lease_heartbeat_task: asyncio.Task[None] | None = None
+        self._playback_mix_task: asyncio.Task[Any] | None = None
+        self._provider_derivative_tasks: dict[str, asyncio.Task[Path]] = {}
+        self._delayed_cancel: asyncio.CancelledError | None = None
 
     @staticmethod
     def cleanup_stale_voice_reprocess_temp(audio_root: Path) -> int:
@@ -582,6 +591,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         )
         if pending_cancel is not None:
             logger.debug("Cancellation arrived after Meeting canonical commit; completing finalization")
+            self._delayed_cancel = pending_cancel
         return result
 
     async def _transcribe_track(
@@ -628,14 +638,14 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         provider_input = path
         provider_derivative: Path | None = None
         try:
-            if direct_upload and execution_route.get("transport") in {
-                "webm_opus_task_derivative",
-                "mp3_task_derivative",
-            }:
-                provider_derivative = await self._create_provider_derivative(
-                    path,
-                    source=source,
-                    transport=str(execution_route["transport"]),
+            if direct_upload and execution_route.get("transport") in _DERIVATIVE_TRANSPORTS:
+                provider_derivative = await (
+                    self._provider_derivative_tasks.pop(source, None)
+                    or self._create_provider_derivative(
+                        path,
+                        source=source,
+                        transport=str(execution_route["transport"]),
+                    )
                 )
                 provider_input = provider_derivative
             if direct_upload:
@@ -695,8 +705,16 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
 
     async def run(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
         self._active_attempt_lease = None
+        self._delayed_cancel = None
         try:
-            return await self._run_impl(meeting_id, progress)
+            try:
+                return await self._run_impl(meeting_id, progress)
+            except asyncio.CancelledError:
+                if self._playback_mix_task is not None:
+                    self._playback_mix_task.cancel()
+                raise
+            finally:
+                await self._settle_local_media()
         finally:
             lease = self._active_attempt_lease
             await self._stop_attempt_lease_heartbeat()
@@ -722,6 +740,55 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                     # result with best-effort lease cleanup.
                     pass
 
+    async def _finish_playback_mix(self, progress: ProgressCallback) -> None:
+        """Gate every later Meeting state on the complete playback asset.
+
+        Analysis retries publish ``ready`` without preparing audio again, so the
+        mix must be durable before the Meeting may leave ``finalizing``.
+        """
+        task = self._playback_mix_task
+        if task is None:
+            return
+        if not task.done():
+            if self._delayed_cancel is not None:
+                # The transcript is durable; a retry only repeats local work.
+                raise self._delayed_cancel
+            await progress("Finishing playback audio", 0.77)
+        try:
+            await task
+        except Exception as exc:
+            raise MeetingPlaybackError(
+                "The transcript is saved, but the playback recording could not be created. Try again to finish it."
+            ) from exc
+
+    async def _settle_local_media(self) -> None:
+        """Join this run's media processes before another owner may touch its files.
+
+        A provider failure still leaves a playable recording, as long as the
+        user or shutdown did not cancel the run.
+        """
+        mix, self._playback_mix_task = self._playback_mix_task, None
+        derivatives, self._provider_derivative_tasks = self._provider_derivative_tasks, {}
+        for task in derivatives.values():
+            task.cancel()
+        tasks = [*derivatives.values(), *([mix] if mix is not None else [])]
+        pending_cancel: asyncio.CancelledError | None = None
+        while any(not task.done() for task in tasks):
+            try:
+                await asyncio.wait(tasks)
+            except asyncio.CancelledError as exc:
+                pending_cancel = exc
+                if mix is not None and not mix.cancelling():
+                    mix.cancel()
+        for task in derivatives.values():
+            if not task.cancelled() and task.exception() is None:
+                with suppress(OSError):
+                    task.result().unlink(missing_ok=True)
+        if mix is not None and not mix.cancelled() and (error := mix.exception()) is not None:
+            logger.warning("Meeting playback mix failed ({})", type(error).__name__)
+        if pending_cancel is not None:
+            raise pending_cancel
+
     async def _run_impl(self, meeting_id: str, progress: ProgressCallback) -> dict[str, Any]:
         meeting = await asyncio.to_thread(self.store.get, meeting_id)
         await progress("Preparing durable audio", 0.05)
@@ -742,7 +809,10 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             if system:
                 tracks["system"] = await self._prepare_lossless_track(meeting_id, "system", system)
             if tracks:
-                await self._consolidate_audio_assets(meeting_id, tracks)
+                # Transcription reads the verified tracks, never this mix.
+                self._playback_mix_task = asyncio.create_task(
+                    self._consolidate_audio_assets(meeting_id, tracks), name=f"meeting-playback-mix-{meeting_id[:8]}"
+                )
             elif not full_reprocess:
                 await progress("Opening retained Meeting audio", 0.1)
                 tracks = await self._prepare_tracks_from_retained_archive(meeting_id, prefer_mix=False)
@@ -824,6 +894,17 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             provider = meeting["finalProvider"]
             staged: dict[str, tuple[TrackStageResult | None, Any]] = {}
             pending = transcription_tracks.keys() - by_source.keys()
+            transport = str(execution_route.get("transport") or "")
+            if transport in _DERIVATIVE_TRANSPORTS and supports_direct_file_upload(provider):
+                # Provider calls stay sequential; only the local encoding of
+                # the following uploads overlaps the current one.
+                for source in [item for item in transcription_tracks if item in pending][1:]:
+                    self._provider_derivative_tasks[source] = asyncio.create_task(
+                        self._create_provider_derivative(
+                            transcription_tracks[source].path, source=source, transport=transport
+                        ),
+                        name=f"meeting-provider-derivative-{source}",
+                    )
             if pending and provider == "onnx_local" and execution_route.get("model") == cohere.MODEL_ID:
                 from src.onnx_stt import model_session
 
@@ -1020,6 +1101,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if meeting.get("voiceLibraryEnabled") and self.speaker_model is not None:
             await progress("Building local speaker profiles", 0.76)
             await self._apply_speaker_intelligence(meeting_id, tracks)
+        await self._finish_playback_mix(progress)
 
         if meeting.get("autoAnalyze", True):
             await to_thread_cancellation_barrier(self.store.transition, meeting_id, "analyzing")

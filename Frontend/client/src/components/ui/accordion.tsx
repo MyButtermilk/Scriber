@@ -55,11 +55,26 @@ const AccordionPanel = React.forwardRef<HTMLDivElement, AccordionPanelProps>(
 );
 AccordionPanel.displayName = "AccordionPanel";
 
+// Radix publishes the measured panel size as inherited custom properties after
+// each change, which restyles every element inside the panel. The transitions
+// here use grid rows instead, so constant values avoid that second pass.
+const FIXED_PANEL_SIZE = {
+  "--radix-collapsible-content-height": "auto",
+  "--radix-collapsible-content-width": "auto",
+} as React.CSSProperties;
+
 const AccordionContent = React.forwardRef<
   React.ElementRef<typeof AccordionPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof AccordionPrimitive.Content>
->(({ className, children, ...props }, ref) => (
-  <AccordionPrimitive.Content ref={ref} className="t-acc-presence text-sm" forceMount asChild {...props}>
+>(({ className, children, style, ...props }, ref) => (
+  <AccordionPrimitive.Content
+    ref={ref}
+    className="t-acc-presence text-sm"
+    forceMount
+    asChild
+    style={style ? { ...FIXED_PANEL_SIZE, ...style } : FIXED_PANEL_SIZE}
+    {...props}
+  >
     <AccordionPanel innerClassName={className}>{children}</AccordionPanel>
   </AccordionPrimitive.Content>
 ));

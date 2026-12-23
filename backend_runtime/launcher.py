@@ -7,6 +7,7 @@ import importlib
 import importlib.metadata
 import json
 import os
+import shutil
 import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -29,6 +30,10 @@ from backend_runtime.runtime_policy import (
     RuntimePolicyError,
     validate_packaged_runtime_policy,
 )
+
+
+BYTECODE_CACHE_DIRECTORY_NAME = "bytecode-cache"
+BYTECODE_CACHE_KEY_LENGTH = 24
 
 
 def run_frozen_probe(root: Path) -> int:
@@ -309,15 +314,66 @@ def _validate_python_runtime(root: Path, runtime_manifest: dict[str, Any]) -> No
         raise LayerValidationError(str(exc)) from exc
 
 
+def _bytecode_cache_root() -> Path | None:
+    """Return the user-data cache directory without creating the data directory."""
+
+    raw = os.getenv("SCRIBER_DATA_DIR", "").strip()
+    if raw:
+        data_dir = Path(raw).expanduser()
+    elif getattr(sys, "frozen", False) and os.getenv("LOCALAPPDATA"):
+        data_dir = Path(os.environ["LOCALAPPDATA"]) / "Scriber"
+    else:
+        return None
+    # A missing data directory means first run. The application owns its creation
+    # and legacy migration, so that single start compiles without caching.
+    if not data_dir.is_absolute() or not data_dir.is_dir():
+        return None
+    return data_dir / BYTECODE_CACHE_DIRECTORY_NAME
+
+
+def _enable_bytecode_cache(app_root: Path) -> Path | None:
+    """Keep compiled application modules between starts, outside the app layer.
+
+    The directory name is bound to the validated application manifest, so an
+    update, downgrade or changed file can never load bytecode of another build.
+    Python falls back to compiling the source when the cache cannot be used.
+    """
+
+    try:
+        cache_root = _bytecode_cache_root()
+        if cache_root is None:
+            return None
+        key = _sha256(app_root / APPLICATION_MANIFEST_NAME)[:BYTECODE_CACHE_KEY_LENGTH]
+        current = cache_root / key
+        current.mkdir(parents=True, exist_ok=True)
+        for sibling in cache_root.iterdir():
+            if (
+                sibling.name != key
+                and len(sibling.name) == BYTECODE_CACHE_KEY_LENGTH
+                and set(sibling.name) <= set("0123456789abcdef")
+                and sibling.is_dir()
+                and not sibling.is_symlink()
+                and not sibling.is_junction()
+            ):
+                shutil.rmtree(sibling, ignore_errors=True)
+    except OSError:
+        return None
+    sys.pycache_prefix = os.fspath(current)
+    sys.dont_write_bytecode = False
+    return current
+
+
 def _activate_application_layer(
     root: Path,
     runtime_manifest: dict[str, Any],
 ) -> dict[str, Any]:
     # The application layer is an exact, checksummed file set.  Never let a
     # physical source import add unlisted ``__pycache__`` files beside it.
+    # Bytecode is only written after it has been redirected to the user cache.
     sys.dont_write_bytecode = True
     app_manifest = validate_application_layer(root, runtime_manifest)
     app_root = root / APPLICATION_DIRECTORY_NAME
+    _enable_bytecode_cache(app_root)
     app_root_text = os.fspath(app_root)
     if app_root_text not in sys.path:
         sys.path.insert(0, app_root_text)

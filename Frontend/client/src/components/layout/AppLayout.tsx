@@ -388,7 +388,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                 )}
                 data-app-scroll-container="true"
               >
-                <div className="min-h-full min-w-0 bg-background">
+                <div className="app-scroll-content min-h-full min-w-0 bg-background">
                   <AppScrollContainerContext.Provider value={scrollContainerRef}>
                     <MeetingControlsContext.Provider value={setInlineMeeting}>
                       <ReaderOriginContext.Provider value={setReaderOrigin}>

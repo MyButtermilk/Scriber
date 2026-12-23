@@ -38,7 +38,7 @@ from src.data.transcript_artifact_store import (
     StageUnit,
 )
 from src.data.transcription_part_store import DurableTranscriptionCheckpoint, TranscriptionPartOutcomeUnknown
-from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.runtime.cancellation import await_with_delayed_cancellation, remove_tree, to_thread_cancellation_barrier
 from src.runtime.provider_http import ProviderRequestAcceptanceUnknown
 from src.transcript_artifacts import (
     FrozenTranscriptionRoute,
@@ -738,36 +738,54 @@ class _WebApiFileMediaMixin:
             relative = resolved.relative_to(_wa().data_dir().resolve()).as_posix()
         except ValueError:
             return ""
-        existing = self._transcript_artifacts.list_source_assets(rec.id)
-        for asset in existing:
-            if asset.state != SourceAssetState.PURGED and asset.relative_path == relative:
-                return asset.id
 
-        def digest_file() -> tuple[str, int]:
-            digest = hashlib.sha256()
-            byte_count = 0
-            with resolved.open("rb") as stream:
-                while chunk := stream.read(1024 * 1024):
-                    digest.update(chunk)
-                    byte_count += len(chunk)
-            return digest.hexdigest(), byte_count
+        def register() -> str:
+            for asset in self._transcript_artifacts.list_source_assets(rec.id):
+                if asset.state != SourceAssetState.PURGED and asset.relative_path == relative:
+                    return asset.id
+            if checkpoint is None:
+                hasher = hashlib.sha256()
+                byte_count = 0
+                with resolved.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        hasher.update(chunk)
+                        byte_count += len(chunk)
+                digest = hasher.hexdigest()
+            else:
+                if checkpoint.source_path != str(resolved) or checkpoint.job_id != self._job_ids_by_transcript.get(
+                    rec.id
+                ):
+                    raise TranscriptPersistenceError("Transcription source changed before asset registration")
+                digest, byte_count = checkpoint.source_digest, resolved.stat().st_size
+            return self._transcript_artifacts.add_source_asset(
+                transcript_id=rec.id,
+                source_track="mix",
+                asset_kind=asset_kind,
+                purpose="processing_only",
+                relative_path=relative,
+                sha256=digest,
+                byte_count=byte_count,
+            ).id
 
-        if checkpoint is None:
-            digest, byte_count = await to_thread_cancellation_barrier(digest_file)
-        else:
-            if checkpoint.source_path != str(resolved) or checkpoint.job_id != self._job_ids_by_transcript.get(rec.id):
-                raise TranscriptPersistenceError("Transcription source changed before asset registration")
-            digest, byte_count = checkpoint.source_digest, resolved.stat().st_size
-        asset = self._transcript_artifacts.add_source_asset(
-            transcript_id=rec.id,
-            source_track="mix",
-            asset_kind=asset_kind,
-            purpose="processing_only",
-            relative_path=relative,
-            sha256=digest,
-            byte_count=byte_count,
-        )
-        return asset.id
+        # The write lock can be held for a long time by another commit, so the
+        # whole registration stays off the event loop.
+        return await to_thread_cancellation_barrier(register)
+
+    async def _release_source_directory(self, transcript_id: str, directory: Path, *, reason: str) -> None:
+        """Purge one job source off the event loop, in crash-recoverable order.
+
+        One worker owns all three steps. A canceled caller therefore never
+        leaves the directory behind between the two durable asset states.
+        """
+
+        def release() -> None:
+            if transcript_id:
+                self._mark_source_assets_purge_pending(transcript_id)
+            remove_tree(directory)
+            if transcript_id:
+                self._mark_source_assets_purged(transcript_id, reason=reason)
+
+        await to_thread_cancellation_barrier(release)
 
     def _mark_source_assets_purge_pending(self, transcript_id: str) -> None:
         for asset in self._transcript_artifacts.list_source_assets(transcript_id):

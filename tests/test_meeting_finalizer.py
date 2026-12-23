@@ -21,7 +21,7 @@ from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import AttemptState, StageUnit
 from src.meeting_analysis import build_analysis_prompt, parse_and_validate_analysis
 from src.meeting_audio_retention import compact_ready_meeting_audio
-from src.meeting_finalizer import MeetingFinalizer, PreparedMeetingTrack
+from src.meeting_finalizer import MeetingFinalizer, MeetingPlaybackError, PreparedMeetingTrack
 from src.provider_transcript import has_speaker_evidence
 from src.runtime.media_tools import require_media_tool
 
@@ -1509,6 +1509,205 @@ async def test_retry_after_a_killed_process_transcribes_only_missing_tracks(monk
 
     assert result["state"] == "ready"
     assert calls == ["microphone", "system"]
+    database._close_all_connections()
+
+
+def _hold_playback_mix(monkeypatch, finalizer):
+    """Pause the real mix until released, and report whether it was canceled."""
+    held = SimpleNamespace(started=asyncio.Event(), release=asyncio.Event(), canceled=False)
+    consolidate = finalizer._consolidate_audio_assets
+
+    async def hold(*args):
+        held.started.set()
+        try:
+            await held.release.wait()
+        except asyncio.CancelledError:
+            held.canceled = True
+            raise
+        return await consolidate(*args)
+
+    monkeypatch.setattr(finalizer, "_consolidate_audio_assets", hold)
+    return held
+
+
+def _final_media(audio_root, meeting_id):
+    names = {path.name for path in (audio_root / meeting_id / "final").iterdir()}
+    return names - {"microphone.work.flac", "system.work.flac"}
+
+
+@pytest.mark.asyncio
+async def test_transcript_is_readable_before_the_playback_mix_but_ready_waits_for_it(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    calls: list[str] = []
+    finalizer = _counting_finalizer(store, audio_root, calls)
+    held = _hold_playback_mix(monkeypatch, finalizer)
+    waiting = asyncio.Event()
+
+    async def progress(status, _amount):
+        if status == "Finishing playback audio":
+            waiting.set()
+
+    run = asyncio.create_task(finalizer.run(meeting_id, progress))
+    await asyncio.wait_for(waiting.wait(), 30)
+
+    detail = store.detail(meeting_id)
+    assert calls == ["microphone", "system"]
+    assert [item["text"] for item in detail["segments"]] == ["Hello", "Hello"]
+    # Neither ready nor a playback asset may be visible before the file is verified.
+    assert detail["state"] == "finalizing"
+    assert detail["audioAssets"] == []
+
+    held.release.set()
+    assert (await run)["state"] == "ready"
+    (mix,) = store.audio_assets(meeting_id)
+    playback = audio_root / mix["relativePath"]
+    assert hashlib.sha256(playback.read_bytes()).hexdigest() == mix["sha256"]
+    assert _final_media(audio_root, meeting_id) == {"playback.opus"}
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_playback_failure_keeps_the_paid_transcript_and_retries_only_the_mix(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    calls: list[str] = []
+    failing = _counting_finalizer(store, audio_root, calls)
+    monkeypatch.setattr(failing, "_consolidate_audio_assets", AsyncMock(side_effect=RuntimeError("disk full")))
+
+    with pytest.raises(MeetingPlaybackError, match="transcript is saved") as error:
+        await failing.run(meeting_id, _no_progress)
+
+    assert str(error.value.__cause__) == "disk full"
+    detail = store.detail(meeting_id)
+    assert detail["state"] == "finalizing"
+    assert [item["text"] for item in detail["segments"]] == ["Hello", "Hello"]
+    assert all((audio_root / item["relativePath"]).is_file() for item in store.audio_chunks(meeting_id, "system"))
+
+    store.transition(meeting_id, "finalization_failed")
+    store.transition(meeting_id, "finalizing")
+    result = await _counting_finalizer(store, audio_root, calls).run(meeting_id, _no_progress)
+
+    assert result["state"] == "ready"
+    assert calls == ["microphone", "system"]
+    assert [item["kind"] for item in store.audio_assets(meeting_id)] == ["playback_mix"]
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_still_leaves_a_complete_playable_recording(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    finalizer = _counting_finalizer(store, audio_root, [])
+    held = _hold_playback_mix(monkeypatch, finalizer)
+
+    async def fail(*_args, **_kwargs):
+        await held.started.wait()
+        asyncio.get_running_loop().call_later(0.05, held.release.set)
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(finalizer, "_transcribe_track", fail)
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        await finalizer.run(meeting_id, _no_progress)
+
+    assert not held.canceled
+    assert [item["kind"] for item in store.audio_assets(meeting_id)] == ["playback_mix"]
+    assert _final_media(audio_root, meeting_id) == {"playback.opus"}
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_during_commit", [False, True])
+async def test_cancel_after_the_transcript_joins_the_mix_and_restart_repeats_no_paid_call(
+    monkeypatch, tmp_path, cancel_during_commit
+):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    calls: list[str] = []
+    finalizer = _counting_finalizer(store, audio_root, calls)
+    held = _hold_playback_mix(monkeypatch, finalizer)
+    waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    async def progress(status, _amount):
+        if status == "Finishing playback audio":
+            waiting.set()
+
+    if cancel_during_commit:
+        commit = finalizer._commit_artifact
+
+        def commit_while_shutting_down(**kwargs):
+            loop.call_soon_threadsafe(run.cancel)
+            threading.Event().wait(0.05)
+            return commit(**kwargs)
+
+        monkeypatch.setattr(finalizer, "_commit_artifact", commit_while_shutting_down)
+    run = asyncio.create_task(finalizer.run(meeting_id, progress))
+    if not cancel_during_commit:
+        await asyncio.wait_for(waiting.wait(), 30)
+        run.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, 30)
+
+    # The canceled run owns no task any more, so the next owner has the files alone.
+    assert held.canceled
+    assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("meeting-")]
+    assert len(store.detail(meeting_id)["segments"]) == 2
+
+    database._close_all_connections()
+    store.recover_interrupted()
+    assert store.get(meeting_id)["state"] == "finalization_failed"
+    store.transition(meeting_id, "finalizing")
+    result = await _counting_finalizer(store, audio_root, calls).run(meeting_id, _no_progress)
+
+    assert result["state"] == "ready"
+    assert calls == ["microphone", "system"]
+    assert [item["kind"] for item in store.audio_assets(meeting_id)] == ["playback_mix"]
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("microphone_fails", [False, True])
+async def test_next_upload_is_encoded_during_the_current_one_and_never_leaks(monkeypatch, tmp_path, microphone_fails):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path, provider="soniox_async")
+    system_ready = asyncio.Event()
+    active = 0
+    uploads: list[str] = []
+
+    class Pipeline(FakePipeline):
+        last_structured_transcript_payload = {"words": [{"text": "Hello", "start": 0.1, "end": 0.4}]}
+
+        async def transcribe_file_direct(self, path: str):
+            nonlocal active
+            active += 1
+            assert active == 1, "provider requests must stay sequential"
+            assert Path(path).stat().st_size > 0
+            uploads.append(Path(path).name.split(".")[1])
+            await asyncio.wait_for(system_ready.wait(), 30)
+            active -= 1
+            if microphone_fails:
+                raise RuntimeError("upload rejected")
+            await super().transcribe_file_direct(path)
+
+    finalizer = MeetingFinalizer(
+        store, audio_root, lambda *, on_transcription, **_kwargs: Pipeline("Hello", on_transcription), AsyncMock()
+    )
+    create = finalizer._create_provider_derivative
+    encoded: list[str] = []
+
+    async def create_and_report(path, *, source, transport):
+        result = await create(path, source=source, transport=transport)
+        encoded.append(source)
+        if source == "system":
+            system_ready.set()
+        return result
+
+    monkeypatch.setattr(finalizer, "_create_provider_derivative", create_and_report)
+    if microphone_fails:
+        with pytest.raises(RuntimeError, match="upload rejected"):
+            await finalizer.run(meeting_id, _no_progress)
+        assert uploads == ["microphone"]
+    else:
+        assert (await finalizer.run(meeting_id, _no_progress))["state"] == "ready"
+        assert uploads == ["microphone", "system"]
+    assert sorted(encoded) == ["microphone", "system"]
+    assert _final_media(audio_root, meeting_id) == {"playback.opus"}
     database._close_all_connections()
 
 

@@ -5,6 +5,7 @@ import App from "./App";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
 import { mediaProgressFor } from "@/lib/media-progress";
+import { preloadRouteChunk } from "@/lib/route-preload";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
@@ -125,6 +126,7 @@ vi.mock("@/pages/Meetings", () => ({
 vi.mock("@/pages/Settings", () => ({ default: () => <input aria-label="Credential" type="password" /> }));
 vi.mock("@/pages/Podcasts", () => ({ default: () => <div>Episode list</div> }));
 vi.mock("@/pages/TranscriptDetail", () => ({ default: () => <div>Reader</div> }));
+vi.mock("@/pages/DebugConsole", () => ({ default: () => <div>Log console</div> }));
 vi.mock("@/pages/not-found", () => ({ default: () => <div>Unknown route</div> }));
 
 function health(ready: boolean) {
@@ -208,6 +210,18 @@ it("drops credential fields between visits and routes only valid meeting paths",
   expect(screen.getByText("Unknown route")).toBeVisible();
   await visit("/settings#settings-language");
   expect(screen.getByLabelText("Credential")).toHaveValue("");
+});
+
+it("shows a preloaded page in the first commit instead of a loading screen", async () => {
+  render(<App />);
+  await settle();
+  await act(async () => {
+    await preloadRouteChunk("/debug");
+  });
+  // No settling here: a lazy boundary would still show its fallback, which
+  // React then keeps for 300 ms.
+  act(() => window.history.pushState(null, "", "/debug"));
+  expect(screen.getByText("Log console")).toBeVisible();
 });
 
 it("does not start the transport before the initial health response", async () => {

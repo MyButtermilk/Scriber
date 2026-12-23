@@ -349,28 +349,49 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
                             str(CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION),
                         ),
                     )
-                segment_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments").fetchone()[0])
-                # FTS5 keeps one small _docsize row per document. The virtual table
-                # itself would load the text of every segment just to compare ids.
-                fts_count = int(
-                    conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts_docsize").fetchone()[0]
-                )
-                needs_fts_rebuild = segment_count != fts_count
-                if not needs_fts_rebuild:
-                    missing_fts = conn.execute(
-                        """
-                        SELECT 1
-                        FROM canonical_transcript_segments s
-                        LEFT JOIN canonical_transcript_segments_fts_docsize f
-                          ON f.id = s.rowid
-                        WHERE f.id IS NULL
-                        LIMIT 1
-                        """
-                    ).fetchone()
-                    # Unique integer rowid bijection: equal counts and zero
-                    # missing base rowids imply zero orphaned FTS rowids.
-                    needs_fts_rebuild = missing_fts is not None
-                if needs_fts_rebuild:
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    @staticmethod
+    def _search_index_matches(conn: sqlite3.Connection) -> bool:
+        segment_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments").fetchone()[0])
+        # FTS5 keeps one small _docsize row per document. The virtual table
+        # itself would load the text of every segment just to compare ids.
+        fts_count = int(conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts_docsize").fetchone()[0])
+        if segment_count != fts_count:
+            return False
+        # Unique integer rowid bijection: equal counts and zero missing base
+        # rowids imply zero orphaned FTS rowids.
+        missing = conn.execute(
+            """
+            SELECT 1
+            FROM canonical_transcript_segments s
+            LEFT JOIN canonical_transcript_segments_fts_docsize f
+              ON f.id = s.rowid
+            WHERE f.id IS NULL
+            LIMIT 1
+            """
+        ).fetchone()
+        return missing is None
+
+    def verify_search_index(self) -> bool:
+        """Compare every segment with its search row and repair drift.
+
+        The commit, its trigger and the versioned migration keep both sides in one
+        transaction, so this only guards against foreign writes. It reads three
+        index-sized scans; a large history made each start wait for them. Run it
+        after startup. Returns whether a rebuild was needed.
+        """
+        conn = self._connect()
+        if self._search_index_matches(conn):
+            return False
+        with self._schema_lock:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                rebuild = not self._search_index_matches(conn)
+                if rebuild:
                     conn.execute("DELETE FROM canonical_transcript_segments_fts")
                     conn.execute(
                         """
@@ -384,6 +405,7 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
             except Exception:
                 conn.rollback()
                 raise
+        return rebuild
 
     @classmethod
     def build_stable_segments(

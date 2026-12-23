@@ -369,6 +369,8 @@
   See [YouTube session handling](providers-and-media.md#youtube-session-handling).
 - `Frontend/client/src/App.tsx`: routes; the six primary user tabs are eager,
   while Debug Console, transcript detail, and not-found surfaces remain lazy.
+  `lib/route-preload.ts` keeps the first two once loaded, so they open without
+  a loading screen.
 - `Frontend/client/src/main.tsx` starts the initial locale catalog and only the
   selected main/tray/overlay module together, then waits for both before React
   renders. Keep the overlay's transparent document markers ahead of its import.
@@ -548,10 +550,10 @@
   Initialize Rustls's existing Ring provider before starting Shell IPC or Tauri
   threads. Reqwest uses `rustls-no-provider`; an updater check must never be
   required before another shell client can construct its TLS transport.
-  Bind the backend's package version and resource directory atomically at the
-  start of desktop setup. Tauri can create WebViews before the setup callback;
-  early backend commands must defer until configured, without probing or
-  spawning. Never use the stable internal Cargo version as an app-version fallback.
+  Bind the backend's package version and resource directory atomically before
+  `tauri::Builder` runs, then start Python on its own thread; the supervisor in
+  setup takes over through the same shared `BackendManager` handle. Early backend
+  commands must defer until configured, without probing or spawning. Never use the stable internal Cargo version as an app-version fallback.
 - `Frontend/src-tauri/src/shell_ipc.rs`: private backend-to-shell named-pipe
   IPC for opt-in native shell work, including text injection, diagnostics, and
   the synchronous Windows fallback-model toast acknowledgement.

@@ -66,6 +66,10 @@ async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => b
     queryClient.prefetchQuery(activeMeetingQuery(queryClient)),
     warmTranscriptHistories(queryClient, isCancelled),
   ]);
+  if (isCancelled()) return;
+  // The reader is the usual next step from every history. Load it before the
+  // log console so opening a transcript does not wait for its code.
+  await preloadRouteChunk("/transcript/")?.catch(() => undefined);
   if (!isCancelled()) {
     void preloadRouteChunk("/debug")?.catch(() => undefined);
   }

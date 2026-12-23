@@ -103,6 +103,12 @@
   Canonical stage evidence binds every input track's PCM hash, samples,
   duration, and timeline origin, including tracks without speech. A projection
   failure must not repeat an already committed provider request.
+- Meeting transcription depends on the verified source tracks, never on the
+  playback mix built from them. The mix may run in parallel, but the Meeting stays
+  `finalizing` until its asset is durable, because an analysis retry publishes
+  `ready` without preparing audio. A mix failure keeps the committed transcript,
+  ends in `finalization_failed`, and its retry must not call the provider. Every
+  exit joins the mix and pending upload encodes before the task slot is released.
 - Startup recovery must preserve workflow phase: only `starting`, `recording`,
   and `paused` become resumable `interrupted` capture. `stopping` and
   `finalizing` become `finalization_failed`, and `analyzing` becomes
@@ -203,6 +209,8 @@
   all task owners have released it, through a durable
   `purge_pending -> purged` transition, and retain a non-sensitive asset
   tombstone. Public transcript metadata must never expose absolute local paths.
+  Run source registration, and the sequence purge-pending, delete, purged, in one
+  worker behind the cancellation barrier, never on the event loop.
 - Failed File and YouTube jobs save an application-authored recovery hint in
   `media_error` and expose it as `mediaError` on detail and history records.
   Keep provider payloads, extractor output, local paths and URLs out of this

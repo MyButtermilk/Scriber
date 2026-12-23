@@ -24,6 +24,25 @@ Already implemented and should not be regressed:
   complete feature/probability parity and German recognition gates. H16 upgrade
   cleanup uses exact obsolete filenames plus a non-recursive empty-directory
   removal; never replace it with wildcard or recursive `numpy.libs` deletion.
+- Backend startup must not read data in proportion to the library. Compare
+  search-index rowids through `_docsize` and covering indexes, find rows of older
+  versions and interrupted imports through their partial indexes, and leave the
+  full id comparison to `verify_search_index()` in the delayed maintenance task.
+- Hash the packaged local-polishing runtime before each spawn, not while the
+  controller is constructed.
+- The frozen launcher redirects bytecode of the application layer to
+  `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
+  `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
+- `hot_path_metrics` stores one offset per marker. The API still returns every
+  pair; do not persist the expanded pairs again.
+- History and search lists must not read transcript bodies. Select the page from
+  `idx_transcripts_type_created_at`, then read list columns through the covering
+  `idx_transcripts_metadata`; add every new list column to that index. Punctuation
+  search reads the indexed text once and falls back to the transcript only for
+  missing or mismatched index rows.
+- Renew prewarmed provider sockets at three quarters of the pool keep-alive, only
+  while a dictation records. Use the empty, unauthenticated OPTIONS request, stop
+  before provider finalization, and wait a full interval after a failed renewal.
 - Cached VAD/analyzer setup.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.
@@ -214,6 +233,14 @@ Already implemented and should not be regressed:
   in the local WebView. Do not restore route-level Suspense blanks for these
   tabs. `AppLayout` must use the existing Wouter router and must not wrap routed
   children in a second keyed Router that remounts the page on every tab change.
+- Render an already loaded module directly instead of through `React.lazy`, which
+  suspends once more and then keeps its fallback for 300 ms. This applies to the
+  main app in `main.tsx` and to the transcript reader and Debug Console, whose
+  code is preloaded after the primary tabs. Keep `lazy` for a page that has not
+  loaded yet and for a failed import, which must reach the error boundary.
+- End `:has()` rules on the scroll viewport in a class, not a bare `div`, `span`,
+  `p` or `*`. Chromium otherwise restyles every such element in a long transcript
+  after each change. `stylesheet-invalidation.test.ts` checks all stylesheets.
 - Frontend Motion packages stay on a React-19-compatible release. The real
   browser smoke treats `element.ref` compatibility warnings and blank samples
   during primary-tab switching as failures.

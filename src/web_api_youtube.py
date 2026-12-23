@@ -754,10 +754,6 @@ class _WebApiYoutubeMixin:
             # playback is unavailable after the canonical commit.
             if rec.status != "processing" and not await self._retain_checkpoint_source(rec):
                 try:
-                    self._mark_source_assets_purge_pending(rec.id)
-                    if out_dir.exists():
-                        await _wa().remove_tree_if_exists(out_dir)
-                        _wa().logger.debug("Cleaned up YouTube download directory")
-                    self._mark_source_assets_purged(rec.id, reason=f"youtube_{rec.status}_task_released")
+                    await self._release_source_directory(rec.id, out_dir, reason=f"youtube_{rec.status}_task_released")
                 except Exception as cleanup_err:
                     _wa().logger.warning("YouTube download cleanup failed (error_type={})", type(cleanup_err).__name__)
