@@ -548,10 +548,10 @@
   Initialize Rustls's existing Ring provider before starting Shell IPC or Tauri
   threads. Reqwest uses `rustls-no-provider`; an updater check must never be
   required before another shell client can construct its TLS transport.
-  Bind the backend's package version and resource directory atomically at the
-  start of desktop setup. Tauri can create WebViews before the setup callback;
-  early backend commands must defer until configured, without probing or
-  spawning. Never use the stable internal Cargo version as an app-version fallback.
+  Bind the backend's package version and resource directory atomically before
+  `tauri::Builder` runs, then start Python on its own thread; the supervisor in
+  setup takes over through the same shared `BackendManager` handle. Early backend
+  commands must defer until configured, without probing or spawning. Never use the stable internal Cargo version as an app-version fallback.
 - `Frontend/src-tauri/src/shell_ipc.rs`: private backend-to-shell named-pipe
   IPC for opt-in native shell work, including text injection, diagnostics, and
   the synchronous Windows fallback-model toast acknowledgement.

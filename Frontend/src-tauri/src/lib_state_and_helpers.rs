@@ -686,7 +686,20 @@ impl Drop for RegistryKey {
     }
 }
 
-pub struct BackendManager {
+/// Shared handle: the thread that starts Python before the desktop is built and
+/// the Tauri-managed state own the same backend. The last handle stops it.
+#[derive(Clone)]
+pub struct BackendManager(Arc<BackendManagerInner>);
+
+impl std::ops::Deref for BackendManager {
+    type Target = BackendManagerInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct BackendManagerInner {
     state: Mutex<BackendState>,
     /// Blocking stop/wait/audio-drain phase. Production uses
     /// `terminate_managed_child`; tests inject a gated seam.
@@ -700,7 +713,7 @@ pub struct BackendManager {
 /// returns early, `Drop` performs the same cleanup so `terminating` can never
 /// remain stuck.
 struct BackendTerminationGuard<'a> {
-    manager: &'a BackendManager,
+    manager: &'a BackendManagerInner,
     generation: u64,
     armed: bool,
 }
@@ -732,7 +745,7 @@ impl BackendManager {
         shell_ipc_config: Option<shell_ipc::ShellIpcConfig>,
         terminator: BackendTerminator,
     ) -> Self {
-        Self {
+        Self(Arc::new(BackendManagerInner {
             terminator,
             state: Mutex::new(BackendState {
                 base_url: base_url(DEFAULT_PORT),
@@ -750,9 +763,11 @@ impl BackendManager {
                 terminating: None,
                 termination_generation: 0,
             }),
-        }
+        }))
     }
+}
 
+impl BackendManagerInner {
     /// Detaches the managed child under the caller's lock, releases the lock
     /// for the blocking stop (graceful HTTP shutdown, child wait, kill path,
     /// and both audio-sidecar drains), then re-acquires it to finalize. The
@@ -834,7 +849,7 @@ impl BackendManager {
 
     fn ensure_started(&self) -> BackendStatus {
         // Phase 1: snapshot under lock, then release before the blocking health check.
-        let (port, force_managed, child_pid, access) = {
+        let (port, force_managed, child_pid, starting, access) = {
             let mut state = lock_unpoisoned(&self.state);
             if state.launch_config.is_none() {
                 return status_from_state(&state, false);
@@ -849,6 +864,7 @@ impl BackendManager {
                 state.port,
                 force_managed_backend(),
                 state.child.as_ref().map(Child::id),
+                state.started_at.is_some(),
                 BackendAccess {
                     base_url: state.base_url.clone(),
                     session_token: state.session_token.clone(),
@@ -860,10 +876,15 @@ impl BackendManager {
         // Phase 2: blocking probes outside the lock. A public health response alone
         // cannot prove that an existing process belongs to this shell instance: a
         // stale Scriber backend can occupy the default port with a different token.
-        // Skip the blocking TCP probe on cold start when we are forced to spawn our
-        // own managed child and none exists yet.
-        let health = if child_pid.is_none() && force_managed {
+        // Skip the TCP probe on cold start when we must spawn our own child or
+        // nothing listens: Windows retries a refused loopback connection, so the
+        // probe would only spend its whole timeout before Python can start.
+        let health = if child_pid.is_none() && (force_managed || port_appears_free(port)) {
             false
+        } else if starting {
+            // Until Python listens, every attempt runs into this limit. Keep it
+            // short so that readiness is noticed soon after it is reached.
+            health_ready_within(port, STARTING_BACKEND_CONNECT_TIMEOUT)
         } else {
             health_ready(port)
         };

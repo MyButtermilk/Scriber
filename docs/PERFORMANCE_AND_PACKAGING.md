@@ -115,6 +115,41 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Backend startup and timing reports (2026-12-23)
+
+Measured on one Windows 11 workstation with a copy of a real library (635 MB,
+6,956 transcripts, 5,000 timing reports). Process start to `/api/health`, through
+the layered launcher in the development virtual environment, old and new
+alternating, medians of seven:
+
+| Start | Before | After |
+| --- | ---: | ---: |
+| Database not in the file cache | 3,930 ms | 1,450 ms |
+| Database cached | 2,234 ms | 1,415 ms |
+
+- Startup compared every search row with its transcript and paged through the
+  complete file/YouTube history. It now reads index pages only; the full
+  comparison runs 60 seconds later.
+- The application layer was recompiled on each start because its directory may not
+  receive `.pyc` files. A cache in the data directory saves about 460 ms per start
+  (1,521 to 1,060 ms) and costs about 400 ms once after an update. In a locally
+  frozen backend with an empty library the medians were 1,597 ms without and
+  1,246 ms with the cache, and 2,355 ms for the start that fills it (5 MB).
+- Hashing the 88 MB local-polishing runtime took about 150 ms of each start. Every
+  spawn verifies it anyway. This is not part of the table.
+- The first start with a new version builds three partial indexes. It took 5,277 ms
+  instead of 2,873 ms in this comparison.
+- Timing reports shrank from 256.9 to 8.6 MB. About 246 MB become free pages that
+  later transcripts reuse; the file itself does not shrink. During this maintenance
+  1,370 health requests stayed below 30 ms.
+- The shell now starts Python before it builds the desktop and polls a starting
+  backend with a 50 ms connect limit. This gain and the start of the
+  complete installed app are not measured yet.
+- History pages and search were below 65 ms with cached data and stay unchanged.
+
+Use a short connect timeout when timing a start. Windows retries a refused loopback
+connection every 500 ms, which rounds results to half seconds.
+
 ### History, live capture and transcript review (2026-12-12)
 
 Compared the application at `e98a1105` with the refactored working tree on

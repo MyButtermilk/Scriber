@@ -1,4 +1,4 @@
-impl Drop for BackendManager {
+impl Drop for BackendManagerInner {
     fn drop(&mut self) {
         let state = lock_unpoisoned(&self.state);
         if state.terminating.is_some() {

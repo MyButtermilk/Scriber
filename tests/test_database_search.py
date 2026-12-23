@@ -755,6 +755,7 @@ def test_database_migrates_existing_nonempty_summary_to_markdown(monkeypatch, tm
         database.save_transcript(_summary_record("legacy", "## Legacy summary", "markdown"))
         database._close_all_connections()
         with sqlite3.connect(db_path) as conn:
+            conn.execute("DROP INDEX idx_transcripts_legacy_summary_format")
             conn.execute("ALTER TABLE transcripts DROP COLUMN summary_format")
 
         database.init_database()
@@ -817,3 +818,81 @@ def test_summary_projection_change_needs_a_new_version():
     html = "<section><h2>Plan &amp; Kosten</h2><ul><li>Erstens</li><li>Zweitens</li></ul></section>"
     projection = (summary_visible_text(html, "html"), summary_visible_text("## Plan\n\n- **Erstens**", "markdown"))
     assert (SUMMARY_VISIBLE_TEXT_VERSION, projection) == ("1", ("Plan & Kosten\nErstens\nZweitens", "Plan\nErstens"))
+
+
+@pytest.fixture
+def startup_db(monkeypatch, tmp_path):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    database.init_database()
+    yield tmp_path / "transcripts.db"
+    database._close_all_connections()
+
+
+def _save(record_id: str, **fields) -> None:
+    record = {"id": record_id, "title": record_id, "status": "completed", "type": "file", "content": record_id}
+    database.save_transcript({**record, **fields})
+
+
+def test_startup_does_not_scan_the_transcript_table(startup_db):
+    for index in range(20):
+        _save(f"record-{index}")
+    conn = database._get_connection()
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        database.init_database()
+    finally:
+        conn.set_trace_callback(None)
+
+    scans = []
+    for statement in statements:
+        if statement.lstrip().split(None, 1)[0].upper() not in {"SELECT", "UPDATE", "DELETE", "INSERT"}:
+            continue
+        for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}"):
+            detail = str(row[-1])
+            if detail in {"SCAN transcripts", "SCAN t"}:
+                scans.append((detail, statement))
+    assert scans == []
+
+
+def test_startup_still_upgrades_summaries_of_older_versions(startup_db):
+    _save("old", summary="Old summary")
+    _save("plain")
+    conn = database._get_connection()
+    with conn:
+        conn.execute("UPDATE transcripts SET summary_format = '', summary_status = 'idle' WHERE id = 'old'")
+
+    database.init_database()
+
+    row = conn.execute("SELECT summary_format, summary_status FROM transcripts WHERE id = 'old'").fetchone()
+    assert row["summary_format"] != ""
+    assert row["summary_status"] == "completed"
+    assert conn.execute("SELECT summary_status FROM transcripts WHERE id = 'plain'").fetchone()[0] == "idle"
+
+
+def test_search_index_check_repairs_swapped_ids_that_startup_skips(startup_db):
+    _save("first")
+    _save("second")
+    assert database.verify_search_index() is False
+    conn = database._get_connection()
+    with conn:
+        conn.execute("UPDATE transcripts_fts SET id = 'foreign', content = 'foreign' WHERE id = 'second'")
+
+    assert database.verify_search_index() is True
+
+    assert [item["id"] for item in database.search_transcript_metadata("second")["items"]] == ["second"]
+    assert database.verify_search_index() is False
+
+
+def test_interrupted_imports_exclude_ordinary_history(startup_db):
+    _save("queued-file", status="processing", step="Queued")
+    _save("queued-youtube", type="youtube", status="processing", step="Queued (2 ahead)")
+    _save("half-deleted", status="stopped", step="Deleting")
+    _save("completed", step="Completed")
+    _save("transcribing", status="processing", step="Transcribing")
+    _save("dictation", type="mic", status="processing", step="Queued")
+
+    found = {item["id"] for item in database.load_interrupted_imports()}
+
+    assert found == {"queued-file", "queued-youtube", "half-deleted"}

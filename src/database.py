@@ -119,6 +119,64 @@ def _ensure_history_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(f"CREATE INDEX {name} ON transcripts({definition})")
 
 
+def _fts_rowids_match(conn: sqlite3.Connection) -> bool:
+    total_rows = conn.execute("SELECT COUNT(*) AS c FROM transcripts").fetchone()["c"]
+    # FTS5 keeps one small _docsize row per document.
+    total_fts = conn.execute("SELECT COUNT(*) AS c FROM transcripts_fts_docsize").fetchone()["c"]
+    if total_rows != total_fts:
+        return False
+    # With equal counts and every parent rowid present, no orphan can exist. The
+    # covering index keeps this away from the pages that hold the transcripts.
+    missing = conn.execute(
+        """
+        SELECT 1
+        FROM transcripts t INDEXED BY idx_transcripts_created_at
+        LEFT JOIN transcripts_fts_docsize f ON f.id = t.rowid
+        WHERE f.id IS NULL
+        LIMIT 1
+        """
+    ).fetchone()
+    return missing is None
+
+
+def _rebuild_fts(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM transcripts_fts")
+    conn.execute(
+        """
+        INSERT INTO transcripts_fts(rowid, id, title, content, summary, channel)
+        SELECT rowid, id, title, content,
+               scriber_summary_text(summary, summary_format), channel
+        FROM transcripts
+        """
+    )
+
+
+def verify_search_index() -> bool:
+    """Compare the stored id of every search row and repair drift.
+
+    This reads one page per transcript, which took most of a second when the file
+    was not cached. Run it after startup. Returns whether a rebuild was needed.
+    """
+    conn = _get_connection()
+    drifted = """
+        SELECT 1
+        FROM transcripts t INDEXED BY idx_transcripts_created_at
+        LEFT JOIN transcripts_fts f ON f.rowid = t.rowid
+        WHERE f.id IS NOT t.id
+        LIMIT 1
+    """
+    if _fts_rowids_match(conn) and conn.execute(drifted).fetchone() is None:
+        return False
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        # A writer may have changed the tables between the two checks.
+        if _fts_rowids_match(conn) and conn.execute(drifted).fetchone() is None:
+            return False
+        _rebuild_fts(conn)
+    logger.warning("Transcript search index was out of step and has been rebuilt")
+    return True
+
+
 def init_database() -> None:
     """Initialize the database schema."""
     with _get_connection() as conn:
@@ -175,6 +233,24 @@ def init_database() -> None:
             conn.execute("ALTER TABLE transcripts ADD COLUMN summary_updated_at TEXT DEFAULT ''")
         if "summary_format" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN summary_format TEXT DEFAULT 'markdown'")
+        # Rows from older versions still need the two updates below. These columns
+        # follow the transcript body, so finding such rows by scanning would read
+        # every transcript on each start. SQLite maintains the partial indexes for
+        # every writer, including an older Scriber; normally they are empty.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transcripts_legacy_summary_format
+            ON transcripts(id) WHERE COALESCE(summary_format, '') = ''
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transcripts_legacy_summary_status
+            ON transcripts(id)
+            WHERE COALESCE(summary, '') <> '' AND COALESCE(summary_status, 'idle') IN ('', 'idle')
+        """)
+        # Startup recovery looks for the few imports that never finished.
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_transcripts_unfinished
+            ON transcripts(type, id) WHERE (status = 'processing' OR step = 'Deleting')
+        """)
         conn.execute(
             """
             UPDATE transcripts
@@ -209,23 +285,9 @@ def init_database() -> None:
             )
             """
         )
-        # Keep FTS in sync if needed. Short-circuit once a mismatch is found;
-        # when row counts match and every base (rowid, id) exists in FTS, the
-        # unique rowid mapping is a bijection so no orphan FTS row can exist.
-        total_rows = conn.execute("SELECT COUNT(*) AS c FROM transcripts").fetchone()["c"]
-        total_fts = conn.execute("SELECT COUNT(*) AS c FROM transcripts_fts_docsize").fetchone()["c"]
-        needs_fts_rebuild = total_rows != total_fts
-        if not needs_fts_rebuild:
-            fts_missing_row = conn.execute(
-                """
-                SELECT 1
-                FROM transcripts t
-                LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
-                WHERE f.rowid IS NULL
-                LIMIT 1
-                """
-            ).fetchone()
-            needs_fts_rebuild = fts_missing_row is not None
+        # Every writer shares the parent's rowid. Compare the two rowid sets through
+        # small index pages only; verify_search_index() checks the stored ids later.
+        needs_fts_rebuild = not _fts_rowids_match(conn)
         # Writers keep the summary projection current. Comparing it parses the HTML
         # of every summary, so do that only once per projection version.
         conn.execute("CREATE TABLE IF NOT EXISTS search_index_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -249,15 +311,7 @@ def init_database() -> None:
             ).fetchone()
             needs_fts_rebuild = fts_content_mismatch is not None
         if needs_fts_rebuild:
-            conn.execute("DELETE FROM transcripts_fts")
-            conn.execute(
-                """
-                INSERT INTO transcripts_fts(rowid, id, title, content, summary, channel)
-                SELECT rowid, id, title, content,
-                       scriber_summary_text(summary, summary_format), channel
-                FROM transcripts
-                """
-            )
+            _rebuild_fts(conn)
         if not projection_is_current:
             conn.execute(
                 """INSERT INTO search_index_metadata(key, value) VALUES ('summary_projection_version', ?)
@@ -569,6 +623,25 @@ def load_transcript_metadata() -> list[dict]:
             return _transcript_rows(conn, f"SELECT {_METADATA_COLUMNS} FROM transcripts t ORDER BY t.created_at DESC")
     except Exception as exc:
         logger.error(f"Failed to load transcript metadata: {exc}")
+        return []
+
+
+def load_interrupted_imports() -> list[dict]:
+    """Metadata of file and YouTube imports left queued or half deleted by the last run."""
+    try:
+        with _get_connection() as conn:
+            return _transcript_rows(
+                conn,
+                f"""
+                SELECT {_METADATA_COLUMNS} FROM transcripts t INDEXED BY idx_transcripts_unfinished
+                WHERE (status = 'processing' OR step = 'Deleting')
+                  AND t.type IN ('file', 'youtube')
+                  AND (t.step = 'Deleting' OR substr(t.step, 1, 6) = 'Queued')
+                ORDER BY t.type, t.created_at DESC, t.id DESC
+                """,
+            )
+    except Exception as exc:
+        logger.error("Failed to load interrupted imports (error_type={})", type(exc).__name__)
         return []
 
 

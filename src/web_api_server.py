@@ -371,11 +371,34 @@ async def _background_init(controller: ScriberWebController) -> None:
                 break
             await asyncio.sleep(retry_delay)
 
+    async def _maintain_database() -> None:
+        # Nothing here is a prerequisite: writers keep the search indexes in step.
+        # The checks read tens of megabytes, so leave the first recordings and
+        # history pages alone and run one step after the other.
+        await asyncio.sleep(_DATABASE_MAINTENANCE_DELAY_SECONDS)
+        for verify in (_wa().db.verify_search_index, controller._transcript_artifacts.verify_search_index):
+            if controller._shutting_down:
+                return
+            try:
+                await asyncio.to_thread(verify)
+            except Exception as e:
+                _wa().logger.warning("Search index check failed ({})", type(e).__name__)
+        try:
+            compact = controller._latency_metrics_store.compact_expanded_reports
+            while not controller._shutting_down:
+                if not await asyncio.to_thread(compact):
+                    break
+                # Small transactions leave the writer lock to a dictation in between.
+                await asyncio.sleep(0.05)
+        except Exception as e:
+            _wa().logger.warning("Timing report compaction failed ({})", type(e).__name__)
+
     background_tasks = [
         _sync_idle_mic_prewarm(),
         _load_startup_data(),
         _prewarm_overlay(),
         _prewarm_provider_http_transport(),
+        _maintain_database(),
     ]
     if _wa()._prewarm_models_on_startup():
         background_tasks.append(_prewarm_models())
@@ -390,6 +413,7 @@ async def _background_init(controller: ScriberWebController) -> None:
 
 
 _STARTUP_JOB_SCAN_RETRY_SECONDS = (2.0, 10.0, 30.0)
+_DATABASE_MAINTENANCE_DELAY_SECONDS = 60.0
 
 _PREWARM_RUNTIME_MODULES: dict[str, str] = {
     "soniox": "pipecat.services.soniox.stt",

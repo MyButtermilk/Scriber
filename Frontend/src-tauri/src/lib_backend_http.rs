@@ -89,10 +89,10 @@ fn start_backend_supervisor(app: AppHandle) {
             }
             let sleep_interval = if !status.ready {
                 not_ready_ticks = not_ready_ticks.saturating_add(1);
-                if not_ready_ticks <= 20 {
+                // Cover a slow start after a cold boot at full rate: the global
+                // hotkey is registered on the first ready tick.
+                if not_ready_ticks <= 100 {
                     Duration::from_millis(50)
-                } else if not_ready_ticks <= 40 {
-                    Duration::from_millis(100)
                 } else {
                     Duration::from_millis(250)
                 }
@@ -1229,9 +1229,15 @@ fn runtime_identity_ready(value: &Value) -> bool {
     value.get("apiVersion").is_some() && value.get("runtimeMode").is_some()
 }
 
+const STARTING_BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
+
 fn health_ready(port: u16) -> bool {
+    health_ready_within(port, Duration::from_millis(250))
+}
+
+fn health_ready_within(port: u16, connect_timeout: Duration) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
         return false;
     };
     let _ = stream.set_nodelay(true);

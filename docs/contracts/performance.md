@@ -24,6 +24,17 @@ Already implemented and should not be regressed:
   complete feature/probability parity and German recognition gates. H16 upgrade
   cleanup uses exact obsolete filenames plus a non-recursive empty-directory
   removal; never replace it with wildcard or recursive `numpy.libs` deletion.
+- Backend startup must not read data in proportion to the library. Compare
+  search-index rowids through `_docsize` and covering indexes, find rows of older
+  versions and interrupted imports through their partial indexes, and leave the
+  full id comparison to `verify_search_index()` in the delayed maintenance task.
+- Hash the packaged local-polishing runtime before each spawn, not while the
+  controller is constructed.
+- The frozen launcher redirects bytecode of the application layer to
+  `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
+  `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
+- `hot_path_metrics` stores one offset per marker. The API still returns every
+  pair; do not persist the expanded pairs again.
 - Cached VAD/analyzer setup.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.

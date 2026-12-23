@@ -1218,30 +1218,9 @@ class _WebApiJobsRecoveryMixin:
         """Retry known rollbacks and deletions. Only discover unknown parents at startup."""
 
         if discover:
-            for transcript_type in ("file", "youtube"):
-                offset = 0
-                while True:
-                    page = await asyncio.to_thread(
-                        _wa().db.load_transcript_metadata_page,
-                        transcript_type=transcript_type,
-                        offset=offset,
-                        limit=100,
-                        include_incomplete=True,
-                    )
-                    items = list(page.get("items", [])) if isinstance(page, dict) else []
-                    for item in items:
-                        if isinstance(item, dict) and (
-                            (
-                                str(item.get("status", "")).lower() == "processing"
-                                and str(item.get("step", "")).startswith("Queued")
-                            )
-                            or str(item.get("step", "")) == "Deleting"
-                        ):
-                            rec = self._record_from_persisted_data(item)
-                            self._startup_orphan_admissions.setdefault(rec.id, rec)
-                    if not items or not bool(page.get("hasMore")):
-                        break
-                    offset += len(items)
+            for item in await asyncio.to_thread(_wa().db.load_interrupted_imports):
+                rec = self._record_from_persisted_data(item)
+                self._startup_orphan_admissions.setdefault(rec.id, rec)
 
         swept = 0
         for rec in tuple(self._startup_orphan_admissions.values()):

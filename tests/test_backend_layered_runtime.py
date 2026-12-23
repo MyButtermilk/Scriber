@@ -18,7 +18,9 @@ from backend_runtime.contract import (
     RUNTIME_REQUIRED_IMPORTS,
 )
 from backend_runtime.launcher import (
+    BYTECODE_CACHE_DIRECTORY_NAME,
     LayerValidationError,
+    _enable_bytecode_cache,
     validate_application_layer,
     validate_runtime_layer,
 )
@@ -140,6 +142,12 @@ def test_physical_application_import_check_is_repeatable_without_bytecode(
     command = command.replace("import sys;", "import sys; sys.argv_orig=list(sys.argv);")
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
+    data_dir = tmp_path / "data"
+    cache_root = data_dir / BYTECODE_CACHE_DIRECTORY_NAME
+    stale = cache_root / ("0" * 24)
+    stale.mkdir(parents=True)
+    (cache_root / "unrelated").mkdir()
+    env["SCRIBER_DATA_DIR"] = str(data_dir)
 
     for _attempt in range(2):
         result = subprocess.run(
@@ -160,6 +168,30 @@ def test_physical_application_import_check_is_repeatable_without_bytecode(
     assert not any(
         path.name == "__pycache__" or path.suffix in {".pyc", ".pyo"} for path in (runtime_root / "app").rglob("*")
     )
+    # Compiled modules live beside the user data, bound to this exact manifest.
+    key = _sha256(runtime_root / "app" / "app-layer-manifest.json")[:24]
+    assert {path.name for path in cache_root.iterdir()} == {key, "unrelated"}
+    assert any(path.name.startswith("backend_worker.") for path in (cache_root / key).rglob("*.pyc"))
+
+
+def test_bytecode_cache_is_optional(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    app_root = tmp_path / "app"
+    app_root.mkdir()
+    (app_root / "app-layer-manifest.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+
+    # First run: the application itself creates and migrates the data directory.
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(data_dir))
+    assert _enable_bytecode_cache(app_root) is None
+    assert not data_dir.exists()
+
+    data_dir.mkdir()
+    (data_dir / BYTECODE_CACHE_DIRECTORY_NAME).write_text("not a directory", encoding="utf-8")
+    assert _enable_bytecode_cache(app_root) is None
+    assert sys.pycache_prefix is None
+    assert sys.dont_write_bytecode is True
 
 
 @pytest.fixture(scope="module")

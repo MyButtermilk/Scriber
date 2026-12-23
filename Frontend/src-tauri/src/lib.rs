@@ -320,7 +320,26 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         None
     };
     let backend_manager = BackendManager::new(backend_shell_ipc_config);
-    write_shell_log("early backend ensure deferred until Tauri setup completes");
+    // Bind the launch inputs before any WebView exists, then start Python on its
+    // own thread. Building the desktop takes about a second after a cold boot,
+    // and the backend does not depend on it. The supervisor takes over in setup;
+    // the state lock keeps the two from starting a second process.
+    match backend_manager.configure_launch(
+        context.package_info().version.to_string(),
+        tauri::utils::platform::resource_dir(context.package_info(), &tauri::Env::default()).ok(),
+    ) {
+        Ok(()) => {
+            let early_manager = backend_manager.clone();
+            std::thread::spawn(move || {
+                let status = early_manager.ensure_started();
+                write_shell_log(&format!(
+                    "early backend ensure finished before desktop setup running={}",
+                    status.running
+                ));
+            });
+        }
+        Err(err) => write_shell_log(&format!("early backend launch unavailable: {err}")),
+    }
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
@@ -368,13 +387,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .manage(export_dialog::MeetingExportRegistry::default())
         .manage(backend_manager)
         .setup(move |app| {
-            // WebViews may invoke commands even before setup finishes. Publish
-            // both launch inputs atomically before any window is revealed;
-            // earlier requests remain deferred by BackendManager's guards.
-            app.state::<BackendManager>().configure_launch(
-                app.package_info().version.to_string(),
-                app.path().resource_dir().ok(),
-            )?;
             configure_desktop_shell(app)?;
             schedule_initial_main_window_reveal_fallback(app.handle().clone());
             if let Some(request) = initial_youtube_deep_link.as_ref() {
@@ -400,8 +412,8 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             }
             start_single_instance_show_listener(app.handle().clone());
             native_overlay::set_app_handle(app.handle().clone());
-            // Launch inputs and shell state are ready. Let Python start on the
-            // supervisor thread while the hidden overlay and autostart finish.
+            // Shell state is ready. Watch the backend on the supervisor thread
+            // while the hidden overlay and autostart finish.
             start_backend_supervisor(app.handle().clone());
             match native_overlay::create_overlay_window(app) {
                 Ok(()) => write_shell_log("native overlay hidden window precreated"),
@@ -411,7 +423,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             }
             apply_desktop_autostart_preference(app.handle());
             write_shell_log(
-                "setup backend ensure and global hotkey registration deferred to supervisor",
+                "setup backend supervision and global hotkey registration deferred to supervisor",
             );
             let native_events_handle =
                 start_native_device_event_monitor_for_app(app.handle().clone());

@@ -2334,37 +2334,23 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
         source.unlink()
         upload_dir.rmdir()
     parent_present = crash_after != "parent"
-    ordinary_id = f"ordinary-completed-{crash_after}"
     events: list[str] = []
     parent_deletes: list[str] = []
     real_delete_jobs = store.delete_by_transcript_id
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        assert include_incomplete is True
-        items = []
-        if transcript_type == "file":
-            if parent_present:
-                items.append(
-                    {
-                        "id": transcript_id,
-                        "title": "sample.wav",
-                        "status": "stopped",
-                        "type": "file",
-                        "step": "Deleting",
-                        "sourceUrl": str(source),
-                    }
-                )
-            items.append(
-                {
-                    "id": ordinary_id,
-                    "title": "keep.txt",
-                    "status": "completed",
-                    "type": "file",
-                    "step": "Completed",
-                    "sourceUrl": "",
-                }
-            )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        if not parent_present:
+            return []
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "stopped",
+                "type": "file",
+                "step": "Deleting",
+                "sourceUrl": str(source),
+            }
+        ]
 
     def delete_jobs(value):
         events.append("job")
@@ -2391,7 +2377,7 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
             "sourceUrl": str(source),
         }
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "get_transcript", get_parent)
     monkeypatch.setattr(web_api.db, "transcript_exists_or_raise", lambda _value: parent_present)
     monkeypatch.setattr(web_api.db, "delete_transcript", delete_parent)
@@ -2417,7 +2403,7 @@ async def test_delete_orders_job_source_parent_and_survives_each_crash_window(
     assert store.get_by_transcript_id(transcript_id) is None
     assert not source.exists()
     assert parent_present is False
-    assert ordinary_id not in parent_deletes
+    assert set(parent_deletes) <= {transcript_id}
     assert transcript_id not in ctl._startup_orphan_admissions
     assert transcript_id not in ctl._running_tasks
     file_provider.assert_not_awaited()
@@ -2900,28 +2886,19 @@ async def test_startup_resume_sweeps_file_parent_without_any_job(monkeypatch, tm
     sample_file.write_bytes(b"RIFF....WAVEfmt ")
     deleted_parents: list[str] = []
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        assert offset == 0
-        assert limit > 0
-        assert include_incomplete is True
-        assert exclude_ids == ()
-        items = (
-            [
-                {
-                    "id": transcript_id,
-                    "title": "sample.wav",
-                    "status": "processing",
-                    "type": "file",
-                    "step": "Queued",
-                    "sourceUrl": str(sample_file),
-                }
-            ]
-            if transcript_type == "file"
-            else []
-        )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "processing",
+                "type": "file",
+                "step": "Queued",
+                "sourceUrl": str(sample_file),
+            }
+        ]
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda value: deleted_parents.append(value) or True)
 
     await ctl.resume_pending_jobs(recover_running=True)
@@ -3051,22 +3028,17 @@ async def test_startup_orphan_read_failure_is_retried_until_absence_is_confirmed
     deleted_parents: list[str] = []
     lookups = 0
 
-    def metadata_page(*, transcript_type, offset, limit, include_incomplete, exclude_ids=()):
-        items = (
-            [
-                {
-                    "id": transcript_id,
-                    "title": "sample.wav",
-                    "status": "processing",
-                    "type": "file",
-                    "step": "Queued",
-                    "sourceUrl": str(sample_file),
-                }
-            ]
-            if transcript_type == "file"
-            else []
-        )
-        return {"items": items, "hasMore": False, "total": len(items)}
+    def interrupted_imports():
+        return [
+            {
+                "id": transcript_id,
+                "title": "sample.wav",
+                "status": "processing",
+                "type": "file",
+                "step": "Queued",
+                "sourceUrl": str(sample_file),
+            }
+        ]
 
     def transient_lookup(_transcript_id):
         nonlocal lookups
@@ -3075,7 +3047,7 @@ async def test_startup_orphan_read_failure_is_retried_until_absence_is_confirmed
             raise OSError("read unavailable")
         return None
 
-    monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", metadata_page)
+    monkeypatch.setattr(web_api.db, "load_interrupted_imports", interrupted_imports)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda value: deleted_parents.append(value) or True)
     monkeypatch.setattr(store, "get_by_transcript_id", transient_lookup)
 

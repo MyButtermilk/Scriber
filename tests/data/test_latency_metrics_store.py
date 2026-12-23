@@ -1,4 +1,6 @@
 import gc
+import itertools
+import json
 import sqlite3
 import weakref
 
@@ -138,3 +140,50 @@ def test_latency_metrics_store_ignores_non_finite_or_corrupt_values(tmp_path):
     loaded = store.latest(limit=1)[0]
     assert loaded.total_ms == 0.0
     assert loaded.segments == {"valid": 1.0}
+
+
+def _marker_segments(count: int) -> dict[str, float]:
+    offsets = {f"marker_{index}_done": index * 7.25 for index in range(count)}
+    return {
+        f"{source}_to_{target}_ms": end - start
+        for (source, start), (target, end) in itertools.combinations(offsets.items(), 2)
+    }
+
+
+def test_latency_metrics_store_keeps_offsets_instead_of_every_marker_pair(tmp_path):
+    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+    segments = {**_marker_segments(40), "provider_reported_ms": 12.5}
+
+    store.record("session", segments)
+
+    stored = store._connect().execute("SELECT segments_json FROM hot_path_metrics").fetchone()[0]
+    assert len(stored) < len(json.dumps(segments)) / 10
+    restored = store.latest(limit=1)[0].segments
+    assert list(restored) == list(segments)
+    assert restored == pytest.approx(segments)
+
+
+def test_latency_metrics_store_never_packs_inconsistent_segments(tmp_path):
+    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+    segments = _marker_segments(5)
+    segments["marker_1_done_to_marker_2_done_ms"] += 1.0
+
+    store.record("session", segments)
+
+    assert store.latest(limit=1)[0].segments == pytest.approx(segments)
+
+
+def test_latency_metrics_store_compacts_reports_of_older_versions(tmp_path):
+    store = LatencyMetricsStore(db_path=tmp_path / "metrics.db")
+    segments = _marker_segments(40)
+    conn = store._connect()
+    for index in range(5):
+        store.record(f"old-{index}", {"a_to_b_ms": 1.0})
+    with conn:
+        conn.execute("UPDATE hot_path_metrics SET segments_json = ?", (json.dumps(segments),))
+
+    assert [store.compact_expanded_reports(batch=2) for _ in range(4)] == [2, 2, 1, 0]
+
+    assert conn.execute("SELECT MAX(length(segments_json)) FROM hot_path_metrics").fetchone()[0] < 8192
+    for metric in store.latest(limit=5):
+        assert metric.segments == pytest.approx(segments)
