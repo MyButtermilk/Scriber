@@ -115,6 +115,34 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Frozen event loop while ONNX Runtime loads (2026-12-23)
+
+ONNX Runtime enumerates graphics adapters while its extension module is
+initialized, with the GIL held. If the discrete GPU of a laptop is asleep, this
+waits for the GPU. The backend answered no hotkey and no request meanwhile, although
+a worker thread did the import. `src/runtime/onnx_import.py` waits for the GPU through
+ctypes, which releases the GIL, and imports ONNX Runtime right after that.
+
+Measured on one laptop with an integrated and a discrete GPU, with the frozen backend of
+v0.5.179 and its application layer before and after the change. Models and the Azure MAI
+module are preloaded as with Always On, the library is empty. Longest wait for
+`/api/health` in the first three seconds after the backend became ready:
+
+| Runs | Before | After |
+| --- | ---: | ---: |
+| GPU idle for 9 s (two each) | 1,636 and 522 ms | 40 and 71 ms |
+| Runs in close succession (four each) | 503 to 528 ms | 45 to 54 ms |
+
+- The GPU sleeps again within a second. Waking it early and importing later gains
+  nothing.
+- Waking it beside other heavy imports froze the loop for about one second, presumably
+  through the Windows loader lock. Load ONNX Runtime first.
+- Asking whether local ASR is available no longer loads its runtime. This affects the
+  Meetings and Settings pages when Always On is off. The first `/api/meeting-profiles`
+  answer took 24 instead of 649 ms in the frozen backend (one run each).
+- `platform.uname()` runs a WMI query that aiohttp needs during its import. Starting it
+  on a thread first reduced `import src.web_api` from 712 to 649 ms (median of 15).
+
 ### Backend startup and timing reports (2026-12-23)
 
 Measured on one Windows 11 workstation with a copy of a real library (635 MB,

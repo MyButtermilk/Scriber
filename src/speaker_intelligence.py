@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from aiohttp import ClientSession
 
+from src.runtime.onnx_import import load_onnxruntime
 from src.runtime.paths import data_dir
 
 MODEL_REVISION = "abea38bae76873d0842509a54f8fbe6c8b5b5fe6"
@@ -138,9 +139,7 @@ class WeSpeakerModel:
                 if digest.hexdigest() != MODEL_SHA256:
                     self.verification_path.unlink(missing_ok=True)
                     raise ValueError("The optional WeSpeaker model checksum is invalid.")
-                import onnxruntime as ort
-
-                self._session = ort.InferenceSession(str(self.path), providers=["CPUExecutionProvider"])
+                self._session = load_onnxruntime().InferenceSession(str(self.path), providers=["CPUExecutionProvider"])
             return self._session
 
     async def extract(self, path: Path, start_ms: int, end_ms: int) -> list[float]:

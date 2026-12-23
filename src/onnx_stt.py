@@ -11,6 +11,7 @@ Supported Models:
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -35,6 +36,7 @@ from src import cohere_model as cohere
 from src.onnx_catalog import DEFAULT_MODEL, ONNX_MODELS, ModelBusyError, model_metadata
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, wav_pcm_transcode_args
 from src.runtime.media_tools import require_media_tool
+from src.runtime.onnx_import import load_onnxruntime
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
 
 # Lazy imports to avoid startup delay if onnx-asr not installed
@@ -78,6 +80,7 @@ def _get_onnx_asr():
     global _onnx_asr
     if _onnx_asr is None:
         try:
+            load_onnxruntime()
             import onnx_asr
 
             _onnx_asr = onnx_asr
@@ -89,11 +92,16 @@ def _get_onnx_asr():
 
 
 def is_onnx_available() -> bool:
-    """Check if onnx-asr library is available."""
-    try:
-        _get_onnx_asr()
+    """Check whether this build contains local ASR, without loading its runtime.
+
+    Pages ask this for users who never select the provider. Loading takes up to
+    two seconds.
+    """
+    if _onnx_asr is not None:
         return True
-    except ImportError:
+    try:
+        return all(importlib.util.find_spec(name) is not None for name in ("onnx_asr", "onnxruntime"))
+    except ImportError, ValueError:
         return False
 
 
@@ -942,6 +950,7 @@ def _open_recognizer(model_name: str, q_label: str, quantization: str | None, us
         except OSError:
             # File-system exceptions can contain a user name or local path.
             raise ValueError(cohere.VERIFICATION_ERROR) from None
+        load_onnxruntime()
         from src.cohere_transcribe import CohereTranscribe
 
         return CohereTranscribe(root, quantization=q_label)
