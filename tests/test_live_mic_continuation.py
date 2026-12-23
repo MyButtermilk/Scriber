@@ -516,6 +516,45 @@ async def test_only_refresh_expired_polishing_connection_while_azure_transcribes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("post_process", [False, True])
+async def test_provider_sockets_stay_warm_only_while_recording(continuation, monkeypatch, post_process):
+    ctl = continuation.controller
+    transport = ctl._provider_http_transport
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    monkeypatch.setattr(
+        ctl,
+        "_schedule_live_provider_tls_prewarm",
+        web_api.ScriberWebController._schedule_live_provider_tls_prewarm.__get__(ctl),
+    )
+    monkeypatch.setattr("src.runtime.provider_http._keepalive_seconds_setting", lambda: 0.04)
+    renewed = []
+    renewed_twice = asyncio.Event()
+
+    async def prewarm(url, *, provider, min_interval_seconds=30.0):
+        transport._prewarmed_origins[url] = time.monotonic()
+        if min_interval_seconds == 0.0:
+            renewed.append(provider)
+            if renewed.count("azure_mai") == 2:
+                renewed_twice.set()
+        return True
+
+    monkeypatch.setattr(transport, "prewarm_origin", prewarm)
+    monkeypatch.setattr("src.post_processing.post_process_live_transcript", AsyncMock(return_value="Fertig."))
+    pipeline, _ = await continuation.start("Entwurf.", post_process=post_process)
+    await asyncio.wait_for(renewed_twice.wait(), 2)
+    assert set(renewed) == ({"azure_mai", "openrouter"} if post_process else {"azure_mai"})
+
+    stop = continuation.stop()
+    await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+    count = len(renewed)
+    await asyncio.sleep(0.1)
+    assert len(renewed) == count
+    pipeline.provider_gate.set()
+    await asyncio.wait_for(stop, 2)
+    assert await ctl._wait_for_detached_tasks() == 0
+
+
+@pytest.mark.asyncio
 async def test_polishing_and_write_do_not_wait_for_stop_ui_but_finish_event_does(continuation, monkeypatch):
     ctl = continuation.controller
     sent = []

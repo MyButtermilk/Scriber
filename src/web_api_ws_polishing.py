@@ -138,7 +138,13 @@ class _WebApiWsPolishingMixin:
         await self.broadcast(local_polishing_model_progress_event(model))
         return model
 
-    def _schedule_live_provider_tls_prewarm(self, provider: str | None, *, post_process: bool) -> None:
+    def _schedule_live_provider_tls_prewarm(
+        self,
+        provider: str | None,
+        *,
+        post_process: bool,
+        recording: asyncio.Task[Any] | None = None,
+    ) -> None:
         """Warm keep-alive TCP+TLS sockets in the background while the user speaks."""
         if self._shutting_down or self._loop.is_closed():
             return
@@ -201,6 +207,16 @@ class _WebApiWsPolishingMixin:
             spawn(
                 prewarm_origin(url, provider=label),
                 name=f"live-tls-prewarm-{label}",
+            )
+        if recording is not None and targets:
+            # Stop clears the pipeline task before the provider request starts.
+            spawn(
+                transport.keep_origins_warm(
+                    targets,
+                    until=recording,
+                    active=lambda: self._pipeline_task is recording,
+                ),
+                name="live-tls-keep-warm",
             )
 
     def _schedule_local_polishing_prewarm(self, variant: str) -> None:

@@ -170,6 +170,20 @@ The dictation page does not improve because its exact total dominates. All 4,456
 compared results were identical. The index adds 2.0 MB and about 0.5 s to the first
 start with a new version. Saving a dictation takes 0.63 instead of 0.49 ms.
 
+### Dictations longer than the provider keep-alive (2026-12-23)
+
+Recordings longer than the 60-second provider keep-alive lost their prewarmed
+socket. Of 737 dictations from 14 to 23 December 2026, 31 paid 133 ms at the
+median and up to 1,174 ms for a new speech-to-text connection after stop. The
+sockets are now renewed every 45 seconds while recording. In nine alternating runs
+with a 10-second keep-alive and a 12-second recording, no run opened a new
+connection, and the median time to response headers fell from 233 to 51 ms (Azure)
+and from 95 to 30 ms (OpenRouter). This measures empty requests, not a physical
+dictation, and does not change the median of all dictations.
+
+In the last 400 dictations, local work between stop and paste took about 35 ms at
+the median; the rest was provider time and the target app reading the clipboard.
+
 ### History, live capture and transcript review (2026-12-12)
 
 Compared the application at `e98a1105` with the refactored working tree on

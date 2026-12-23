@@ -40,6 +40,9 @@ Already implemented and should not be regressed:
   `idx_transcripts_metadata`; add every new list column to that index. Punctuation
   search reads the indexed text once and falls back to the transcript only for
   missing or mismatched index rows.
+- Renew prewarmed provider sockets at three quarters of the pool keep-alive, only
+  while a dictation records. Use the empty, unauthenticated OPTIONS request, stop
+  before provider finalization, and wait a full interval after a failed renewal.
 - Cached VAD/analyzer setup.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.

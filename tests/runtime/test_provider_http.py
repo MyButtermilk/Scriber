@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from aiohttp import web
 
+from src.runtime import provider_http
 from src.runtime.provider_http import ProviderHttpTransport
 
 
@@ -239,3 +241,92 @@ async def test_provider_http_never_returns_session_from_another_loop() -> None:
         await asyncio.to_thread(asyncio.run, reject())
     finally:
         await transport.close()
+
+
+async def _post_after_recording(monkeypatch, *, keep_warm: bool) -> tuple[ProviderHttpTransport, list[str]]:
+    """Record for three keep-alive periods, then send the audio request."""
+    monkeypatch.setattr(provider_http, "_keepalive_seconds_setting", lambda: 0.4)
+    runner, url = await _start_server()
+    transport = ProviderHttpTransport()
+    recording = asyncio.get_running_loop().create_future()
+
+    async def prewarm(target: str, *, provider: str, min_interval_seconds: float = 30.0) -> bool:
+        # The production method accepts HTTPS only. Use the same pool locally.
+        del min_interval_seconds
+        transport._prewarmed_origins[target] = time.monotonic()
+        async with (await transport.session_view(provider=f"{provider}_prewarm")).options(target) as response:
+            await response.read()
+        return True
+
+    monkeypatch.setattr(transport, "prewarm_origin", prewarm)
+    try:
+        await prewarm(url, provider="azure_mai")
+        keeper = (
+            asyncio.create_task(
+                transport.keep_origins_warm([(url, "azure_mai")], until=recording, active=lambda: not recording.done())
+            )
+            if keep_warm
+            else None
+        )
+        await asyncio.sleep(1.2)
+        recording.set_result(None)
+        if keeper is not None:
+            await asyncio.wait_for(keeper, 1)
+        async with (await transport.session_view(provider="azure_mai")).post(url, data=b"audio") as response:
+            assert response.status == 200
+        return transport, [
+            item["connection"] for item in transport.diagnostics()["items"] if item["provider"] == "azure_mai"
+        ]
+    finally:
+        await transport.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("keep_warm", "connection"), [(False, "created"), (True, "reused")])
+async def test_audio_request_reuses_the_prewarmed_socket_after_a_long_recording(
+    monkeypatch, keep_warm: bool, connection: str
+) -> None:
+    transport, connections = await _post_after_recording(monkeypatch, keep_warm=keep_warm)
+    assert connections == [connection]
+    if keep_warm:
+        assert transport.diagnostics()["connectionCreatedCount"] == 1
+
+
+@pytest.mark.asyncio
+async def test_keep_warm_counts_from_the_last_prewarm_and_stops_with_the_recording(monkeypatch) -> None:
+    monkeypatch.setattr(provider_http, "_keepalive_seconds_setting", lambda: 60.0)
+    transport = ProviderHttpTransport()
+    recording = asyncio.get_running_loop().create_future()
+    state = {"active": True}
+    renewed: list[str] = []
+    waits: list[float] = []
+
+    async def prewarm(url: str, *, provider: str, min_interval_seconds: float) -> bool:
+        assert min_interval_seconds == 0.0
+        renewed.append(provider)
+        if provider == "openrouter":
+            transport._prewarmed_origins.pop(url, None)
+            return False
+        transport._prewarmed_origins[url] = time.monotonic()
+        return True
+
+    async def wait(futures, *, timeout):
+        waits.append(timeout)
+        state["active"] = len(waits) < 3
+        return set(), set(futures)
+
+    monkeypatch.setattr(transport, "prewarm_origin", prewarm)
+    monkeypatch.setattr(provider_http.asyncio, "wait", wait)
+    # The start skipped its own prewarm because the previous dictation was recent.
+    transport._prewarmed_origins["https://stt.test"] = time.monotonic() - 25
+    await transport.keep_origins_warm(
+        [("https://stt.test", "azure_mai"), ("https://polish.test", "openrouter")],
+        until=recording,
+        active=lambda: state["active"],
+    )
+
+    assert waits[0] == pytest.approx(20, abs=1)
+    # A failed renewal waits a full interval as well instead of retrying at once.
+    assert waits[1:] == [pytest.approx(45, abs=1)] * 2
+    assert renewed == ["azure_mai", "openrouter"] * 2

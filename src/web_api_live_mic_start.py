@@ -807,6 +807,7 @@ class _WebApiLiveMicStartMixin:
                 self._schedule_live_provider_tls_prewarm(
                     live_provider,
                     post_process=bool(post_process and _wa().Config.POST_PROCESSING_ENABLED),
+                    recording=self._pipeline_task,
                 )
             self._is_listening = True
             self._arm_duplicate_start_toggle_guard()
