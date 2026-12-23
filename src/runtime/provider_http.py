@@ -275,12 +275,9 @@ class ProviderHttpTransport:
         )
         return self._session
 
-    def can_refresh_prewarm(self, url: str) -> bool:
-        """Only refresh a previously warmed origin when both requests have room."""
-        last = self._prewarmed_origins.get(url)
-        if last is None or self._close_requested or not self.is_open:
-            return False
-        if time.monotonic() - last < self._keepalive_seconds:
+    def has_room_for_prewarm(self) -> bool:
+        """Only add an optional request when the provider requests keep their room."""
+        if self._close_requested or not self.is_open:
             return False
         connector = self._session.connector if self._session is not None else None
         if connector is None or connector.limit_per_host == 1:
@@ -295,11 +292,14 @@ class ProviderHttpTransport:
         provider: str,
         timeout_seconds: float = 2.0,
         min_interval_seconds: float = 30.0,
+        api_key: str = "",
     ) -> bool:
         """Open a keep-alive TCP+TLS connection in the pool during recording.
 
         Sends an unauthenticated zero-body OPTIONS request so no credentials,
-        audio, or billable API work cross the wire before user stop.
+        audio, or billable API work cross the wire before user stop. After stop,
+        ``api_key`` turns it into a GET of a free, authenticated ``url``. The
+        response is discarded.
         """
         if self._close_requested or not url.startswith("https://"):
             return False
@@ -312,8 +312,9 @@ class ProviderHttpTransport:
             async with self.borrow() as borrow:
                 session = await self._session_for_borrow(borrow)
                 async with session.request(
-                    "OPTIONS",
+                    "GET" if api_key else "OPTIONS",
                     url,
+                    headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=max(0.25, float(timeout_seconds))),
                     trace_request_ctx=self.trace_request_context(provider=f"{provider}_prewarm"),

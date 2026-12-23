@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 _WS_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False)
 _OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+_OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 
 def _wa() -> Any:
@@ -987,15 +988,19 @@ class _WebApiWsPolishingMixin:
         )
 
     def _refresh_live_polishing_connection(self) -> None:
-        # A long recording can outlive the socket opened at start. The
-        # unauthenticated OPTIONS request can finish while Azure transcribes.
+        # OpenRouter forgets a verified key after about a minute, and the next
+        # request pays for the lookup. This free request can finish while Azure
+        # transcribes. It also opens the socket if a long recording lost it.
         transport = self._provider_http_transport
-        if self._shutting_down or not transport.can_refresh_prewarm(_OPENROUTER_CHAT_URL):
+        if self._shutting_down or not transport.has_room_for_prewarm():
             return
-        if self._uses_openrouter_live_polishing():
+        api_key = _wa().Config.get_api_key("openrouter")
+        if api_key and self._uses_openrouter_live_polishing():
             self._spawn_detached(
-                transport.prewarm_origin(_OPENROUTER_CHAT_URL, provider="openrouter"),
-                name="live-tls-refresh-openrouter",
+                transport.prewarm_origin(
+                    _OPENROUTER_KEY_URL, provider="openrouter", min_interval_seconds=15.0, api_key=api_key
+                ),
+                name="live-key-refresh-openrouter",
             )
 
     def _uses_openrouter_live_polishing(self) -> bool:

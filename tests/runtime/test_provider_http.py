@@ -330,3 +330,24 @@ async def test_keep_warm_counts_from_the_last_prewarm_and_stops_with_the_recordi
     # A failed renewal waits a full interval as well instead of retrying at once.
     assert waits[1:] == [pytest.approx(45, abs=1)] * 2
     assert renewed == ["azure_mai", "openrouter"] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api_key", "expected"), [("", ("OPTIONS", None)), ("secret", ("GET", "Bearer secret"))])
+async def test_prewarm_sends_a_key_only_when_the_caller_passes_one(monkeypatch, api_key: str, expected: tuple) -> None:
+    transport = ProviderHttpTransport()
+    session = await transport.session()
+    sent = []
+
+    def request(method, url, **kwargs):
+        sent.append((method, (kwargs["headers"] or {}).get("Authorization")))
+        assert kwargs["allow_redirects"] is False
+        raise OSError("offline")
+
+    monkeypatch.setattr(session, "request", request)
+    try:
+        assert await transport.prewarm_origin("https://provider.test/key", provider="p", api_key=api_key) is False
+    finally:
+        await transport.close()
+    assert sent == [expected]
+    assert "secret" not in str(transport.diagnostics())

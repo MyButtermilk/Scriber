@@ -481,30 +481,41 @@ async def test_openrouter_can_prepare_the_next_draft_but_inserts_in_order(contin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("age", "limit", "expected"), [(5, 32, False), (61, 32, True), (61, 1, False)])
-async def test_only_refresh_expired_polishing_connection_while_azure_transcribes(
-    continuation, monkeypatch, age, limit, expected
+@pytest.mark.parametrize(
+    ("key", "model", "limit", "expected"),
+    [
+        ("test-key", "openai/gpt-oss-120b:cerebras", 32, True),
+        ("test-key", "openai/gpt-oss-120b:cerebras", 1, False),
+        ("", "openai/gpt-oss-120b:cerebras", 32, False),
+        ("test-key", "gemini-3-flash", 32, False),
+    ],
+)
+async def test_openrouter_key_is_refreshed_only_while_azure_transcribes(
+    continuation, monkeypatch, key, model, limit, expected
 ):
     ctl = continuation.controller
     transport = ctl._provider_http_transport
-    url = "https://openrouter.ai/api/v1/chat/completions"
-    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", "openai/gpt-oss-120b:cerebras")
+    monkeypatch.setattr(web_api.Config, "POST_PROCESSING_MODEL", model)
+    monkeypatch.setattr(web_api.Config, "OPENROUTER_API_KEY", key)
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTION_LIMIT", str(limit))
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_CONNECTIONS_PER_HOST", "8")
     monkeypatch.setenv("SCRIBER_PROVIDER_HTTP_KEEPALIVE_SECONDS", "60")
     await transport.session()
-    transport._prewarmed_origins[url] = time.monotonic() - age
     refresh = AsyncMock()
     monkeypatch.setattr(transport, "prewarm_origin", refresh)
     polish = AsyncMock(return_value="Fertig.")
     monkeypatch.setattr("src.post_processing.post_process_live_transcript", polish)
     try:
         pipeline, _ = await continuation.start("Entwurf.", post_process=True)
+        # The key must never leave the device before the user stops.
+        refresh.assert_not_awaited()
         task = continuation.stop()
         await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
         polish.assert_not_awaited()
         if expected:
-            refresh.assert_awaited_once_with(url, provider="openrouter")
+            refresh.assert_awaited_once_with(
+                "https://openrouter.ai/api/v1/key", provider="openrouter", min_interval_seconds=15.0, api_key=key
+            )
         else:
             refresh.assert_not_awaited()
         pipeline.provider_gate.set()

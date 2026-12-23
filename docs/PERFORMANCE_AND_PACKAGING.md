@@ -181,6 +181,14 @@ connection, and the median time to response headers fell from 233 to 51 ms (Azur
 and from 95 to 30 ms (OpenRouter). This measures empty requests, not a physical
 dictation, and does not change the median of all dictations.
 
+OpenRouter also forgets a verified API key after about a minute. After 70 seconds
+without a request, the first authenticated one took 179 to 225 ms and the next
+about 35 ms. A free `GET /api/v1/key` immediately before brought the first chat
+request to 41 to 80 ms (three rounds, deliberately invalid chat requests, so
+nothing was generated). Scriber now sends it at stop while Azure transcribes. In
+past dictations, polishing took about 700 ms after a pause and 400 ms without one;
+how much of that gap this removes needs real dictations to confirm.
+
 In the last 400 dictations, local work between stop and paste took about 35 ms at
 the median; the rest was provider time and the target app reading the clipboard.
 
