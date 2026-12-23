@@ -188,7 +188,7 @@ def test_punctuation_search_reuses_indexed_visible_text_and_falls_back_for_missi
         conn.execute("DELETE FROM transcripts_fts WHERE id = 'visible'")
         conn.commit()
         assert database.search_transcript_metadata("%", transcript_type="file", limit=1) == result
-        assert len(projections) == 2  # count and page, only for the missing row
+        assert len(projections) == 1  # one pass for page and count, only for the missing row
     finally:
         database._close_all_connections()
 
@@ -731,6 +731,7 @@ def test_database_adds_separate_media_error_without_rewriting_old_speech(monkeyp
         database.save_transcript(record)
         database._close_all_connections()
         with sqlite3.connect(path) as conn:
+            conn.execute("DROP INDEX idx_transcripts_metadata")
             conn.execute("ALTER TABLE transcripts DROP COLUMN media_error")
         database.init_database()
         item = database.get_transcript("older")
@@ -756,6 +757,7 @@ def test_database_migrates_existing_nonempty_summary_to_markdown(monkeypatch, tm
         database._close_all_connections()
         with sqlite3.connect(db_path) as conn:
             conn.execute("DROP INDEX idx_transcripts_legacy_summary_format")
+            conn.execute("DROP INDEX idx_transcripts_metadata")
             conn.execute("ALTER TABLE transcripts DROP COLUMN summary_format")
 
         database.init_database()
@@ -896,3 +898,49 @@ def test_interrupted_imports_exclude_ordinary_history(startup_db):
     found = {item["id"] for item in database.load_interrupted_imports()}
 
     assert found == {"queued-file", "queued-youtube", "half-deleted"}
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda: database.load_transcript_metadata_page(transcript_type="file", limit=2),
+        lambda: database.search_transcript_metadata("needle", limit=2),
+        lambda: database.search_transcript_metadata("ne", transcript_type="file", limit=2),
+    ],
+    ids=["history", "search", "typed-search"],
+)
+def test_lists_read_no_transcript_bodies(startup_db, read):
+    for index in range(5):
+        _save(f"record-{index}", content="needle " * 5_000, step="Completed")
+    conn = database._get_connection()
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        page = read()
+    finally:
+        conn.set_trace_callback(None)
+
+    assert page["total"] == 5 and len(page["items"]) == 2
+    plan = [
+        str(row[-1])
+        for statement in statements
+        if "transcripts t" in statement
+        for row in conn.execute(f"EXPLAIN QUERY PLAN {statement}")
+    ]
+    # List columns follow the body in the table. Reaching them there costs one read
+    # per 4 KB of transcript, so a new list column belongs in the index as well.
+    assert any("COVERING INDEX idx_transcripts_metadata" in step for step in plan)
+    assert [step for step in plan if step.startswith(("SCAN t ", "SEARCH t ")) and "COVERING INDEX" not in step] == []
+
+
+def test_search_orders_by_rank_then_newest_across_types(startup_db):
+    _save("weak", type="mic", content="needle " + "filler " * 200, createdAt="2026-12-03")
+    _save("old", type="youtube", content="needle", createdAt="2026-12-01")
+    _save("new", type="file", content="needle", createdAt="2026-12-02")
+
+    first = database.search_transcript_metadata("needle", limit=2)
+    second = database.search_transcript_metadata("needle", offset=2, limit=2)
+
+    assert [item["id"] for item in first["items"] + second["items"]] == ["new", "old", "weak"]
+    assert (first["total"], first["hasMore"], second["total"], second["hasMore"]) == (3, True, 3, False)
+    assert set(first["items"][0]) == set(database.load_transcript_metadata()[0])

@@ -117,6 +117,16 @@ def _ensure_history_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(f"DROP INDEX IF EXISTS {name}")
         definition = ", ".join(f"{column} {'DESC' if descending else 'ASC'}" for column, descending in columns)
         conn.execute(f"CREATE INDEX {name} ON transcripts({definition})")
+    # Most list columns follow the transcript body in the row. SQLite would walk
+    # the body's overflow pages to reach them, so lists read this copy instead.
+    # It must hold every column of _METADATA_COLUMNS.
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_transcripts_metadata ON transcripts(
+            type, created_at DESC, id DESC, status, title, date, duration, language, step,
+            source_url, channel, thumbnail_url, media_error, updated_at, preview,
+            summary_format, summary_status, summary_error, summary_updated_at
+        )
+    """)
 
 
 def _fts_rowids_match(conn: sqlite3.Connection) -> bool:
@@ -646,30 +656,50 @@ def load_interrupted_imports() -> list[dict]:
 
 
 def _metadata_page(
-    source: str, params: Sequence[Any], *, offset: int, limit: int, ranked: bool = False, include_preview: bool = False
+    matches: str, params: Sequence[Any], *, offset: int, limit: int, ranked: bool = False, include_preview: bool = False
 ) -> dict[str, Any]:
-    """Share the exact filter between page and count. SQL fragments are internal, values are bound."""
+    """Pick the page from narrow keys, then read the list columns of those rows only.
+
+    ``matches`` selects type, created_at, id, rank and total; a NULL total is counted
+    separately if needed. SQL fragments are internal, values are bound.
+    """
     offset = max(0, int(offset))
     limit = max(0, min(100, int(limit)))
+    # Sort by rank only where it varies; a constant would keep SQLite from reading
+    # the page in index order.
     order = "t.created_at DESC, t.id DESC"
     if ranked:
-        order = "bm25(transcripts_fts), " + order
+        order = "rank, " + order
     columns = _METADATA_COLUMNS
     if include_preview:
         columns += ", COALESCE(NULLIF(t.preview, ''), t.title) AS preview"
     try:
         with _get_connection() as conn:
             items = []
+            total = None
             if limit:
                 items = _transcript_rows(
-                    conn, f"SELECT {columns} {source} ORDER BY {order} LIMIT ? OFFSET ?", (*params, limit, offset)
+                    conn,
+                    f"""
+                    WITH page AS MATERIALIZED (
+                        {matches} ORDER BY {order} LIMIT ? OFFSET ?
+                    )
+                    SELECT {columns}, page.total AS _total
+                    FROM page CROSS JOIN transcripts t INDEXED BY idx_transcripts_metadata
+                      ON t.type = page.type AND t.created_at = page.created_at AND t.id = page.id
+                    ORDER BY page.rank, page.created_at DESC, page.id DESC
+                    """,
+                    (*params, limit, offset),
                 )
-            # A short last page proves the total. An empty page beyond the
-            # first may have overshot, so still count in that case.
-            if len(items) < limit and (items or offset == 0):
-                total = offset + len(items)
-            else:
-                total = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+                for item in items:
+                    total = item.pop("_total")
+            if total is None:
+                # A short last page proves the total. An empty page beyond the
+                # first may have overshot, so still count in that case.
+                if len(items) < limit and (items or offset == 0):
+                    total = offset + len(items)
+                else:
+                    total = conn.execute(f"SELECT COUNT(*) FROM ({matches})", params).fetchone()[0]
     except Exception as exc:
         logger.error(f"Failed to load transcript metadata page: {exc}")
         items, total = [], 0
@@ -697,10 +727,10 @@ def load_transcript_metadata_page(
     if excluded:
         clauses.append(f"t.id NOT IN ({','.join('?' for _ in excluded)})")
         params.extend(excluded)
-    source = "FROM transcripts t"
+    matches = "SELECT t.type, t.created_at, t.id, 0 AS rank, NULL AS total FROM transcripts t"
     if clauses:
-        source += " WHERE " + " AND ".join(clauses)
-    return _metadata_page(source, params, offset=offset, limit=limit, include_preview=True)
+        matches += " WHERE " + " AND ".join(clauses)
+    return _metadata_page(matches, params, offset=offset, limit=limit, include_preview=True)
 
 
 def get_transcript(transcript_id: str) -> dict | None:
@@ -894,21 +924,37 @@ def search_transcript_metadata(
         limit = max(0, min(100, int(limit)))
         return {"items": [], "total": 0, "offset": offset, "limit": limit, "hasMore": False}
 
+    # Join the hits with the small key index. Looking up created_at in the table
+    # would walk through the body of every matching transcript.
+    keys = "transcripts t INDEXED BY idx_transcripts_type_created_at"
     fts_query = _build_fts_query(q)
     if fts_query:
-        source = "FROM transcripts_fts f JOIN transcripts t ON t.rowid = f.rowid WHERE transcripts_fts MATCH ?"
+        matches = f"""
+            WITH hits AS MATERIALIZED (
+                SELECT rowid AS docid, bm25(transcripts_fts) AS rank
+                FROM transcripts_fts WHERE transcripts_fts MATCH ?
+            )
+            SELECT t.type, t.created_at, t.id, hits.rank, COUNT(*) OVER () AS total
+            FROM {keys} CROSS JOIN hits ON hits.docid = t.rowid
+            WHERE TRUE
+        """
         params = [fts_query]
     else:
         # Without word tokens there are no letters to case-fold. Match
-        # punctuation literally, reusing indexed visible text where available.
-        source = """
-            FROM transcripts t LEFT JOIN transcripts_fts f ON f.rowid = t.rowid AND f.id = t.id
-            WHERE (instr(t.title, ?1) OR instr(t.content, ?1) OR
-                   instr(COALESCE(f.summary, scriber_summary_text(t.summary, t.summary_format)), ?1) OR
-                   instr(t.channel, ?1))
+        # punctuation literally in the indexed visible text, which holds every
+        # field, and read the transcript itself only where that row is missing.
+        matches = f"""
+            SELECT t.type, t.created_at, t.id, 0 AS rank, COUNT(*) OVER () AS total
+            FROM {keys} LEFT JOIN transcripts_fts f ON f.rowid = t.rowid
+            WHERE CASE WHEN f.id = t.id THEN
+                instr(f.title, ?1) OR instr(f.content, ?1) OR instr(f.summary, ?1) OR instr(f.channel, ?1)
+            ELSE
+                instr(t.title, ?1) OR instr(t.content, ?1) OR
+                instr(scriber_summary_text(t.summary, t.summary_format), ?1) OR instr(t.channel, ?1)
+            END
         """
         params = [q]
     if transcript_type:
-        source += " AND t.type = ?"
+        matches += " AND t.type = ?"
         params.append(transcript_type)
-    return _metadata_page(source, params, offset=offset, limit=limit, ranked=bool(fts_query))
+    return _metadata_page(matches, params, offset=offset, limit=limit, ranked=bool(fts_query))

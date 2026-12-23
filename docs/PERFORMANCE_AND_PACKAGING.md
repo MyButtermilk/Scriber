@@ -145,10 +145,30 @@ alternating, medians of seven:
 - The shell now starts Python before it builds the desktop and polls a starting
   backend with a 50 ms connect limit. This gain and the start of the
   complete installed app are not measured yet.
-- History pages and search were below 65 ms with cached data and stay unchanged.
 
 Use a short connect timeout when timing a start. Windows retries a refused loopback
 connection every 500 ms, which rounds results to half seconds.
+
+### First search and first history page (2026-12-23)
+
+Most list columns follow the transcript body in the row, so SQLite walked every
+overflow page of a transcript to read them. A search for "di" read 29 MB to show
+50 rows. Lists now pick the page from the narrow history index and read the
+visible columns from `idx_transcripts_metadata`.
+
+Database call on a copy of a real library (635 MB, 6,982 transcripts), file cache
+purged, medians of nine alternating fresh processes:
+
+| Call | Before | After |
+| --- | ---: | ---: |
+| Search "di" | 705 ms / 29.0 MB read | 82 ms / 1.4 MB |
+| Search "%" | 1,292 ms / 52.6 MB | 734 ms / 28.2 MB |
+| First file page | 65 ms / 3.1 MB | 3 ms / 0.05 MB |
+| First dictation page | 26 ms / 0.77 MB | 37 ms / 0.77 MB |
+
+The dictation page does not improve because its exact total dominates. All 4,456
+compared results were identical. The index adds 2.0 MB and about 0.5 s to the first
+start with a new version. Saving a dictation takes 0.63 instead of 0.49 ms.
 
 ### History, live capture and transcript review (2026-12-12)
 
@@ -1035,7 +1055,7 @@ SQLite history indexes now include the `id DESC` pagination tie-breaker and
 `status`, avoiding large sorts for equal timestamps and allowing counts to read
 the covering index rather than transcript bodies. Existing app-owned indexes
 are replaced once in the schema transaction; unchanged definitions are reused.
-Punctuation-only search reads the already-normalized visible summary text from
+Punctuation-only search reads title, text, visible summary and channel from
 FTS. Missing/mismatched FTS rows retain a lazy projection fallback; hidden HTML
 attributes and script contents remain unsearchable.
 
