@@ -369,6 +369,8 @@
   See [YouTube session handling](providers-and-media.md#youtube-session-handling).
 - `Frontend/client/src/App.tsx`: routes; the six primary user tabs are eager,
   while Debug Console, transcript detail, and not-found surfaces remain lazy.
+  `lib/route-preload.ts` keeps the first two once loaded, so they open without
+  a loading screen.
 - `Frontend/client/src/main.tsx` starts the initial locale catalog and only the
   selected main/tray/overlay module together, then waits for both before React
   renders. Keep the overlay's transparent document markers ahead of its import.

@@ -81,7 +81,13 @@ async function renderApplication(): Promise<void> {
   }
 
   const { AppErrorBoundary } = await errorBoundaryModule!;
-  const MainApp = lazy(() => windowModule);
+  // Render the loaded module directly. React.lazy would suspend once even for a
+  // settled import, and React then holds the real content back for 300 ms after
+  // showing the fallback. A failed import still reaches the error boundary.
+  const MainApp = await windowModule.then(
+    (module) => module.default,
+    () => lazy(() => windowModule),
+  );
   root.render(
     <LocaleProvider>
       <AppErrorBoundary variant="root">

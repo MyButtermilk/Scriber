@@ -192,6 +192,30 @@ how much of that gap this removes needs real dictations to confirm.
 In the last 400 dictations, local work between stop and paste took about 35 ms at
 the median; the rest was provider time and the target app reading the clipboard.
 
+### First paint and long transcripts in the desktop UI (2026-12-23)
+
+Production builds of `821b095e` and the changed frontend, alternating in a real
+headless browser with a synthetic backend. The transcript has 4,000 segments
+(about 35,000 DOM nodes). Medians on an unthrottled workstation:
+
+| Interaction | Before | After |
+| --- | ---: | ---: |
+| Navigation and recorder visible | 726 ms | 446 ms |
+| First history rows visible | 828 ms | 556 ms |
+| Open the transcript | 2,016 ms | 1,072 ms |
+| Key press in transcript search | 441 ms | 72 ms |
+| Leave the transcript | 432 ms | 116 ms |
+
+- React kept a loading fallback for 300 ms although the code was already loaded.
+- One `:has()` rule ended in a bare `div`, so each change restyled every `div` of
+  the transcript. Restyling during the search fell from 4,620 to 69 ms.
+- The accordion no longer publishes measured panel sizes that nothing uses.
+- The reader's code (197 kB) now loads after the primary tabs instead of on the
+  first open.
+
+With four times CPU throttling the order was the same, but single runs varied by up
+to a factor of eight. This does not measure the installed WebView2 app.
+
 ### History, live capture and transcript review (2026-12-12)
 
 Compared the application at `e98a1105` with the refactored working tree on

@@ -1,9 +1,27 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 
 describe("Accordion transitions", () => {
+  it("publishes no measured size that would restyle the whole panel after it opens", () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 640, 90_000));
+    const item = (label: string) => (
+      <Accordion type="multiple" value={["details"]}>
+        <AccordionItem value="details">
+          <AccordionTrigger>Details</AccordionTrigger>
+          <AccordionContent style={{ color: "red" }}>{label}</AccordionContent>
+        </AccordionItem>
+      </Accordion>
+    );
+    const { container, rerender } = render(item("First"));
+    rerender(item("Second"));
+    const { style } = container.querySelector<HTMLElement>(".t-acc-presence")!;
+    expect(style.getPropertyValue("--radix-collapsible-content-height")).toBe("auto");
+    expect(style.getPropertyValue("--radix-collapsible-content-width")).toBe("auto");
+    expect(style.color).toBe("red");
+  });
+
   it("keeps the grid panel mounted but removes closed content from interaction and accessibility", () => {
     const { container } = render(
       <Accordion type="single" collapsible>

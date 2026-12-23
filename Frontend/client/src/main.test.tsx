@@ -1,9 +1,11 @@
-import type { ReactNode } from "react";
+import { Component, type ReactNode } from "react";
+import { render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const boot = vi.hoisted(() => ({
   locale: Promise.resolve(),
   windowModule: Promise.resolve(),
+  view: null as ReactNode,
   localeReady: false,
   imports: [] as string[],
   access: vi.fn(() => new Promise<void>(() => {})),
@@ -46,6 +48,8 @@ beforeEach(() => {
   vi.resetModules();
   boot.imports = [];
   boot.localeReady = false;
+  boot.view = null;
+  boot.windowModule = Promise.resolve();
   boot.render.mockReset();
   boot.createRoot.mockReset().mockReturnValue({ render: boot.render });
   boot.observe.mockClear();
@@ -56,7 +60,7 @@ beforeEach(() => {
   vi.doMock("./App", async () => {
     boot.imports.push("main");
     await boot.windowModule;
-    return { default: () => null };
+    return { default: () => boot.view };
   });
   vi.doMock("./components/TrayPanel", async () => {
     boot.imports.push("tray");
@@ -106,6 +110,38 @@ describe("localized window bootstrap", () => {
     await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
     expect(boot.localeReady).toBe(true);
     expect(boot.observe).toHaveBeenCalledTimes(expected === "main" ? 1 : 0);
+  });
+
+  it("shows the loaded app in the first commit instead of suspending once more", async () => {
+    boot.locale = Promise.resolve();
+    boot.view = <p>Workspace</p>;
+    await import("./main");
+    await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
+    // Synchronous on purpose: React keeps a shown fallback for 300 ms.
+    render(boot.render.mock.calls[0][0]);
+    expect(screen.getByText("Workspace")).toBeInTheDocument();
+  });
+
+  it("hands a failed app import to the error boundary", async () => {
+    boot.locale = Promise.resolve();
+    const chunk = deferred();
+    boot.windowModule = chunk.promise;
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      render() {
+        return this.state.failed ? <p>Load error</p> : this.props.children;
+      }
+    }
+    await import("./main");
+    await vi.waitFor(() => expect(boot.imports).toEqual(["main"]));
+    chunk.reject(new Error("chunk unavailable"));
+    await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
+    render(<Boundary>{boot.render.mock.calls[0][0]}</Boundary>);
+    expect(await screen.findByText("Load error")).toBeInTheDocument();
   });
 
   it("retains startup fallback when the locale catalog fails", async () => {

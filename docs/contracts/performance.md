@@ -233,6 +233,14 @@ Already implemented and should not be regressed:
   in the local WebView. Do not restore route-level Suspense blanks for these
   tabs. `AppLayout` must use the existing Wouter router and must not wrap routed
   children in a second keyed Router that remounts the page on every tab change.
+- Render an already loaded module directly instead of through `React.lazy`, which
+  suspends once more and then keeps its fallback for 300 ms. This applies to the
+  main app in `main.tsx` and to the transcript reader and Debug Console, whose
+  code is preloaded after the primary tabs. Keep `lazy` for a page that has not
+  loaded yet and for a failed import, which must reach the error boundary.
+- End `:has()` rules on the scroll viewport in a class, not a bare `div`, `span`,
+  `p` or `*`. Chromium otherwise restyles every such element in a long transcript
+  after each change. `stylesheet-invalidation.test.ts` checks all stylesheets.
 - Frontend Motion packages stay on a React-19-compatible release. The real
   browser smoke treats `element.ref` compatibility warnings and blank samples
   during primary-tab switching as failures.

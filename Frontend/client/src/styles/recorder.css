@@ -494,7 +494,9 @@
 .app-scroll-viewport:has(~ .active-dictation) {
   scroll-padding-bottom: 5rem;
 }
-.app-scroll-viewport:has(~ .active-dictation) > div::after {
+/* Name the child: a bare `div` here makes the browser restyle every div on
+   the page whenever anything inside the viewport changes. */
+.app-scroll-viewport:has(~ .active-dictation) > .app-scroll-content::after {
   content: "";
   display: block;
   height: calc(5rem + env(safe-area-inset-bottom));
