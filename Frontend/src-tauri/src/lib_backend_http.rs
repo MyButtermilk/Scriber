@@ -108,13 +108,13 @@ fn start_backend_supervisor(app: AppHandle) {
     });
 }
 
-fn start_native_device_event_monitor_for_app(
-    app: AppHandle,
+fn start_native_device_event_monitor(
+    manager: &BackendManager,
 ) -> Option<audio_devices::NativeDeviceEventMonitorHandle> {
     let raw_mode = env::var("SCRIBER_NATIVE_DEVICE_EVENTS").ok();
     let mode = audio_devices::native_device_events_mode_from_env(raw_mode.as_deref());
     let post_hints = mode == audio_devices::NativeDeviceEventsMode::Enabled;
-    let app_for_event = app.clone();
+    let backend_access = manager.weak_access();
     let mut observe_only_log_state = NativeDeviceObserveOnlyLogState::default();
     let on_event = move |event: audio_devices::NativeDeviceEvent| {
         if !post_hints {
@@ -124,7 +124,9 @@ fn start_native_device_event_monitor_for_app(
             return;
         }
 
-        let access = app_for_event.state::<BackendManager>().access();
+        let Some(access) = backend_access() else {
+            return;
+        };
         let body = event.to_backend_hint_body();
         match request_backend_json_with_body(
             &access,

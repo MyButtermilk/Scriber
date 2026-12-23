@@ -320,6 +320,10 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         None
     };
     let backend_manager = BackendManager::new(backend_shell_ipc_config);
+    // Python asks for the monitor state through shell IPC and can be ready before
+    // the first window exists, so register the monitor before starting Python.
+    let native_device_events =
+        NativeDeviceEventsState::new(start_native_device_event_monitor(&backend_manager));
     // Bind the launch inputs before any WebView exists, then start Python on its
     // own thread. Building the desktop takes about a second after a cold boot,
     // and the backend does not depend on it. The supervisor takes over in setup;
@@ -382,7 +386,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .manage(PendingNavigationState::default())
         .manage(TrayState::default())
         .manage(UiLocaleState::default())
-        .manage(NativeDeviceEventsState::new())
+        .manage(native_device_events)
         .manage(ShellIpcState::new(shell_ipc_config, shell_ipc_handle))
         .manage(export_dialog::MeetingExportRegistry::default())
         .manage(backend_manager)
@@ -425,10 +429,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             write_shell_log(
                 "setup backend supervision and global hotkey registration deferred to supervisor",
             );
-            let native_events_handle =
-                start_native_device_event_monitor_for_app(app.handle().clone());
-            app.state::<NativeDeviceEventsState>()
-                .set_handle(native_events_handle);
             start_shell_menu_smoke_actions(app.handle().clone());
             let shell_ipc_state = app.state::<ShellIpcState>();
             write_shell_log(&format!(

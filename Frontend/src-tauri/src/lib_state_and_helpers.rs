@@ -581,18 +581,15 @@ impl Drop for SingleInstanceGuard {
 pub struct SingleInstanceGuard;
 
 struct NativeDeviceEventsState {
-    handle: Mutex<Option<audio_devices::NativeDeviceEventMonitorHandle>>,
+    /// Dropping the handle stops the monitor, so it lives as long as the app.
+    _handle: Mutex<Option<audio_devices::NativeDeviceEventMonitorHandle>>,
 }
 
 impl NativeDeviceEventsState {
-    fn new() -> Self {
+    fn new(handle: Option<audio_devices::NativeDeviceEventMonitorHandle>) -> Self {
         Self {
-            handle: Mutex::new(None),
+            _handle: Mutex::new(handle),
         }
-    }
-
-    fn set_handle(&self, handle: Option<audio_devices::NativeDeviceEventMonitorHandle>) {
-        *lock_unpoisoned(&self.handle) = handle;
     }
 }
 
@@ -690,6 +687,14 @@ impl Drop for RegistryKey {
 /// the Tauri-managed state own the same backend. The last handle stops it.
 #[derive(Clone)]
 pub struct BackendManager(Arc<BackendManagerInner>);
+
+impl BackendManager {
+    /// Backend access for a background thread that must not keep Python alive.
+    fn weak_access(&self) -> impl Fn() -> Option<BackendAccess> + Send + 'static {
+        let manager = Arc::downgrade(&self.0);
+        move || manager.upgrade().map(|manager| manager.access())
+    }
+}
 
 impl std::ops::Deref for BackendManager {
     type Target = BackendManagerInner;
