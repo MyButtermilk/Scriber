@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -52,6 +54,10 @@ def main() -> int:
 
     if should_simulate_startup_timeout_once():
         block_before_backend_start()
+
+    # aiohttp asks for the platform while it is imported. Python answers that with
+    # a WMI query, which can run beside the first imports and is then cached.
+    threading.Thread(target=platform.uname, name="platform-query", daemon=True).start()
 
     from src.web_api import main as web_api_main
 

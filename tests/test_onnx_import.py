@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from src import onnx_stt
+from src.runtime import onnx_import
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def unloaded(monkeypatch):
+    """Pretend that ONNX Runtime is not loaded and record what the loader does."""
+
+    calls: list[str] = []
+    runtime = ModuleType("onnxruntime")
+
+    def import_module(name):
+        calls.append(f"import {name}")
+        monkeypatch.setitem(sys.modules, name, runtime)
+        return runtime
+
+    monkeypatch.delitem(sys.modules, "onnxruntime", raising=False)
+    monkeypatch.setattr(onnx_import.sys, "platform", "win32")
+    monkeypatch.setattr(onnx_import.importlib, "import_module", import_module)
+    monkeypatch.setattr(onnx_import, "_wake_graphics_adapters", lambda: calls.append("wake"))
+    return calls, runtime
+
+
+def test_graphics_adapters_are_awake_before_the_import(unloaded):
+    calls, runtime = unloaded
+
+    assert onnx_import.load_onnxruntime() is runtime
+    assert calls == ["wake", "import onnxruntime"]
+
+
+def test_a_loaded_runtime_needs_no_second_wake(unloaded):
+    calls, _runtime = unloaded
+    onnx_import.load_onnxruntime()
+    calls.clear()
+
+    onnx_import.load_onnxruntime()
+
+    assert "wake" not in calls
+
+
+def test_a_failing_wake_does_not_prevent_the_import(unloaded, monkeypatch):
+    _calls, runtime = unloaded
+
+    def fail():
+        raise OSError("dxgi.dll is missing")
+
+    monkeypatch.setattr(onnx_import, "_wake_graphics_adapters", fail)
+
+    assert onnx_import.load_onnxruntime() is runtime
+
+
+def test_concurrent_callers_wake_the_adapters_once(unloaded):
+    calls, _runtime = unloaded
+    threads = [threading.Thread(target=onnx_import.load_onnxruntime) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert calls.count("wake") == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="DXGI exists on Windows only")
+def test_the_real_wake_leaves_onnxruntime_usable():
+    # A wrong COM call would crash the process, so it runs in its own.
+    code = (
+        "from src.runtime import onnx_import as o; o._wake_graphics_adapters(); o._wake_graphics_adapters();"
+        "print(o.load_onnxruntime().get_available_providers())"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    assert "CPUExecutionProvider" in result.stdout
+
+
+def test_the_availability_check_does_not_load_the_runtime():
+    code = (
+        "import sys; from src.onnx_stt import is_onnx_available as a;"
+        "print(a(), any(n in sys.modules for n in ('onnxruntime', 'onnx_asr')))"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split()[-1] == "False"
+
+
+@pytest.mark.parametrize("missing", ["onnx_asr", "onnxruntime"])
+def test_the_availability_check_needs_both_packages(monkeypatch, missing):
+    monkeypatch.setattr(onnx_stt, "_onnx_asr", None)
+    monkeypatch.setattr(onnx_stt.importlib.util, "find_spec", lambda name: None if name == missing else object())
+
+    assert onnx_stt.is_onnx_available() is False
