@@ -1082,7 +1082,9 @@ class ScriberWebController(
         meetings_dir = data_dir() / "meetings"
         stale_voice_temp = (
             _lazy_export("MeetingFinalizer").cleanup_stale_voice_reprocess_temp(meetings_dir)
-            if meetings_dir.is_dir()
+            # Nothing to remove without this directory. The import then waits for
+            # _background_init.
+            if (meetings_dir / ".runtime" / "voice-reprocess").is_dir()
             else 0
         )
         if stale_voice_temp:

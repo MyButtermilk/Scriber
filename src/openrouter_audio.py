@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from src.audio_prepare import (
+    CAPTURE_TIME_MP3,
     PreparedProviderAudio,
     ProbedAudioInput,
     ProviderAudioPreparationError,
@@ -295,12 +296,15 @@ def _window(start_ms: int, end_ms: int, duration_ms: int, overlap_ms: int) -> Au
 
 async def _source_probe(source: Path, prepared_audio: PreparedProviderAudio | None) -> ProbedAudioInput:
     # MP3 retains its packet-copy verification. Only an already verified exact
-    # WAV/FLAC representation can borrow preparation evidence for one request.
-    if prepared_audio is None or prepared_audio.selected_format == AudioInputFormat.MP3:
+    # WAV/FLAC representation can borrow preparation evidence for one request,
+    # and so can the MP3 that this process encoded from the dictation's PCM.
+    if prepared_audio is None or (
+        prepared_audio.selected_format == AudioInputFormat.MP3 and prepared_audio.implementation != CAPTURE_TIME_MP3
+    ):
         return await to_thread_cancellation_barrier(probe_audio_input_file, source)
     source_stat = source.stat()
     if (
-        prepared_audio.selected_format not in {AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC}
+        prepared_audio.selected_format not in {AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC, AudioInputFormat.MP3}
         or prepared_audio.path.resolve() != source.resolve()
         or prepared_audio.byte_length != source_stat.st_size
         or (

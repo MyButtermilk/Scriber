@@ -8,11 +8,13 @@ import time
 import weakref
 from collections.abc import Callable
 from importlib import import_module
+from importlib.util import find_spec
 from typing import Any
 
 from loguru import logger
 
 from src.audio_devices import InputDeviceInventory, normalize_device_name, sounddevice_available
+from src.runtime.com_apartment import load_comtypes
 
 # Keep public overrides for embedded runtimes. Only the monitor worker imports PortAudio.
 HAS_SOUNDDEVICE = sounddevice_available()
@@ -213,30 +215,20 @@ class DeviceMonitor:
         self._com_initialized = False
         self._supports_native_events = False
         self._native_notifications_active = False
-        self._pycaw_audio_utilities = None
+        self._pycaw_audio_utilities: Any = None
         self._pycaw_notification_base = _NoopNotificationClient
         self._comtypes_module = None
 
-        # Skip loading pycaw/comtypes (+10 MB RAM, +400 ms startup) only when
-        # the Tauri shell explicitly has native Rust IMMNotificationClient
-        # forwarding enabled (`auto` / `observe-only` does not forward hints).
+        # Skip pycaw/comtypes (+10 MB RAM, +400 ms) only when the Tauri shell
+        # explicitly has native Rust IMMNotificationClient forwarding enabled
+        # (`auto` / `observe-only` does not forward hints). Otherwise the monitor
+        # thread imports them, so the backend does not wait before it can answer.
         _native_events_env = (os.getenv("SCRIBER_NATIVE_DEVICE_EVENTS", "auto") or "auto").strip().lower()
         _shell_owns_native_device_events = (
             os.getenv("SCRIBER_RUNTIME_MODE", "") or ""
         ).strip().lower() == "tauri-supervised" and _native_events_env in {"1", "true", "yes", "on", "enabled"}
         if sys.platform.startswith("win") and not _shell_owns_native_device_events:
-            try:
-                from pycaw.callbacks import MMNotificationClient  # type: ignore
-                from pycaw.pycaw import AudioUtilities  # type: ignore
-
-                self._pycaw_audio_utilities = AudioUtilities
-                self._pycaw_notification_base = MMNotificationClient
-                self._supports_native_events = True
-            except Exception as exc:
-                logger.info(
-                    "[DeviceMonitor] Native COM monitor unavailable; "
-                    f"fallback polling every {_FALLBACK_POLL_SECONDS:.0f}s: {exc}"
-                )
+            self._supports_native_events = find_spec("pycaw") is not None
 
         self._poll_seconds = self._current_poll_seconds()
 
@@ -645,13 +637,31 @@ class DeviceMonitor:
         finally:
             self._teardown_native_notifications()
 
+    def _load_native_notifications(self) -> bool:
+        if not self._supports_native_events:
+            return False
+        if self._pycaw_audio_utilities is None:
+            try:
+                load_comtypes()
+                from pycaw.callbacks import MMNotificationClient  # type: ignore
+                from pycaw.pycaw import AudioUtilities  # type: ignore
+
+                self._pycaw_audio_utilities = AudioUtilities
+                self._pycaw_notification_base = MMNotificationClient
+            except Exception as exc:
+                self._supports_native_events = False
+                logger.info(
+                    "[DeviceMonitor] Native COM monitor unavailable; "
+                    f"fallback polling every {_FALLBACK_POLL_SECONDS:.0f}s: {exc}"
+                )
+        return self._supports_native_events
+
     def _setup_native_notifications(self) -> None:
         self._native_notifications_active = False
-        if not self._supports_native_events or self._pycaw_audio_utilities is None:
+        if not self._load_native_notifications():
             return
         try:
-            import comtypes  # type: ignore
-
+            comtypes = load_comtypes()
             self._comtypes_module = comtypes
             comtypes.CoInitialize()
             self._com_initialized = True

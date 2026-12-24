@@ -29,7 +29,9 @@ Already implemented and should not be regressed:
   versions and interrupted imports through their partial indexes, and leave the
   full id comparison to `verify_search_index()` in the delayed maintenance task.
 - Hash the packaged local-polishing runtime before each spawn, not while the
-  controller is constructed.
+  controller is constructed. The check of the private copy and of the model
+  directly before the spawn decides what may run; do not add earlier full reads
+  of the same files, because the first local polishing waits for them.
 - The frozen launcher redirects bytecode of the application layer to
   `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
   `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
@@ -45,8 +47,14 @@ Already implemented and should not be regressed:
   before provider finalization, and wait a full interval after a failed renewal.
 - Start child processes that belong to a running dictation outside the event loop.
   The capture-time encoder owns its FFmpeg launch and pipes on one thread per
-  recording. The loop only appends PCM to a bounded queue. Stop and abort must
-  also reap a child whose launch has not returned yet.
+  recording. The loop only appends PCM to a bounded queue. That thread reaps its
+  child, also when the launch returns only after stop. After stop, wait at most
+  three seconds for the encoder: the shortest stop budget is twelve seconds and
+  must still hold the PCM fallback and the provider. A block that the encoder
+  did not take ends the candidate: a recording with a gap must never be
+  uploaded. Encoded speech and the files of one provider upload live in
+  `scriber-capture` below the temporary directory. Remove leftovers by their
+  exact name and age, during startup maintenance and after a recording.
 - Do not write Pipecat's DEBUG records or a third copy of the log during normal
   use. An explicit `SCRIBER_LOG_LEVEL` restores both.
 - Cached VAD/analyzer setup.
@@ -68,6 +76,11 @@ Already implemented and should not be regressed:
   without joining the entire transcript. Build the transcript search index
   only for a nonempty search and reuse it while the blocks stay unchanged.
   An omitted offset map must still produce exact UTF-16 highlights.
+- A local-polishing check runs between the model and the insertion. Wrap each
+  public check in `remember_scans` so it scans a text once, and drop the results
+  when the check ends. Dictated text must not stay in a module-level cache.
+- Work on a whole transcript must grow linearly with it. Assign speakers through
+  `_TurnLookup`, off the event loop, with the same result as a scan of all turns.
 - Timed file stitching retires only the sorted prefix ending strictly before
   the next part. Preserve conservative overlap evidence, speakers and warnings;
   compare changes with the frozen reference in the merge diagnostic benchmark.
@@ -194,6 +207,8 @@ Already implemented and should not be regressed:
   bytes and retain full validation when the transcript changes. Preserve the digest
   and recovery of all three tracks. Measure logical row changes separately
   from physical writes with `scripts/measure_meeting_recording.py`.
+- Build LocalVQE's GGML with its bundled F32 matrix kernels and the row copy in
+  `im2col`. CMake must stop when the pinned source no longer matches.
 - Reuse the LocalVQE compute pool for a whole session with idle polling
   disabled. Keep frame and hop lengths, the native fallback and pinned
   output comparisons intact. A buffered pipe read can consume a header

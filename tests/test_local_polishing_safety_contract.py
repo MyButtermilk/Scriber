@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from collections import Counter
+
 import pytest
 
+from src.local_polishing import safety_anchors
+from src.local_polishing.manager import _validate_or_repair_numeric_anchors
 from src.local_polishing.safety import SafetyError, validate_plain_text_content
 
 
@@ -371,3 +375,60 @@ def test_plain_text_safety_rejects_unbound_semantic_symbol_additions(source: str
 def test_plain_text_safety_preserves_an_explicit_plus_on_its_numeric_anchor(source: str, candidate: str) -> None:
     with pytest.raises(SafetyError, match="changed_number"):
         validate_plain_text_content(source, candidate)
+
+
+class _CountingPattern:
+    def __init__(self, pattern) -> None:
+        self._pattern = pattern
+        self.scans: Counter[str] = Counter()
+
+    def finditer(self, text: str, *window: int):
+        self.scans[text] += not window
+        return self._pattern.finditer(text, *window)
+
+
+def test_a_check_scans_each_text_once_however_long_the_dictation_is(monkeypatch) -> None:
+    numbers = _CountingPattern(safety_anchors._NUMERIC_OR_WORD)
+    references = _CountingPattern(safety_anchors._LEGAL_REFERENCE_PREFIX)
+    monkeypatch.setattr(safety_anchors, "_NUMERIC_OR_WORD", numbers)
+    monkeypatch.setattr(safety_anchors, "_LEGAL_REFERENCE_PREFIX", references)
+    candidate = " ".join(
+        f"Die Miete von {800 + index} Euro darf nach § {500 + index} Abs. 2 BGB nicht vor dem 3. März 2026 steigen."
+        for index in range(6)
+    )
+
+    validate_plain_text_content(candidate.replace("steigen.", "steigen"), candidate.replace("steigen.", "steigen"))
+    validate_plain_text_content(candidate, candidate)
+
+    # The two calls above are separate checks of separate texts.
+    assert set(numbers.scans.values()) == {1}
+    assert set(references.scans.values()) == {1}
+
+
+@pytest.mark.parametrize(
+    ("source", "candidate", "code"),
+    [
+        ("Die Miete beträgt 850 Euro.", "Die Miete beträgt 850 Euro.", None),
+        ("Die Miete beträgt 850 Euro.", "Die Miete beträgt 950 Euro.", "changed_number"),
+        ("Wir zahlen nicht.", "Wir zahlen.", "changed_polarity"),
+    ],
+)
+def test_no_dictated_text_stays_in_memory_after_a_check(source: str, candidate: str, code: str | None) -> None:
+    if code is None:
+        assert _validate_or_repair_numeric_anchors(source, candidate) == candidate
+    else:
+        with pytest.raises(SafetyError, match=code):
+            _validate_or_repair_numeric_anchors(source, candidate)
+    assert safety_anchors._check_memory.results is None
+
+
+def test_context_words_stop_at_the_clause_and_skip_role_words() -> None:
+    validate_plain_text_content(
+        "Der Mieter zahlt 850 Euro. Der Vermieter erhält 950 Euro.",
+        "Der Mieter zahlt 850 Euro. Der Vermieter erhält 950 Euro.",
+    )
+    with pytest.raises(SafetyError):
+        validate_plain_text_content(
+            "Der Mieter zahlt 850 Euro. Der Vermieter erhält 950 Euro.",
+            "Der Mieter zahlt 950 Euro. Der Vermieter erhält 850 Euro.",
+        )

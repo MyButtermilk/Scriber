@@ -1,4 +1,13 @@
-import { memo, useMemo, type ReactNode, type RefObject } from "react";
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
@@ -41,6 +50,49 @@ function groupBlocksIntoSpeakerTurns(blocks: readonly TranscriptBlock[]): Speake
   return groups;
 }
 
+// More turns than fit on a screen. They are laid out at once.
+const FIRST_TURNS = 30;
+const TURNS_PER_STEP = 30;
+
+/** Marks a turn the reader lays out after it has opened. Until then it holds
+    roughly its final height, assuming the full line length. */
+function laterTurn(turn: number, blocks: readonly TranscriptBlock[], labelAbove: boolean) {
+  if (turn < FIRST_TURNS) return {};
+  let rem = (blocks.length - 1) * 0.75;
+  for (const block of blocks) {
+    if (labelAbove && (block.startLabel || (block.speaker && !block.continued))) rem += 1.8;
+    rem += Math.ceil(block.text.length / 88) * 1.7;
+  }
+  return { "data-transcript-later": "", style: { "--turn-height": `${rem.toFixed(2)}rem` } as CSSProperties };
+}
+
+/** Opening a long recording lays out the first screen only. The other turns
+    follow in small steps while the browser is idle, so scrolling, jumps and the
+    scrollbar soon work on the complete text. A search scrolls to its match and
+    needs every final height first. */
+function useRemainingTurns(blocks: readonly TranscriptBlock[], searching: boolean) {
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!searching) return;
+    list.current?.querySelectorAll<HTMLElement>("[data-transcript-later]").forEach((turn) => {
+      turn.style.contentVisibility = "visible";
+    });
+  }, [blocks, searching]);
+  useEffect(() => {
+    if (!list.current || typeof requestIdleCallback === "undefined") return;
+    const turns = list.current.querySelectorAll<HTMLElement>("[data-transcript-later]");
+    let next = 0;
+    const step = () => {
+      const end = Math.min(next + TURNS_PER_STEP, turns.length);
+      for (; next < end; next += 1) turns[next].style.contentVisibility = "visible";
+      if (next < turns.length) handle = requestIdleCallback(step, { timeout: 200 });
+    };
+    let handle = requestIdleCallback(step, { timeout: 200 });
+    return () => cancelIdleCallback(handle);
+  }, [blocks]);
+  return list;
+}
+
 function formatSpeakerDisplayName(
   speaker: string,
   t: ReturnType<typeof useI18n>["t"],
@@ -79,10 +131,13 @@ const TranscriptBlockView = memo(function TranscriptBlockView({
   block,
   matches,
   activeMatch,
+  turn,
 }: {
   block: TranscriptBlock;
   matches: readonly TranscriptMatch[];
   activeMatch: number;
+  /** Position of a block that stands alone, without a speaker's turn around it. */
+  turn?: number;
 }) {
   const { formatNumber, t } = useI18n();
   const speakerLabel =
@@ -90,6 +145,7 @@ const TranscriptBlockView = memo(function TranscriptBlockView({
   return (
     <div
       className="flex flex-col gap-1"
+      {...(turn === undefined ? {} : laterTurn(turn, [block], false))}
       data-transcript-block=""
       data-transcript-section-break={block.sectionBreak || undefined}
     >
@@ -131,6 +187,7 @@ export const TranscriptBlocksView = memo(function TranscriptBlocksView({
   onSelectSpeaker: (speaker: string | null) => void;
 }) {
   const { formatNumber, t } = useI18n();
+  const list = useRemainingTurns(blocks, native || matchesByBlock.size > 0);
   const speakerStats = useMemo(() => {
     const counts = new Map<string, number>();
     let totalWords = 0;
@@ -166,12 +223,13 @@ export const TranscriptBlocksView = memo(function TranscriptBlocksView({
         block={block}
         matches={native ? EMPTY_MATCHES : (entry?.matches ?? EMPTY_MATCHES)}
         activeMatch={localActive}
+        turn={hasSpeakers ? undefined : index}
       />
     );
   };
 
   return (
-    <div className="space-y-4">
+    <div ref={list} className="space-y-4">
       {speakerStats.length >= 2 && (
         <div
           className="flex flex-wrap items-center gap-1.5 border-b border-border/50 pb-3"
@@ -220,6 +278,11 @@ export const TranscriptBlocksView = memo(function TranscriptBlocksView({
               <div
                 key={groupIndex}
                 className="space-y-3"
+                {...laterTurn(
+                  groupIndex,
+                  group.items.map(({ block }) => block),
+                  true,
+                )}
                 data-transcript-speaker-turn={group.speaker}
                 data-speaker-tone={speakerTone(group.speaker)}
                 data-dimmed={dimmed || undefined}

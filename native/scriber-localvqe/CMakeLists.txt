@@ -35,8 +35,50 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64")
     foreach(isa AVX AVX2 FMA F16C)
         set(GGML_${isa} ON CACHE BOOL "" FORCE)
     endforeach()
+    # The model spends most of its time in F32 matrix products. These kernels
+    # ship with the pinned GGML source and use the same instruction set.
+    set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
 endif()
 add_subdirectory("${ggml_src_SOURCE_DIR}" ggml-build EXCLUDE_FROM_ALL)
+
+# im2col range-checks every single sample. Copy a full four-sample kernel row at
+# once when it lies inside the input; borders keep the upstream loop. Compile a
+# patched copy so that the downloaded source stays untouched.
+set(ggml_cpu_dir "${ggml_src_SOURCE_DIR}/src/ggml-cpu")
+file(READ "${ggml_cpu_dir}/ops.cpp" ops)
+set(im2col_begin "static void ggml_compute_forward_im2col_f32(")
+set(im2col_row "                        for (int64_t ikh = 0; ikh < KH; ikh++) {  // 1\n")
+string(FIND "${ops}" "${im2col_begin}" start)
+if(start LESS 0)
+    message(FATAL_ERROR "GGML im2col patch no longer matches")
+endif()
+string(SUBSTRING "${ops}" 0 ${start} prefix)
+string(SUBSTRING "${ops}" ${start} -1 suffix)
+string(FIND "${suffix}" "${im2col_row}" row)
+string(FIND "${suffix}" "// ggml_compute_forward_im2col_f16" end)
+if(row LESS 0 OR end LESS row)
+    message(FATAL_ERROR "GGML im2col patch no longer matches")
+endif()
+string(LENGTH "${im2col_row}" row_length)
+math(EXPR row "${row} + ${row_length}")
+string(SUBSTRING "${suffix}" 0 ${row} head)
+string(SUBSTRING "${suffix}" ${row} -1 tail)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ops.cpp" "${prefix}${head}\
+                            const int64_t row = ioh*s1 + ikh*d1 - p1;
+                            const int64_t col = iow*s0 - p0;
+                            if (KW == 4 && d0 == 1 && row >= 0 && row < IH && col >= 0 && col + 4 <= IW) {
+                                memcpy(dst_data + iic*(KH*KW) + ikh*KW, src_data + row*IW + col, 4*sizeof(float));
+                                continue;
+                            }
+${tail}")
+get_target_property(ggml_cpu_sources ggml-cpu SOURCES)
+set(ggml_cpu_original "${ggml_cpu_sources}")
+list(TRANSFORM ggml_cpu_sources REPLACE "^(.*/)?ops\\.cpp$" "${CMAKE_CURRENT_BINARY_DIR}/ops.cpp")
+if(ggml_cpu_sources STREQUAL ggml_cpu_original)
+    message(FATAL_ERROR "GGML im2col patch found no ops.cpp")
+endif()
+set_target_properties(ggml-cpu PROPERTIES SOURCES "${ggml_cpu_sources}")
+target_include_directories(ggml-cpu PRIVATE "${ggml_cpu_dir}")
 
 # The upstream all-model build enables dynamic backends and optional models.
 # Compile only the v1.x graph and its dependencies with a narrow static bridge.

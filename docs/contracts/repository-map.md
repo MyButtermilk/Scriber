@@ -268,6 +268,8 @@
   audio frame-pipe protocol.
 - `src/runtime/provider_http.py`: event-loop-owned reusable aiohttp provider
   transport, bounded DNS/connection pooling, and privacy-safe request timing.
+- `src/runtime/com_apartment.py`: the only place that imports comtypes first, so
+  that no pool thread inherits its COM apartment.
 - `src/runtime/cancellation.py`: the boundary discipline for work a thread
   cannot abandon. `to_thread_cancellation_barrier` holds a durable commit
   point until its worker really finishes; `await_with_delayed_cancellation`
@@ -452,6 +454,9 @@
   Windows window preserves editor focus. A failed Stop replaces the signal
   with a full-width explicit retry.
 - `win32_overlay_render.rs` draws Windows frames using a cached background.
+  `win32_overlay_lanes.rs` supplies the eight-lane operations. Every instruction
+  set must draw the same bytes. Mark each function in the drawing loop
+  `#[inline(always)]`, or it loses AVX2 and becomes several times slower.
   WebView windows and settings samples share `RecordingVisualizer.tsx` and
   `OverlayCanvas.tsx`. Keep normal alpha composition, the rounded clip and
   a static, isolated, capsule-shaped shadow. A desynchronized canvas can

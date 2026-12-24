@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 import sys
 import threading
@@ -217,3 +218,91 @@ async def test_missing_program_is_reported_at_finish():
     assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     with pytest.raises(CaptureTimeEncoderError, match="FileNotFoundError"):
         await encoder.finish()
+
+
+_COPY_TO_FILE = "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())"
+
+
+@pytest.fixture
+def private_temp(monkeypatch, tmp_path):
+    monkeypatch.setattr(capture_time_encoder.tempfile, "tempdir", str(tmp_path))
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_seekable_output_is_handed_over_open_and_disappears_on_close(private_temp):
+    uploads = private_temp / "scriber-capture"
+    uploads.mkdir()
+    abandoned, recent, notes = (uploads / name for name in ("speech-abcd1234.webm", "speech-abcd1235.mp3", "notes.txt"))
+    outside = private_temp / "scriber-capture-meeting-notes.txt"
+    for path in (abandoned, recent, notes, outside):
+        path.write_bytes(b"old")
+    for path in (abandoned, notes, outside):
+        os.utime(path, (1, 1))
+    old_upload, running_upload, other = (
+        uploads / name for name in ("upload-abcd1234", "upload-abcd1235", "upload-notes")
+    )
+    for path in (old_upload, running_upload, other):
+        path.mkdir()
+        (path / "capture.wav").write_bytes(b"old")
+    for path in (old_upload, other):
+        os.utime(path, (1, 1))
+    encoder = _encoder(_COPY_TO_FILE, output_suffix=".webm")
+    parts = [bytes([index, 0]) * 160 for index in range(20)]
+    for part in parts:
+        assert encoder.offer(part, sample_rate=16000, channels=1)
+    with await encoder.finish() as output:
+        assert output.read() == b"".join(parts)
+    await asyncio.to_thread(_join_encoder_threads)
+    kept = {recent, notes, outside, running_upload / "capture.wav", other / "capture.wav"}
+    assert {path for path in private_temp.rglob("*") if path.is_file()} == kept
+    assert not old_upload.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_open_of_the_finished_file_never_holds_the_event_loop(private_temp, monkeypatch):
+    opened, opening, release = capture_time_encoder._open_then_delete, threading.Event(), threading.Event()
+    streams = []
+
+    def slow_open(path):
+        opening.set()
+        release.wait(20)
+        streams.append(opened(path))
+        return streams[-1]
+
+    monkeypatch.setattr(capture_time_encoder, "_open_then_delete", slow_open)
+    encoder = _encoder(_COPY_TO_FILE, output_suffix=".webm", finish_timeout_seconds=1)
+    assert encoder.offer(b"\1\0" * 1600, sample_rate=16000, channels=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
+            await encoder.finish()
+        assert opening.is_set() and time.monotonic() - started < 5
+    finally:
+        release.set()
+    await asyncio.to_thread(_join_encoder_threads)
+    assert streams[0].closed
+    assert not any(path.is_file() for path in private_temp.rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["abort", "close_nowait", "failed_child", "empty_output"])
+async def test_unused_seekable_output_leaves_no_recorded_speech_behind(private_temp, ending):
+    script = {"failed_child": f"{_COPY_TO_FILE}; raise SystemExit(3)", "empty_output": "import sys; sys.stdin.read()"}
+    encoder = _encoder(script.get(ending, _COPY_TO_FILE), output_suffix=".webm")
+    assert encoder.offer(b"\1\0" * 1600, sample_rate=16000, channels=1)
+    if ending == "abort":
+        await encoder.abort()
+    elif ending == "close_nowait":
+        encoder.close_nowait()
+    else:
+        with pytest.raises(CaptureTimeEncoderError):
+            await encoder.finish()
+    await asyncio.to_thread(_join_encoder_threads)
+    assert not any(path.is_file() for path in private_temp.rglob("*"))
+
+
+def _join_encoder_threads():
+    for thread in threading.enumerate():
+        if thread.name.startswith("capture-time-ffmpeg"):
+            thread.join(20)

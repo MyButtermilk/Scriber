@@ -513,13 +513,7 @@ mod imp {
                 envelope: self.state.motion.envelope,
                 stop_hover_alpha: self.state.motion.hover,
             };
-            render_pill_dynamic_styled(
-                slice,
-                Some(&self.capsule_mask),
-                self.width,
-                self.height,
-                &frame,
-            );
+            render_pill_dynamic_styled(slice, &self.capsule_mask, self.width, self.height, &frame);
 
             let (x, y) = self.cached_pos;
             let dst_pt = POINT { x, y };

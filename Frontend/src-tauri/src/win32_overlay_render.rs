@@ -1,10 +1,15 @@
 //! Pure-Rust HiDPI pixel renderer for the native Win32 recording overlay pill.
 //!
 //! Classic bars, Energy wave, Blue flame and Blue Wave share a cached
-//! backdrop and capsule mask. Drawing an animation frame never allocates.
+//! backdrop and capsule mask. Drawing an animation frame never allocates, except
+//! for each thread's first one. The visualizers blend eight pixels at a time.
 
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
+use crate::win32_overlay_lanes::{
+    centers, flatten, over_row, round_up, unit, Column, Lanes, Strand, LANES, MAX_ROWS,
+};
+use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 
 pub const LOGICAL_PILL_WIDTH: f32 = 244.0;
@@ -473,12 +478,8 @@ fn blend_add_premul(buf: &mut [u8], offset: usize, sr: f32, sg: f32, sb: f32, sa
 }
 
 #[inline]
-fn mask_at(mask: Option<&[u8]>, g: &PillGeometry, width: i32, x: i32, y: i32) -> f32 {
-    if let Some(m) = mask {
-        m[(y as usize) * (width as usize) + (x as usize)] as f32 * (1.0 / 255.0)
-    } else {
-        g.capsule_coverage(x as f32 + 0.5, y as f32 + 0.5)
-    }
+fn mask_at(mask: &[u8], width: i32, x: i32, y: i32) -> f32 {
+    mask[(y as usize) * (width as usize) + (x as usize)] as f32 * (1.0 / 255.0)
 }
 
 type Rgb = [f32; 3];
@@ -719,62 +720,104 @@ fn energy_wave_color(progress: f32) -> (f32, f32, f32, f32) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CurveSample {
-    y0: f32,
-    y1: f32,
-    inv_len0: f32,
-    inv_len1: f32,
+/// The lines of one frame, two samples for each pixel column. Each drawing
+/// thread keeps one, since clearing it would cost more than a thin line.
+struct Scratch {
+    column: Column,
+    heights: Vec<[f32; MAX_SUBPIXEL_SAMPLES]>,
+    flat: Vec<[f32; MAX_SUBPIXEL_SAMPLES]>,
 }
 
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
+        column: Column::new(),
+        heights: vec![[0.0; MAX_SUBPIXEL_SAMPLES]; BLUE_FLAME_STRAND_COUNT],
+        flat: vec![[0.0; MAX_SUBPIXEL_SAMPLES]; BLUE_FLAME_STRAND_COUNT],
+    });
+}
+
+/// How one line looks along its whole length.
 #[derive(Clone, Copy)]
-struct CurveProfile {
-    halo_r: f32,
-    inv_halo_r: f32,
+struct Pen {
+    halo_radius: f32,
     core_edge: f32,
+    halo_alpha: f32,
+    core_alpha: f32,
+    additive_core: bool,
 }
 
-/// Evaluate 2x-supersampled subpixel coverage for a single 1D strand curve
-/// using per-column precomputed inverse arc-length norms (`inv_len0`, `inv_len1`)
-/// and `inv_halo_r` so the inner vertical pixel loop avoids redundant `sqrt`/div.
-#[inline]
-fn subpixel_curve_metrics(sample: CurveSample, py: f32, profile: CurveProfile) -> (f32, f32) {
-    let mut halo_sum = 0.0_f32;
-    let mut core_sum = 0.0_f32;
-    let inv_core_fade = 1.0 / 0.95;
-
-    let dist0 = (py - sample.y0).abs() * sample.inv_len0;
-    if dist0 < profile.halo_r {
-        let h = 1.0 - dist0 * profile.inv_halo_r;
-        halo_sum += h * h;
-    }
-    let edge0 = (profile.core_edge - dist0) * inv_core_fade;
-    if edge0 > 0.0 {
-        let c = edge0.min(1.0);
-        core_sum += c * c * (3.0 - 2.0 * c);
-    }
-
-    let dist1 = (py - sample.y1).abs() * sample.inv_len1;
-    if dist1 < profile.halo_r {
-        let h = 1.0 - dist1 * profile.inv_halo_r;
-        halo_sum += h * h;
-    }
-    let edge1 = (profile.core_edge - dist1) * inv_core_fade;
-    if edge1 > 0.0 {
-        let c = edge1.min(1.0);
-        core_sum += c * c * (3.0 - 2.0 * c);
-    }
-
-    (halo_sum * 0.5, core_sum * 0.5)
-}
-
-fn render_energy_wave_field(
+/// Draw all lines, one pixel column at a time and in the order of `pens`.
+/// `colors` gives the halo, the core and the opacity of a line in a column.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn draw_strands<L: Lanes>(
     buf: &mut [u8],
-    mask: Option<&[u8]>,
+    mask: &[u8],
+    (width, height): (usize, usize),
+    first_column: usize,
+    signals: &[f32],
+    pens: &[Option<Pen>],
+    scratch: &mut Scratch,
+    colors: impl Fn(usize, usize) -> (Rgb, Rgb, f32),
+) {
+    let samples = signals.len() * 2;
+    let height = height.min(MAX_ROWS);
+    for (i, _) in pens.iter().enumerate().filter(|(_, pen)| pen.is_some()) {
+        flatten::<L>(&scratch.heights[i][..samples], &mut scratch.flat[i]);
+    }
+    for (index, &signal) in signals.iter().enumerate() {
+        if signal == 0.0 {
+            continue;
+        }
+        let x = first_column + index;
+        let sample = index * 2;
+        let mut spans = [(0, 0); BLUE_FLAME_STRAND_COUNT];
+        let mut rows = height..0;
+        for (i, pen) in pens.iter().enumerate() {
+            let Some(pen) = pen else { continue };
+            let ys = &scratch.heights[i];
+            let (y0, y1) = (ys[sample], ys[sample + 1]);
+            let margin = round_up(pen.halo_radius + 1.5);
+            let from = (y0.min(y1).max(0.0) as usize).saturating_sub(margin);
+            let to = (round_up(y0.max(y1)) + margin + 1).min(height);
+            spans[i] = (from, to);
+            rows = rows.start.min(from)..rows.end.max(to);
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let column = &mut scratch.column;
+        column.load::<L>(buf, mask, width, x, rows.clone());
+        for (i, pen) in pens.iter().enumerate() {
+            let Some(pen) = pen else { continue };
+            let (halo, core, opacity) = colors(index, i);
+            let (ys, flat) = (&scratch.heights[i], &scratch.flat[i]);
+            let strand = Strand {
+                y: [ys[sample], ys[sample + 1]],
+                flat: [flat[sample], flat[sample + 1]],
+                halo_radius: pen.halo_radius,
+                inv_halo_radius: 1.0 / pen.halo_radius,
+                core_edge: pen.core_edge,
+                halo: (halo, pen.halo_alpha * opacity * signal),
+                core: (core, pen.core_alpha * opacity * signal),
+                signal,
+                additive_core: pen.additive_core,
+            };
+            column.strand::<L>(&strand, spans[i].0..spans[i].1);
+        }
+        column.save::<L>(buf, width, x, rows);
+    }
+}
+
+#[inline(always)]
+fn render_energy_wave_field<L: Lanes>(
+    buf: &mut [u8],
+    mask: &[u8],
     width: i32,
     height: i32,
     g: &PillGeometry,
     frame: &RenderFrameParams,
+    scratch: &mut Scratch,
 ) {
     let energy = frame.envelope.max(0.08);
     let wave_phase = frame.phase * 8.2;
@@ -788,7 +831,6 @@ fn render_energy_wave_field(
         return;
     }
     let total_sub = col_count * 2;
-    let mut ys = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
     let mut base_amp = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
     let mut base_spread = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
     let mut col_signal = [0.0_f32; MAX_SUBPIXEL_SAMPLES / 2];
@@ -796,9 +838,7 @@ fn render_energy_wave_field(
 
     // Match MicrophoneEnergyField: crisp 1-physical-pixel core (unscaled!) + soft golden halo
     let halo_r = 1.65 * g.scale;
-    let inv_halo_r = 1.0 / halo_r;
     let core_edge = 0.36_f32 + 0.55;
-    let y_margin = (halo_r + 1.5).ceil() as i32;
     let inv_w = 1.0 / g.pill_w.max(1.0);
     let center_strand = (ENERGY_WAVE_STRAND_COUNT - 1) as f32 * 0.5;
 
@@ -851,11 +891,13 @@ fn render_energy_wave_field(
     let approach_freq_f64 = (TAU as f64) * (2.15 + (energy as f64) * 0.55);
     let release_freq_f64 = (TAU as f64) * (1.15 + (energy as f64) * 0.30);
 
-    for strand in 0..ENERGY_WAVE_STRAND_COUNT {
+    let mut pens = [None; ENERGY_WAVE_STRAND_COUNT];
+    for (strand, pen) in pens.iter_mut().enumerate() {
         let visibility = energy_wave_strand_visibility(strand, energy);
         if visibility <= 0.01 {
             continue;
         }
+        let ys = &mut scratch.heights[strand];
         let strand_offset = (strand as f32 - center_strand) / center_strand;
         let strand_phase = strand_offset * 0.78;
         let is_core = strand == ENERGY_WAVE_STRAND_COUNT / 2;
@@ -926,57 +968,27 @@ fn render_energy_wave_field(
             }
         }
 
-        for col in 0..col_count {
-            let signal = col_signal[col];
-            if signal == 0.0 {
-                continue;
-            }
-            let x = x0 + col as i32;
-            let sub_idx = col * 2;
-            let y0 = ys[sub_idx];
-            let y1 = ys[sub_idx + 1];
-            let y_min_f = y0.min(y1);
-            let y_max_f = y0.max(y1);
-            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
-            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
-
-            let slope0 = y1 - ys[sub_idx.saturating_sub(1)];
-            let slope1 = ys[(sub_idx + 2).min(total_sub - 1)] - y0;
-            let sample = CurveSample {
-                y0,
-                y1,
-                inv_len0: (1.0 + slope0 * slope0).sqrt().recip(),
-                inv_len1: (1.0 + slope1 * slope1).sqrt().recip(),
-            };
-            let profile = CurveProfile {
-                halo_r,
-                inv_halo_r,
-                core_edge,
-            };
-            let (cr, cg, cb, ca) = col_rgba[col];
-            let halo_scale = halo_base_a * ca * signal;
-            let core_scale = core_base_a * ca * signal;
-
-            for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
-                if m * signal <= 0.002 {
-                    continue;
-                }
-                let py = y as f32 + 0.5;
-                let (halo_cov, core_cov) = subpixel_curve_metrics(sample, py, profile);
-                if halo_cov <= 0.002 && core_cov <= 0.002 {
-                    continue;
-                }
-                let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
-                if halo_cov > 0.002 {
-                    blend_add_premul(buf, offset, cr, cg, cb, halo_cov * halo_scale * m);
-                }
-                if core_cov > 0.002 {
-                    blend_over_premul(buf, offset, cr, cg, cb, core_cov * core_scale * m);
-                }
-            }
-        }
+        *pen = Some(Pen {
+            halo_radius: halo_r,
+            core_edge,
+            halo_alpha: halo_base_a,
+            core_alpha: core_base_a,
+            additive_core: false,
+        });
     }
+    draw_strands::<L>(
+        buf,
+        mask,
+        (width as usize, height as usize),
+        x0 as usize,
+        &col_signal[..col_count],
+        &pens,
+        scratch,
+        |column, _| {
+            let (r, g, b, opacity) = col_rgba[column];
+            ([r, g, b], [r, g, b], opacity)
+        },
+    );
 
     // Golden additive focal-node glow at ENERGY_WAVE_FOCUS
     let focus_x = g.pill_left + g.pill_w * ENERGY_WAVE_FOCUS;
@@ -991,7 +1003,7 @@ fn render_energy_wave_field(
         let py = y as f32 + 0.5;
         let dy = py - focus_y;
         for x in fx0..=fx1 {
-            let m = mask_at(mask, g, width, x, y);
+            let m = mask_at(mask, width, x, y);
             if m <= 0.002 {
                 continue;
             }
@@ -1074,13 +1086,15 @@ fn blue_flame_cyan_color(progress: f32) -> (f32, f32, f32) {
     }
 }
 
-fn render_blue_flame_field(
+#[inline(always)]
+fn render_blue_flame_field<L: Lanes>(
     buf: &mut [u8],
-    mask: Option<&[u8]>,
+    mask: &[u8],
     width: i32,
     height: i32,
     g: &PillGeometry,
     frame: &RenderFrameParams,
+    scratch: &mut Scratch,
 ) {
     let energy = frame.envelope.max(0.12);
     let flame_phase = frame.phase * 1.8;
@@ -1092,7 +1106,6 @@ fn render_blue_flame_field(
         return;
     }
     let total_sub = col_count * 2;
-    let mut ys = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
     let mut crest_scale = [0.0_f32; MAX_SUBPIXEL_SAMPLES];
     let mut col_signal = [0.0_f32; MAX_SUBPIXEL_SAMPLES / 2];
     let mut col_blue = [(0.0_f32, 0.0_f32, 0.0_f32); MAX_SUBPIXEL_SAMPLES / 2];
@@ -1135,16 +1148,16 @@ fn render_blue_flame_field(
     let half_pill_h = g.pill_h * 0.5;
     let max_local_y = (g.pill_h - 1.5).max(1.5);
 
-    for strand in 0..BLUE_FLAME_STRAND_COUNT {
+    let mut pens = [None; BLUE_FLAME_STRAND_COUNT];
+    for (strand, pen) in pens.iter_mut().enumerate() {
+        let ys = &mut scratch.heights[strand];
         let depth = strand as f32 / (BLUE_FLAME_STRAND_COUNT - 1) as f32;
         let is_cyan = strand % 3 == 0;
         // Crisp 1-physical-pixel retina filament cores + lush additive plasma halo
         let halo_r = (2.1 + depth * 1.6) * 0.65 * g.scale;
-        let inv_halo_r = 1.0 / halo_r;
         let core_edge = if is_cyan { 0.48_f32 } else { 0.34_f32 } + 0.55;
         let halo_a = energy * (0.040 + depth * 0.022);
         let core_a = energy * (0.26 + depth * 0.42);
-        let y_margin = (halo_r + 1.5).ceil() as i32;
 
         if interior_start < interior_end {
             for (i, y_out) in ys.iter_mut().enumerate().take(interior_start) {
@@ -1207,59 +1220,33 @@ fn render_blue_flame_field(
             }
         }
 
-        for col in 0..col_count {
-            let signal = col_signal[col];
-            if signal == 0.0 {
-                continue;
-            }
-            let x = x0 + col as i32;
-            let sub_idx = col * 2;
-            let y0 = ys[sub_idx];
-            let y1 = ys[sub_idx + 1];
-            let y_min_f = y0.min(y1);
-            let y_max_f = y0.max(y1);
-            let y_start = (y_min_f.floor() as i32 - y_margin).max(0);
-            let y_end = (y_max_f.ceil() as i32 + y_margin).min(height - 1);
-
-            let slope0 = y1 - ys[sub_idx.saturating_sub(1)];
-            let slope1 = ys[(sub_idx + 2).min(total_sub - 1)] - y0;
-            let sample = CurveSample {
-                y0,
-                y1,
-                inv_len0: (1.0 + slope0 * slope0).sqrt().recip(),
-                inv_len1: (1.0 + slope1 * slope1).sqrt().recip(),
-            };
-            let profile = CurveProfile {
-                halo_r,
-                inv_halo_r,
-                core_edge,
-            };
-
-            let (br, bg, bb) = col_blue[col];
-            let (cr, cg, cb) = if is_cyan { col_cyan[col] } else { (br, bg, bb) };
-            let halo_scale = halo_a * signal;
-            let core_scale = core_a * signal;
-
-            for y in y_start..=y_end {
-                let m = mask_at(mask, g, width, x, y);
-                if m * signal <= 0.002 {
-                    continue;
-                }
-                let py = y as f32 + 0.5;
-                let (halo_cov, core_cov) = subpixel_curve_metrics(sample, py, profile);
-                if halo_cov <= 0.002 && core_cov <= 0.002 {
-                    continue;
-                }
-                let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
-                if halo_cov > 0.002 {
-                    blend_add_premul(buf, offset, br, bg, bb, halo_cov * halo_scale * m);
-                }
-                if core_cov > 0.002 {
-                    blend_add_premul(buf, offset, cr, cg, cb, core_cov * core_scale * m);
-                }
-            }
-        }
+        *pen = Some(Pen {
+            halo_radius: halo_r,
+            core_edge,
+            halo_alpha: halo_a,
+            core_alpha: core_a,
+            additive_core: true,
+        });
     }
+    draw_strands::<L>(
+        buf,
+        mask,
+        (width as usize, height as usize),
+        x0 as usize,
+        &col_signal[..col_count],
+        &pens,
+        scratch,
+        |column, strand| {
+            let (r, g, b) = col_blue[column];
+            let halo = [r, g, b];
+            if strand % 3 == 0 {
+                let (r, g, b) = col_cyan[column];
+                (halo, [r, g, b], 1.0)
+            } else {
+                (halo, halo, 1.0)
+            }
+        },
+    );
 }
 
 const BLUE_WAVE_POINTS: usize = 81;
@@ -1312,13 +1299,15 @@ impl WaveEdge {
     }
 }
 
-fn render_blue_wave_field(
+#[inline(always)]
+fn render_blue_wave_field<L: Lanes>(
     buf: &mut [u8],
-    mask: Option<&[u8]>,
+    mask: &[u8],
     width: i32,
     height: i32,
     g: &PillGeometry,
     frame: &RenderFrameParams,
+    scratch: &mut Scratch,
 ) {
     let left = g.pill_left;
     let span = g.pill_w;
@@ -1331,6 +1320,12 @@ fn render_blue_wave_field(
     let per_pixel = (BLUE_WAVE_POINTS - 1) as f32 / span;
     let start = (left.floor() as i32).max(0);
     let end = ((left + span).ceil() as i32).min(width);
+    // The capsule's mask is empty in the other rows.
+    let rows = (g.pill_top.max(1.0) as usize - 1)
+        ..(round_up(g.pill_top + g.pill_h) + 1)
+            .min(height as usize)
+            .min(MAX_ROWS);
+    let column = &mut scratch.column;
     for x in start..end {
         let px = x as f32 + 0.5;
         let signal = g.signal_alpha(px, frame.stop_hover_alpha);
@@ -1364,22 +1359,18 @@ fn render_blue_wave_field(
             let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
             gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
         };
-        let mut paint = |(top, bottom): (f32, f32), [r, green, blue]: Rgb, alpha: f32| {
-            let alpha_fade = alpha * fade;
-            if alpha_fade <= 0.001 {
-                return;
-            }
-            for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(height) {
-                let coverage = bottom.min(y as f32 + 1.0) - top.max(y as f32);
-                let opacity = alpha_fade * coverage * mask_at(mask, g, width, x, y);
-                let offset = ((y * width + x) * 4) as usize;
-                blend_over_premul(buf, offset, r, green, blue, opacity);
-            }
-        };
+        let x = x as usize;
+        column.load::<L>(buf, mask, width as usize, x, rows.clone());
+        macro_rules! paint {
+            ($span:expr, $color:expr, $alpha:expr $(,)?) => {
+                column.fill::<L>($span, $color, $alpha * fade, rows.clone())
+            };
+        }
         let front = edge(0, 0.0);
         let crest = ramp(0x61caff, 0xc4faff, 0xa4ffff);
         if level == 0.0 {
-            paint(front.stroke(1.21), crest, 0.59);
+            paint!(front.stroke(1.21), crest, 0.59);
+            column.save::<L>(buf, width as usize, x, rows.clone());
             continue;
         }
         let light = |line: WaveEdge| {
@@ -1394,50 +1385,80 @@ fn render_blue_wave_field(
         let rear = ramp(0x2383de, 0x2d80f2, 0x389ce8);
         let depth = ramp(0x07386b, 0x0d4da3, 0x073d75);
         let back = edge(2, 0.0);
-        paint(back.stroke(8.0), depth, 0.09 * level);
-        paint(back.stroke(4.2), depth, 0.28 * level);
-        paint(back.stroke(2.5), rear, 0.18 * level);
-        paint(back.to_y(edge_y(2, 1.0)), depth, 0.44 * level);
-        paint(back.to_y(edge_y(2, 0.23)), rear, 0.21 * level);
+        paint!(back.stroke(8.0), depth, 0.09 * level);
+        paint!(back.stroke(4.2), depth, 0.28 * level);
+        paint!(back.stroke(2.5), rear, 0.18 * level);
+        paint!(back.to_y(edge_y(2, 1.0)), depth, 0.44 * level);
+        paint!(back.to_y(edge_y(2, 0.23)), rear, 0.21 * level);
         for i in 1..=8 {
             let t = i as f32;
-            paint(
+            paint!(
                 edge(2, thread(t)).stroke(0.5),
                 rear,
                 (0.72 - 0.04 * t) * level,
             );
         }
-        paint(back.stroke(1.01), rear, 0.81 * level);
-        paint(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
+        paint!(back.stroke(1.01), rear, 0.81 * level);
+        paint!(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
 
         let aqua = ramp(0x2484ef, 0x03d1f6, 0x20d1e4);
         let water = ramp(0x063c7a, 0x004473, 0x054a6a);
         let blue = ramp(0x0f5abc, 0x009aec, 0x1186c9);
         let seam = edge(0, 1.0);
-        paint(seam.stroke(0.85), aqua, 0.88 * level);
-        paint(front.to(seam), water, 0.59 * level);
-        paint(seam.to_y(edge_y(0, 0.84)), blue, 0.29 * level);
-        paint(front.to_y(edge_y(0, 0.38)), blue, 0.26 * level);
-        paint(front.to_y(edge_y(0, 0.17)), aqua, 0.33 * level);
+        paint!(seam.stroke(0.85), aqua, 0.88 * level);
+        paint!(front.to(seam), water, 0.59 * level);
+        paint!(seam.to_y(edge_y(0, 0.84)), blue, 0.29 * level);
+        paint!(front.to_y(edge_y(0, 0.38)), blue, 0.26 * level);
+        paint!(front.to_y(edge_y(0, 0.17)), aqua, 0.33 * level);
         for i in 1..8 {
             let t = i as f32;
-            paint(
+            paint!(
                 edge(0, thread(t)).stroke(0.52),
                 crest,
                 (0.8 - 0.045 * t) * level,
             );
         }
-        paint(front.stroke(10.0), blue, 0.065 * level);
-        paint(front.stroke(7.0), blue, 0.105 * level);
-        paint(front.stroke(4.2), aqua, 0.14 * level);
-        paint(front.stroke(3.0), aqua, 0.21 * level);
-        paint(front.stroke(1.9), aqua, 0.38 * level);
-        paint(front.stroke(1.21), crest, 0.59 + 0.41 * level);
-        paint(front.stroke(1.01), rgb(0xdffeff), light(front) * level);
+        paint!(front.stroke(10.0), blue, 0.065 * level);
+        paint!(front.stroke(7.0), blue, 0.105 * level);
+        paint!(front.stroke(4.2), aqua, 0.14 * level);
+        paint!(front.stroke(3.0), aqua, 0.21 * level);
+        paint!(front.stroke(1.9), aqua, 0.38 * level);
+        paint!(front.stroke(1.21), crest, 0.59 + 0.41 * level);
+        paint!(front.stroke(1.01), rgb(0xdffeff), light(front) * level);
+        column.save::<L>(buf, width as usize, x, rows.clone());
     }
 }
 
-fn render_bars_visualizer(
+/// A bar is as wide as its round ends, so only they depend on the row.
+struct Bar {
+    center: f32,
+    radius: f32,
+    alpha: f32,
+    end: f32,
+}
+
+impl Bar {
+    /// The opacity of eight pixels, `along` past the start of a round end.
+    #[inline(always)]
+    fn cover<L: Lanes>(&self, first: usize, along: f32) -> L {
+        let zero = L::all(0.0);
+        let x = centers::<L>(first);
+        let across = x - L::all(self.center);
+        let across = across.max(zero - across);
+        let distance = if along > 0.0 {
+            let along = L::all(along);
+            let corner = (across * across + along * along).sqrt();
+            corner.only(zero.below(across)) + along.only(across.below(L::all(f32::MIN_POSITIVE)))
+        } else {
+            across
+        };
+        let cover = unit(L::all(0.5) - (distance - L::all(self.radius))) * L::all(self.alpha);
+        cover.only(L::all(0.002).below(cover).only(x.below(L::all(self.end))))
+    }
+}
+
+#[inline(always)]
+fn render_bars_visualizer<L: Lanes>(
     buf: &mut [u8],
     width: i32,
     height: i32,
@@ -1480,17 +1501,28 @@ fn render_bars_visualizer(
         let y0 = ((g.cy - half_h - 1.2).floor() as i32).max(0);
         let y1 = ((g.cy + half_h + 1.2).ceil() as i32).min(height - 1);
 
-        for y in y0..=y1 {
-            let py = y as f32 + 0.5;
-            for x in x0..=x1 {
-                let px = x as f32 + 0.5;
-                let bsdf =
-                    fast_sdf_rounded_box(px, py, bar_cx, g.cy, bar_half_w, half_h, bar_radius);
-                let cov = (0.5 - bsdf).clamp(0.0, 1.0) * alpha;
-                if cov > 0.002 {
-                    let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
-                    blend_over_premul(buf, offset, br, bg, bb, cov);
-                }
+        let bar = Bar {
+            center: bar_cx,
+            radius: bar_radius,
+            alpha,
+            end: (x1 + 1) as f32,
+        };
+        for from in (x0..=x1).step_by(LANES) {
+            let middle = bar.cover::<L>(from as usize, 0.0);
+            for y in y0..=y1 {
+                let along = (y as f32 + 0.5 - g.cy).abs() - (half_h - bar_radius);
+                let cover = if along > 0.0 {
+                    bar.cover::<L>(from as usize, along)
+                } else {
+                    middle
+                };
+                let at = ((y * width + from) * 4) as usize;
+                over_row::<L>(
+                    &mut buf[at..],
+                    width as usize - from as usize,
+                    [br, bg, bb],
+                    cover,
+                );
             }
         }
     }
@@ -1612,11 +1644,79 @@ fn render_left_emblem(
     }
 }
 
+#[inline(always)]
+fn draw_signal_with<L: Lanes>(
+    buf: &mut [u8],
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    g: &PillGeometry,
+    frame: &RenderFrameParams,
+    scratch: &mut Scratch,
+) {
+    match frame.style {
+        VisualizerStyle::Bars => render_bars_visualizer::<L>(buf, width, height, g, frame),
+        VisualizerStyle::BlueWave => {
+            render_blue_wave_field::<L>(buf, mask, width, height, g, frame, scratch);
+        }
+        VisualizerStyle::EnergyWave => {
+            render_energy_wave_field::<L>(buf, mask, width, height, g, frame, scratch);
+        }
+        VisualizerStyle::BlueFlame => {
+            render_blue_flame_field::<L>(buf, mask, width, height, g, frame, scratch);
+        }
+    }
+}
+
+/// # Safety
+/// The processor must have AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn draw_signal_avx2(
+    buf: &mut [u8],
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    g: &PillGeometry,
+    frame: &RenderFrameParams,
+    scratch: &mut Scratch,
+) {
+    draw_signal_with::<crate::win32_overlay_lanes::Avx2>(
+        buf, mask, width, height, g, frame, scratch,
+    );
+}
+
+fn draw_signal(
+    buf: &mut [u8],
+    mask: &[u8],
+    width: i32,
+    height: i32,
+    g: &PillGeometry,
+    frame: &RenderFrameParams,
+) {
+    // Borrowed out here, since a closure around the drawing would not get AVX2.
+    SCRATCH.with_borrow_mut(|scratch| {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was detected.
+            unsafe { draw_signal_avx2(buf, mask, width, height, g, frame, scratch) };
+        } else {
+            draw_signal_with::<crate::win32_overlay_lanes::Sse2>(
+                buf, mask, width, height, g, frame, scratch,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        draw_signal_with::<crate::win32_overlay_lanes::Plain>(
+            buf, mask, width, height, g, frame, scratch,
+        );
+    });
+}
+
 /// Draw the animated visualizer and hover-aware left emblem on top of a
-/// pre-rendered pill backdrop, using an optional precomputed capsule mask.
+/// pre-rendered pill backdrop, inside the mask of `build_capsule_mask`.
 pub fn render_pill_dynamic_styled(
     buf: &mut [u8],
-    mask: Option<&[u8]>,
+    mask: &[u8],
     width: i32,
     height: i32,
     frame: &RenderFrameParams,
@@ -1633,20 +1733,7 @@ pub fn render_pill_dynamic_styled(
         return;
     }
 
-    match clamped.style {
-        VisualizerStyle::BlueWave => {
-            render_blue_wave_field(buf, mask, width, height, &g, &clamped);
-        }
-        VisualizerStyle::EnergyWave => {
-            render_energy_wave_field(buf, mask, width, height, &g, &clamped);
-        }
-        VisualizerStyle::BlueFlame => {
-            render_blue_flame_field(buf, mask, width, height, &g, &clamped);
-        }
-        VisualizerStyle::Bars => {
-            render_bars_visualizer(buf, width, height, &g, &clamped);
-        }
-    }
+    draw_signal(buf, mask, width, height, &g, &clamped);
     render_left_emblem(buf, width, height, &g, &clamped);
 }
 
@@ -1659,7 +1746,8 @@ pub fn render_pill_pixels_styled(
     frame: &RenderFrameParams,
 ) {
     render_pill_background_for_style(buf, width, height, frame.style, frame.content);
-    render_pill_dynamic_styled(buf, None, width, height, frame);
+    let mask = build_capsule_mask(width, height);
+    render_pill_dynamic_styled(buf, &mask, width, height, frame);
 }
 
 #[cfg(test)]
@@ -1823,7 +1911,7 @@ mod tests {
             ] {
                 render_pill_dynamic_styled(
                     &mut buf,
-                    None,
+                    &build_capsule_mask(width, height),
                     width,
                     height,
                     &RenderFrameParams {
@@ -2183,7 +2271,7 @@ mod tests {
             };
             render_pill_pixels_styled(&mut full, 318, 94, &frame);
             render_pill_background_for_style(&mut split, 318, 94, style, frame.content);
-            render_pill_dynamic_styled(&mut split, Some(&mask), 318, 94, &frame);
+            render_pill_dynamic_styled(&mut split, &mask, 318, 94, &frame);
             // Allow +/- 1 LSB rounding difference between u8 mask and f32 coverage.
             let max_diff = full
                 .iter()
@@ -2192,6 +2280,64 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             assert!(max_diff <= 1, "mask diff was {max_diff} for {style:?}");
+        }
+    }
+
+    /// The drawing code is compiled for several instruction sets. Users must
+    /// not get different pictures from them.
+    #[test]
+    fn every_instruction_set_draws_the_same_bytes() {
+        use crate::win32_overlay_lanes::Plain;
+        for (width, height, steps) in [(183, 54, 6), (317, 94, 6), (854, 252, 2)] {
+            let g = PillGeometry::from_dims(width, height);
+            let mask = build_capsule_mask(width, height);
+            for style in STYLES {
+                let mut empty = vec![0u8; (width * height * 4) as usize];
+                let content = OverlayContent::Recording;
+                render_pill_background_for_style(&mut empty, width, height, style, content);
+                for step in 0..steps {
+                    let frame = RenderFrameParams {
+                        content,
+                        style,
+                        bar_count: [45, 16, 128][step % 3],
+                        phase: step as f32 * 0.37,
+                        envelope: [0.7, 0.3, 0.0, 1.0, 0.003][step % 5],
+                        stop_hover_alpha: [0.0, 0.4, 0.0, 1.0][step % 4],
+                    };
+                    SCRATCH.with_borrow_mut(|scratch| {
+                        let mut plain = empty.clone();
+                        draw_signal_with::<Plain>(
+                            &mut plain, &mask, width, height, &g, &frame, scratch,
+                        );
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            use crate::win32_overlay_lanes::Sse2;
+                            let mut sse2 = empty.clone();
+                            draw_signal_with::<Sse2>(
+                                &mut sse2, &mask, width, height, &g, &frame, scratch,
+                            );
+                            assert!(sse2 == plain, "SSE2 differs: {width} {frame:?}");
+                            if is_x86_feature_detected!("avx2") {
+                                let mut avx2 = empty.clone();
+                                // SAFETY: AVX2 was detected.
+                                unsafe {
+                                    draw_signal_avx2(
+                                        &mut avx2, &mask, width, height, &g, &frame, scratch,
+                                    );
+                                }
+                                assert!(avx2 == plain, "AVX2 differs: {width} {frame:?}");
+                            }
+                        }
+                        // Strokes never reach past the capsule or thin it out.
+                        for ((after, before), cover) in
+                            plain.chunks(4).zip(empty.chunks(4)).zip(&mask)
+                        {
+                            assert!(*cover > 0 || after == before);
+                            assert!(before[3] != 255 || after[3] == 255);
+                        }
+                    });
+                }
+            }
         }
     }
 }

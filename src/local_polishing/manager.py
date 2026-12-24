@@ -32,6 +32,7 @@ from .safety import (
     SafetyError,
     parse_policy_markers_bytes,
     protect_transcript,
+    remember_scans,
     render_plain_sst,
     render_plain_text,
     repair_unambiguous_numeric_anchors,
@@ -59,6 +60,7 @@ POLISHING_INSTRUCTION = (
 _HOPELESS_LENGTH_FACTOR = 1.5
 
 
+@remember_scans()
 def _validate_or_repair_numeric_anchors(source: str, candidate: str) -> str:
     """Accept a proven candidate first; repair only a numeric mismatch."""
 

@@ -11,6 +11,8 @@ from functools import cached_property
 from importlib.util import find_spec
 from typing import Any
 
+from src.runtime.com_apartment import is_apartment_conflict, load_comtypes
+
 _DEVICE_NAME_PREFIX_RE = re.compile(r"\((\d+)\s*-\s*", re.IGNORECASE)
 _DEFAULT_SUFFIX_RE = re.compile(r"\s*\(default\)\s*$", re.IGNORECASE)
 _HOST_API_SUFFIX_RE = re.compile(
@@ -522,11 +524,23 @@ def collect_native_capture_endpoint_inventory(audio_utilities: Any | None = None
     """
     if audio_utilities is None:
         try:
+            comtypes = load_comtypes()
             from pycaw.pycaw import AudioUtilities  # type: ignore
-
-            audio_utilities = AudioUtilities
         except Exception:
             return []
+        # COM belongs to a thread. Without this, only the thread that happened to
+        # import comtypes first would see any endpoint.
+        try:
+            comtypes.CoInitialize()
+        except OSError as exc:
+            if not is_apartment_conflict(exc):
+                return []
+            # Another apartment type is active here, so COM is ready to use.
+            return collect_native_capture_endpoint_inventory(AudioUtilities)
+        try:
+            return collect_native_capture_endpoint_inventory(AudioUtilities)
+        finally:
+            comtypes.CoUninitialize()
 
     get_all_devices = getattr(audio_utilities, "GetAllDevices", None)
     if not callable(get_all_devices):

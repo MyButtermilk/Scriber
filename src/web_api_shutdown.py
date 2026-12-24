@@ -168,8 +168,9 @@ class _WebApiShutdownMixin:
                 "Timed out waiting for {} detached task(s) during shutdown",
                 detached_pending,
             )
+            # Long enough for the last deletion of a recording at its provider.
             still_pending = await self._detached_task_supervisor.drain(
-                timeout_seconds=max(0.0, min(0.25, float(timeout_seconds))),
+                timeout_seconds=max(0.0, min(1.25, float(timeout_seconds))),
                 cancel=True,
             )
             if still_pending:
@@ -195,8 +196,9 @@ class _WebApiShutdownMixin:
                 "Timed out waiting for {} analyzer cleanup task(s) during shutdown",
                 analyzer_cleanup_pending,
             )
+            # Live dictations delete their recording at the provider here too.
             still_pending = await _AnalyzerCache.drain_pending_cleanup_tasks(
-                timeout_seconds=max(0.0, min(0.25, float(timeout_seconds))),
+                timeout_seconds=max(0.0, min(1.25, float(timeout_seconds))),
                 cancel=True,
             )
             if still_pending:

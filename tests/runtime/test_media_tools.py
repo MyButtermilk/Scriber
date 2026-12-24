@@ -356,3 +356,37 @@ def test_require_media_tool_raises_actionable_error(
 
     with pytest.raises(RuntimeError, match="SCRIBER_FFMPEG_PATH"):
         media_tools.require_media_tool("ffmpeg")
+
+
+def test_repeated_lookup_does_not_search_again_until_its_inputs_change(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    searches = []
+    search = media_tools._search_media_tool
+    monkeypatch.setattr(media_tools, "_search_media_tool", lambda tool: searches.append(tool) or search(tool))
+    monkeypatch.setattr(media_tools, "_FOUND_TOOLS", {})
+    monkeypatch.delenv("SCRIBER_FFMPEG_PATH", raising=False)
+    monkeypatch.setenv("PATH", "")
+    name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    first, second = tmp_path / "first" / name, tmp_path / "second" / name
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_bytes(b"tool")
+
+    monkeypatch.setenv("SCRIBER_MEDIA_TOOLS_DIR", str(first.parent))
+    assert [media_tools.find_media_tool("ffmpeg") for _ in range(3)] == [str(first.resolve())] * 3
+    assert len(searches) == 1
+
+    monkeypatch.setenv("SCRIBER_MEDIA_TOOLS_DIR", str(second.parent))
+    assert media_tools.find_media_tool("ffmpeg") == str(second.resolve())
+    monkeypatch.setenv("SCRIBER_FFMPEG_PATH", str(first))
+    assert media_tools.find_media_tool("ffmpeg") == str(first.resolve())
+    assert len(searches) == 3
+
+    # A deleted file is searched for again and never returned.
+    first.unlink()
+    assert media_tools.find_media_tool("ffmpeg") == str(second.resolve())
+    second.unlink()
+    for root in ("app_root", "repo_root"):
+        monkeypatch.setattr(media_tools, root, lambda: tmp_path)
+    assert media_tools.find_media_tool("ffmpeg") is None
+    second.write_bytes(b"tool")
+    assert media_tools.find_media_tool("ffmpeg") == str(second.resolve())

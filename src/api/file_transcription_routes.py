@@ -362,12 +362,15 @@ async def write_upload_stream_to_disk(
 ) -> tuple[int, bool]:
     bytes_read = 0
     too_large = False
-    pending = bytearray()
+    # Joined in the writer thread: growing one buffer copied it again and again.
+    pending: list[bytes] = []
+    pending_bytes = 0
     pending_cancel: asyncio.CancelledError | None = None
     effective_batch_size = max(chunk_size, int(write_batch_size))
     file_obj, pending_cancel = await await_with_delayed_cancellation(asyncio.to_thread(open, save_path, "wb"))
 
-    def write(batch: bytes) -> None:
+    def write(chunks: list[bytes]) -> None:
+        batch = b"".join(chunks)
         if file_obj.write(batch) != len(batch):
             raise OSError("Incomplete upload write")
         if on_write is not None:
@@ -386,18 +389,17 @@ async def write_upload_stream_to_disk(
             if max_bytes is not None and bytes_read > max_bytes:
                 too_large = True
                 break
-            pending.extend(chunk)
-            if len(pending) >= effective_batch_size:
-                batch = bytes(pending)
-                pending.clear()
+            pending.append(chunk)
+            pending_bytes += len(chunk)
+            if pending_bytes >= effective_batch_size:
+                batch, pending, pending_bytes = pending, [], 0
                 _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(write, batch))
                 if write_cancel is not None:
                     pending_cancel = write_cancel
     finally:
         try:
             if pending and pending_cancel is None:
-                batch = bytes(pending)
-                pending.clear()
+                batch, pending = pending, []
                 _, write_cancel = await await_with_delayed_cancellation(asyncio.to_thread(write, batch))
                 if write_cancel is not None:
                     pending_cancel = write_cancel

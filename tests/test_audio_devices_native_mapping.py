@@ -1,5 +1,8 @@
+import sys
 import types
 import warnings
+
+import pytest
 
 from src.audio_devices import (
     build_input_endpoint_mappings,
@@ -252,3 +255,29 @@ def test_collect_native_capture_endpoint_inventory_suppresses_pycaw_property_noi
     assert inventory[0]["friendlyName"] == "Dock Mic"
     assert not any(item.category is _PycawPropertyNoise for item in caught)
     assert any(item.category is _UnrelatedInventoryWarning for item in caught)
+
+
+@pytest.mark.parametrize("problem", ["", "other apartment", "failure"])
+def test_inventory_prepares_com_for_the_calling_thread(monkeypatch, problem):
+    events: list[str] = []
+
+    def initialize() -> None:
+        events.append("init")
+        if problem:
+            error = OSError("COM")
+            error.winerror = -2147417850 if problem == "other apartment" else -2147221008
+            raise error
+
+    comtypes = types.ModuleType("comtypes")
+    comtypes.CoInitialize = initialize
+    comtypes.CoUninitialize = lambda: events.append("uninit")
+    pycaw = types.ModuleType("pycaw")
+    pycaw.__path__ = []
+    api = types.ModuleType("pycaw.pycaw")
+    api.AudioUtilities = types.SimpleNamespace(GetAllDevices=lambda: events.append("read") or [])
+    for module in (comtypes, pycaw, api):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    assert collect_native_capture_endpoint_inventory() == []
+    expected = {"": ["init", "read", "uninit"], "other apartment": ["init", "read"], "failure": ["init"]}
+    assert events == expected[problem]

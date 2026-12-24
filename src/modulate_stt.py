@@ -214,10 +214,9 @@ class ModulateAsyncProcessor(BufferedWavProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
-            prepare_provider_wav_stream(wav_source, provider="modulate_async", model="multilingual") as (
-                audio_source,
-                prepared,
-            ),
+            prepare_provider_wav_stream(
+                wav_source, provider="modulate_async", model="multilingual", captured_mp3=self._captured_mp3
+            ) as (audio_source, prepared),
             self._client() as session,
         ):
             # Check the file that is really sent. The recording itself is far

@@ -115,6 +115,122 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Compute kernels and the Rattle trial (2026-12-24)
+
+This work asked which of Scriber's own loops still cost time and whether
+[Rattle](https://github.com/anthropics/rattle), a new language from Anthropic, computes
+them faster than Rust. Speech recognition and local polishing already run in ONNX Runtime
+and llama.cpp, which carry AVX2 and AVX-512 code and choose it at run time.
+All values are from one Windows 11 workstation (Ryzen AI 9 HX 370).
+
+**Text checks in Python.** Two steps grew faster than the text they read.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Check a locally polished dictation, 16 words | 2.8 ms | 0.5 ms |
+| 52 words | 11.3 ms | 2.0 ms |
+| 114 words | 46 ms | 5.0 ms |
+| 228 words | 212 ms | 12 ms |
+| Assign speakers in a 30-minute recording, 4,516 words and 203 turns | 240 ms | 7 ms |
+| In a one-hour recording, 9,031 words and 407 turns | 985 ms | 13 ms |
+
+- Medians on one reserved core with synthetic German text. Without the reserved core the
+  old code took two to nine times as long: 1.2 s for 228 words and 5.1 s for one hour.
+- The user waits for the polishing check before the text is inserted. It searched the whole
+  text for legal references again for every clause boundary. One check now scans each text once.
+- Speaker assignment compared every word with every turn on the event loop, so hotkeys and
+  the interface stopped meanwhile. It now looks up nearby turns and runs in a worker thread.
+  It applies when the provider returns word times but no speakers.
+- 5,174 random pairs of altered texts gave the same decision and error code in both versions
+  of the check. 320,000 random lookups returned the same turn, including unsorted turns.
+- Comparing two people who talk at the same time for echoes fell from 0.21 to 0.014 ms per
+  pair. Real echoes take as long as before.
+- Other steps that read a whole transcript grow linearly up to 18,000 words. Normalizing a
+  two-hour provider response still holds the event loop for about 0.3 s. It stays there,
+  because another wait before the paid result is stored would add a point of cancellation.
+
+**Waiting, files and database.** Old and new versions ran alternately on one core with a local
+fake provider that answers in 60 ms and with synthetic databases.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Soniox async, stop until text after 60 s of speech, median of 3 | 948 ms | 282 ms |
+| Find FFmpeg at the first audio frame, installed layout, median of 80 | 3.8 ms | 0.4 ms |
+| Check the meeting search index at start, 60 two-hour meetings | 422-469 ms | 24-27 ms |
+| Delete one of these meetings | 2.8 s | 0.3 s |
+| Replace the final transcript of one meeting | 1.9 s | 0.8 s |
+
+- Soniox recordings are encoded while the user speaks. If that encoder fails, the recording is
+  encoded after stop as before. The text no longer waits until the remote copies are deleted.
+- A hard kill during a recording can leave a temporary WebM file with speech. A later Soniox
+  dictation removes it once it is an hour old. If the app quits right after a dictation, the two
+  deletes get about two seconds.
+- Deleting a segment read the edits and voice samples of all meetings. Two indexes avoid that.
+- Tested with a fake provider only, not with a real Soniox call or a microphone.
+- Not adopted: a faster transcript parser and memoized speaker turns in the interface, and one
+  file handle per shell log record. Each saved less than a user would notice.
+
+**Second round (2026-12-24).** Medians of old and new versions in alternation on the same busy
+workstation. Compare the columns, not the absolute values. Dictation used a local fake provider.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Stop until text, OpenRouter | 1,140 ms | 145 ms |
+| Stop until text, Deepgram | 927 ms | 116 ms |
+| Stop until text, Gemini | 909 ms | 252 ms |
+| Stop until text, OpenAI | 674 ms | 130 ms |
+| Build the controller at start, 60 meetings | 206 ms | 48 ms |
+| Prepare both audio tracks of a 60-minute meeting, three providers | 9.6 / 8.2 / 6.1 s | 4.6 / 6.2 / 4.2 s |
+| Receive a 300 MB upload | 1.46 s | 0.83 s |
+| Copy and check the local polishing runtime and model, with NVIDIA GPU | 4.5 s | 1.8 s |
+| Echo cancellation, CPU time for one second of meeting audio | 1.60 s | 1.08 s |
+| Echo cancellation, 99th percentile of one 16 ms block | 17.1 ms | 9.7 ms |
+| Open a transcript of 800 turns, click to paint | 312 ms | 135 ms |
+
+- Ten buffered providers now receive an MP3 that was encoded while the user spoke. If that encoder
+  fails, the recording is encoded after stop as before. FFmpeg needs about 2% of one core and 17 MiB
+  while recording. A hard kill can leave the temporary MP3 with speech. A later dictation removes it
+  once it is an hour old.
+- Echo cancellation uses the F32 matrix kernels of the pinned GGML source. The output differs by at
+  most 5e-7 from the former build and is closer to the upstream reference.
+- The first 30 turns of a transcript are laid out at once and the others in idle steps. A search
+  completes the layout before it jumps. Windows below 768 px lay out everything at once.
+- Not tested: real providers, a microphone, a real meeting, a real start of `llama-server` and the
+  installed app.
+- Not adopted: AVX-512 for echo cancellation (no gain), fewer worker threads for it (better mean,
+  worse 99th percentile) and permanent `content-visibility` (shifts text and slows the first scroll).
+
+**Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
+It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
+scale, best of three:
+
+| Style | Before | After |
+| --- | ---: | ---: |
+| Bars | 73 | 44 |
+| Blue Wave | 496 | 223 |
+| Energy Wave | 278 | 136 |
+| Blue Flame | 607 | 287 |
+
+- 4,000 frames in eleven scales and all styles are identical to the old renderer in all
+  965,829,120 bytes.
+- At 60 frames per second the most expensive style falls from about 3.6 to 1.7 percent of one
+  core while recording. This saves CPU time and does not shorten a dictation.
+
+**Rattle.** The renderer was ported and timed on Linux, on one core, relative to the old Rust
+renderer. Values are geometric means over all cases, including those the change does not touch:
+
+| Version | Time |
+| --- | ---: |
+| Old Rust | 1.00 |
+| Same source compiled by Rattle | 0.91 |
+| New renderer in Rust | 0.52 |
+| New renderer in Rattle | 0.60 |
+
+- Not adopted. The gain comes from the new algorithm, and Rust runs it faster in all four styles.
+- Rattle is a research preview that its authors do not recommend for production. The official
+  compiler targets Linux only and cannot produce a library for the Windows app.
+- Its sine differs slightly, so two styles would not keep their exact pixels.
+
 ### Lessons from T3 Code (2026-12-24)
 
 [T3 Code](https://github.com/pingdotgg/t3code) stays responsive because it reacts before

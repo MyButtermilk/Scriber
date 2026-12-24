@@ -1396,6 +1396,148 @@ async def test_runtime_dll_is_reverified_before_any_spawn(tmp_path: Path, monkey
     assert spawned is False
 
 
+def _spawn_fixture(tmp_path: Path, name: str = "cpu") -> tuple[RuntimeBinary, Path]:
+    root = tmp_path / "packaged"
+    root.mkdir()
+    payloads = {"llama-server.exe": b"server", "ggml.dll": b"library", "ggml-cpu.dll": b"kernels"}
+    for filename, payload in payloads.items():
+        (root / filename).write_bytes(payload)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"model")
+    specs = tuple(local_runtime.RuntimeFile(item, len(data), _sha(data)) for item, data in payloads.items())
+    device, layers = ("Vulkan0", "all") if name == "vulkan" else ("none", "0")
+    server = root / "llama-server.exe"
+    return RuntimeBinary(name, server, _sha(b"server"), device, layers, specs), model
+
+
+@pytest.mark.asyncio
+async def test_runtime_start_checks_snapshot_and_model_once_directly_before_the_spawn(
+    tmp_path: Path, monkeypatch
+) -> None:
+    binary, model = _spawn_fixture(tmp_path)
+    events: list[str] = []
+    real_hash = local_runtime._file_sha256
+
+    def recording_hash(path: Path) -> str:
+        events.append("model" if path == model.resolve() else f"{path.parent.name}/{path.name}")
+        return real_hash(path)
+
+    async def stop_at_spawn(*_args, **_kwargs):
+        events.append("spawn")
+        raise OSError("stop here")
+
+    monkeypatch.setattr(local_runtime, "_file_sha256", recording_hash)
+    monkeypatch.setattr(local_runtime.asyncio, "create_subprocess_exec", stop_at_spawn)
+    runtime = local_runtime.LlamaServerRuntime(
+        binary=binary, model_path=model, model_sha256=_sha(b"model"), launch_spec=LlamaServerLaunchSpec()
+    )
+    with pytest.raises(OSError, match="stop here"):
+        await runtime.start()
+
+    assert events == [*(f"runtime/{item.name}" for item in binary.runtime_files), "model", "spawn"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ("content", "extra_file", "missing_file", "hard_link", "model"))
+async def test_runtime_start_rejects_changes_made_after_the_copy(tmp_path: Path, monkeypatch, change: str) -> None:
+    binary, model = _spawn_fixture(tmp_path)
+    real_create = local_runtime._create_runtime_snapshot
+    workspaces: list[Path] = []
+
+    def create_then_change(value: RuntimeBinary):
+        snapshot = real_create(value)
+        workspaces.append(snapshot.workspace)
+        library = snapshot.runtime_root / "ggml.dll"
+        os.chmod(snapshot.runtime_root, 0o700)
+        os.chmod(library, 0o600)
+        if change == "content":
+            library.write_bytes(b"LIBRARY")
+        elif change == "extra_file":
+            (snapshot.runtime_root / "version.dll").write_bytes(b"decoy")
+        elif change == "missing_file":
+            library.unlink()
+        elif change == "hard_link":
+            os.link(library, tmp_path / "second-name.dll")
+        else:
+            model.write_bytes(b"MODEL")
+        return snapshot
+
+    async def forbidden_spawn(*_args, **_kwargs):
+        pytest.fail("spawn must not occur")
+
+    monkeypatch.setattr(local_runtime, "_create_runtime_snapshot", create_then_change)
+    monkeypatch.setattr(local_runtime.asyncio, "create_subprocess_exec", forbidden_spawn)
+    runtime = local_runtime.LlamaServerRuntime(
+        binary=binary, model_path=model, model_sha256=_sha(b"model"), launch_spec=LlamaServerLaunchSpec()
+    )
+    with pytest.raises(local_runtime.LlamaRuntimeError, match="snapshot|GGUF model changed"):
+        await runtime.start()
+    assert len(workspaces) == 1
+    assert not workspaces[0].exists()
+
+
+@pytest.mark.parametrize("change", ("content", "size", "hard_link", "missing_file"))
+def test_runtime_snapshot_rejects_an_altered_packaged_file(tmp_path: Path, monkeypatch, change: str) -> None:
+    binary, _model = _spawn_fixture(tmp_path)
+    library = binary.executable.parent / "ggml.dll"
+    if change == "content":
+        library.write_bytes(b"LIBRARY")
+    elif change == "size":
+        library.write_bytes(b"library and more")
+    elif change == "hard_link":
+        os.link(library, tmp_path / "second-name.dll")
+    else:
+        library.unlink()
+    temporary = tmp_path / "temporary"
+    temporary.mkdir()
+    monkeypatch.setattr(local_runtime.tempfile, "tempdir", str(temporary))
+
+    with pytest.raises(local_runtime.LlamaRuntimeError, match="runtime file (hash mismatch|is unavailable)"):
+        local_runtime._create_runtime_snapshot(binary)
+    assert list(temporary.iterdir()) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tampered", (False, True))
+async def test_vulkan_probes_share_one_snapshot_that_is_checked_before_each_spawn(
+    tmp_path: Path, monkeypatch, tampered: bool
+) -> None:
+    binary, _model = _spawn_fixture(tmp_path, "vulkan")
+    events: list[str] = []
+    folders: list[Path] = []
+    real_verify = local_runtime._verify_runtime_snapshot
+
+    def recording_verify(snapshot) -> None:
+        events.append("verify")
+        real_verify(snapshot)
+
+    class Probe:
+        returncode = 0
+
+        async def communicate(self):
+            if tampered:
+                library = folders[0] / "ggml.dll"
+                os.chmod(library, 0o600)
+                library.write_bytes(b"LIBRARY")
+            device = b"  Vulkan0: NVIDIA GeForce RTX 4070 Laptop GPU (7948 MiB, 7180 MiB free)\n"
+            return b"Available devices:\n" + device, b""
+
+    async def fake_spawn(*_args, **kwargs):
+        events.append("spawn")
+        folders.append(Path(kwargs["cwd"]))
+        return Probe()
+
+    monkeypatch.setattr(local_runtime, "_verify_runtime_snapshot", recording_verify)
+    monkeypatch.setattr(local_runtime.asyncio, "create_subprocess_exec", fake_spawn)
+
+    selected = await local_runtime.select_preferred_vulkan_device(binary)
+
+    assert selected == (None if tampered else 0)
+    assert events == (["verify", "spawn", "verify"] if tampered else ["verify", "spawn", "verify", "spawn"])
+    assert len(set(folders)) == 1
+    assert not folders[0].parent.exists()
+
+
 @pytest.mark.asyncio
 async def test_runtime_falls_back_to_second_backend_and_active_model_cannot_be_removed(tmp_path: Path) -> None:
     payloads: dict[str, bytes] = {}

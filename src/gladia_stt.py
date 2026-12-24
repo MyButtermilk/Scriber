@@ -15,6 +15,8 @@ from src.core.provider_errors import provider_transport_error
 from src.core.provider_text import format_utterances, transcript_text
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import job_poll_delay, report_progress
+from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _GLADIA_BASE_URL = "https://api.gladia.io/v2"
 
@@ -111,6 +113,25 @@ def gladia_transcript_payload_to_text(
     )
 
 
+async def _delete_gladia_job(session: aiohttp.ClientSession, headers: dict[str, str], job_id: str) -> None:
+    try:
+        async with session.delete(
+            f"{_GLADIA_BASE_URL}/pre-recorded/{job_id}",
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=10),
+        ) as response:
+            if response.status not in (200, 202, 204, 404):
+                logger.debug(
+                    "Gladia provider-side cleanup returned status {}",
+                    response.status,
+                )
+    except Exception as exc:
+        logger.debug(
+            "Gladia provider-side cleanup failed (error_type={})",
+            type(exc).__name__,
+        )
+
+
 async def transcribe_with_gladia_pre_recorded(
     *,
     session: aiohttp.ClientSession,
@@ -124,6 +145,7 @@ async def transcribe_with_gladia_pre_recorded(
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
     poll_interval_secs: float | None = None,
+    cleanup_tasks: AsyncTaskSupervisor | None = None,
 ) -> dict[str, Any]:
     """Transcribe complete audio with Gladia's pre-recorded REST API."""
     headers = _gladia_headers(api_key)
@@ -226,19 +248,6 @@ async def transcribe_with_gladia_pre_recorded(
 
             await asyncio.sleep(job_poll_delay(asyncio.get_running_loop().time() - started_at, poll_interval_secs))
     finally:
-        try:
-            async with session.delete(
-                f"{_GLADIA_BASE_URL}/pre-recorded/{job_id}",
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=10),
-            ) as response:
-                if response.status not in (200, 202, 204, 404):
-                    logger.debug(
-                        "Gladia provider-side cleanup returned status {}",
-                        response.status,
-                    )
-        except Exception as exc:
-            logger.debug(
-                "Gladia provider-side cleanup failed (error_type={})",
-                type(exc).__name__,
-            )
+        await delete_remote_copies(
+            lambda: _delete_gladia_job(session, headers, job_id), cleanup_tasks, name="gladia_cleanup"
+        )

@@ -1,3 +1,4 @@
+import importlib.machinery
 import subprocess
 import sys
 import threading
@@ -685,3 +686,40 @@ def test_native_refresh_hint_can_be_non_invasive():
         }
     ]
     assert monitor.diagnostic_snapshot()["nativeHintPortAudioCount"] == 0
+
+
+def test_only_the_monitor_thread_imports_the_native_audio_modules(monkeypatch):
+    importers: list[str] = []
+    fake_pycaw = types.ModuleType("pycaw")
+    fake_pycaw.__path__ = []
+    fake_pycaw.__spec__ = importlib.machinery.ModuleSpec("pycaw", None, is_package=True)
+    fake_api = types.ModuleType("pycaw.pycaw")
+    fake_api.AudioUtilities = object()
+    fake_callbacks = types.ModuleType("pycaw.callbacks")
+
+    def load_client(name):
+        if name != "MMNotificationClient":
+            raise AttributeError(name)
+        importers.append(threading.current_thread().name)
+        raise ImportError("no audio callbacks")
+
+    fake_callbacks.__getattr__ = load_client
+    for module in (fake_pycaw, fake_api, fake_callbacks):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setenv("SCRIBER_NATIVE_DEVICE_EVENTS", "auto")
+    monkeypatch.setattr(device_monitor.sys, "platform", "win32")
+
+    monitor = device_monitor.DeviceMonitor()
+    assert importers == []
+    assert monitor._supports_native_events is True
+
+    thread = threading.Thread(target=monitor._setup_native_notifications, name="monitor-under-test")
+    thread.start()
+    thread.join(timeout=10)
+
+    # A failed import leaves the polling fallback, and is not repeated.
+    assert importers == ["monitor-under-test"]
+    assert monitor._supports_native_events is False
+    assert monitor._current_poll_seconds() == device_monitor._FALLBACK_POLL_SECONDS
+    monitor._setup_native_notifications()
+    assert importers == ["monitor-under-test"]

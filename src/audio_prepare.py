@@ -10,17 +10,19 @@ context manager.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import shutil
 import subprocess
-import tempfile
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import IO, Any, BinaryIO
 from uuid import uuid4
+
+from loguru import logger
 
 from src.core.provider_audio_formats import (
     AZURE_MAI_STRUCTURED_MODELS,
@@ -36,6 +38,7 @@ from src.core.provider_audio_formats import (
 )
 from src.core.provider_errors import provider_transport_error
 from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.capture_time_encoder import temporary_upload_directory
 from src.runtime.ffmpeg_commands import (
     classify_ffmpeg_stderr,
     ffprobe_audio_format_args,
@@ -73,6 +76,17 @@ class ProbedAudioInput:
     duration_ms: int | None
     byte_length: int
     has_id3_metadata: bool = False
+
+
+CAPTURE_TIME_MP3 = "capture_time_ffmpeg_mp3_v1"
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedMp3:
+    """One dictation's finished ``mp3_capture_args`` output and its PCM duration."""
+
+    stream: IO[bytes]
+    duration_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,16 +547,98 @@ async def prepare_provider_audio_file(
             generated_path.unlink(missing_ok=True)
 
 
+# ``mp3_capture_args`` encodes at a constant 64 kbit/s, which is 8 bytes per ms.
+_CAPTURED_MP3_MIN_BYTES_PER_MS = 7
+
+
+def _starts_like_mp3(header: bytes) -> bool:
+    """Recognize FFmpeg's ID3v2 tag followed by an MPEG Layer III frame."""
+    if len(header) < 10 or header[:3] != b"ID3":
+        return False
+    size = 0
+    for byte in header[6:10]:
+        size = size << 7 | byte & 0x7F
+    frame = header[10 + size : 12 + size]
+    return len(frame) == 2 and frame[0] == 0xFF and frame[1] & 0xE6 == 0xE2
+
+
+def _captured_provider_audio(
+    captured: CapturedMp3, target: Path, *, provider: str, model: str
+) -> PreparedProviderAudio | None:
+    """Store a capture-time MP3 where the same policy would have encoded one after stop."""
+    capability = resolve_batch_provider_audio_capabilities(provider, model)
+    selected = select_audio_input_format(
+        capability, route_kind=ProviderAudioRouteKind.BATCH, original_format=AudioInputFormat.WAV_PCM16
+    )
+    if selected.mode != AudioSelectionMode.GENERATED or selected.audio_format != AudioInputFormat.MP3:
+        return None
+    try:
+        captured.stream.seek(0)
+        if not _starts_like_mp3(captured.stream.read(4096)):
+            return None
+        captured.stream.seek(0)
+        with target.open("wb") as copy:
+            shutil.copyfileobj(captured.stream, copy, length=1024 * 1024)
+        stored = target.stat()
+    except OSError as exc:
+        logger.warning("Capture-time MP3 is unreadable ({}); encoding after stop", type(exc).__name__)
+        return None
+    if stored.st_size < captured.duration_ms * _CAPTURED_MP3_MIN_BYTES_PER_MS:
+        return None
+    if capability.max_upload_bytes and stored.st_size > capability.max_upload_bytes:
+        return None
+    return PreparedProviderAudio(
+        path=target,
+        source_format=AudioInputFormat.WAV_PCM16,
+        selected_format=selected.audio_format,
+        selection_mode=selected.mode,
+        implementation=CAPTURE_TIME_MP3,
+        content_type=_CONTENT_TYPES[selected.audio_format],
+        capability_id=selected.capability_id,
+        capability_revision=selected.capability_revision,
+        byte_length=stored.st_size,
+        generated=True,
+        duration_ms=captured.duration_ms,
+        verified_mtime_ns=stored.st_mtime_ns,
+    )
+
+
 @asynccontextmanager
 async def prepare_provider_wav_stream(
     wav_source: IO[bytes],
     *,
     provider: str,
     model: str,
+    captured_mp3: CapturedMp3 | None = None,
 ) -> AsyncIterator[tuple[BinaryIO, PreparedProviderAudio]]:
-    """Borrow a live WAV spool and scope its verified upload representation."""
+    """Borrow a live WAV spool and scope its verified upload representation.
 
-    with tempfile.TemporaryDirectory(prefix="scriber-provider-stream-") as directory:
+    ``captured_mp3`` is the same recording, already encoded by ``mp3_capture_args``.
+    """
+
+    with temporary_upload_directory() as directory:
+        if captured_mp3 is not None:
+            captured = await to_thread_cancellation_barrier(
+                _captured_provider_audio,
+                captured_mp3,
+                Path(directory) / "capture.mp3",
+                provider=provider,
+                model=model,
+            )
+            captured_source: BinaryIO | None = None
+            if captured is not None:
+                try:
+                    captured_source = captured.path.open("rb")
+                except OSError as exc:
+                    logger.warning("Capture-time MP3 cannot be opened ({}); encoding after stop", type(exc).__name__)
+            if captured is not None and captured_source is not None:
+                try:
+                    yield captured_source, captured
+                finally:
+                    # The provider may have answered already.
+                    with contextlib.suppress(OSError):
+                        captured_source.close()
+                return
         source_path = Path(directory) / "capture.wav"
 
         def copy_capture() -> None:
@@ -559,7 +655,9 @@ async def prepare_provider_wav_stream(
 
 
 __all__ = [
+    "CAPTURE_TIME_MP3",
     "AudioFormatProbeError",
+    "CapturedMp3",
     "PreparedProviderAudio",
     "ProbedAudioInput",
     "ProviderAudioPreparationError",

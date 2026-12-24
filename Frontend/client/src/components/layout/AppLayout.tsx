@@ -318,8 +318,13 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
     const bars = captureBars.current;
     const frame = bars?.parentElement;
     if (!reader || !bars || !frame || typeof ResizeObserver === "undefined") return;
+    // Every element inherits this property, so a write restyles the whole
+    // transcript. The stylesheet already falls back to zero without bars.
+    let height = 0;
     const observer = new ResizeObserver(([entry]) => {
-      frame.style.setProperty("--capture-bar-height", entry.contentRect.height + "px");
+      if (entry.contentRect.height === height) return;
+      height = entry.contentRect.height;
+      frame.style.setProperty("--capture-bar-height", height + "px");
     });
     observer.observe(bars);
     return () => {

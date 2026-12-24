@@ -42,8 +42,11 @@ from src.core.provider_text import speaker_blocks
 from src.pipeline_analyzers import LIVE_STT_STOP_END_FRAME_FINALIZES
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
 from src.runtime.cancellation import await_with_delayed_cancellation
+from src.runtime.capture_time_encoder import CaptureTimeUpload
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import delete_remote_copies
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.soniox_region import soniox_rest_api_base_url
 
 LANGUAGE_MAP = {
@@ -88,20 +91,44 @@ def _soniox_transcription_request(
 async def _delete_soniox_resources(
     session: Any, base_url: str, headers: dict[str, str], file_id: str | None, transcription_id: str | None
 ) -> None:
-    """Delete the transcription before its file. Either cleanup can fail independently."""
-    for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
-        if not remote_id:
-            continue
+    """Delete the transcription before its file. Either cleanup can fail independently.
+
+    A shutdown that cancels a slow first deletion still leaves the recording a
+    short attempt of its own.
+    """
+
+    async def delete(resource: str, remote_id: str, *, timeout_seconds: float) -> None:
         try:
-            async with session.delete(
-                f"{base_url}/{resource}s/{remote_id}", headers=headers, timeout=aiohttp.ClientTimeout(total=10)
-            ) as response:
+            async with (
+                asyncio.timeout(timeout_seconds),
+                session.delete(
+                    f"{base_url}/{resource}s/{remote_id}",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                ) as response,
+            ):
                 if response.status in (200, 204, 404):
                     logger.debug("Deleted Soniox {}", resource)
                 else:
                     logger.warning("Failed to delete Soniox {} (status={})", resource, response.status)
         except Exception as exc:
             logger.warning("Soniox {} cleanup failed (error_type={})", resource, type(exc).__name__)
+
+    cancelled: asyncio.CancelledError | None = None
+    for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
+        if not remote_id:
+            continue
+        if cancelled is not None:
+            # The supervisor repeats its cancellation every 50 ms. Only the
+            # second limit may end this last attempt.
+            await await_with_delayed_cancellation(delete(resource, remote_id, timeout_seconds=1))
+            continue
+        try:
+            await delete(resource, remote_id, timeout_seconds=10)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
 
 
 _SPEECHMATICS_FLUSH_MARKER = "ScriberSpeechmaticsFlushComplete"
@@ -410,8 +437,42 @@ def _diarized_text_from_frame_result(result: Any) -> str:
     return ""
 
 
+def _soniox_webm_args(ffmpeg: str, sample_rate: int, channels: int) -> list[str]:
+    """Encode PCM from standard input. The caller appends the seekable output path."""
+    return [
+        ffmpeg,
+        "-y",
+        "-f",
+        "s16le",
+        "-ar",
+        str(sample_rate),
+        "-ac",
+        str(channels),
+        "-i",
+        "pipe:0",
+        "-c:a",
+        "libopus",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-b:a",
+        "32k",
+        "-application",
+        "voip",
+    ]
+
+
+def _soniox_capture_command(sample_rate: int, channels: int) -> list[str] | None:
+    ffmpeg = _pl().find_media_tool("ffmpeg")
+    return _soniox_webm_args(ffmpeg, sample_rate, channels) if ffmpeg else None
+
+
 class SonioxAsyncProcessor(FrameProcessor):
-    """Async Soniox transcription using REST API; buffers audio and submits on EndFrame."""
+    """Async Soniox transcription using REST API; buffers audio and submits on EndFrame.
+
+    A dictation waits for this result; see ``prepare_for_dictation``.
+    """
 
     def __init__(
         self,
@@ -425,6 +486,8 @@ class SonioxAsyncProcessor(FrameProcessor):
     ):
         super().__init__()
         self.api_key = api_key
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+        self._capture_upload: CaptureTimeUpload | None = None
         self.custom_vocab = custom_vocab
         self.model = model
         self.session = session
@@ -433,7 +496,14 @@ class SonioxAsyncProcessor(FrameProcessor):
         self.base_url = base_url or soniox_rest_api_base_url(Config.SONIOX_REGION)
         self._reset_buffer()
 
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None) -> None:
+        """Encode while the user speaks and let ``cleanup_tasks`` delete after the text."""
+        self._cleanup_tasks = cleanup_tasks
+        self._capture_upload = CaptureTimeUpload("Soniox", _soniox_capture_command, suffix=".webm")
+
     def _reset_buffer(self) -> None:
+        if self._capture_upload is not None:
+            self._capture_upload.reset()
         close_pcm_spool(getattr(self, "_buffer", None))
         self._buffer = create_pcm_spool()
         self._buffer_size = 0
@@ -441,6 +511,8 @@ class SonioxAsyncProcessor(FrameProcessor):
         self._channels: int | None = None
 
     def __del__(self) -> None:
+        if (upload := getattr(self, "_capture_upload", None)) is not None:
+            upload.reset()
         close_pcm_spool(getattr(self, "_buffer", None))
 
     async def process_frame(self, frame, direction):
@@ -456,6 +528,12 @@ class SonioxAsyncProcessor(FrameProcessor):
                 self._buffer_size,
                 frame.audio,
             )
+            if self._capture_upload is not None:
+                self._capture_upload.offer(
+                    frame.audio,
+                    sample_rate=frame.sample_rate or self._sample_rate or 16000,
+                    channels=frame.num_channels or self._channels or 1,
+                )
             await self.push_frame(frame, direction)
         elif isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
             try:
@@ -621,7 +699,11 @@ class SonioxAsyncProcessor(FrameProcessor):
             # Cancellation is a BaseException on current Python versions, so
             # remote cleanup must live in finally rather than except Exception.
             if file_id:
-                await self._cleanup_soniox_resources(file_id, transcription_id, headers)
+                await delete_remote_copies(
+                    lambda: self._cleanup_soniox_resources(file_id, transcription_id, headers),
+                    self._cleanup_tasks,
+                    name="soniox_dictation_cleanup",
+                )
 
     @staticmethod
     def _stream_size(stream: IO[bytes]) -> int:
@@ -638,6 +720,14 @@ class SonioxAsyncProcessor(FrameProcessor):
         """Only the output needs a seekable file for WebM duration metadata."""
         sr = self._sample_rate or 16000
         ch = self._channels or 1
+        if prefer_webm and audio_stream is self._buffer and self._capture_upload is not None:
+            encoded = await self._capture_upload.finish()
+            if encoded is not None:
+                try:
+                    yield encoded, "audio/webm", "audio.webm"
+                finally:
+                    close_pcm_spool(encoded)
+                return
         ffmpeg = _pl().find_media_tool("ffmpeg") if prefer_webm else None
         if ffmpeg:
             with contextlib.ExitStack() as stack:
@@ -668,31 +758,9 @@ class SonioxAsyncProcessor(FrameProcessor):
 
     @staticmethod
     async def _encode_webm(ffmpeg: str, audio_stream: IO[bytes], sr: int, ch: int, output_path: str) -> int:
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-f",
-            "s16le",
-            "-ar",
-            str(sr),
-            "-ac",
-            str(ch),
-            "-i",
-            "pipe:0",
-            "-c:a",
-            "libopus",
-            "-ar",
-            "48000",
-            "-ac",
-            "1",
-            "-b:a",
-            "32k",
-            "-application",
-            "voip",
-            output_path,
-        ]
         proc = await asyncio.create_subprocess_exec(
-            *cmd,
+            *_soniox_webm_args(ffmpeg, sr, ch),
+            output_path,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
