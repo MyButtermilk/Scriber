@@ -877,7 +877,11 @@ class _MeetingFinalizerAudioMixin:
         if len(normalized) < 8:
             return False
         other = re.sub(r"[^\w]+", " ", system.text.lower()).strip()
-        return normalized == other or SequenceMatcher(None, normalized, other).ratio() >= 0.92
+        if normalized == other:
+            return True
+        # Both quick ratios are upper bounds, so different texts stop early.
+        matcher = SequenceMatcher(None, normalized, other)
+        return matcher.real_quick_ratio() >= 0.92 and matcher.quick_ratio() >= 0.92 and matcher.ratio() >= 0.92
 
     @classmethod
     def _remove_cross_track_echoes(cls, segments: list[StageUnit]) -> list[StageUnit]:

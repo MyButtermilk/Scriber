@@ -19,9 +19,11 @@ import subprocess
 import tarfile
 import tempfile
 import wave
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -176,10 +178,51 @@ def _best_turn(start_ms: int, end_ms: int, turns: Iterable[DiarizationTurn]) -> 
     return best[2] if best is not None else None
 
 
+class _TurnLookup:
+    """Find the turns around an interval without visiting every turn.
+
+    A one-hour recording has thousands of words and hundreds of turns. Results
+    equal a scan of all turns, including which of several equal turns wins.
+    """
+
+    def __init__(self, turns: list[DiarizationTurn]) -> None:
+        self._turns = turns
+        self._starts = [turn.start_ms for turn in turns]
+        # The latest end so far never decreases, so it can be bisected even
+        # when turns overlap.
+        self._latest_ends = list(accumulate((turn.end_ms for turn in turns), max))
+        self._ordered = all(left <= right for left, right in pairwise(self._starts)) and all(
+            turn.start_ms <= turn.end_ms for turn in turns
+        )
+
+    def near(self, start_ms: int, end_ms: int) -> list[DiarizationTurn]:
+        """Return a run of turns that contains every turn overlapping the interval."""
+        if not self._ordered:
+            return self._turns
+        return self._turns[bisect_right(self._latest_ends, start_ms) : bisect_left(self._starts, end_ms)]
+
+    def best(self, start_ms: int, end_ms: int) -> DiarizationTurn | None:
+        if not self._ordered or not self._turns:
+            return _best_turn(start_ms, end_ms, self._turns)
+        turn = _best_turn(start_ms, end_ms, self.near(start_ms, end_ms))
+        if turn is not None and min(end_ms, turn.end_ms) > max(start_ms, turn.start_ms):
+            return turn
+        # Nothing overlaps: take the first turn at the smallest distance from the midpoint.
+        midpoint = start_ms + max(0, end_ms - start_ms) // 2
+        following = bisect_right(self._starts, midpoint)
+        after = self._starts[following] - midpoint if following < len(self._turns) else None
+        if following:
+            before = max(0, midpoint - self._latest_ends[following - 1])
+            if after is None or before <= after:
+                return self._turns[bisect_left(self._latest_ends, midpoint - before)]
+        return self._turns[following]
+
+
 def align_words_to_speakers(
     words: list[dict[str, Any]], turns: list[DiarizationTurn], *, source: str = "system"
 ) -> list[dict[str, Any]]:
     """Attach local speaker turns to exact provider-timed words."""
+    lookup = _TurnLookup(turns)
     aligned: list[dict[str, Any]] = []
     for word in words:
         item = dict(word)
@@ -190,7 +233,7 @@ def align_words_to_speakers(
             start, end = int(item.get("startMs", 0)), int(item.get("endMs", 0))
             overlaps = [
                 DiarizationTurn(max(start, turn.start_ms), min(end, turn.end_ms), turn.speaker)
-                for turn in turns
+                for turn in lookup.near(start, end)
                 if turn.start_ms < end and turn.end_ms > start
             ]
             if len({turn.speaker for turn in overlaps}) > 1:
@@ -206,7 +249,7 @@ def align_words_to_speakers(
                         }
                     )
                 continue
-        turn = _best_turn(int(item.get("startMs", 0)), int(item.get("endMs", 0)), turns)
+        turn = lookup.best(int(item.get("startMs", 0)), int(item.get("endMs", 0)))
         item["speaker"] = f"Speaker {(turn.speaker if turn else 0) + 1}"
         aligned.append(item)
     concatenate = bool(aligned and aligned[0].get("concatenate"))
@@ -1078,7 +1121,7 @@ class SherpaOnnxDiarizer:
             if normalized_words is not None
             else normalize_provider_words(provider, payload, timeline_origin_ms)
         )
-        segments = align_words_to_speakers(words, turns, source=source) if words else []
+        segments = await asyncio.to_thread(align_words_to_speakers, words, turns, source=source) if words else []
         if not segments:
             segments = distribute_text_over_turns(text, turns, source=source)
         return segments, turns

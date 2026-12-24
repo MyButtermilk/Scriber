@@ -1031,7 +1031,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             raise ValueError(
                 f"The final transcription provider returned no speech on any canonical Meeting track ({empty_label})."
             )
-        canonical_units = self._remove_cross_track_echoes(canonical_units)
+        canonical_units = await asyncio.to_thread(self._remove_cross_track_echoes, canonical_units)
         canonical_units.sort(key=lambda unit: (unit.start_ms, unit.source_track != "microphone"))
         artifact_segments = await self._commit_artifact_async(
             attempt=attempt,

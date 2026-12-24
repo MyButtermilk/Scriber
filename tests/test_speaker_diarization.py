@@ -5,8 +5,10 @@ import hashlib
 import json
 import sys
 import tarfile
+import threading
 import wave
 from pathlib import Path
+from random import Random
 
 import pytest
 
@@ -27,7 +29,9 @@ from src.speaker_diarization import (
     DiarizationTurn,
     SherpaOnnxDiarizer,
     WorkerDescriptor,
+    _best_turn,
     _safe_extract,
+    _TurnLookup,
     align_words_to_speakers,
     distribute_text_over_turns,
     format_speaker_transcript,
@@ -720,3 +724,69 @@ async def test_file_and_youtube_postprocess_uses_response_evidence_not_provider_
     )
     assert degraded == []
     assert completed_provider_record.content_text() == "Keep the completed provider transcript."
+
+
+def test_turn_lookup_equals_a_scan_of_every_turn():
+    random = Random(20261224)
+    for case in range(1_500):
+        turns = []
+        for _ in range(random.randint(0, 9)):
+            start = random.randint(0, 40)
+            # Every tenth case holds inverted turns and every fifth is unsorted.
+            length = random.randint(-2 if case % 10 == 0 else 0, 14)
+            turns.append(DiarizationTurn(start, start + length, random.randrange(3)))
+        if case % 5:
+            turns = normalize_turn_speakers(turns)
+        lookup = _TurnLookup(turns)
+        for _ in range(8):
+            start = random.randint(-3, 50)
+            end = start + random.randint(-2, 12)
+            assert lookup.best(start, end) is _best_turn(start, end, turns)
+            overlapping = [turn for turn in turns if turn.start_ms < end and turn.end_ms > start]
+            assert [turn for turn in lookup.near(start, end) if turn.start_ms < end and turn.end_ms > start] == (
+                overlapping
+            )
+
+
+def test_long_recording_compares_each_word_with_nearby_turns_only(monkeypatch):
+    compared = 0
+
+    def counted(start_ms, end_ms, turns):
+        nonlocal compared
+        compared += len(turns)
+        return _best_turn(start_ms, end_ms, turns)
+
+    monkeypatch.setattr("src.speaker_diarization._best_turn", counted)
+    turns = [DiarizationTurn(index * 1_000, index * 1_000 + 900, index % 3) for index in range(500)]
+    words = [
+        {"text": "Wort", "startMs": index * 100, "endMs": index * 100 + 90, "speaker": "", "confidence": None}
+        for index in range(5_000)
+    ]
+
+    assert len(align_words_to_speakers(words, turns)) == 500
+    assert compared <= 2 * len(words)
+
+
+@pytest.mark.asyncio
+async def test_speaker_alignment_leaves_the_event_loop_free(monkeypatch, tmp_path: Path):
+    manager = SherpaOnnxDiarizer(tmp_path / "component")
+    aligned_on: list[int] = []
+
+    async def fake_diarize(_path, **_kwargs):
+        return [DiarizationTurn(0, 1_000, 0)]
+
+    def align(words, turns, **options):
+        aligned_on.append(threading.get_ident())
+        return align_words_to_speakers(words, turns, **options)
+
+    monkeypatch.setattr(manager, "diarize", fake_diarize)
+    monkeypatch.setattr("src.speaker_diarization.align_words_to_speakers", align)
+    segments, _turns = await manager.transcribe_with_fallback_speakers(
+        audio_path=tmp_path / "audio.wav",
+        provider="openai_async",
+        payload={"words": [{"text": "Hallo", "start": 0.1, "end": 0.5}]},
+        text="Hallo",
+    )
+
+    assert [segment["text"] for segment in segments] == ["Hallo"]
+    assert aligned_on and aligned_on[0] != threading.get_ident()
