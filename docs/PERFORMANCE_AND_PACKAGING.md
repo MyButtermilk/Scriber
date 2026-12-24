@@ -210,6 +210,8 @@ Windows 11 workstation, using synthetic capture (no microphone or camera opened)
 | First cold `captureStart` before OS/EDR cache, one run | 1,083.7 ms | 1.0 ms |
 | Streaming stop after final text (120 ms close RTT, median of 7): Modulate / Smallest / Soniox / Gemini | 123.9 / 124.0 / 124.0 / 140.0 ms | 0.3 / 0.2 / 0.3 / 15.0 ms |
 | HTTP upload after stop with 50 ms WAN RTT TLS 1.3 (cold vs prewarmed socket, median of 7) | 155.1 ms | 63.2 ms |
+| Decode 12 speaker clips from a 3-hour meeting FLAC (wall / temp disk) | 1,186 ms / 345.6 MB | 156 ms / 2.56 MB |
+| Reprocess 12 retained speaker clips (12 serial vs 1 batched FFmpeg) | 561 ms | 157 ms |
 
 - The Tauri shell keeps one idle `scriber-audio-sidecar --stdio` standby worker ready without
   sending any audio command (~1.94 MB private bytes, 0% CPU, exits with code 0 on `stdin` EOF).
@@ -227,6 +229,8 @@ Windows 11 workstation, using synthetic capture (no microphone or camera opened)
   post-processing; OpenAI SDK calls reuse one loop-bound `DefaultAsyncHttpxClient` pool across
   dictations and close it at shutdown. Measured with a local TLS 1.3 server behind a 50 ms RTT
   proxy, not real provider endpoints.
+- Speaker recognition after a meeting decodes only the clips it needs, up to 16 per FFmpeg call,
+  instead of a whole track. The decoded samples are identical.
 
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%

@@ -237,7 +237,9 @@ Already implemented and should not be regressed:
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
   reduced, and persistently cached. Meeting finalization renews its durable
   lease, applies duration-scaled provider budgets, and deduplicates cross-track
-  echo with a timeline sweep instead of all mic-by-system pairs.
+  echo with a timeline sweep instead of all mic-by-system pairs. Voice Library
+  clips are decoded in batches; never decode a whole track for them. One clip
+  without samples must not cost the other speakers of its track.
 - Coalesced `history_updated` events.
 - Live Meeting `meeting_segment` merges are linear: one scan plus binary-search
   insertion, with the stable full sort only for unsorted input or comparator
