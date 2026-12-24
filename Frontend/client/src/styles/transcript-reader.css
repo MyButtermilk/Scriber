@@ -256,6 +256,15 @@
   border-inline-start: 3px solid color-mix(in srgb, var(--speaker-ink) 55%, hsl(var(--card)));
   padding-inline-start: clamp(0.625rem, 2cqw, 1rem);
 }
+/* The reader opens with its first screen and lays out the other turns while the
+   browser is idle. A narrow window restores saved positions in the document and
+   therefore needs all heights at once. */
+@media (min-width: 768px) {
+  [data-transcript-later] {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto var(--turn-height);
+  }
+}
 [data-transcript-speaker] {
   font-size: var(--font-size-ui-body);
   font-weight: 600;

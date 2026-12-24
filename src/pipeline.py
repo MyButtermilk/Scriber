@@ -767,6 +767,16 @@ class ScriberPipeline(
 
                 try:
                     stt_service = self._create_stt_service(session)
+                    if callable(prepare := getattr(stt_service, "prepare_for_dictation", None)):
+                        prepare(
+                            # Only the app-owned session outlives this recording.
+                            # Shutdown drains these tasks before it closes that session.
+                            cleanup_tasks=(
+                                _AnalyzerCache._cleanup_task_supervisor
+                                if self.provider_http_transport is not None
+                                else None
+                            )
+                        )
                     if self._requires_provider_ingress_audio_drain():
                         self._provider_ingress_drain_processor = _ProviderIngressDrainProcessor()
                     self._log_stt_runtime_configuration(workload="live_mic")

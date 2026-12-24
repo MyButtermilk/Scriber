@@ -42,8 +42,9 @@ from src.core.provider_text import speaker_blocks
 from src.pipeline_analyzers import LIVE_STT_STOP_END_FRAME_FINALIZES
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
 from src.runtime.cancellation import await_with_delayed_cancellation
-from src.runtime.capture_time_encoder import CaptureTimeEncoderError, CaptureTimeFfmpegEncoder
+from src.runtime.capture_time_encoder import CaptureTimeUpload
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import delete_remote_copies
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.soniox_region import soniox_rest_api_base_url
@@ -438,13 +439,15 @@ def _soniox_webm_args(ffmpeg: str, sample_rate: int, channels: int) -> list[str]
     ]
 
 
+def _soniox_capture_command(sample_rate: int, channels: int) -> list[str] | None:
+    ffmpeg = _pl().find_media_tool("ffmpeg")
+    return _soniox_webm_args(ffmpeg, sample_rate, channels) if ffmpeg else None
+
+
 class SonioxAsyncProcessor(FrameProcessor):
     """Async Soniox transcription using REST API; buffers audio and submits on EndFrame.
 
-    A dictation waits for this result. With ``capture_time_webm`` the upload is
-    encoded while the user speaks, and with ``cleanup_tasks`` the remote copies
-    are deleted after the text was handed over. The supervisor's owner must drain
-    it before it closes ``session``.
+    A dictation waits for this result; see ``prepare_for_dictation``.
     """
 
     def __init__(
@@ -456,14 +459,11 @@ class SonioxAsyncProcessor(FrameProcessor):
         on_progress: Callable[[str], None] | None = None,
         enable_speaker_diarization: bool = False,
         base_url: str | None = None,
-        capture_time_webm: bool = False,
-        cleanup_tasks: AsyncTaskSupervisor | None = None,
     ):
         super().__init__()
         self.api_key = api_key
-        self._capture_time_webm = bool(capture_time_webm)
-        self._cleanup_tasks = cleanup_tasks
-        self._capture_encoder: CaptureTimeFfmpegEncoder | None = None
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+        self._capture_upload: CaptureTimeUpload | None = None
         self.custom_vocab = custom_vocab
         self.model = model
         self.session = session
@@ -472,56 +472,24 @@ class SonioxAsyncProcessor(FrameProcessor):
         self.base_url = base_url or soniox_rest_api_base_url(Config.SONIOX_REGION)
         self._reset_buffer()
 
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None) -> None:
+        """Encode while the user speaks and let ``cleanup_tasks`` delete after the text."""
+        self._cleanup_tasks = cleanup_tasks
+        self._capture_upload = CaptureTimeUpload("Soniox", _soniox_capture_command, suffix=".webm")
+
     def _reset_buffer(self) -> None:
-        self._discard_capture_encoder()
+        if self._capture_upload is not None:
+            self._capture_upload.reset()
         close_pcm_spool(getattr(self, "_buffer", None))
         self._buffer = create_pcm_spool()
         self._buffer_size = 0
         self._sample_rate: int | None = None
         self._channels: int | None = None
-        self._capture_encoder_available = self._capture_time_webm
 
     def __del__(self) -> None:
-        self._discard_capture_encoder()
+        if (upload := getattr(self, "_capture_upload", None)) is not None:
+            upload.reset()
         close_pcm_spool(getattr(self, "_buffer", None))
-
-    def _discard_capture_encoder(self) -> None:
-        encoder: CaptureTimeFfmpegEncoder | None = getattr(self, "_capture_encoder", None)
-        self._capture_encoder = None
-        if encoder is not None:
-            encoder.close_nowait()
-
-    def _offer_capture_pcm(self, frame: InputAudioRawFrame) -> None:
-        """Encode while the user speaks. The PCM spool stays authoritative."""
-        if not self._capture_encoder_available or not frame.audio:
-            return
-        sample_rate, channels = self._sample_rate or 16000, self._channels or 1
-        if self._capture_encoder is None:
-            ffmpeg = _pl().find_media_tool("ffmpeg")
-            if not ffmpeg:
-                self._capture_encoder_available = False
-                return
-            self._capture_encoder = CaptureTimeFfmpegEncoder(
-                _soniox_webm_args(ffmpeg, sample_rate, channels),
-                sample_rate=sample_rate,
-                channels=channels,
-                output_suffix=".webm",
-            )
-        if not self._capture_encoder.offer(
-            frame.audio, sample_rate=frame.sample_rate or sample_rate, channels=frame.num_channels or channels
-        ):
-            self._capture_encoder_available = False
-            logger.warning("Soniox capture-time WebM unavailable; encoding after stop")
-
-    async def _finish_capture_encoder(self) -> IO[bytes] | None:
-        encoder, self._capture_encoder = self._capture_encoder, None
-        if encoder is None:
-            return None
-        try:
-            return await encoder.finish()
-        except CaptureTimeEncoderError as exc:
-            logger.warning("Soniox capture-time WebM failed ({}); encoding after stop", exc)
-            return None
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -536,7 +504,12 @@ class SonioxAsyncProcessor(FrameProcessor):
                 self._buffer_size,
                 frame.audio,
             )
-            self._offer_capture_pcm(frame)
+            if self._capture_upload is not None:
+                self._capture_upload.offer(
+                    frame.audio,
+                    sample_rate=frame.sample_rate or self._sample_rate or 16000,
+                    channels=frame.num_channels or self._channels or 1,
+                )
             await self.push_frame(frame, direction)
         elif isinstance(frame, (EndFrame, StopFrame, CancelFrame)):
             try:
@@ -693,12 +666,6 @@ class SonioxAsyncProcessor(FrameProcessor):
                     logger.info(f"Soniox async transcription completed ({len(text)} chars)")
                 report_progress(self.on_progress, "Completed")
 
-                if self._cleanup_tasks is not None and self._cleanup_tasks.spawn(
-                    self._cleanup_soniox_resources(file_id, transcription_id, headers),
-                    name="soniox_dictation_cleanup",
-                ):
-                    # The finished text must not wait for two more provider requests.
-                    file_id = None
                 return text
 
         except Exception as e:
@@ -708,7 +675,11 @@ class SonioxAsyncProcessor(FrameProcessor):
             # Cancellation is a BaseException on current Python versions, so
             # remote cleanup must live in finally rather than except Exception.
             if file_id:
-                await self._cleanup_soniox_resources(file_id, transcription_id, headers)
+                await delete_remote_copies(
+                    lambda: self._cleanup_soniox_resources(file_id, transcription_id, headers),
+                    self._cleanup_tasks,
+                    name="soniox_dictation_cleanup",
+                )
 
     @staticmethod
     def _stream_size(stream: IO[bytes]) -> int:
@@ -725,8 +696,8 @@ class SonioxAsyncProcessor(FrameProcessor):
         """Only the output needs a seekable file for WebM duration metadata."""
         sr = self._sample_rate or 16000
         ch = self._channels or 1
-        if prefer_webm and audio_stream is self._buffer:
-            encoded = await self._finish_capture_encoder()
+        if prefer_webm and audio_stream is self._buffer and self._capture_upload is not None:
+            encoded = await self._capture_upload.finish()
             if encoded is not None:
                 with encoded:
                     yield encoded, "audio/webm", "audio.webm"

@@ -193,4 +193,34 @@ describe("AppLayout navigation", () => {
     expect(getAllByRole("link", { name: "Podcasts" })).toHaveLength(2);
     expect(queryByLabelText(/new or unread podcast/)).toBeNull();
   });
+
+  it("writes the inherited bar height only when it changes, because each write restyles the transcript", () => {
+    let report: (height: number) => void = () => undefined;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          this.callback = callback;
+        }
+        callback: ResizeObserverCallback;
+        observe(target: Element) {
+          if (!target.matches(".sticky.z-40")) return;
+          report = (height) =>
+            this.callback([{ contentRect: { height } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+        }
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const write = vi.spyOn(CSSStyleDeclaration.prototype, "setProperty");
+    const heights = () =>
+      write.mock.calls.filter(([name]) => name === "--capture-bar-height").map(([, value]) => value);
+    renderLayout("/transcript/one");
+    report(0);
+    expect(heights()).toEqual([]);
+    report(44);
+    report(44);
+    report(0);
+    expect(heights()).toEqual(["44px", "0px"]);
+  });
 });

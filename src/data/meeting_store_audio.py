@@ -631,7 +631,13 @@ class _MeetingStoreAudioMixin:
         try:
             prepared_rows = (
                 db._get_connection()
-                .execute("SELECT * FROM meeting_audio_chunks WHERE state='prepared' ORDER BY created_at,id")
+                # The subquery stays in a small index. Finished meetings keep a row
+                # for every 30 seconds of each track.
+                .execute(
+                    """SELECT * FROM meeting_audio_chunks WHERE rowid IN (
+                           SELECT rowid FROM meeting_audio_chunks WHERE state='prepared'
+                       ) ORDER BY created_at,id"""
+                )
                 .fetchall()
             )
         except sqlite3.OperationalError:
@@ -712,12 +718,15 @@ class _MeetingStoreAudioMixin:
             self.quarantine_audio_chunk(meeting_id, str(row["id"]), reason="prepared_audio_missing_or_corrupt")
 
         # A partial without a prepared row cannot prove its sequence or digest.
-        for partial_path in root.glob("*/audio/*.partial.wav"):
-            if partial_path.resolve() in prepared_partials:
-                continue
-            self._quarantine_audio_file(partial_path)
-            result["quarantined"] += 1
-
+        final_paths: builtins.list[Path] = []
+        for path in list(root.glob("*/audio/*.wav")):
+            if path.name.lower().endswith(".partial.wav") and path.resolve() not in prepared_partials:
+                self._quarantine_audio_file(path)
+                result["quarantined"] += 1
+            else:
+                final_paths.append(path)
+        if not final_paths:
+            return result
         try:
             referenced = {
                 str(row["relative_path"]).replace("\\", "/")
@@ -726,7 +735,7 @@ class _MeetingStoreAudioMixin:
         except sqlite3.OperationalError:
             referenced = set()
         name_pattern = re.compile(r"^(microphone|system|mic_clean)-(\d{6})\.wav$")
-        for final_path in root.glob("*/audio/*.wav"):
+        for final_path in final_paths:
             relative = final_path.relative_to(root).as_posix()
             if relative in referenced:
                 continue

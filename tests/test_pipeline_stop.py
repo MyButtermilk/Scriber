@@ -1944,9 +1944,10 @@ class _SonioxServer:
         yield SimpleNamespace(status=204)
 
 
-def _soniox_dictation(monkeypatch, **options):
+def _soniox_dictation(monkeypatch, *, cleanup_tasks=None):
     server = _SonioxServer()
-    processor = SonioxAsyncProcessor(api_key="test-key", session=server, **options)
+    processor = SonioxAsyncProcessor(api_key="test-key", session=server)
+    processor.prepare_for_dictation(cleanup_tasks=cleanup_tasks)
     processor.push_frame = AsyncMock()
     monkeypatch.setattr(
         pipeline_module, "read_response_json_limited", AsyncMock(side_effect=lambda response, _limit: response.payload)
@@ -1997,16 +1998,13 @@ async def test_soniox_deletes_before_returning_when_nothing_can_own_the_cleanup(
 
 
 @pytest.mark.parametrize("for_file", [False, True])
-@pytest.mark.parametrize("app_owned", [False, True])
-def test_only_dictations_on_the_app_session_detach_soniox_work(monkeypatch, for_file, app_owned):
+@pytest.mark.parametrize(
+    "service_name", ["soniox_async", "gemini_stt", "gladia_async", "assemblyai", "speechmatics_async"]
+)
+def test_a_new_service_encodes_and_deletes_inline_until_a_dictation_prepares_it(monkeypatch, service_name, for_file):
     monkeypatch.setattr(Config, "get_api_key", staticmethod(lambda _service: "test-key"))
-    pipeline = ScriberPipeline(service_name="soniox_async", provider_http_transport=object() if app_owned else None)
-    service = pipeline._create_stt_service(object(), for_file=for_file)
-    assert service._capture_time_webm is not for_file
-    # A session that ends with the recording could no longer send the deletes.
-    assert (service._cleanup_tasks is not None) is (app_owned and not for_file)
-    if service._cleanup_tasks is not None:
-        assert service._cleanup_tasks is _AnalyzerCache._cleanup_task_supervisor
+    service = ScriberPipeline(service_name=service_name)._create_stt_service(object(), for_file=for_file)
+    assert service._capture_upload is None and service._cleanup_tasks is None
 
 
 _FAKE_WEBM = "import sys; open(sys.argv[1], 'wb').write(b'webm' + sys.stdin.buffer.read())"
@@ -2021,7 +2019,7 @@ async def test_soniox_dictation_is_encoded_while_the_user_speaks(monkeypatch, ca
         lambda _ffmpeg, _rate, _channels: [sys.executable, "-I", "-c", script],
     )
     monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: "ffmpeg")
-    server, processor = _soniox_dictation(monkeypatch, capture_time_webm=True)
+    server, processor = _soniox_dictation(monkeypatch)
     server.release.set()
     after_stop = []
 
@@ -2043,7 +2041,6 @@ async def test_soniox_dictation_is_encoded_while_the_user_speaks(monkeypatch, ca
     # Every route uploads the complete recording under the same name.
     assert server.uploads == [("audio.webm", b"webm" + pcm)]
     assert after_stop == ([] if candidate == "used" else [(16000, 1)])
-    assert processor._capture_encoder is None
 
 
 @pytest.mark.asyncio

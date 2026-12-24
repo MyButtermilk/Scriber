@@ -1,5 +1,8 @@
+import sys
 import types
 import warnings
+
+import pytest
 
 from src.audio_devices import (
     build_input_endpoint_mappings,
@@ -252,3 +255,26 @@ def test_collect_native_capture_endpoint_inventory_suppresses_pycaw_property_noi
     assert inventory[0]["friendlyName"] == "Dock Mic"
     assert not any(item.category is _PycawPropertyNoise for item in caught)
     assert any(item.category is _UnrelatedInventoryWarning for item in caught)
+
+
+@pytest.mark.parametrize("other_apartment", [False, True])
+def test_inventory_prepares_com_for_the_calling_thread(monkeypatch, other_apartment):
+    events: list[str] = []
+
+    def initialize() -> None:
+        events.append("init")
+        if other_apartment:
+            raise OSError("RPC_E_CHANGED_MODE")
+
+    comtypes = types.ModuleType("comtypes")
+    comtypes.CoInitialize = initialize
+    comtypes.CoUninitialize = lambda: events.append("uninit")
+    pycaw = types.ModuleType("pycaw")
+    pycaw.__path__ = []
+    api = types.ModuleType("pycaw.pycaw")
+    api.AudioUtilities = types.SimpleNamespace(GetAllDevices=lambda: events.append("read") or [])
+    for module in (comtypes, pycaw, api):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    assert collect_native_capture_endpoint_inventory() == []
+    assert events == (["init", "read"] if other_apartment else ["init", "read", "uninit"])
