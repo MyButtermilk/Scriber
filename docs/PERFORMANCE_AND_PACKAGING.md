@@ -210,6 +210,7 @@ dictations, 960 podcast refreshes, and few media jobs. Same Windows 11 workstati
 | Audio of a video with protected duplicates, two runs each | 8.6 / 8.7 s | 2.4 / 2.3 s |
 | Unchanged podcast feed of 1.19 MB, one run | 429 ms | 43 ms |
 | Microphone ready after a missed prewarm | about 60 s | from 3 s, by design |
+| Insert a dictation into Word, new empty document, medians of 12, four alternating runs | 49 / 37 ms | 23 / 19 ms |
 | Last key until history search results are drawn, 7,000 synthetic transcripts, median of 5 | 330 ms | 238 ms |
 | First text of a summary that takes 10.3 s to write (local fake provider) | 10.3 s | 1.6 s |
 
@@ -221,6 +222,9 @@ dictations, 960 podcast refreshes, and few media jobs. Same Windows 11 workstati
   both, such as NPR, still sends the whole feed.
 - Six of the logged prewarms missed the 2 s limit of the shell. Three left the microphone
   cold until the next minute check. Retries now follow after 3, 6, 12, 24 and 48 s.
+- Office insertions took 109 ms at the median in the log (37 of 263 dictations). comtypes read
+  the type information of every Word object. All checks before the write are unchanged. The
+  four real Word tests pass, and every reference to Word is released.
 - Summaries took 4 to 23 s in the log. OpenRouter, Cerebras and Gemini now stream them to the
   open transcript. The stream was tested only against local servers. When real models
   send their first word is not measured.
@@ -228,7 +232,7 @@ dictations, 960 podcast refreshes, and few media jobs. Same Windows 11 workstati
   about 15 ms.
 - Already fast enough in headless Edge with the same amount of data: every page, the largest
   transcript (268,000 characters), a meeting, a podcast with 200 episodes and the settings
-  show their content within 72 ms of the input, or 96 ms on the first visit. The installed
+  show their content within 64 ms of the input, or 96 ms on the first visit. The installed
   WebView2 app was not measured.
 - Already fast enough: own steps of a dictation (single milliseconds, the rest is the provider
   and the target program), history and search with 7,024 transcripts (below 10 ms, 31 ms for

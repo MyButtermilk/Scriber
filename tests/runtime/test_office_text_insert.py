@@ -294,3 +294,28 @@ def test_auto_success_notifies_once_without_clipboard(monkeypatch):
     completed.assert_called_once_with("dictation")
     paste.assert_not_called()
     send.assert_not_called()
+
+
+def test_word_members_are_looked_up_once_and_checks_see_plain_values(monkeypatch):
+    lookups = []
+
+    class Pointer:
+        def GetIDsOfNames(self, name):
+            lookups.append(name)
+            return [len(lookups)]
+
+    monkeypatch.setattr(office._WordObject, "_member_ids", {})
+    calls = []
+
+    def call(self, member, kind, *args, returns=None):
+        calls.append((self._interface, member, kind, args))
+        return office._WordObject(returns, Pointer()) if returns else True
+
+    monkeypatch.setattr(office._WordObject, "_call", call)
+    for _ in range(2):
+        selection = office._WordObject("Window", Pointer()).Selection
+        assert selection.Application.Options.ReplaceSelection is True
+        selection.TypeText("text")
+    assert lookups == ["Selection", "Application", "Options", "ReplaceSelection", "TypeText"]
+    # Only a call may write, and a property read never carries arguments.
+    assert [call for call in calls if call[2] != 2] == [("Selection", 5, 1, ("text",))] * 2

@@ -17,6 +17,7 @@ from contextlib import suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from functools import cache
+from typing import Any, ClassVar
 
 from loguru import logger
 
@@ -101,12 +102,61 @@ def _unicode_variant(text: str):
     return value
 
 
+class _WordObject:
+    """One Word object, addressed by the fixed member IDs of its interface.
+
+    comtypes would ask Word for the type information of every object first. For
+    one insertion, that takes longer than all checks and the insertion together.
+    Only the member IDs outlive an insertion, never an object.
+    """
+
+    _OBJECTS = frozenset({"Selection", "Document", "Comments", "Application", "Options"})
+    _METHODS = frozenset({"TypeText"})
+    _member_ids: ClassVar[dict[tuple[str, str], int]] = {}
+
+    def __init__(self, interface: str, pointer: Any) -> None:
+        self._interface = interface
+        self._pointer = pointer
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        key = self._interface, name
+        member = self._member_ids.get(key)
+        if member is None:
+            member = self._member_ids[key] = self._pointer.GetIDsOfNames(name)[0]
+        if name in self._METHODS:
+            return lambda *args: self._call(member, 1, *args)
+        return self._call(member, 2, returns=name if name in self._OBJECTS else None)
+
+    def _call(self, member: int, kind: int, *args: Any, returns: str | None = None) -> Any:
+        from comtypes.automation import DISPPARAMS, VARIANT, VT_DISPATCH, IDispatch, riid_null
+
+        parameters = DISPPARAMS()
+        if args:
+            values = (VARIANT * len(args))(*reversed(args))
+            parameters.cArgs = len(args)
+            parameters.rgvarg = values
+        result = VARIANT()
+        # Without an EXCEPINFO, Word returns its own error code as the HRESULT.
+        self._pointer._IDispatch__com_Invoke(
+            member, riid_null, 0, kind, parameters, result, None, ctypes.byref(ctypes.c_uint())
+        )
+        if returns is None:
+            return result._get_value()
+        # comtypes would generate a Python module for all of Word at this point.
+        if result.vt != VT_DISPATCH or not result._.c_void_p:
+            raise TypeError("officeObjectUnavailable")
+        pointer: Any = ctypes.cast(result._.c_void_p, ctypes.POINTER(IDispatch))
+        pointer.AddRef()  # The VARIANT releases its own reference.
+        return _WordObject(returns, pointer)
+
+
 @cache
 def _native_bindings():
     """Cache only DLL bindings and Python types, never an editor or COM interface."""
     from comtypes import GUID
     from comtypes.automation import IDispatch
-    from comtypes.client.dynamic import Dispatch
 
     api = ctypes.OleDLL("oleacc")
     api.AccessibleObjectFromWindow.argtypes = [
@@ -115,7 +165,7 @@ def _native_bindings():
         ctypes.POINTER(GUID),
         ctypes.POINTER(ctypes.POINTER(IDispatch)),
     ]
-    return api, IDispatch, Dispatch
+    return api, IDispatch
 
 
 def prepare_office_insert(root: int) -> None:
@@ -134,10 +184,10 @@ def prepare_office_insert(root: int) -> None:
 
 
 def _native_window(editor: _EditorIdentity):
-    api, IDispatch, Dispatch = _native_bindings()
+    api, IDispatch = _native_bindings()
     dispatch = ctypes.POINTER(IDispatch)()
     api.AccessibleObjectFromWindow(editor.focus, 0xFFFFFFF0, ctypes.byref(IDispatch._iid_), ctypes.byref(dispatch))
-    return Dispatch(dispatch)
+    return _WordObject("Window", dispatch)
 
 
 @cache
