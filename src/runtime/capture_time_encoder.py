@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import queue
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Sequence
 from concurrent.futures import Future
+from pathlib import Path
+from typing import IO
 
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 
@@ -29,8 +33,37 @@ class CaptureTimeEncoderError(RuntimeError):
     """The local capture-time candidate could not be completed safely."""
 
 
+_TEMPORARY_PREFIX = "scriber-capture-"
+_ABANDONED_AFTER_SECONDS = 3600.0
+
+
+def _remove_abandoned_outputs() -> None:
+    """Delete encoded speech that a killed backend could not remove itself."""
+    oldest = time.time() - _ABANDONED_AFTER_SECONDS
+    with contextlib.suppress(OSError):
+        for path in Path(tempfile.gettempdir()).glob(f"{_TEMPORARY_PREFIX}*"):
+            # Windows also refuses to delete the file of a running encoder.
+            with contextlib.suppress(OSError):
+                if path.stat().st_mtime < oldest:
+                    path.unlink()
+
+
+def _open_then_delete(path: str) -> IO[bytes]:
+    """Open a finished temporary file that disappears when it is closed."""
+    temporary = getattr(os, "O_TEMPORARY", 0)
+    stream = open(path, "rb", opener=lambda name, flags: os.open(name, flags | temporary))  # noqa: SIM115
+    if not temporary:
+        os.unlink(path)
+    return stream
+
+
 class CaptureTimeFfmpegEncoder:
-    """Feed one FFmpeg encoder through a bounded, non-blocking PCM queue."""
+    """Feed one FFmpeg encoder through a bounded, non-blocking PCM queue.
+
+    FFmpeg writes to its standard output. A container that needs a seekable
+    target instead names an ``output_suffix``: the encoder then appends the path
+    of its own temporary file to the command and hands over that open file.
+    """
 
     _SENTINEL = None
 
@@ -44,6 +77,7 @@ class CaptureTimeFfmpegEncoder:
         queued_pcm_limit: int = 4 * 1024 * 1024,
         output_memory_limit: int = 10 * 1024 * 1024,
         finish_timeout_seconds: float = 30.0,
+        output_suffix: str | None = None,
     ) -> None:
         if not command:
             raise ValueError("capture-time encoder command must not be empty")
@@ -65,12 +99,14 @@ class CaptureTimeFfmpegEncoder:
             120.0,
             max(1.0, float(finish_timeout_seconds)),
         )
-        # The encoder owns this spool until finish() transfers or abort() closes it.
-        output = tempfile.SpooledTemporaryFile(  # noqa: SIM115
-            max_size=max(1, int(output_memory_limit)),
-            mode="w+b",
-        )
-        self._output: tempfile.SpooledTemporaryFile[bytes] | None = output
+        self._output_suffix = output_suffix
+        # The encoder owns its output until finish() transfers or abort() closes it.
+        self._output: IO[bytes] | None = None
+        if output_suffix is None:
+            self._output = tempfile.SpooledTemporaryFile(  # noqa: SIM115
+                max_size=max(1, int(output_memory_limit)),
+                mode="w+b",
+            )
         # Guards the queue counters, the process handle and the stop flag.
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
@@ -130,8 +166,8 @@ class CaptureTimeFfmpegEncoder:
             ).start()
         return True
 
-    async def finish(self) -> tempfile.SpooledTemporaryFile[bytes]:
-        """Flush the small encoder tail and transfer the encoded spool."""
+    async def finish(self) -> IO[bytes]:
+        """Flush the small encoder tail and transfer the encoded output."""
 
         self._accepting = False
         if self._error_code is not None:
@@ -221,9 +257,15 @@ class CaptureTimeFfmpegEncoder:
         """Own the FFmpeg process on its thread, from launch to reaping."""
         process: subprocess.Popen[bytes] | None = None
         reader: threading.Thread | None = None
+        command = self._command
+        output_path: str | None = None
         try:
+            if self._output_suffix is not None:
+                descriptor, output_path = tempfile.mkstemp(prefix=_TEMPORARY_PREFIX, suffix=self._output_suffix)
+                os.close(descriptor)
+                command = (*command, output_path)
             process = subprocess.Popen(
-                self._command,
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -253,6 +295,10 @@ class CaptureTimeFfmpegEncoder:
             reader.join()
             if process.wait() != 0:
                 raise CaptureTimeEncoderError("capture-time encoder exited nonzero")
+            if output_path is not None:
+                with self._lock:
+                    if not self._stopped:
+                        self._output, output_path = _open_then_delete(output_path), None
         except Exception as exc:
             if self._error_code is None:
                 self._error_code = type(exc).__name__
@@ -267,7 +313,12 @@ class CaptureTimeFfmpegEncoder:
                         with contextlib.suppress(OSError):
                             pipe.close()
                 process.wait()
+            if output_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(output_path)
             runner.set_result(None)
+            if self._output_suffix is not None:
+                _remove_abandoned_outputs()
 
     def _capture_output(self, process: subprocess.Popen[bytes]) -> None:
         assert process.stdout is not None

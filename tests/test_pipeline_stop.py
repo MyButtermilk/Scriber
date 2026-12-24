@@ -5,9 +5,10 @@ import hashlib
 import inspect
 import io
 import json
+import sys
 import threading
 import weakref
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from enum import StrEnum
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,7 @@ from src.pipeline import (
     direct_file_workflow_timeout_seconds,
 )
 from src.pipeline_processors import _pcm16_rms
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.transcript_artifacts import freeze_provider_route
 
 
@@ -1913,6 +1915,135 @@ async def test_soniox_async_cancellation_cleans_remote_resources(monkeypatch):
         "transcription-id",
         {"Authorization": "Bearer test-key"},
     )
+
+
+class _SonioxServer:
+    """In-memory Soniox answers. Deletes stay open until ``release`` is set."""
+
+    def __init__(self):
+        self.uploads = []
+        self.deleted = []
+        self.delete_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def post(self, url, *, data=None, **_kwargs):
+        if data is not None:
+            options, _headers, upload = data._fields[0]
+            self.uploads.append((options["filename"], upload.read()))
+        return nullcontext(SimpleNamespace(status=201, payload={"id": "file-id" if data is not None else "text-id"}))
+
+    def get(self, url, **_kwargs):
+        payload = {"text": "finished"} if url.endswith("/transcript") else {"status": "completed"}
+        return nullcontext(SimpleNamespace(status=200, payload=payload))
+
+    @asynccontextmanager
+    async def delete(self, url, **_kwargs):
+        self.delete_started.set()
+        await self.release.wait()
+        self.deleted.append(url.rsplit("/", 2)[1:])
+        yield SimpleNamespace(status=204)
+
+
+def _soniox_dictation(monkeypatch, **options):
+    server = _SonioxServer()
+    processor = SonioxAsyncProcessor(api_key="test-key", session=server, **options)
+    processor.push_frame = AsyncMock()
+    monkeypatch.setattr(
+        pipeline_module, "read_response_json_limited", AsyncMock(side_effect=lambda response, _limit: response.payload)
+    )
+    return server, processor
+
+
+async def _speak(processor, chunks=5):
+    pcm = [bytes([index + 1, 0]) * 512 for index in range(chunks)]
+    for part in pcm:
+        await processor.process_frame(
+            InputAudioRawFrame(audio=part, sample_rate=16000, num_channels=1), FrameDirection.DOWNSTREAM
+        )
+    return b"".join(pcm)
+
+
+@pytest.mark.asyncio
+async def test_soniox_dictation_text_does_not_wait_for_remote_deletes(monkeypatch):
+    supervisor = AsyncTaskSupervisor(owner="test")
+    server, processor = _soniox_dictation(monkeypatch, cleanup_tasks=supervisor)
+    monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: None)
+    await _speak(processor)
+
+    end = EndFrame()
+    await asyncio.wait_for(processor.process_frame(end, FrameDirection.DOWNSTREAM), 10)
+
+    delivered = [call.args[0] for call in processor.push_frame.call_args_list][-2:]
+    assert delivered[0].text == "finished" and delivered[1] is end
+    assert server.deleted == [] and supervisor.pending_count == 1
+    await asyncio.wait_for(server.delete_started.wait(), 10)
+    server.release.set()
+    assert await supervisor.drain(timeout_seconds=10) == 0
+    assert server.deleted == [["transcriptions", "text-id"], ["files", "file-id"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sealed", [None, True])
+async def test_soniox_deletes_before_returning_when_nothing_can_own_the_cleanup(monkeypatch, sealed):
+    supervisor = AsyncTaskSupervisor(owner="test") if sealed else None
+    if supervisor is not None:
+        supervisor.seal()
+    server, processor = _soniox_dictation(monkeypatch, cleanup_tasks=supervisor)
+    server.release.set()
+    monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: None)
+    await _speak(processor)
+    await processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+    assert len(server.deleted) == 2
+
+
+@pytest.mark.parametrize("for_file", [False, True])
+@pytest.mark.parametrize("app_owned", [False, True])
+def test_only_dictations_on_the_app_session_detach_soniox_work(monkeypatch, for_file, app_owned):
+    monkeypatch.setattr(Config, "get_api_key", staticmethod(lambda _service: "test-key"))
+    pipeline = ScriberPipeline(service_name="soniox_async", provider_http_transport=object() if app_owned else None)
+    service = pipeline._create_stt_service(object(), for_file=for_file)
+    assert service._capture_time_webm is not for_file
+    # A session that ends with the recording could no longer send the deletes.
+    assert (service._cleanup_tasks is not None) is (app_owned and not for_file)
+    if service._cleanup_tasks is not None:
+        assert service._cleanup_tasks is _AnalyzerCache._cleanup_task_supervisor
+
+
+_FAKE_WEBM = "import sys; open(sys.argv[1], 'wb').write(b'webm' + sys.stdin.buffer.read())"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidate", ["used", "format_changed", "encoder_failed"])
+async def test_soniox_dictation_is_encoded_while_the_user_speaks(monkeypatch, candidate):
+    script = "raise SystemExit(3)" if candidate == "encoder_failed" else _FAKE_WEBM
+    monkeypatch.setattr(
+        "src.pipeline_processors._soniox_webm_args",
+        lambda _ffmpeg, _rate, _channels: [sys.executable, "-I", "-c", script],
+    )
+    monkeypatch.setattr(pipeline_module, "find_media_tool", lambda _name: "ffmpeg")
+    server, processor = _soniox_dictation(monkeypatch, capture_time_webm=True)
+    server.release.set()
+    after_stop = []
+
+    async def encode(_ffmpeg, audio, rate, channels, target):
+        audio.seek(0)
+        after_stop.append((rate, channels))
+        Path(target).write_bytes(b"webm" + audio.read())
+        return 0
+
+    monkeypatch.setattr(processor, "_encode_webm", encode)
+    pcm = await _speak(processor)
+    if candidate == "format_changed":
+        await processor.process_frame(
+            InputAudioRawFrame(audio=b"\1\0", sample_rate=48000, num_channels=1), FrameDirection.DOWNSTREAM
+        )
+        pcm += b"\1\0"
+    await processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+
+    # Every route uploads the complete recording under the same name.
+    assert server.uploads == [("audio.webm", b"webm" + pcm)]
+    assert after_stop == ([] if candidate == "used" else [(16000, 1)])
+    assert processor._capture_encoder is None
 
 
 @pytest.mark.asyncio

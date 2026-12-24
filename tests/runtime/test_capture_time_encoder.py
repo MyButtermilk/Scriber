@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 import sys
 import threading
@@ -136,3 +137,52 @@ async def test_missing_program_is_reported_at_finish():
     assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     with pytest.raises(CaptureTimeEncoderError, match="FileNotFoundError"):
         await encoder.finish()
+
+
+_COPY_TO_FILE = "import sys; open(sys.argv[1], 'wb').write(sys.stdin.buffer.read())"
+
+
+@pytest.fixture
+def private_temp(monkeypatch, tmp_path):
+    monkeypatch.setattr(capture_time_encoder.tempfile, "tempdir", str(tmp_path))
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_seekable_output_is_handed_over_open_and_disappears_on_close(private_temp):
+    abandoned, recent, foreign = (private_temp / name for name in ("scriber-capture-a", "scriber-capture-b", "other"))
+    for path in (abandoned, recent, foreign):
+        path.write_bytes(b"old")
+    for path in (abandoned, foreign):
+        os.utime(path, (1, 1))
+    encoder = _encoder(_COPY_TO_FILE, output_suffix=".webm")
+    parts = [bytes([index, 0]) * 160 for index in range(20)]
+    for part in parts:
+        assert encoder.offer(part, sample_rate=16000, channels=1)
+    with await encoder.finish() as output:
+        assert output.read() == b"".join(parts)
+    await asyncio.to_thread(_join_encoder_threads)
+    assert set(private_temp.iterdir()) == {recent, foreign}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["abort", "close_nowait", "failed_child", "empty_output"])
+async def test_unused_seekable_output_leaves_no_recorded_speech_behind(private_temp, ending):
+    script = {"failed_child": f"{_COPY_TO_FILE}; raise SystemExit(3)", "empty_output": "import sys; sys.stdin.read()"}
+    encoder = _encoder(script.get(ending, _COPY_TO_FILE), output_suffix=".webm")
+    assert encoder.offer(b"\1\0" * 1600, sample_rate=16000, channels=1)
+    if ending == "abort":
+        await encoder.abort()
+    elif ending == "close_nowait":
+        encoder.close_nowait()
+    else:
+        with pytest.raises(CaptureTimeEncoderError):
+            await encoder.finish()
+    await asyncio.to_thread(_join_encoder_threads)
+    assert not list(private_temp.iterdir())
+
+
+def _join_encoder_threads():
+    for thread in threading.enumerate():
+        if thread.name.startswith("capture-time-ffmpeg"):
+            thread.join(20)

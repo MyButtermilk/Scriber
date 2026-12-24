@@ -189,6 +189,14 @@ class _ScriberPipelineSttFactoryMixin:
                     on_progress=self.on_progress,
                     enable_speaker_diarization=self.enable_speaker_diarization,
                     base_url=soniox_base_url,
+                    capture_time_webm=not for_file,
+                    # Only the app-owned session outlives this recording. Shutdown
+                    # drains these tasks before it closes that session.
+                    cleanup_tasks=(
+                        _pl()._AnalyzerCache._cleanup_task_supervisor
+                        if self.provider_http_transport is not None and not for_file
+                        else None
+                    ),
                 )
             soniox_service_cls, soniox_context_cls = _pl()._load_soniox_realtime_classes()
             if not soniox_service_cls:

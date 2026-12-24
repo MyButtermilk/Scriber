@@ -226,7 +226,11 @@ Validate accepted authentication with a real download before reporting sign-in r
   prefers WebM/Opus, which the provider accepts; WAV is only a local encoding
   fallback when bundled ffmpeg cannot produce WebM. Stream spooled PCM into
   the encoder and drain its output concurrently. Once upload starts, never
-  change formats and retry in response to a provider rejection.
+  change formats and retry in response to a provider rejection. A dictation
+  feeds the same FFmpeg command while the user speaks and encodes the PCM spool
+  after stop only when that candidate failed. Hand over its text before the
+  remote file and transcription are deleted. The app drains these deletes at
+  shutdown. File jobs still finish them before they return.
 - Soniox realtime authenticates every WebSocket upgrade (including reconnects)
   with `Authorization: Bearer`; start messages must not contain `api_key`.
   `src/soniox_realtime.py` adapts pinned Pipecat 1.14 connection setup and
