@@ -137,6 +137,36 @@ async def test_finish_timeout_stops_the_child():
 
 
 @pytest.mark.asyncio
+async def test_a_stalled_disk_never_holds_the_event_loop_after_the_timeout():
+    encoder = _encoder("import sys, time; print('x', flush=True); time.sleep(60)", finish_timeout_seconds=1)
+    writing, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class StalledFile:
+        def write(self, chunk):
+            writing.set()
+            assert release.wait(20)
+            return len(chunk)
+
+        def close(self):
+            # A real file waits here for the write that is still running.
+            assert release.wait(20)
+            closed.set()
+
+    encoder._output.close()
+    encoder._output = StalledFile()
+    assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
+    assert await asyncio.to_thread(writing.wait, 20)
+    started = time.monotonic()
+    with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
+        await encoder.finish()
+    assert time.monotonic() - started < 5
+    assert not closed.is_set()
+    release.set()
+    # The encoder thread closes the abandoned file after its last write.
+    assert await asyncio.to_thread(closed.wait, 20)
+
+
+@pytest.mark.asyncio
 async def test_finish_timeout_includes_a_launch_that_hangs_and_reaps_the_late_child(monkeypatch):
     release = threading.Event()
     children = []

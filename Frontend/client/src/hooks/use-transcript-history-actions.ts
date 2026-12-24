@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { toast } from "@/hooks/use-toast";
 import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-panel-state";
 import { useI18n } from "@/i18n";
 import type { TranscriptDeleteResponse, TranscriptHistoryItem, TranscriptType } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 import { dropDeletedTranscript, hideTranscript } from "@/lib/hidden-transcripts";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
@@ -30,15 +30,25 @@ export interface TranscriptHistoryCardProps {
 /** Long enough to skip rows the pointer only crosses, short enough to finish before a click. */
 export const INTENT_DWELL_MS = 150;
 
+// One notification is visible at a time. The success of another deletion that
+// ran at the same time, also from another tab, must not replace a failure.
+const deletions = new WeakMap<QueryClient, { running: number; failed: boolean }>();
+
+/** An empty body is a valid answer. A connection that stalls while sending one is not. */
+async function readDeletion(response: Response) {
+  const deleted = (await response.json().catch((error: unknown) => {
+    if ((error as Error | null)?.name === "SyntaxError") return null;
+    throw error;
+  })) as TranscriptDeleteResponse | null;
+  return { ok: response.ok, statusText: response.statusText, deleted };
+}
+
 export function useTranscriptHistoryActions(type: TranscriptType, viewMode: TranscriptHistoryViewMode) {
   const [, setLocation] = useLocation();
   const client = useQueryClient();
   const { t } = useI18n();
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(new Set());
   const deletingRef = useRef(new Set<string>());
-  // One notification is visible at a time. The success of another deletion that
-  // ran at the same time must not replace a failure.
-  const deletionFailed = useRef(false);
   const { copy, cancelCopy, copiedId, isCopying } = useTranscriptCopy(type);
 
   const refreshHistory = useCallback(
@@ -56,30 +66,34 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
       setDeletingIds(new Set(deleting));
       // Stopping a running job can take seconds and may be refused, so its row
       // stays visible as busy. A finished transcript only needs the disk write.
+      const batch = deletions.get(client) ?? { running: 0, failed: false };
+      deletions.set(client, batch);
+      batch.running += 1;
       const restore = status === "processing" ? undefined : hideTranscript(client, id);
       try {
-        const res = await fetchWithTimeout(
+        const { ok, statusText, deleted } = await fetchAndReadWithTimeout(
           apiUrl(`/api/transcripts/${encodeURIComponent(id)}`),
           { method: "DELETE", credentials: "include" },
           15_000,
+          readDeletion,
         );
-        const deleted = (await res.json().catch(() => null)) as TranscriptDeleteResponse | null;
-        if (!res.ok || deleted?.success === false) {
-          throw new Error(deleted?.message || (!res.ok && res.statusText) || t("Delete failed"));
+        if (!ok || deleted?.success === false) {
+          throw new Error(deleted?.message || (!ok && statusText) || t("Delete failed"));
         }
         forgetTranscript(client, id);
         await dropDeletedTranscript(client, type, id);
         restore?.();
         refreshHistory();
-        if (deletionFailed.current) return;
+        if (batch.failed) return;
         toast({ title: t("Deleted"), description: t("Transcript removed successfully."), duration: 2000 });
       } catch (error) {
         restore?.();
-        deletionFailed.current = true;
+        batch.failed = true;
         toast({ title: t("Delete failed"), description: t(friendlyError(error, "Delete failed")), duration: 4000 });
       } finally {
         deleting.delete(id);
-        if (!deleting.size) deletionFailed.current = false;
+        batch.running -= 1;
+        if (!batch.running) deletions.delete(client);
         setDeletingIds(new Set(deleting));
       }
     },
