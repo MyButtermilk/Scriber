@@ -2,16 +2,20 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { isYoutubeChannelId } from "@/lib/api-types";
 import {
   fetchYoutubeChannel,
+  searchYoutubeChannels,
+  youtubeChannelName,
   youtubeChannelQuery,
   YoutubeChannelError,
   type ChannelErrorCode,
   type YoutubeChannel,
+  type YoutubeChannelHit,
 } from "@/lib/youtube-channel";
 import { useYoutubeSessionOnly, useYoutubeSubscriptions, youtubeSubscriptions } from "@/lib/youtube-channel-store";
 
 type Selection = { channelId: string; preview?: YoutubeChannel };
 type ChannelRead = { preview: string; fromResult: boolean } | { refresh: string[] };
-type Progress = { lookup: boolean; total: number; completed: number };
+type Results = { name: string; items: YoutubeChannelHit[] };
+type Progress = { lookup: boolean; search?: boolean; total: number; completed: number };
 const parallelReads = 3;
 
 // A per-channel failure should not hide other channels. A bad key or an
@@ -35,6 +39,7 @@ export function useYoutubeChannels() {
   const fieldRef = useRef<HTMLInputElement>(null);
   const [onlyNew, setOnlyNew] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
+  const [results, setResults] = useState<Results | null>(null);
   const [pages, setPages] = useState(new Map<string, YoutubeChannel>());
   const [issues, setIssues] = useState(new Map<string, ChannelErrorCode>());
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -73,8 +78,35 @@ export function useYoutubeChannels() {
     setPages((old) => new Map(old).set(channel.channelId, channel));
   }
 
-  // This is the only network entry point. It is called by user actions,
-  // never from a render, effect, reconnect event or automatic retry.
+  /** Whether the search was answered. Not finding anything is an answer too. */
+  async function searchByName(name: string, signal: AbortSignal) {
+    const items = await searchYoutubeChannels(name, signal);
+    if (!signal.aborted) setResults({ name, items });
+  }
+
+  // `find` and `load` are the only network entry points. They are called by
+  // user actions, never from a render, effect, reconnect event or automatic retry.
+  async function find(name: string) {
+    cancel();
+    setIssues(new Map());
+    setSelection(null);
+    setResults(null);
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
+    setProgress({ lookup: true, search: true, total: 1, completed: 0 });
+    try {
+      await searchByName(name, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      setIssues(new Map([["", error instanceof YoutubeChannelError ? error.code : "youtube_api_error"]]));
+    }
+    if (request.current === controller) {
+      request.current = null;
+      setProgress(null);
+    }
+  }
+
   async function load(read: ChannelRead) {
     cancel();
     setIssues(new Map());
@@ -112,6 +144,16 @@ export function useYoutubeChannels() {
           if (signal.aborted) return;
           if (lookup && read.fromResult) setQuery(source); // Keep the failed lookup retryable.
           const code = error instanceof YoutubeChannelError ? error.code : "youtube_api_error";
+          // People type a name with an @ in front. Search once for a handle
+          // that does not exist, instead of only reporting it as missing.
+          if (lookup && !read.fromResult && code === "youtube_channel_not_found" && source.startsWith("@")) {
+            try {
+              await searchByName(source.slice(1), signal);
+              continue;
+            } catch {
+              if (signal.aborted) return;
+            }
+          }
           if (sharedFailures.has(code)) stopped = true;
           // Never retain raw input or an exception as diagnostic context.
           setIssues((old) => new Map(old).set(lookup ? "" : source, code));
@@ -131,6 +173,7 @@ export function useYoutubeChannels() {
     cancel();
     setQuery(value);
     setIssues(new Map());
+    setResults(null);
     if (selection?.preview) setSelection(null);
   }
 
@@ -138,14 +181,21 @@ export function useYoutubeChannels() {
     if (progress && !progress.lookup && !selection?.preview && (selection?.channelId ?? null) === channelId) return;
     cancel();
     setQuery("");
+    setResults(null);
     setSelection(channelId ? { channelId } : null);
     setIssues((old) => new Map([...old].filter(([id]) => id && (!channelId || id === channelId))));
     if (channelId && !pages.has(channelId) && navigator.onLine !== false) void load({ refresh: [channelId] });
   }
 
   function preview(input = query, fromResult = false) {
+    const name = fromResult ? "" : youtubeChannelName(input);
+    if (name) {
+      void find(name);
+      return;
+    }
     const source = youtubeChannelQuery(input) ?? input.trim();
     if (!source) return;
+    setResults(null);
     if (isYoutubeChannelId(source) && subscribed(source)) {
       select(source);
       return;
@@ -153,6 +203,12 @@ export function useYoutubeChannels() {
     setQuery(fromResult ? "" : source);
     if (input !== query) setSelection(null);
     void load({ preview: source, fromResult });
+  }
+
+  /** Open a channel from the results. They stay available for the way back. */
+  function open(channelId: string) {
+    if (subscribed(channelId)) select(channelId);
+    else void load({ preview: channelId, fromResult: false });
   }
 
   function subscribe() {
@@ -164,6 +220,7 @@ export function useYoutubeChannels() {
     if (result === "added" || result === "exists") {
       remember(channel);
       setSelection({ channelId: channel.channelId });
+      setResults(null);
       setQuery("");
     }
   }
@@ -181,6 +238,18 @@ export function useYoutubeChannels() {
     setOnlyNew,
     changeQuery,
     preview,
+    results: selection ? null : results,
+    /** Return from a preview to the results it was opened from. */
+    back:
+      results && selection
+        ? () => {
+            cancel();
+            setIssues(new Map());
+            setSelection(null);
+          }
+        : undefined,
+    open,
+    subscribeTo: ({ channelId, title }: YoutubeChannelHit) => void youtubeSubscriptions.subscribe(channelId, title),
     select,
     subscribe,
     unsubscribe: () => {

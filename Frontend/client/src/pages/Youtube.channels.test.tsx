@@ -187,6 +187,79 @@ it("accepts a pasted channel handle only on request, and locally rejects a malfo
   expect(youtubeChannelLink(first + "?token=private")).toBeNull();
 });
 
+function hit(channelId: string, title: string, extra: object = {}) {
+  return { channelId, title, handle: "", description: "", thumbnailUrl: "", subscriberCount: null, ...extra };
+}
+
+it("finds channels by name on request, and subscribes from the list or after a preview", async () => {
+  const user = userEvent.setup();
+  const avatar = "https://yt3.ggpht.com/a=s88";
+  request.mockResolvedValueOnce(
+    Response.json({
+      items: [
+        hit(first, "Science", { handle: "@science", subscriberCount: 1_250_000, thumbnailUrl: avatar }),
+        hit(second, "Science daily", { subscriberCount: 1, thumbnailUrl: "https://private.invalid/a" }),
+      ],
+    }),
+  );
+  const view = mount();
+  click("Subscriptions (0)");
+  await user.type(screen.getByLabelText("YouTube channel"), "  Science   news");
+  expect(request).not.toHaveBeenCalled();
+  await user.click(button("Find channel"));
+  const row = (await screen.findByRole("button", { name: "Science" })).closest("li")!;
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    "/api/youtube/channel/search",
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ query: "Science news" }) }),
+  );
+  expect(row).toHaveTextContent("@science · 1.3M subscribers");
+  expect(screen.getByText("1 subscriber")).toBeVisible();
+  expect(
+    Array.from(view.container.querySelectorAll(".youtube-channel-avatar img"), (img) => img.getAttribute("src")),
+  ).toEqual(["/api/youtube/thumbnail?url=" + encodeURIComponent(avatar)]);
+
+  await user.click(button("Subscribe to Science"));
+  expect(store.get()).toEqual([expect.objectContaining({ channelId: first, title: "Science" })]);
+  expect(within(row).getByRole("button", { name: "Science" })).toHaveFocus();
+  expect(within(row).getByRole("status")).toHaveTextContent("Subscribed");
+  expect(button("Subscriptions (1)")).toBeVisible();
+
+  request.mockResolvedValueOnce(Response.json(page(second, "Science daily", 2)));
+  await user.click(button("Science daily"));
+  expect(await screen.findByText("Channel preview")).toBeVisible();
+  expect(source(1)).toBe(second);
+  await user.click(button("Back to results"));
+  expect(button("Subscribe to Science daily")).toBeEnabled();
+  expect(screen.getByLabelText("YouTube channel")).toHaveValue("  Science   news");
+  expect(request).toHaveBeenCalledTimes(2);
+
+  await user.clear(screen.getByLabelText("YouTube channel"));
+  expect(screen.queryByRole("button", { name: "Subscribe to Science daily" })).toBeNull();
+});
+
+it("searches once for a handle that does not exist, and says when nothing has that name", async () => {
+  request
+    .mockResolvedValueOnce(Response.json({ code: "youtube_channel_not_found" }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ items: [hit(first, "Science")] }))
+    .mockResolvedValueOnce(Response.json({ items: [] }))
+    .mockResolvedValueOnce(Response.json({ code: "youtube_quota_exceeded" }, { status: 429 }));
+  mount();
+  click("Subscriptions (0)");
+  submit("@Science", true);
+  expect(await screen.findByRole("button", { name: "Science" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(request.mock.calls.map(([path, init]) => [path, init?.body])).toEqual([
+    ["/api/youtube/channel", '{"source":"@Science"}'],
+    ["/api/youtube/channel/search", '{"query":"Science"}'],
+  ]);
+  submit("Nobody", true);
+  expect(await screen.findByText(/found no channel with this name/)).toBeVisible();
+  submit("Somebody", true);
+  expect(await screen.findByRole("alert")).toHaveTextContent("YouTube quota reached");
+  expect(screen.queryByText(/found no channel with this name/)).toBeNull();
+  expect(request).toHaveBeenCalledTimes(4);
+});
+
 it("keeps keyboard focus on the active view and returns it to channel search after removal", async () => {
   const user = userEvent.setup();
   request.mockResolvedValueOnce(Response.json(page(first, "Science", 2)));

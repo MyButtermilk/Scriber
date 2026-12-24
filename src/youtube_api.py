@@ -24,6 +24,7 @@ _CHANNEL_TABS = {"featured", "videos", "shorts", "streams", "playlists", "commun
 _YOUTUBE_HOST_SUFFIXES = ("youtube.com", "youtube-nocookie.com")
 _YOUTU_BE_HOSTS = {"youtu.be", "www.youtu.be"}
 _MAX_YOUTUBE_API_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_CHANNEL_RESULTS = 10
 _MAX_PUBLIC_COUNT = (1 << 63) - 1
 
 type ChannelSelector = tuple[Literal["id", "forHandle", "forUsername"], str]
@@ -471,6 +472,88 @@ def _update_search_preview(preview: dict[str, Any], video: dict[str, Any]) -> No
         if label or owner != preview.get("channelId"):
             preview["channelTitle"] = label
         preview["channelId"] = owner
+
+
+def _avatar_url(snippet: dict[str, Any]) -> str:
+    """Prefer the 88 px avatar. The result list never shows a larger one."""
+    thumbnails = _object_field(snippet, "thumbnails")
+    for size in ("default", "medium", "high"):
+        if url := _text_field(_object_field(thumbnails, size), "url"):
+            return url
+    return ""
+
+
+def _channel_preview(channel_id: str, item: dict[str, Any]) -> dict[str, Any] | None:
+    snippet = _object_field(item, "snippet")
+    title = _text_field(snippet, "title")
+    if not title:
+        return None
+    handle = _text_field(snippet, "customUrl")
+    statistics = _object_field(item, "statistics")
+    # A hidden count is unknown, not zero.
+    subscribers = None if statistics.get("hiddenSubscriberCount") else statistics.get("subscriberCount")
+    return {
+        "channelId": channel_id,
+        "title": title,
+        "handle": handle if handle.startswith("@") and _channel_name(handle[1:]) else "",
+        "description": " ".join(_text_field(snippet, "description").split())[:240],
+        "thumbnailUrl": _avatar_url(snippet),
+        "subscriberCount": None if subscribers is None else _safe_nonnegative_count(subscribers),
+        "videoCount": _safe_nonnegative_count(statistics.get("videoCount")),
+    }
+
+
+async def search_youtube_channels(
+    api_key: str,
+    query: str,
+    *,
+    session: ClientSession,
+    timeout: ClientTimeout,
+) -> list[dict[str, Any]]:
+    """Find public channels by name, in YouTube's order of relevance.
+
+    A search costs 100 quota units, so there is one page and no pagination.
+    The second request costs one unit. It supplies the handle and subscriber
+    count that tell channels with the same name apart.
+    """
+    found = await _request_json(
+        session,
+        YOUTUBE_SEARCH_URL,
+        {
+            "part": "snippet",
+            "type": "channel",
+            "q": query,
+            "maxResults": str(MAX_CHANNEL_RESULTS),
+            "safeSearch": "moderate",
+            "key": api_key,
+        },
+        timeout=timeout,
+    )
+    ids: dict[str, None] = {}
+    for item in _items(found):
+        channel_id = _text_field(_object_field(item, "id"), "channelId")
+        if _YOUTUBE_CHANNEL_ID_RE.fullmatch(channel_id):
+            ids[channel_id] = None
+        if len(ids) == MAX_CHANNEL_RESULTS:
+            break
+    if not ids:
+        _verify_empty_channel_page(found)
+        return []
+
+    details = await _request_json(
+        session,
+        YOUTUBE_CHANNELS_URL,
+        {"part": "snippet,statistics", "id": ",".join(ids), "maxResults": str(MAX_CHANNEL_RESULTS), "key": api_key},
+        timeout=timeout,
+    )
+    channels: dict[str, dict[str, Any]] = {}
+    for item in _items(details):
+        channel_id = _text_field(item, "id")
+        if channel_id in ids and (preview := _channel_preview(channel_id, item)):
+            channels[channel_id] = preview
+    if not channels:
+        _verify_empty_channel_page(details)
+    return [channels[channel_id] for channel_id in ids if channel_id in channels]
 
 
 async def search_youtube_videos(

@@ -467,6 +467,14 @@ Delivery never changes the clipboard or overlay.
   stores subscriptions and seen markers locally. It does not subscribe the
   user's YouTube account. Only explicit actions fetch updates, advance read
   markers or submit a video. Batch refresh allows three concurrent channels.
+- `POST /api/youtube/channel/search` finds channels by name. The body is exactly
+  `{"query": "..."}` with 1 to 100 characters. `items` holds up to ten
+  channels with `channelId`, `title`, `handle`, `description`, `thumbnailUrl`,
+  `subscriberCount` (`null` when the owner hides it) and `videoCount`. Errors
+  use the codes of the channel lookup. A search costs 100 of YouTube's 10,000
+  free daily quota units. Send it only when the user submits the field, never
+  while they type. The client may repeat a handle that does not exist as one
+  name search.
 - `POST /api/podcasts/subscriptions` accepts `feedUrl` and an optional boolean
   `autoProcess`. Directory and RSS entry default to manual in the UI and send
   the chosen value explicitly. Omitting it still means `true` for older clients.

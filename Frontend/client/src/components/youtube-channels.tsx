@@ -1,12 +1,22 @@
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { CheckCheck, CircleAlert, ExternalLink, ListVideo, Plus, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ArrowLeft,
+  Check,
+  CheckCheck,
+  CircleAlert,
+  ExternalLink,
+  ListVideo,
+  Plus,
+  RefreshCw,
+  SlidersHorizontal,
+} from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import type { YoutubeChannels } from "@/hooks/use-youtube-channels";
 import { youtubeChannelRecovery, type MediaRecovery } from "@/lib/media-recovery";
-import type { YoutubeChannel } from "@/lib/youtube-channel";
+import type { YoutubeChannel, YoutubeChannelHit } from "@/lib/youtube-channel";
 import { MAX_YOUTUBE_SUBSCRIPTIONS, youtubeSubscriptions, type YoutubeSubscription } from "@/lib/youtube-channel-store";
-import { youtubeChannelLink } from "@/lib/youtube-source";
+import { youtubeChannelLink, youtubeThumbnailSrc } from "@/lib/youtube-source";
 import { MediaHelp } from "./media-help";
 import { RequestProgress } from "./media-progress";
 import { YoutubeSearch } from "./youtube-search";
@@ -94,12 +104,14 @@ export function YoutubeChannelLookup({
         <div className="youtube-channel-progress">
           <RequestProgress
             label={
-              progress.total === 1
-                ? t("Loading channel")
-                : t("Refreshing channels · {{done}} of {{total}}", {
-                    done: formatNumber(progress.completed),
-                    total: formatNumber(progress.total),
-                  })
+              progress.search
+                ? t("Searching channels")
+                : progress.total === 1
+                  ? t("Loading channel")
+                  : t("Refreshing channels · {{done}} of {{total}}", {
+                      done: formatNumber(progress.completed),
+                      total: formatNumber(progress.total),
+                    })
             }
           />
           <Button
@@ -123,7 +135,7 @@ export function YoutubeChannelLookup({
 function ChannelList({ channels, counts }: ChannelProps & { counts: Map<string, number> }) {
   const { formatNumber, t } = useI18n();
   const { subscriptions, selected, previewChannel, progress, issues, select, refresh } = channels;
-  const all = !selected && !previewChannel;
+  const all = !selected && !previewChannel && !channels.results;
   return (
     <aside className="youtube-channel-list" aria-label={t("My channels")}>
       <button type="button" aria-pressed={all} onClick={() => select(null)}>
@@ -164,7 +176,7 @@ function ChannelList({ channels, counts }: ChannelProps & { counts: Map<string, 
 }
 
 function ChannelHeader({ channels }: ChannelProps) {
-  const { t, formatNumber } = useI18n();
+  const { t } = useI18n();
   const heading = useRef<HTMLHeadingElement>(null);
   const { selected, previewChannel, subscriptions, progress } = channels;
   const channel = selected ?? previewChannel;
@@ -180,6 +192,12 @@ function ChannelHeader({ channels }: ChannelProps) {
   return (
     <header ref={header} className="youtube-channel-header">
       <div className="min-w-0">
+        {!selected && channels.back && (
+          <Button type="button" variant="ghost" size="sm" className="youtube-channel-back" onClick={channels.back}>
+            <ArrowLeft aria-hidden="true" />
+            {t("Back to results")}
+          </Button>
+        )}
         <p role="status">{selected ? t("Subscribed") : t("Channel preview")}</p>
         <h2 ref={heading} id="youtube-channel-heading" tabIndex={-1} className="font-heading">
           {link ? (
@@ -221,14 +239,115 @@ function ChannelHeader({ channels }: ChannelProps) {
           {t("Subscribe in Scriber")}
         </Button>
       )}
-      {full && (
-        <p role="alert">
-          {t("You can subscribe to {{count}} channels. Remove a subscription to add another.", {
-            count: formatNumber(MAX_YOUTUBE_SUBSCRIPTIONS),
-          })}
-        </p>
-      )}
+      {full && <SubscriptionLimit />}
     </header>
+  );
+}
+
+function SubscriptionLimit() {
+  const { t, formatNumber } = useI18n();
+  return (
+    <p role="alert">
+      {t("You can subscribe to {{count}} channels. Remove a subscription to add another.", {
+        count: formatNumber(MAX_YOUTUBE_SUBSCRIPTIONS),
+      })}
+    </p>
+  );
+}
+
+function ChannelAvatar({ hit }: { hit: YoutubeChannelHit }) {
+  const [unavailable, setUnavailable] = useState(false);
+  const src = youtubeThumbnailSrc(hit.thumbnailUrl);
+  return (
+    <span className="youtube-channel-avatar" aria-hidden="true">
+      {src && !unavailable ? (
+        <img src={src} alt="" decoding="async" referrerPolicy="no-referrer" onError={() => setUnavailable(true)} />
+      ) : (
+        Array.from(hit.title)[0]
+      )}
+    </span>
+  );
+}
+
+function ChannelHit({ hit, channels, full }: ChannelProps & { hit: YoutubeChannelHit; full: boolean }) {
+  const { t, formatNumber } = useI18n();
+  const id = useId();
+  const { channelId, title, subscriberCount } = hit;
+  const subscribed = channels.subscriptions.some((row) => row.channelId === channelId);
+  const audience =
+    subscriberCount !== null &&
+    t(subscriberCount === 1 ? "{{count}} subscriber" : "{{count}} subscribers", {
+      count: formatNumber(subscriberCount, { notation: "compact", maximumFractionDigits: 1 }),
+    });
+  return (
+    <li className="youtube-channel-hit">
+      <ChannelAvatar hit={hit} />
+      <div className="min-w-0">
+        <h3>
+          <button
+            type="button"
+            aria-describedby={id}
+            disabled={!!channels.progress}
+            onClick={() => channels.open(channelId)}
+          >
+            {title}
+          </button>
+        </h3>
+        <p id={id}>{[hit.handle, audience].filter(Boolean).join(" · ")}</p>
+        {hit.description && <p className="youtube-channel-about">{hit.description}</p>}
+      </div>
+      {subscribed ? (
+        <p className="youtube-channel-saved" role="status">
+          <Check aria-hidden="true" />
+          {t("Subscribed")}
+        </p>
+      ) : (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={full}
+          aria-label={t("Subscribe to {{channel}}", { channel: title })}
+          onClick={(event) => {
+            // The button is about to disappear. Keep the place in the list.
+            event.currentTarget.closest("li")?.querySelector<HTMLElement>("h3 button")?.focus({ preventScroll: true });
+            channels.subscribeTo(hit);
+          }}
+        >
+          <Plus aria-hidden="true" />
+          {t("Subscribe")}
+        </Button>
+      )}
+    </li>
+  );
+}
+
+function ChannelResults({ channels }: ChannelProps) {
+  const { t, formatNumber } = useI18n();
+  const { results, subscriptions } = channels;
+  if (!results) return null;
+  const { name, items } = results;
+  const full = subscriptions.length >= MAX_YOUTUBE_SUBSCRIPTIONS;
+  return (
+    <>
+      <SectionHeading
+        id="youtube-channel-heading"
+        title={t("Channels for “{{name}}”", { name })}
+        count={items.length ? formatNumber(items.length) : undefined}
+      />
+      {full && <SubscriptionLimit />}
+      {items.length ? (
+        <ul className="youtube-channel-hits">
+          {items.map((hit) => (
+            <ChannelHit key={hit.channelId} hit={hit} channels={channels} full={full} />
+          ))}
+        </ul>
+      ) : (
+        <div className="youtube-channel-empty" role="status">
+          <p>{t("YouTube found no channel with this name. Check the spelling, or paste the link of the channel.")}</p>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -267,7 +386,7 @@ export function YoutubeChannelFeed({ channels, renderVideo }: FeedProps) {
     () => feedFor(subscriptions, pages, selected?.channelId),
     [subscriptions, pages, selected],
   );
-  const results = previewChannel
+  const videosShown = previewChannel
     ? previewChannel.items.map((item) => ({ item, isNew: false }))
     : onlyNew
       ? videos.filter((video) => video.isNew)
@@ -277,12 +396,12 @@ export function YoutubeChannelFeed({ channels, renderVideo }: FeedProps) {
   const missing = subscriptions.length - pages.size;
   const all = !selected && !previewChannel;
 
-  if (!subscriptions.length && !previewChannel) {
+  if (!subscriptions.length && !previewChannel && !channels.results) {
     if (progress || issues.size) return null;
     return (
       <div className="youtube-channel-empty mb-7">
         <h2 className="font-heading">{t("No channel subscriptions yet")}</h2>
-        <p>{t("Enter an @handle above or choose a channel name in video results to preview it.")}</p>
+        <p>{t("Type the name of a channel above. You can look at its videos before you subscribe.")}</p>
       </div>
     );
   }
@@ -291,11 +410,13 @@ export function YoutubeChannelFeed({ channels, renderVideo }: FeedProps) {
     <div className="youtube-channel-workspace mb-7">
       {!!subscriptions.length && <ChannelList channels={channels} counts={counts} />}
       <section className="video-results min-w-0 space-y-3" aria-labelledby="youtube-channel-heading">
-        {all ? (
+        {channels.results ? (
+          <ChannelResults channels={channels} />
+        ) : all ? (
           <SectionHeading
             id="youtube-channel-heading"
             title={t("Latest videos")}
-            count={loaded ? formatNumber(results.length) : undefined}
+            count={loaded ? formatNumber(videosShown.length) : undefined}
             description={
               loaded && missing > 0
                 ? t("{{loaded}} of {{total}} channels loaded", {
@@ -308,7 +429,7 @@ export function YoutubeChannelFeed({ channels, renderVideo }: FeedProps) {
         ) : (
           <ChannelHeader channels={channels} />
         )}
-        {filtered && (videos.length > 0 || onlyNew) && (
+        {!channels.results && filtered && (videos.length > 0 || onlyNew) && (
           <div className="youtube-channel-actions">
             <Button
               ref={filterButton}
@@ -341,13 +462,13 @@ export function YoutubeChannelFeed({ channels, renderVideo }: FeedProps) {
             )}
           </div>
         )}
-        {results.slice(0, limit).map(({ item, isNew }) => renderVideo(item, isNew))}
-        {results.length > limit && (
+        {!channels.results && videosShown.slice(0, limit).map(({ item, isNew }) => renderVideo(item, isNew))}
+        {!channels.results && videosShown.length > limit && (
           <Button variant="outline" type="button" onClick={() => setLimit(limit + pageSize)}>
             {t("Show more videos")}
           </Button>
         )}
-        {!results.length && !progress && !issues.size && (
+        {!channels.results && !videosShown.length && !progress && !issues.size && (
           <p className="youtube-channel-empty" role="status">
             {!loaded && !previewChannel
               ? t("Open a channel or refresh to load videos. Scriber only checks when you ask.")

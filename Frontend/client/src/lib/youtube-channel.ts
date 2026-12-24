@@ -1,7 +1,12 @@
 import { isYoutubeChannelId, type YouTubeSearchItem } from "./api-types";
 import { apiUrl } from "./backend";
 import { fetchAndReadWithTimeout } from "./fetch-with-timeout";
-import { youtubeSearchResults, youtubeWatchUrl } from "./youtube-source";
+import {
+  normalizeYoutubeSourceUrl,
+  youtubeSearchResults,
+  youtubeThumbnailUrl,
+  youtubeWatchUrl,
+} from "./youtube-source";
 
 type ChannelVideo = YouTubeSearchItem & { channelId: string };
 export interface YoutubeChannel {
@@ -9,6 +14,16 @@ export interface YoutubeChannel {
   title: string;
   url: string;
   items: ChannelVideo[];
+}
+
+/** A search result. `subscriberCount` is null when the owner hides it. */
+export interface YoutubeChannelHit {
+  channelId: string;
+  title: string;
+  handle: string;
+  description: string;
+  thumbnailUrl: string;
+  subscriberCount: number | null;
 }
 
 const serviceCodes = {
@@ -94,6 +109,18 @@ export function youtubeChannelQuery(input: string): string | null {
     : null;
 }
 
+const maxNameLength = 100;
+
+/** The name to search for, or "" when the input is an address of one channel. */
+export function youtubeChannelName(input: string): string {
+  const value = input.replace(/\s+/g, " ").trim();
+  // "@Some Name" is a name. A handle never contains a space.
+  const name = /^@[^/?#\\]+ [^/?#\\]+$/.test(value) ? value.slice(1).trim() : value;
+  if (!name || Array.from(name).length > maxNameLength) return "";
+  if (youtubeChannelQuery(name) || normalizeYoutubeSourceUrl(name) || /^[a-z][\w+.-]*:\/\//i.test(name)) return "";
+  return name;
+}
+
 function isPublished(value: string, now: number) {
   const day = /^(\d{4}-\d\d-\d\d)T(?:[01]\d|2[0-3]):\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)$/.exec(value)?.[1];
   // Date.parse rolls some impossible dates into the next month. Compare the
@@ -136,23 +163,65 @@ function readChannel(payload: unknown, source: string): YoutubeChannel | null {
   }
 }
 
+function readHits(payload: unknown): YoutubeChannelHit[] | null {
+  const items = payload && typeof payload === "object" && "items" in payload ? payload.items : null;
+  if (!Array.isArray(items)) return null;
+  const text = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const hits = new Map<string, YoutubeChannelHit>();
+  for (const item of items as Record<string, unknown>[]) {
+    const channelId = item?.channelId;
+    const title = text(item?.title);
+    if (!isYoutubeChannelId(channelId) || !title || hits.has(channelId)) continue;
+    const { subscriberCount } = item;
+    hits.set(channelId, {
+      channelId,
+      title,
+      handle: text(item.handle),
+      description: text(item.description),
+      thumbnailUrl: youtubeThumbnailUrl(item.thumbnailUrl),
+      subscriberCount:
+        typeof subscriberCount === "number" && Number.isSafeInteger(subscriberCount) && subscriberCount >= 0
+          ? subscriberCount
+          : null,
+    });
+  }
+  return items.length && !hits.size ? null : [...hits.values()];
+}
+
+/** One explicit search by name. It uses far more of the daily quota than a
+ * lookup, so never call it while the user is typing. */
+export async function searchYoutubeChannels(query: string, signal: AbortSignal): Promise<YoutubeChannelHit[]> {
+  const name = youtubeChannelName(query);
+  if (!name) throw new YoutubeChannelError("youtube_channel_invalid");
+  const hits = readHits(await post("/api/youtube/channel/search", { query: name }, signal));
+  if (!hits) throw new YoutubeChannelError("youtube_invalid_response");
+  return hits;
+}
+
 /** One explicit lookup. The server has a 12-second budget for the complete page. */
 export async function fetchYoutubeChannel(source: string, signal: AbortSignal): Promise<YoutubeChannel> {
-  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   const identity = youtubeChannelSource(source);
-  if (!identity) throw new YoutubeChannelError("youtube_channel_invalid");
+  if (!identity && !signal.aborted) throw new YoutubeChannelError("youtube_channel_invalid");
+  const channel = readChannel(await post("/api/youtube/channel", { source: identity }, signal), identity);
+  if (!channel) throw new YoutubeChannelError("youtube_invalid_response");
+  return channel;
+}
+
+/** Return the body of a successful response. Every failure has a fixed code. */
+async function post(path: string, body: Record<string, string>, signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
   let status = 0;
   let payload: unknown;
   try {
     payload = await fetchAndReadWithTimeout(
-      apiUrl("/api/youtube/channel"),
+      apiUrl(path),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         cache: "no-store",
         redirect: "error",
-        body: JSON.stringify({ source: identity }),
+        body: JSON.stringify(body),
         signal,
       },
       15_000,
@@ -181,7 +250,5 @@ export async function fetchYoutubeChannel(source: string, signal: AbortSignal): 
     const code = payload && typeof payload === "object" && "code" in payload ? payload.code : null;
     throw new YoutubeChannelError(isServiceCode(code, status) ? code : "youtube_api_error", status);
   }
-  const channel = status === 200 && readChannel(payload, identity);
-  if (!channel) throw new YoutubeChannelError("youtube_invalid_response");
-  return channel;
+  return status === 200 ? payload : null;
 }

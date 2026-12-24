@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { apiUrl } from "./backend";
-import { fetchYoutubeChannel, YoutubeChannelError } from "./youtube-channel";
+import { fetchYoutubeChannel, searchYoutubeChannels, youtubeChannelName, YoutubeChannelError } from "./youtube-channel";
 import { youtubeSearchResults } from "./youtube-source";
 
 const request = vi.fn<typeof fetch>();
@@ -216,4 +216,37 @@ it("respects cancellation before the request and during the body read without ec
   await expect(fetchYoutubeChannel(channelId, abort.signal)).rejects.toMatchObject({ name: "AbortError" });
   expect(request).toHaveBeenCalledTimes(1);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("tells the name of a channel from an address", () => {
+  for (const [input, name] of [
+    ["  Die  Maus ", "Die Maus"],
+    ["@Die Maus", "Die Maus"],
+    ["YouTube Creators", "YouTube Creators"],
+    ["UCLA", "UCLA"],
+    ["@DieMaus", ""],
+    [channelId, ""],
+    [url, ""],
+    ["youtube.com/@DieMaus", ""],
+    ["https://youtu.be/abcdefghijk", ""],
+    ["https://example.com/Maus", ""],
+    ["@maus?key=private", ""],
+    ["x".repeat(101), ""],
+    [" ", ""],
+  ]) {
+    expect(youtubeChannelName(input), input).toBe(name);
+  }
+});
+
+it("keeps only usable search results and never a malformed answer", async () => {
+  const search = () => searchYoutubeChannels("Example", new AbortController().signal);
+  const row = { channelId, title: " Example ", thumbnailUrl: "https://private.invalid/", subscriberCount: -1 };
+  request.mockResolvedValueOnce(Response.json({ items: [row, row, null, { channelId: "UCbad", title: "Bad" }] }));
+  expect(await search()).toEqual([
+    { channelId, title: "Example", handle: "", description: "", thumbnailUrl: "", subscriberCount: null },
+  ]);
+  for (const body of [{}, { items: [{ channelId: "UCbad" }] }, []]) {
+    request.mockResolvedValueOnce(Response.json(body));
+    await expect(search()).rejects.toMatchObject({ code: "youtube_invalid_response" });
+  }
 });

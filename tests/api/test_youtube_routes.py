@@ -118,12 +118,16 @@ async def test_thumbnail_allowlist_accepts_youtube_cdn_and_rejects_other_urls():
     for url in (
         "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
         "https://img.youtube.com/vi/abc123/mqdefault.jpg",
+        "https://yt3.ggpht.com/abc123=s88-c-k-c0x00ffffff-no-rj",
+        "https://yt3.googleusercontent.com/ytc/abc123=s88",
     ):
         assert safe_thumbnail_url(url) == url
 
     for url in (
         "http://i.ytimg.com/vi/abc123/hqdefault.jpg",
         "https://evil.example/vi/abc123/hqdefault.jpg",
+        "https://lh3.googleusercontent.com/private=s88",
+        "https://yt3.ggpht.com.evil.example/abc123",
         "https://user:pass@i.ytimg.com/vi/abc.jpg",
         "https://i.ytimg.com:8443/vi/abc.jpg",
         "",
@@ -327,6 +331,40 @@ async def test_channel_returns_fixed_failures_without_provider_or_user_input(mon
             assert "private" not in await response.text(), f"{failure.__name__}"
         assert "private" not in str(log.mock_calls)
         log.exception.assert_not_called()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_channel_search_is_a_bounded_private_post(monkeypatch):
+    monkeypatch.setattr(youtube_routes.Config, "YOUTUBE_API_KEY", "test-key")
+    log = Mock()
+    monkeypatch.setattr(youtube_routes, "logger", log)
+    api = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(youtube_api, "_request_json", api)
+    path = "/api/youtube/channel/search"
+    client = await _client(_StubController(), session=object())
+    try:
+        for body in ([], {}, {"query": 1}, {"query": "  "}, {"query": "x" * 101}, {"query": "a", "source": "@b"}):
+            response = await client.post(path, json=body)
+            assert response.status == 400
+            assert (await response.json())["code"] == "youtube_channel_invalid"
+        assert (await client.get(path)).status == 405
+        api.assert_not_awaited()
+
+        response = await client.post(path, json={"query": "  Private \n Name "})
+        assert response.status == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert await response.json() == {"items": []}
+        assert api.await_args.args[2]["q"] == "Private Name"
+        assert api.await_args.args[2]["type"] == "channel"
+        api.assert_awaited_once()
+
+        api.side_effect = RuntimeError("test-key Private Name")
+        response = await client.post(path, json={"query": "Private Name"})
+        assert response.status == 500
+        assert "Private" not in await response.text()
+        assert "Private" not in str(log.mock_calls)
     finally:
         await client.close()
 

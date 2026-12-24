@@ -1,6 +1,6 @@
 import type { MouseEvent } from "react";
 import { isYoutubeChannelId, type YouTubeSearchItem } from "@/lib/api-types";
-import { isTauriRuntime } from "@/lib/backend";
+import { apiUrl, isTauriRuntime } from "@/lib/backend";
 
 const VIDEO_ID = /^[a-zA-Z0-9_-]{11}$/;
 
@@ -68,16 +68,24 @@ function count(value: unknown): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+// Keep in step with THUMBNAIL_ALLOWED_HOSTS: video stills, then channel avatars.
+const imageHosts = new Set(["i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"]);
+
 /** Only send the local thumbnail proxy URLs it can consume. */
 export function youtubeThumbnailUrl(value: unknown): string {
   if (typeof value !== "string" || !value || value.length > 2048) return "";
   try {
     const url = new URL(value);
     if (url.protocol !== "https:" || url.username || url.password || url.port) return "";
-    return url.hostname === "i.ytimg.com" || url.hostname === "img.youtube.com" ? url.href : "";
+    return imageHosts.has(url.hostname) ? url.href : "";
   } catch {
     return "";
   }
+}
+
+export function youtubeThumbnailSrc(thumbnailUrl: unknown): string {
+  const value = youtubeThumbnailUrl(thumbnailUrl);
+  return value ? apiUrl(`/api/youtube/thumbnail?url=${encodeURIComponent(value)}`) : "";
 }
 
 function hasYoutubeError(value: object) {

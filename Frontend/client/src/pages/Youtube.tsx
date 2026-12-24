@@ -17,7 +17,7 @@ import { SectionHeading } from "@/components/ui/section-heading";
 import {
   youtubeSearchResults,
   youtubeSourceLink,
-  youtubeThumbnailUrl,
+  youtubeThumbnailSrc,
   youtubeVideoId,
   youtubeWatchUrl,
 } from "@/lib/youtube-source";
@@ -54,11 +54,6 @@ import { transcriptHistoryStatus } from "@/lib/transcript-processing";
 import { RequestProgress, TranscriptProgressDisplay } from "@/components/media-progress";
 
 type SortOption = "date" | "likes" | "views";
-
-function youtubeThumbnailSrc(thumbnailUrl?: string): string {
-  const value = youtubeThumbnailUrl(thumbnailUrl);
-  return value ? apiUrl(`/api/youtube/thumbnail?url=${encodeURIComponent(value)}`) : "";
-}
 
 const UNKNOWN_CHANNEL_LABELS = new Set(["unknown", "unbekannt", "unknown channel", "unbekannter kanal", "-", "—"]);
 

@@ -84,8 +84,8 @@ export const mediaRecoveryTranslations = {
   "YouTube quota reached": "YouTube-Kontingent ausgeschöpft",
   "Check the channel link": "Kanallink prüfen",
   "Scriber could not identify a YouTube channel.": "Scriber konnte keinen YouTube-Kanal erkennen.",
-  "Enter an @handle, a channel ID or an HTTPS link to a channel.":
-    "Gib einen @Namen, eine Kanal-ID oder einen HTTPS-Link zu einem Kanal ein.",
+  "Type the name of the channel, or paste its @handle or link.":
+    "Gib den Namen des Kanals ein oder füge seinen @Namen oder Link ein.",
   "Channel not found": "Kanal nicht gefunden",
   "This channel may have moved or been removed.": "Der Kanal wurde möglicherweise verschoben oder entfernt.",
   "Check the channel on YouTube and copy its current link.":

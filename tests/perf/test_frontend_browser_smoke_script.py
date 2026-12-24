@@ -173,6 +173,10 @@ async def test_channel_layout_has_an_isolated_post_fixture_and_no_implicit_trans
             backend.youtube_channel_publication = "2026-01-02T03:04:05.000Z"
             async with session.post(route, json={"source": smoke.CHANNEL_ID}) as response:
                 fresh, existing = (await response.json())["items"]
+            async with session.post(route + "/search", json={"query": smoke.CHANNEL_NAME}) as response:
+                named = (await response.json())["items"]
+            assert [row["channelId"] for row in named] == [smoke.CHANNEL_ID, smoke.SECOND_CHANNEL_ID]
+            assert backend.youtube_name_searches == [smoke.CHANNEL_NAME]
             assert existing == hit and fresh["publishedAt"] == backend.youtube_channel_publication
             assert fresh["videoId"] != existing["videoId"]
             backend.youtube_channel_offline = True

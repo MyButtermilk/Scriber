@@ -51,6 +51,7 @@ HELD_DICTATION_TEXT = "Bitte den Termin bestätigen.\n\nNachtrag zur Wohnung."
 # Use the production allowlist. The local proxy fixture returns its own SVG without a network request.
 YOUTUBE_THUMBNAIL = "https://i.ytimg.com/vi/video-smoke/hqdefault.jpg"
 CHANNEL_SEARCH = "Werkstatt am See"
+CHANNEL_NAME = "Werkstatt Bodensee"
 CHANNEL_ID = "UC" + "A" * 22
 SECOND_CHANNEL_ID = "UC" + "B" * 22
 SECOND_CHANNEL_HANDLE = "@Kulturküche"
@@ -220,6 +221,7 @@ class FrontendSmokeBackend:
         self.youtube_search_requests: list[str] = []
         self.youtube_transcribe_requests: list[dict[str, Any]] = []
         self.youtube_channel_requests: list[str] = []
+        self.youtube_name_searches: list[str] = []
         self.youtube_channel_publication = ""
         self.youtube_channel_offline = False
         self.youtube_channel_gate: asyncio.Event | None = None
@@ -383,6 +385,7 @@ class FrontendSmokeBackend:
         app.router.add_delete("/api/calendar/outlook", self.outlook_disconnect)
         app.router.add_get("/api/youtube/search", self.youtube_search)
         app.router.add_post("/api/youtube/channel", self.youtube_channel)
+        app.router.add_post("/api/youtube/channel/search", self.youtube_channel_search)
         app.router.add_get("/api/youtube/video", self.youtube_video)
         app.router.add_get("/api/youtube/thumbnail", self.youtube_thumbnail)
         app.router.add_get("/api/youtube/session", self.ok_response)
@@ -591,6 +594,7 @@ class FrontendSmokeBackend:
 
     def reset_channel_sample(self) -> None:
         self.youtube_channel_requests.clear()
+        self.youtube_name_searches.clear()
         self.youtube_search_requests.clear()
         self.youtube_transcribe_requests.clear()
         self.youtube_channel_publication = ""
@@ -621,6 +625,29 @@ class FrontendSmokeBackend:
                     }
                 ]
             }
+        )
+
+    async def youtube_channel_search(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.youtube_name_searches.append(payload["query"])
+
+        def hit(channel_id: str, handle: str, subscribers: int | None, description: str) -> dict[str, Any]:
+            return {
+                "channelId": channel_id,
+                "title": youtube_channel_sample(channel_id)["title"],
+                "handle": handle,
+                "description": description,
+                "thumbnailUrl": "https://yt3.ggpht.com/channel-smoke",
+                "subscriberCount": subscribers,
+                "videoCount": 128,
+            }
+
+        items = [
+            hit(CHANNEL_ID, "@werkstattbodensee", 48_200, "Gespräche über Stadt, Verkehr und das Leben am See."),
+            hit(SECOND_CHANNEL_ID, SECOND_CHANNEL_HANDLE, None, "Rezepte und Märkte aus München."),
+        ]
+        return web.json_response(
+            {"items": items if payload["query"] == CHANNEL_NAME else []}, headers={"Cache-Control": "no-store"}
         )
 
     async def youtube_channel(self, request: web.Request) -> web.Response:
@@ -11770,6 +11797,7 @@ class YoutubeChannelSample:
                 subscriptions: all('.youtube-channel-list li').length,
                 saved: saved.length,
                 videos: cards.map(video),
+                hits: all('.youtube-channel-hit h3').map(node => node.textContent),
                 fresh: cards.filter(card => card.querySelector('.youtube-new')).map(video),
                 badges: all('.youtube-channel-list .youtube-new').length,
                 filtered: !!one('.youtube-channel-actions button[aria-pressed=true]'),
@@ -11856,6 +11884,14 @@ class YoutubeChannelSample:
         await self.expect("video-search-retained", search=True, videos=["lake-smoke1"])
         await self.click(".youtube-views button:last-child")
         await self.click("#youtube-channel-search")
+        await self.cdp.call("Input.insertText", {"text": CHANNEL_NAME})
+        await self.click(".youtube-lookup button[type=submit]")
+        titles = [youtube_channel_sample(channel_id)["title"] for channel_id in (CHANNEL_ID, SECOND_CHANNEL_ID)]
+        await self.expect("name-search", hits=titles, saved=1, videos=[])
+        await self.capture("results", ".youtube-channel-hits")
+        await self.click(".youtube-field button")
+        await self.expect("name-search-cleared", hits=[], saved=1)
+        await self.click("#youtube-channel-search")
         await self.cdp.call(
             "Input.insertText", {"text": f"https://www.youtube.com/{SECOND_CHANNEL_HANDLE}/videos?si=PRIVATE_PAYLOAD"}
         )
@@ -11926,6 +11962,7 @@ class YoutubeChannelSample:
             "ok": idle_reads == 4
             and backend.youtube_channel_requests == expected
             and backend.youtube_search_requests == [CHANNEL_SEARCH]
+            and backend.youtube_name_searches == [CHANNEL_NAME]
             and not backend.youtube_transcribe_requests
             and not any(view["clipped"] or view["hidden"] for view in self.placement.values()),
             "steps": self.steps,
