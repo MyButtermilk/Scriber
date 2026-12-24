@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 import aiohttp
 from aiohttp.abc import AbstractResolver
 from aiohttp.resolver import DefaultResolver
-from yarl import URL
 
 from src.runtime.cancellation import to_thread_cancellation_barrier
 
@@ -380,6 +379,7 @@ class PodcastHttp:
         range_header: str | None = None,
         artwork: bool = False,
         known: FeedVersion | None = None,
+        requested: list[str] | None = None,
     ) -> aiohttp.ClientResponse:
         current = public_url(url)
         if artwork and urlsplit(current).scheme != "https":
@@ -394,9 +394,11 @@ class PodcastHttp:
             headers = {"Range": range_header} if range_header else {}
             # A redirect may lead to another file since then, so the version
             # counts only for the address that sent it.
-            conditional = known is not None and known.url == str(URL(current))
+            conditional = known is not None and known.url == current
             if known is not None and conditional:
                 headers.update(known.headers)
+            if requested is not None:
+                requested.append(current)
             response = await client.get(current, allow_redirects=False, headers=headers, timeout=timeout)
             if conditional and response.status == 304:
                 return response
@@ -433,7 +435,8 @@ class PodcastHttp:
         return answer[0]
 
     async def _versioned_bytes(self, url: str, known: FeedVersion | None) -> tuple[bytes, FeedVersion | None] | None:
-        response = await self._response(url, known=known)
+        requested: list[str] = []
+        response = await self._response(url, known=known, requested=requested)
         try:
             if response.status == 304:
                 return None
@@ -447,7 +450,7 @@ class PodcastHttp:
                 content.extend(chunk)
                 if len(content) > MAX_FEED_BYTES:
                     raise PodcastError("The podcast feed is too large.")
-            return bytes(content), FeedVersion(str(response.url), headers) if headers else None
+            return bytes(content), FeedVersion(requested[-1], headers) if headers else None
         finally:
             response.release()
 
