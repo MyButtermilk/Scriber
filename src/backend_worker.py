@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import platform
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -45,8 +43,12 @@ def block_before_backend_start() -> None:
 
 
 def main() -> int:
+    from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup
     from backend_runtime.runtime_policy import enforce_runtime_policy_if_configured
 
+    # Overlap Windows WMI (platform.uname) and registry MIME scan (mimetypes.init)
+    # with runtime policy checks and asyncio/core imports.
+    start_startup_warmups()
     enforce_runtime_policy_if_configured()
 
     if "--runtime-import-check" in sys.argv:
@@ -55,10 +57,14 @@ def main() -> int:
     if should_simulate_startup_timeout_once():
         block_before_backend_start()
 
-    # aiohttp asks for the platform while it is imported. Python answers that with
-    # a WMI query, which can run beside the first imports and is then cached.
-    threading.Thread(target=platform.uname, name="platform-query", daemon=True).start()
+    # Let core startup modules load while the mimetypes thread finishes, then
+    # join before aiohttp.web_fileresponse reads mimetypes.types_map so there is
+    # no race and the resulting MIME table is identical.
+    import asyncio as _asyncio  # noqa: F401
 
+    import loguru as _loguru  # noqa: F401
+
+    wait_for_mimetypes_warmup()
     from src.web_api import main as web_api_main
 
     web_api_main()

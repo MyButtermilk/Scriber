@@ -38,11 +38,8 @@ class RuntimePolicyError(RuntimeError):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _load_object(path: Path) -> dict[str, Any]:
@@ -181,21 +178,44 @@ def validate_runtime_policy_payload(
     return payload
 
 
+_VALIDATED_POLICY_SIGNATURE: tuple[str, bool, str | None, str | None, tuple[bool, ...]] | None = None
+
+
+def _policy_validation_signature(
+    expected_path: Path,
+    *,
+    require_supervisor_environment: bool,
+) -> tuple[str, bool, str | None, str | None, tuple[bool, ...]]:
+    return (
+        os.fspath(expected_path),
+        bool(require_supervisor_environment),
+        os.environ.get(JIT_ENV),
+        os.environ.get(PYTHON_RUNTIME_LOCK_SHA256_ENV),
+        tuple(name in os.environ for name in INCOMPATIBLE_RUNTIME_ENV),
+    )
+
+
 def validate_packaged_runtime_policy(
     runtime_root: Path,
     *,
     require_supervisor_environment: bool = False,
 ) -> dict[str, Any]:
+    global _VALIDATED_POLICY_SIGNATURE
     root = runtime_root.resolve()
     expected_path = (root / PYTHON_RUNTIME_POLICY_MANIFEST_NAME).resolve()
     configured_path = os.environ.get(PYTHON_RUNTIME_POLICY_ENV, "").strip()
     if configured_path and Path(configured_path).resolve() != expected_path:
         raise RuntimePolicyError("Python runtime policy path is not the packaged manifest.")
-    return validate_runtime_policy_payload(
+    payload = validate_runtime_policy_payload(
         _load_object(expected_path),
         root,
         require_supervisor_environment=require_supervisor_environment,
     )
+    _VALIDATED_POLICY_SIGNATURE = _policy_validation_signature(
+        expected_path,
+        require_supervisor_environment=require_supervisor_environment,
+    )
+    return payload
 
 
 def enforce_runtime_policy_if_configured() -> None:
@@ -205,7 +225,16 @@ def enforce_runtime_policy_if_configured() -> None:
     if not configured_path:
         return
     path = Path(configured_path).resolve()
+    require_supervisor = os.getenv("SCRIBER_RUNTIME_MODE") == "tauri-supervised"
+    if (
+        _policy_validation_signature(
+            path,
+            require_supervisor_environment=require_supervisor,
+        )
+        == _VALIDATED_POLICY_SIGNATURE
+    ):
+        return
     validate_packaged_runtime_policy(
         path.parent,
-        require_supervisor_environment=os.getenv("SCRIBER_RUNTIME_MODE") == "tauri-supervised",
+        require_supervisor_environment=require_supervisor,
     )

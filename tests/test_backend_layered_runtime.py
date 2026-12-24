@@ -385,3 +385,48 @@ def test_backend_runtime_has_no_nltk_punkt_build_inputs() -> None:
         assert "punkt" not in text.lower()
     assert not (REPO_ROOT / "packaging" / "nltk-punkt-tab-lock-v1.json").exists()
     assert not (REPO_ROOT / "scripts" / "prepare_nltk_punkt_data.py").exists()
+
+
+def test_application_layer_rejects_same_length_tampering_in_parallel_hash_pass(tmp_path: Path) -> None:
+    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+    runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
+    target = runtime_root / "app" / "src" / "web_api.py"
+    original = target.read_bytes()
+    flipped = bytes([original[0] ^ 0x01]) + original[1:]
+    assert len(flipped) == len(original)
+    target.write_bytes(flipped)
+
+    with pytest.raises(LayerValidationError, match="checksum mismatch"):
+        validate_application_layer(runtime_root, runtime_manifest)
+
+
+def test_application_layer_rejects_missing_file_in_scandir_validation(tmp_path: Path) -> None:
+    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+    runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
+    (runtime_root / "app" / "src" / "web_api.py").unlink()
+
+    with pytest.raises(LayerValidationError, match="missing"):
+        validate_application_layer(runtime_root, runtime_manifest)
+
+
+def test_startup_mimetypes_warmup_matches_synchronous_init() -> None:
+    from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup
+
+    code = (
+        "import hashlib, json, mimetypes; "
+        "mimetypes.init(); "
+        "print(hashlib.sha256(json.dumps(sorted(mimetypes.types_map.items())).encode()).hexdigest())"
+    )
+    baseline = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+
+    warm_code = (
+        "import hashlib, json, mimetypes; "
+        "from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup; "
+        "start_startup_warmups(); wait_for_mimetypes_warmup(); "
+        "print(hashlib.sha256(json.dumps(sorted(mimetypes.types_map.items())).encode()).hexdigest())"
+    )
+    warmed = subprocess.check_output([sys.executable, "-c", warm_code], cwd=REPO_ROOT, text=True).strip()
+    assert warmed == baseline
+    # In-process idempotent check.
+    start_startup_warmups()
+    wait_for_mimetypes_warmup()

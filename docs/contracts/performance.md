@@ -35,6 +35,13 @@ Already implemented and should not be regressed:
 - The frozen launcher redirects bytecode of the application layer to
   `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
   `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
+  Application-layer verification scans `backend/app` in one `os.scandir` pass,
+  rejecting symlinks and reparse points, hashes verified files across up to four
+  worker threads, and overlaps `platform.uname()` and `mimetypes.init()` with
+  validation before joining `mimetypes` ahead of `aiohttp.web_fileresponse`.
+  `enforce_runtime_policy_if_configured()` skips re-hashing `python315.dll` only
+  when `validate_packaged_runtime_policy()` already validated the same manifest
+  and supervisor environment in the current process.
 - `hot_path_metrics` stores one offset per marker. The API still returns every
   pair; do not persist the expanded pairs again.
 - History and search lists must not read transcript bodies. Select the page from
