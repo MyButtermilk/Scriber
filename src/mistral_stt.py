@@ -302,10 +302,9 @@ class MistralAsyncProcessor(BufferedWavProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
-            prepare_provider_wav_stream(wav_source, provider="mistral_async", model=self._model) as (
-                audio_source,
-                prepared,
-            ),
+            prepare_provider_wav_stream(
+                wav_source, provider="mistral_async", model=self._model, captured_mp3=self._captured_mp3
+            ) as (audio_source, prepared),
             self._client() as session,
         ):
             language = self._language if self._language != "auto" else None

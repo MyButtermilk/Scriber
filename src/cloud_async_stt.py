@@ -23,6 +23,7 @@ import aiohttp
 from loguru import logger
 from pipecat.transcriptions.language import Language
 
+from src.audio_prepare import PreparedProviderAudio
 from src.config import Config
 from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
@@ -48,6 +49,8 @@ from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import job_poll_delay, report_progress
+from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 OPENROUTER_STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
 _OPENROUTER_STT_MAX_ATTEMPTS = 3
@@ -635,6 +638,7 @@ async def transcribe_with_gemini_audio(
     diarize: bool = False,
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
+    cleanup_tasks: AsyncTaskSupervisor | None = None,
 ) -> dict[str, Any]:
     model = (
         str(model or Config.GEMINI_STT_MODEL or Config.DEFAULT_GEMINI_STT_MODEL).strip()
@@ -748,7 +752,11 @@ async def transcribe_with_gemini_audio(
             return _require_completed_gemini_interaction(parsed)
     finally:
         if file_name:
-            await _delete_gemini_file(session=session, api_key=api_key, file_name=file_name)
+            await delete_remote_copies(
+                lambda: _delete_gemini_file(session=session, api_key=api_key, file_name=file_name),
+                cleanup_tasks,
+                name="gemini_cleanup",
+            )
         if spooled_source is not None:
             await asyncio.to_thread(spooled_source.close)
 
@@ -1000,6 +1008,7 @@ async def transcribe_openrouter_file(
     timeout_secs: float = 900.0,
     request_word_timestamps: bool | None = None,
     checkpoint: Any = None,
+    prepared_audio: PreparedProviderAudio | None = None,
 ) -> dict[str, Any]:
     """Keep in-budget MP3 intact; checkpoint and reconcile necessary overlaps."""
     from src import openrouter_audio
@@ -1098,6 +1107,8 @@ async def transcribe_openrouter_file(
         transcribe=transcribe,
         on_part_progress=on_part_progress,
         checkpoint=checkpoint,
+        # A split needs the measured MP3 duration. An intact dictation does not.
+        prepared_audio=prepared_audio if prepared_audio and prepared_audio.byte_length <= max_audio_bytes else None,
         request_start_managed=True,
         timeout_secs=timeout_secs,
     )
@@ -1188,6 +1199,7 @@ async def transcribe_with_speechmatics_batch(
     raw_transport: Callable[..., Any] | None = None,
     on_response_complete: Callable[[], None] | None = None,
     audio_preparation_implementation: str | None = None,
+    cleanup_tasks: AsyncTaskSupervisor | None = None,
 ) -> dict[str, Any]:
     base_url = str(
         base_url
@@ -1327,11 +1339,10 @@ async def transcribe_with_speechmatics_batch(
                 on_response_complete()
             return payload
     finally:
-        await _delete_speechmatics_job(
-            session=session,
-            base_url=base_url,
-            api_key=api_key,
-            job_id=job_id,
+        await delete_remote_copies(
+            lambda: _delete_speechmatics_job(session=session, base_url=base_url, api_key=api_key, job_id=job_id),
+            cleanup_tasks,
+            name="speechmatics_cleanup",
         )
 
 

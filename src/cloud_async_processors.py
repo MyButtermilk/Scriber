@@ -114,10 +114,13 @@ class _BufferedAsyncProcessor(BufferedWavProcessor):
         transcribe: Callable[..., Awaitable[dict[str, Any]]],
         *,
         model: str | None = None,
+        deletes_remote_copy: bool = False,
     ) -> dict[str, Any]:
         # Gladia uses the default preparation profile and takes no model argument.
         async with (
-            prepare_provider_wav_stream(wav_source, provider=provider, model=model or "default") as (
+            prepare_provider_wav_stream(
+                wav_source, provider=provider, model=model or "default", captured_mp3=self._captured_mp3
+            ) as (
                 audio_source,
                 prepared,
             ),
@@ -135,6 +138,7 @@ class _BufferedAsyncProcessor(BufferedWavProcessor):
                 diarize=self._diarize,
                 on_progress=self._on_progress,
                 **({"model": model} if model is not None else {}),
+                **({"cleanup_tasks": self._cleanup_tasks} if deletes_remote_copy else {}),
             )
 
 
@@ -226,7 +230,11 @@ class GeminiAsyncProcessor(_BufferedAsyncProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         payload = await self._submit_prepared(
-            wav_source, "gemini_stt", _stt.transcribe_with_gemini_audio, model=self._model
+            wav_source,
+            "gemini_stt",
+            _stt.transcribe_with_gemini_audio,
+            model=self._model,
+            deletes_remote_copy=True,
         )
         return gemini_transcript_payload_to_text(payload)
 
@@ -235,7 +243,9 @@ class GladiaAsyncProcessor(_BufferedAsyncProcessor):
     provider_name = "Gladia"
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
-        payload = await self._submit_prepared(wav_source, "gladia_async", _stt.transcribe_with_gladia_pre_recorded)
+        payload = await self._submit_prepared(
+            wav_source, "gladia_async", _stt.transcribe_with_gladia_pre_recorded, deletes_remote_copy=True
+        )
         return gladia_transcript_payload_to_text(payload, prefer_speaker_labels=self._diarize)
 
 
@@ -256,7 +266,9 @@ class OpenRouterSTTProcessor(_BufferedAsyncProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
-            prepare_provider_wav_stream(wav_source, provider="openrouter_stt", model=self._model) as (_, prepared),
+            prepare_provider_wav_stream(
+                wav_source, provider="openrouter_stt", model=self._model, captured_mp3=self._captured_mp3
+            ) as (_, prepared),
             self._client() as session,
         ):
             self._audio_preparation_implementation = prepared.implementation
@@ -269,6 +281,7 @@ class OpenRouterSTTProcessor(_BufferedAsyncProcessor):
                 language=self._language,
                 on_progress=self._on_progress,
                 request_word_timestamps=False,
+                prepared_audio=prepared,
             )
         return openai_transcript_payload_to_text(payload, prefer_speaker_labels=False)
 
@@ -317,18 +330,21 @@ class SpeechmaticsAsyncProcessor(_BufferedAsyncProcessor):
                 raw_transport=self._raw_transport,
                 on_response_complete=self._on_response_complete,
                 audio_preparation_implementation=self._audio_preparation_implementation,
+                cleanup_tasks=self._cleanup_tasks,
             )
         return speechmatics_transcript_payload_to_text(payload, prefer_speaker_labels=self._diarize)
 
-    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+    def _uploads_prepared_audio(self) -> bool:
+        # An injected replay/custom endpoint owns its existing exact WAV
+        # contract; it cannot inherit public SaaS format capabilities.
         endpoint = self._base_url or os.getenv("SCRIBER_SPEECHMATICS_BATCH_BASE_URL")
-        if self._raw_transport is not None or speechmatics_batch_endpoint_is_custom(endpoint):
-            # An injected replay/custom endpoint owns its existing exact WAV
-            # contract; it cannot inherit public SaaS format capabilities.
+        return self._raw_transport is None and not speechmatics_batch_endpoint_is_custom(endpoint)
+
+    async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
+        if not self._uploads_prepared_audio():
             return await self._transcribe(wav_source, "audio.wav", "audio/wav")
-        async with prepare_provider_wav_stream(wav_source, provider="speechmatics_async", model="enhanced") as (
-            audio_source,
-            prepared,
-        ):
+        async with prepare_provider_wav_stream(
+            wav_source, provider="speechmatics_async", model="enhanced", captured_mp3=self._captured_mp3
+        ) as (audio_source, prepared):
             self._audio_preparation_implementation = prepared.implementation
             return await self._transcribe(audio_source, f"audio{prepared.path.suffix}", prepared.content_type)

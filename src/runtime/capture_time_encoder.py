@@ -21,10 +21,12 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 from typing import IO
+
+from loguru import logger
 
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 
@@ -334,3 +336,58 @@ class CaptureTimeFfmpegEncoder:
             # FFmpeg would otherwise block on a full pipe and stop reading PCM.
             with contextlib.suppress(OSError):
                 process.kill()
+
+
+class CaptureTimeUpload:
+    """The upload of one dictation, encoded while the user speaks.
+
+    The caller keeps the authoritative PCM. Any local problem only drops this
+    copy for the current recording, and the caller encodes its PCM after stop.
+    ``command`` returns FFmpeg's arguments for a sample rate and channel count,
+    without the output path, or ``None`` when no FFmpeg is installed.
+    """
+
+    def __init__(self, provider: str, command: Callable[[int, int], Sequence[str] | None], *, suffix: str) -> None:
+        self._provider = provider
+        self._command = command
+        self._suffix = suffix
+        self._encoder: CaptureTimeFfmpegEncoder | None = None
+        self._available = True
+
+    def offer(self, pcm: bytes, *, sample_rate: int, channels: int) -> None:
+        if not self._available or not pcm:
+            return
+        try:
+            if self._encoder is None:
+                command = self._command(sample_rate, channels)
+                if command is None:
+                    self._available = False
+                    return
+                self._encoder = CaptureTimeFfmpegEncoder(
+                    command, sample_rate=sample_rate, channels=channels, output_suffix=self._suffix
+                )
+            self._available = self._encoder.offer(pcm, sample_rate=sample_rate, channels=channels)
+            problem = self._encoder.error_code
+        except Exception as exc:
+            self._available, problem = False, type(exc).__name__
+        if not self._available:
+            logger.warning("{} capture-time upload unavailable ({}); encoding after stop", self._provider, problem)
+
+    async def finish(self) -> IO[bytes] | None:
+        """Hand over the complete encoded recording, or ``None`` to encode the PCM."""
+        encoder, self._encoder = self._encoder, None
+        if encoder is None:
+            return None
+        try:
+            return await encoder.finish()
+        except CaptureTimeEncoderError as exc:
+            if self._available:
+                logger.warning("{} capture-time upload failed ({}); encoding after stop", self._provider, exc)
+            return None
+
+    def reset(self) -> None:
+        """Drop the current recording and accept the next one."""
+        encoder, self._encoder = self._encoder, None
+        self._available = True
+        if encoder is not None:
+            encoder.close_nowait()

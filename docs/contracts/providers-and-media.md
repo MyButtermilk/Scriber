@@ -59,7 +59,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   remains WAV-only. Generate only implemented, verified representations.
   `prepare_provider_wav_stream` applies this same policy to buffered final-only
   cloud processors and owns their temporary upload files, without closing the
-  borrowed capture spool. Speechmatics public SaaS MP3 support was verified
+  borrowed capture spool. A dictation through these processors encodes the same
+  MP3 while the user speaks: `mp3_capture_args` must keep writing the bytes that
+  `mp3_transcode_args` writes after stop. Only its ID3 and MPEG Layer III header
+  is checked, without FFprobe. When that candidate is missing, failed or not an
+  MP3, prepare the WAV spool after stop as before, still ahead of the first
+  provider request. Speechmatics public SaaS MP3 support was verified
   against its current Batch Input documentation on 2026-09-27; injected replay
   transports and custom endpoints retain their exact WAV contract. Soniox's
   existing buffered 32-kbit/s Opus path, segmented Pipecat requests, native
@@ -228,9 +233,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   the encoder and drain its output concurrently. Once upload starts, never
   change formats and retry in response to a provider rejection. A dictation
   feeds the same FFmpeg command while the user speaks and encodes the PCM spool
-  after stop only when that candidate failed. Hand over its text before the
-  remote file and transcription are deleted. The app drains these deletes at
-  shutdown. File jobs still finish them before they return.
+  after stop only when that candidate failed.
+- A dictation hands over its text before the provider's copy is deleted. This
+  covers Soniox, Gemini, Speechmatics, Gladia and AssemblyAI through
+  `src/runtime/remote_cleanup.py`. The app owns these deletes on its shared HTTP
+  session and drains them at shutdown. A session that ends with the recording,
+  and every file job, still finishes the deletes before it returns.
 - Soniox realtime authenticates every WebSocket upgrade (including reconnects)
   with `Authorization: Bearer`; start messages must not contain `api_key`.
   `src/soniox_realtime.py` adapts pinned Pipecat 1.14 connection setup and
@@ -423,6 +431,8 @@ Validate accepted authentication with a real download before reporting sign-in r
   Frozen OpenRouter work on version 2 or 1.5 retains its exact capability and request model.
   All new file/YouTube and buffered live uploads use MP3 regardless of duration.
   Non-MP3 imports and live WAV spools use mono 64-kbit/s MP3 before upload.
+  A dictation that fits one request reuses the evidence of its capture-time MP3;
+  every other MP3 is probed before it is planned or sent.
   The 2.5 route reserves 4,096 bytes for JSON fields before budgeting for base64.
   Frozen 2 and 1.5 multipart requests retain their 25,000,000-byte raw MP3 limit.
   The logical file route admits up to 2 GiB of

@@ -296,6 +296,29 @@ def mp3_encode_pcm_pipe_args(
     ]
 
 
+def mp3_capture_args(ffmpeg: str, *, sample_rate: int, channels: int) -> list[str]:
+    """Encode PCM from standard input like :func:`mp3_transcode_args` encodes its WAV.
+
+    The caller appends a seekable output path. Both then write the same bytes.
+    """
+    return [
+        ffmpeg,
+        *_QUIET,
+        "-y",
+        "-f",
+        "s16le",
+        *_audio_format(sample_rate, channels),
+        "-i",
+        "pipe:0",
+        *_FIRST_AUDIO,
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "64k",
+        *_audio_format(DEFAULT_AUDIO_SAMPLE_RATE, DEFAULT_AUDIO_CHANNELS),
+    ]
+
+
 def pcm_pipe_decode_args(
     ffmpeg: str,
     source_path: str | Path,

@@ -18,6 +18,8 @@ from src.core.provider_errors import (
 from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _ASSEMBLYAI_BASE_URL = "https://api.assemblyai.com/v2"
 DEFAULT_ASSEMBLYAI_MODEL = "assemblyai-stt-3-7"
@@ -125,6 +127,7 @@ async def transcribe_with_assemblyai_pre_recorded(
     on_progress: Callable[[str], None] | None = None,
     timeout_secs: float = 900.0,
     upload_timeout_secs: float | None = None,
+    cleanup_tasks: AsyncTaskSupervisor | None = None,
 ) -> dict[str, Any]:
     """Upload + transcribe with AssemblyAI Universal-3.5-Pro pre-recorded API."""
     headers = {"authorization": api_key}
@@ -259,7 +262,11 @@ async def transcribe_with_assemblyai_pre_recorded(
                 poll_delay = 0.75
             await asyncio.sleep(poll_delay)
     finally:
-        await _delete_assemblyai_transcript(session, headers, transcript_id)
+        await delete_remote_copies(
+            lambda: _delete_assemblyai_transcript(session, headers, transcript_id),
+            cleanup_tasks,
+            name="assemblyai_cleanup",
+        )
 
 
 async def _delete_assemblyai_transcript(
@@ -311,10 +318,9 @@ class AssemblyAIUniversal35ProAsyncProcessor(BufferedWavProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
-            prepare_provider_wav_stream(wav_source, provider="assemblyai", model=self._model) as (
-                audio_source,
-                _prepared,
-            ),
+            prepare_provider_wav_stream(
+                wav_source, provider="assemblyai", model=self._model, captured_mp3=self._captured_mp3
+            ) as (audio_source, _prepared),
             self._client() as session,
         ):
             payload = await transcribe_with_assemblyai_pre_recorded(
@@ -327,6 +333,7 @@ class AssemblyAIUniversal35ProAsyncProcessor(BufferedWavProcessor):
                 model=self._model,
                 on_progress=self._on_progress,
                 timeout_secs=900.0,
+                cleanup_tasks=self._cleanup_tasks,
             )
 
         return assemblyai_transcript_payload_to_text(

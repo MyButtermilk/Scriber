@@ -161,10 +161,9 @@ class SmallestAsyncProcessor(BufferedWavProcessor):
 
     async def _transcribe_wav(self, wav_source: IO[bytes]) -> str:
         async with (
-            prepare_provider_wav_stream(wav_source, provider="smallest_async", model="pulse") as (
-                audio_source,
-                _prepared,
-            ),
+            prepare_provider_wav_stream(
+                wav_source, provider="smallest_async", model="pulse", captured_mp3=self._captured_mp3
+            ) as (audio_source, _prepared),
             self._client() as session,
         ):
             payload = await transcribe_with_smallest_pre_recorded(
