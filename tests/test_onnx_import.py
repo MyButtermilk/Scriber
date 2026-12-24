@@ -102,3 +102,48 @@ def test_the_availability_check_needs_both_packages(monkeypatch, missing):
     monkeypatch.setattr(onnx_stt.importlib.util, "find_spec", lambda name: None if name == missing else object())
 
     assert onnx_stt.is_onnx_available() is False
+
+
+def test_cloud_pipeline_import_does_not_load_onnxruntime():
+    code = (
+        "import sys; "
+        "from src.pipeline import ScriberPipeline, _AnalyzerCache, _live_analyzer_diagnostics, "
+        "_live_analyzer_requirements, HAS_SILERO_VAD, HAS_SMART_TURN; "
+        "needs_vad, uses_st = _live_analyzer_requirements('soniox'); "
+        "_AnalyzerCache.prewarm(include_vad=needs_vad, include_smart_turn=uses_st); "
+        "diag = _live_analyzer_diagnostics(vad_processor=None, segmented_gate=None, "
+        "segmented_provider=False, native_realtime_provider=True, stop_strategy='provider_manual', "
+        "smart_turn_processor=None); "
+        "loaded = any(n in sys.modules for n in ("
+        "'onnxruntime', 'pipecat.audio.vad.silero', 'pipecat.audio.turn.smart_turn.local_smart_turn_v3')); "
+        "print(HAS_SILERO_VAD, HAS_SMART_TURN, diag['sileroVadAvailable'], loaded)"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 0, result.stderr
+    parts = result.stdout.strip().splitlines()[-1].split()
+    assert parts[-1] == "False"
+    assert parts[0] == parts[2]
+
+
+def test_lazy_silero_loader_wakes_onnxruntime_first(monkeypatch):
+    import src.pipeline as pipeline_mod
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        onnx_import,
+        "load_onnxruntime",
+        lambda: events.append("load_onnxruntime"),
+    )
+    # Remove any cached attribute on src.pipeline so _load_silero_vad_analyzer runs.
+    had_attr = "SileroVADAnalyzer" in vars(pipeline_mod)
+    saved_attr = vars(pipeline_mod).pop("SileroVADAnalyzer", None)
+    try:
+        cls = pipeline_mod._load_silero_vad_analyzer()
+        assert events == ["load_onnxruntime"]
+        assert cls is not None
+    finally:
+        if had_attr:
+            pipeline_mod.SileroVADAnalyzer = saved_attr
+        else:
+            vars(pipeline_mod).pop("SileroVADAnalyzer", None)

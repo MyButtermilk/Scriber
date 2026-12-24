@@ -135,6 +135,9 @@ StatusCallback = Callable[[str, str, int], Awaitable[None]]
 
 def create_meeting_smart_turn_analyzer() -> Any:
     """Create Pipecat's bundled Smart Turn V3 analyzer without its heavyweight extra."""
+    from src.runtime.onnx_import import load_onnxruntime
+
+    load_onnxruntime()
     from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 
     try:

@@ -62,7 +62,12 @@ Already implemented and should not be regressed:
   exact file name and age, during startup maintenance and after a recording.
 - Do not write Pipecat's DEBUG records or a third copy of the log during normal
   use. An explicit `SCRIBER_LOG_LEVEL` restores both.
-- Cached VAD/analyzer setup.
+- Cached VAD/analyzer setup. Keep `SileroVADAnalyzer`, `LocalSmartTurnAnalyzerV3`,
+  and `onnxruntime` lazy in `src/pipeline.py` so cloud-only live dictation and
+  Always-On warmup do not load ONNX Runtime or wake the discrete GPU unless VAD,
+  Smart Turn, local ASR, or Voice Library is actually requested. Set
+  `OPENBLAS_NUM_THREADS=1` before importing Pipecat/NumPy so non-noblas source
+  runs do not spawn a multi-core OpenBLAS thread pool.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.
 - Live Mic teardown shuts down session VAD executors and breaks processor links.
