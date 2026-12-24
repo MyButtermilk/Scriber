@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -18,10 +19,12 @@ from src.api.http_security import origin_allowed
 from src.api.live_mic_routes import LiveMicOutcome, PushToTalkCommand
 from src.core.logging_setup import setup_logging
 from src.core.ws_contracts import error_event
+from src.data.free_space import is_worth_reclaiming, reclaim_free_space
 from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.capture_time_encoder import remove_abandoned_uploads
 from src.runtime.env_values import env_int
 from src.runtime.provider_replay import ProviderReplayExecution
+from src.runtime.user_idle import seconds_since_input
 
 if TYPE_CHECKING:
     from src.web_api import ScriberWebController
@@ -397,6 +400,8 @@ async def _background_init(controller: ScriberWebController) -> None:
 
 _STARTUP_JOB_SCAN_RETRY_SECONDS = (2.0, 10.0, 30.0)
 _DATABASE_MAINTENANCE_DELAY_SECONDS = 60.0
+_RECLAIM_IDLE_SECONDS = 300.0
+_RECLAIM_RETRY_SECONDS = 60.0
 
 
 async def _prewarm_meeting_finalizer() -> None:
@@ -435,6 +440,39 @@ async def _maintain_database(controller: ScriberWebController) -> None:
             await asyncio.sleep(0.05)
     except Exception as e:
         _wa().logger.warning("Timing report compaction failed ({})", type(e).__name__)
+    try:
+        await _reclaim_database_space(controller)
+    except Exception as e:
+        _wa().logger.warning("Database space could not be reclaimed ({})", type(e).__name__)
+
+
+async def _reclaim_database_space(controller: ScriberWebController) -> None:
+    """Shrink a database with much free space once nobody is at the computer."""
+    if not await to_thread_cancellation_barrier(lambda: is_worth_reclaiming(_wa().db._get_connection())):
+        return
+
+    def unattended() -> bool:
+        return seconds_since_input() >= _RECLAIM_IDLE_SECONDS and not (
+            controller._shutting_down
+            or controller._is_listening
+            or controller._is_stopping
+            or controller._running_tasks
+            or controller._summary_tasks
+            or controller._meeting_tasks
+            or controller._meeting_recorders
+            or controller._meeting_import_tasks
+            or controller._live_mic_finalizer_tasks
+        )
+
+    while not controller._shutting_down:
+        if unattended():
+            gained = await to_thread_cancellation_barrier(
+                lambda: reclaim_free_space(_wa().db._get_connection(), Path(_wa().db._DB_PATH), unattended)
+            )
+            if gained is not None:
+                _wa().logger.info("Returned {} MB of unused database space", gained // 1_000_000)
+                return
+        await asyncio.sleep(_RECLAIM_RETRY_SECONDS)
 
 
 _PREWARM_RUNTIME_MODULES: dict[str, str] = {

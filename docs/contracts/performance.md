@@ -42,6 +42,11 @@ Already implemented and should not be regressed:
   `enforce_runtime_policy_if_configured()` skips re-hashing `python315.dll` only
   when `validate_packaged_runtime_policy()` already validated the same manifest
   and supervisor environment in the current process.
+- Return free database pages with SQLite's own `VACUUM`, never by replacing the
+  file. It blocks writers for seconds, so run it only for large gains, without
+  active work and after five minutes without input, and stop when that changes.
+- The WebSocket route closes its connections on shutdown. Otherwise aiohttp waits
+  for the open window until the shell kills the backend before its stores close.
 - `hot_path_metrics` stores one offset per marker. The API still returns every
   pair; do not persist the expanded pairs again.
 - History and search lists must not read transcript bodies. Select the page from
