@@ -362,6 +362,106 @@ pub fn over_row<L: Lanes>(row: &mut [u8], count: usize, [r, g, b]: [f32; 3], alp
     }
 }
 
+/// A stroke or a filled band where it crosses eight pixel columns. The pixels
+/// at both ends are partly covered.
+#[derive(Clone, Copy)]
+pub struct Layer<L> {
+    pub top: L,
+    pub bottom: L,
+    /// The index of its color.
+    pub color: usize,
+    pub alpha: L,
+}
+
+/// Draw at most 64 layers over up to eight `columns`. The first layer is at the
+/// bottom.
+///
+/// Flat strokes are only one or two rows high, but always eight columns wide.
+/// So a row of pixels stays in registers until its last layer is on it.
+#[inline(always)]
+pub fn paint_layers<L: Lanes>(
+    buf: &mut [u8],
+    mask: &[u8],
+    width: usize,
+    columns: std::ops::Range<usize>,
+    rows: std::ops::Range<usize>,
+    layers: &[Layer<L>],
+    colors: &[[L; 3]],
+) {
+    let count = columns.len().min(LANES);
+    // One bit for each layer that reaches a row.
+    let mut reached = [0_u64; MAX_ROWS];
+    for (i, layer) in layers.iter().enumerate() {
+        let mut tops = [0.0; LANES];
+        let mut bottoms = [0.0; LANES];
+        layer.top.store(&mut tops);
+        layer.bottom.store(&mut bottoms);
+        let mut top = tops[0];
+        let mut bottom = bottoms[0];
+        for lane in 1..count {
+            top = top.min(tops[lane]);
+            bottom = bottom.max(bottoms[lane]);
+        }
+        let from = (top.max(0.0) as usize).max(rows.start);
+        let to = round_up(bottom).min(rows.end);
+        for row in reached.iter_mut().take(to).skip(from) {
+            *row |= 1 << i;
+        }
+    }
+    let whole = L::all(1.0);
+    for y in rows {
+        let mut left = reached[y];
+        if left == 0 {
+            continue;
+        }
+        let at = y * width + columns.start;
+        let row = &mut buf[at * 4..(at + count) * 4];
+        let mut pixels = [0; LANES];
+        let mut coverage = [0; LANES];
+        for (pixel, from) in pixels.iter_mut().zip(row.chunks_exact(4)) {
+            *pixel = u32::from_le_bytes(from.try_into().unwrap());
+        }
+        for (cover, from) in coverage.iter_mut().zip(&mask[at..at + count]) {
+            *cover = u32::from(*from);
+        }
+        let opaque = pixels[..count].iter().fold(!0, |all, pixel| all & pixel) >= 0xff00_0000;
+        let mask = L::byte::<0>(&coverage) * L::all(1.0 / 255.0);
+        let mut blue = L::byte::<0>(&pixels);
+        let mut green = L::byte::<8>(&pixels);
+        let mut red = L::byte::<16>(&pixels);
+        let mut opacity = L::byte::<24>(&pixels);
+        let top = L::all(y as f32);
+        let bottom = L::all(y as f32 + 1.0);
+        while left != 0 {
+            let layer = &layers[left.trailing_zeros() as usize];
+            left &= left - 1;
+            let covered = layer.bottom.min(bottom) - layer.top.max(top);
+            let alpha = layer.alpha * covered * mask;
+            let drawn = L::all(0.001).below(alpha);
+            // A share of two bytes needs no clamp. Rounding can lift it a
+            // little above 255 at most, and `whole` drops the fraction.
+            let alpha = alpha.only(drawn);
+            let rest = whole - alpha;
+            let [r, g, b] = colors[layer.color];
+            blue = (b * alpha + blue * rest).whole();
+            green = (g * alpha + green * rest).whole();
+            red = (r * alpha + red * rest).whole();
+            // `a + (1 - a)` rounds to exactly 1, so an opaque pixel stays opaque.
+            if !opaque {
+                opacity = over_alpha(alpha, opacity, drawn);
+            }
+        }
+        let mut pixels = [0; LANES];
+        blue.put::<0>(&mut pixels);
+        green.put::<8>(&mut pixels);
+        red.put::<16>(&mut pixels);
+        opacity.put::<24>(&mut pixels);
+        for (to, pixel) in row.chunks_exact_mut(4).zip(pixels) {
+            to.copy_from_slice(&pixel.to_le_bytes());
+        }
+    }
+}
+
 /// The opacity below a stroke of `alpha`, which changes only where it is `drawn`.
 #[inline(always)]
 fn over_alpha<L: Lanes>(alpha: L, before: L, drawn: L) -> L {
@@ -510,28 +610,6 @@ impl Column {
             light = (light * below).only(L::all(0.001).below(below));
         }
         self.blend(y, color, light, L::all(1.0));
-    }
-
-    /// Fill from `top` to `bottom`, with partly covered pixels at both ends.
-    #[inline(always)]
-    pub fn fill<L: Lanes>(
-        &mut self,
-        (top, bottom): (f32, f32),
-        color: [f32; 3],
-        alpha: f32,
-        rows: std::ops::Range<usize>,
-    ) {
-        if alpha <= 0.001 {
-            return;
-        }
-        let from = (top.max(0.0) as usize).max(rows.start);
-        let to = round_up(bottom).min(rows.end);
-        for y in (from..to).step_by(LANES) {
-            let row = centers::<L>(y) - L::all(0.5);
-            let covered = L::all(bottom).min(row + L::all(1.0)) - L::all(top).max(row);
-            let alpha = L::all(alpha) * covered * L::load(eight(&self.mask, y));
-            self.over(y, color, alpha.only(row.below(L::all(to as f32))));
-        }
     }
 
     #[inline(always)]
