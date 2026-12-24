@@ -63,6 +63,8 @@ def test_webm_opus_transcode_args_are_local_audio_only_and_encoded(tmp_path: Pat
         "libopus",
         "-b:a",
         "64k",
+        "-compression_level",
+        "5",
         "-ar",
         "16000",
         "-ac",

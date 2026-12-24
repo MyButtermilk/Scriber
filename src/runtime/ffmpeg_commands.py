@@ -6,6 +6,9 @@ from pathlib import Path
 DEFAULT_AUDIO_SAMPLE_RATE = 16000
 DEFAULT_AUDIO_CHANNELS = 1
 DEFAULT_OPUS_BITRATE = "64k"
+# FFmpeg defaults to 10. On recorded speech at 64 kbit/s, 5 leaves the same
+# error in the signal and needs about a quarter less time. Below 5 it grows.
+_OPUS_UPLOAD_COMPLEXITY = "5"
 
 _QUIET = ("-hide_banner", "-loglevel", "error")
 _LOCAL_OUTPUT = (*_QUIET, "-nostdin", "-y")
@@ -37,6 +40,8 @@ def _transcode_audio(
     args = [ffmpeg, *_LOCAL_OUTPUT, "-i", _path_arg(source_path), *_FIRST_AUDIO, "-c:a", codec]
     if bitrate is not None:
         args.extend(["-b:a", str(bitrate)])
+    if codec == "libopus":
+        args.extend(["-compression_level", _OPUS_UPLOAD_COMPLEXITY])
     args.extend(_audio_format(sample_rate, channels))
     if container:
         args.extend(["-f", container])

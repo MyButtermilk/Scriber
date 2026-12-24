@@ -297,8 +297,13 @@ workstation that other jobs also used. Medians, the last two rows are ranges:
 | --- | ---: | ---: |
 | File job until provider request, 47 MB MP3, Azure MAI, 5 runs each | 1.05 s | 0.67 s |
 | Same with Soniox, 5 runs each | 0.67 s | 0.51 s |
-| Meeting until first Soniox request, 30 min, 2 runs each | 10.1 s | 6.3 s |
-| Same for 90 min, 2 runs each | 22.0 s | 17.8 s |
+| Meeting until first Soniox request, 30 min, 24 threads, 5 runs each | 6.3 s | 5.3 s |
+| Same limited to 4 threads, 3 runs each | 8.6 s | 8.2 s |
+| Same limited to 2 threads, 3 runs each | 13.5 s | 14.1 s |
+| Same for 90 min, 24 threads, 2 runs each | 18.0-20.1 s | 15.6-15.9 s |
+| Meeting ready, provider answers after 5 s per track, 30 min, 2 runs each | 16.4 s | 15.3 s |
+| Same for 90 min, 2 runs each | 28.6-30.6 s | 26.1-26.4 s |
+| Encode 12 minutes of recorded speech for an upload (Opus), best of 3 | 1.92 s | 1.38 s |
 | Longest event-loop hold of a cold finalization, 30 min, 3 runs each | 483-647 ms | 0-85 ms |
 | Same for 90 min with a 5 s provider delay, 3 runs each | 586-812 ms | 70-86 ms |
 
@@ -306,12 +311,18 @@ workstation that other jobs also used. Medians, the last two rows are ranges:
   while an upload is received, a YouTube track is downloaded or meeting audio is prepared.
 - A meeting built its pipeline on the event loop, so a cold import stopped hotkeys and the interface.
 - Soniox and Modulate uploads of a first finalization are encoded while the FLAC of the same samples
-  is verified. All packets and timestamps equal those encoded from the FLAC. The two Soniox rows
-  compare only this change with the commit before it. Four earlier runs each, which also checked
-  both microphone tracks at once, gave 11.3 to 8.2 s and 22.2 to 18.4 s. That check alone gained
-  nothing and was dropped. Up to four FFmpeg processes now run at once.
-- The meeting is not ready sooner if the provider answers at once, because the playback mix ends last.
-- Not measured: the installed app, a small laptop and real providers.
+  is verified. All packets and timestamps equal those encoded from the FLAC. The meeting rows
+  compare only this change with the commit before it. A first comparison on a busy workstation
+  had shown about 4 s; the rows above come from a quiet one. Up to four FFmpeg processes now run
+  at once. With two threads, that gains nothing.
+- If the provider answers at once, the meeting is ready up to 1 s later, because the playback mix
+  shares the processor and ends last. Any real wait for the provider reverses that.
+- Opus uploads use encoder complexity 5 instead of 10. The bitrate stays 64 kbit/s. On three
+  public podcasts the segmental signal-to-noise ratio stayed equal (28.4, 30.0 and 28.9 dB;
+  complexity 3 lost 0.9 to 1.5 dB). The local Cohere model read 16 one-minute English excerpts,
+  half of them with added noise: 1 of 2,931 words differed from the uncompressed audio, against 0
+  with complexity 10. The stored playback file keeps complexity 10. No provider was called.
+- Not measured: the installed app, a real laptop (only fewer threads) and real providers.
 - Not adopted: moving the cleanup of recovery audio behind the ready state (0.2 to 0.8 s). The
   meeting would look ready while its task still blocks a new action.
 
