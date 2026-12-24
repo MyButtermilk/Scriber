@@ -23,6 +23,7 @@ from src.podcasts.feeds import (
     ARTWORK_TYPES,
     MAX_ARTWORK_BYTES,
     MAX_AUDIO_BYTES,
+    FeedVersion,
     PodcastError,
     PodcastHttp,
     artwork_type,
@@ -35,6 +36,8 @@ from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 REFRESH_SECONDS = 30 * 60
+# Do not trust a publisher's "unchanged" for longer than this.
+FULL_REFRESH_SECONDS = 24 * 60 * 60
 MAX_CACHE_BYTES = 2 * 1024 * 1024 * 1024
 PROCESSING_WORKERS = 3
 # Cached cover images (subscriptions plus recent search results). The oldest
@@ -74,6 +77,10 @@ class PodcastService:
         self._wake = asyncio.Event()
         self._refresh_wake = asyncio.Event()
         self._refreshing = False
+        # Feeds as they were last stored, by subscription generation, with the
+        # time of the last full download. A feed is several megabytes at most
+        # and rarely changes between two checks.
+        self._feed_versions: dict[str, tuple[FeedVersion, float]] = {}
         self._startup_delay = startup_delay
         self._refresh_seconds = refresh_seconds
         self._active_episodes: set[str] = set()
@@ -519,14 +526,35 @@ class PodcastService:
     async def _refresh(self) -> None:
         discovered: list[dict[str, Any]] = []
         queued_total = 0
-        for subscription in await asyncio.to_thread(self._store.refresh_targets):
+        targets = await asyncio.to_thread(self._store.refresh_targets)
+        generations = {subscription["generation"] for subscription in targets}
+        self._feed_versions = {key: value for key, value in self._feed_versions.items() if key in generations}
+        for subscription in targets:
             started = time.monotonic()
             try:
-                feed = await self._http.feed(subscription["feed_url"])
+                known, downloaded_at = self._feed_versions.get(subscription["generation"], (None, 0.0))
+                if known is not None and started - downloaded_at < FULL_REFRESH_SECONDS:
+                    feed = await self._http.changed_feed(subscription["feed_url"], known)
+                else:
+                    feed = await self._http.feed(subscription["feed_url"])
+                if feed is None:
+                    await to_thread_cancellation_barrier(
+                        self._store.refresh_unchanged, subscription["id"], generation=subscription["generation"]
+                    )
+                    self._event(
+                        "feed_refreshed",
+                        outcome="success",
+                        subscription_id=subscription["id"],
+                        duration_ms=(time.monotonic() - started) * 1000,
+                        meta={"unchanged": True},
+                    )
+                    continue
                 async with self._subscription_lock:
                     result = await to_thread_cancellation_barrier(
                         self._store.refresh, subscription["id"], feed, generation=subscription["generation"]
                     )
+                if feed.version is not None:
+                    self._feed_versions[subscription["generation"]] = (feed.version, started)
                 self._wake.set()
                 if result.discovered:
                     discovered.append(

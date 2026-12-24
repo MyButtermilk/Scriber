@@ -621,6 +621,9 @@ class PodcastStore:
                 )
             return bool(changed)
 
+    def refresh_unchanged(self, identifier: str, *, generation: str) -> None:
+        self.refresh_failed(identifier, "", generation=generation)
+
     def refresh_failed(self, identifier: str, message: str, *, generation: str) -> None:
         with self._write() as con:
             con.execute(
