@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, NotebookPen, Sparkles } from "lucide-react";
+import { ChevronDown, NotebookPen, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -17,31 +17,12 @@ export function MeetingDetailSidebar({ ctrl }: { ctrl: MeetingsController }) {
     detail,
     webhookPreviewMutation,
     webhookDeliveryMutation,
-    analysis,
     aecMetrics,
   } = ctrl;
 
   if (!detail) return null;
   return (
     <aside className="meeting-extras min-w-0">
-      {ctrl.workspaceView === "transcript" && Boolean(analysis?.executiveSummary) && (
-        <section className="mb-5 border-b border-border/60 pb-5">
-          <h3 className="font-heading text-lg font-semibold tracking-tight">{t("Meeting brief")}</h3>
-          <p className="mt-2 line-clamp-5 text-pretty text-sm leading-6 text-foreground/80">
-            {String(analysis?.executiveSummary ?? "")}
-          </p>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="mt-2 h-8 -ml-2 px-2 text-xs active:scale-[0.97]"
-            onClick={() => ctrl.setWorkspaceView("overview")}
-          >
-            {t("Open full brief")}
-            <ChevronRight className="ml-1.5 h-3.5 w-3.5" />
-          </Button>
-        </section>
-      )}
       {ctrl.workspaceView !== "notes" && (
         <section>
           <div className="flex items-center gap-2">

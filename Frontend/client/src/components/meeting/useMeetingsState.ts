@@ -95,7 +95,7 @@ export function useMeetingsState(selectedId: string) {
   const [calendarSelectionNeedsReview, setCalendarSelectionNeedsReview] = useState(false);
   const calendarSelectionInitializedRef = useRef(false);
   const selectedCalendarSubjectRef = useRef("");
-  const [workspaceView, setWorkspaceView] = useState<MeetingWorkspaceView>("transcript");
+  const [workspaceView, setWorkspaceView] = useState<MeetingWorkspaceView>("overview");
   const chatQuestionStore = useTextDraftStore();
   const [chatAnswer, setChatAnswer] = useState<{ content: string; citations: string[] } | null>(null);
   const levelSink = useRef<MeetingLevelSink | null>(null);
@@ -407,7 +407,7 @@ export function useMeetingsState(selectedId: string) {
   });
 
   useEffect(() => {
-    setWorkspaceView("transcript");
+    setWorkspaceView("overview");
     setLastExport(null);
     setReviewSpeakerId("");
     setReviewTimeRange("all");

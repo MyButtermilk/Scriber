@@ -41,7 +41,7 @@ export function CitationBadges({
     return startMs == null ? [] : [{ citation, label: alphabeticalLabel(index), time: formatMeetingOffset(startMs) }];
   });
   return (
-    <div className="mt-2 flex flex-wrap gap-1.5">
+    <div className="flex flex-wrap gap-1.5">
       {passages.map(({ citation, label, time }) => {
         const shared = passages.some((other) => other.citation !== citation && other.time === time);
         return (
@@ -91,10 +91,10 @@ export function EvidenceList({
         const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : { text: String(raw) };
         const citations = Array.isArray(item.segmentIds) ? item.segmentIds.map(String) : [];
         return (
-          <div key={`${String(item.text)}-${index}`} className="py-4">
+          <div key={`${String(item.text)}-${index}`} className="flex flex-wrap items-baseline gap-x-3 gap-y-1.5 py-3.5">
             <p className="text-sm leading-6">{String(item.text || item.summary || item.title || "")}</p>
             {Boolean(item.owner || item.dueDate) && (
-              <p className="mt-1 text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground">
                 {item.owner ? t("Owner: {{owner}}", { owner: String(item.owner) }) : t("Unassigned")}
                 {item.dueDate ? ` · ${t("Due {{date}}", { date: String(item.dueDate) })}` : ""}
               </p>
@@ -140,30 +140,39 @@ export function ActionItems({
       {items.map((item) => {
         const displayedOwner = (item.ownerSpeakerId ? speakerNames.get(item.ownerSpeakerId) : "") || item.owner || "";
         return (
-          <div key={item.id} className="grid gap-3 py-4 sm:grid-cols-[32px_minmax(0,1fr)]">
+          <div key={item.id} className="grid grid-cols-[1.5rem_minmax(0,1fr)] gap-3 py-3.5">
             <AnimatedCheckbox
               checked={item.status === "done"}
               disabled={saving}
               onClick={() => onChange(item, { status: item.status === "done" ? "open" : "done" })}
-              className={`mt-1 flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-success bg-success text-primary-foreground" : "border-border hover:border-primary"}`}
+              className={`flex h-6 w-6 items-center justify-center rounded-full border active:scale-[0.97] [&>svg]:h-3.5 [&>svg]:w-3.5 ${item.status === "done" ? "border-success bg-success text-primary-foreground" : "border-border hover:border-primary"}`}
               ariaLabel={item.status === "done" ? t("Reopen action item") : t("Complete action item")}
             />
-            <div key={item.updatedAt} className="min-w-0 space-y-2">
-              <Input
+            <div key={item.updatedAt} className="min-w-0 space-y-1">
+              {/* A task often needs a second line, but never a line break. */}
+              <textarea
+                rows={1}
                 disabled={saving}
                 defaultValue={item.text}
-                className={`h-auto border-0 bg-transparent px-0 py-0 text-sm shadow-none focus-visible:ring-0 ${item.status === "done" ? "text-muted-foreground line-through" : ""}`}
+                aria-label={t("Action item")}
+                className="meeting-task-text"
+                data-done={item.status === "done" || undefined}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  event.currentTarget.blur();
+                }}
                 onBlur={(event) =>
                   event.target.value.trim() !== item.text && onChange(item, { text: event.target.value })
                 }
               />
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="meeting-task-facts">
                 <Input
                   key={`${item.ownerSpeakerId ?? "manual"}:${displayedOwner}`}
                   disabled={saving}
                   defaultValue={displayedOwner}
                   placeholder={t("Owner")}
-                  className="h-8 text-xs"
+                  aria-label={t("Owner")}
                   onBlur={(event) =>
                     event.target.value !== displayedOwner && onChange(item, { owner: event.target.value || null })
                   }
@@ -171,17 +180,18 @@ export function ActionItems({
                 <Input
                   disabled={saving}
                   type="date"
+                  aria-label={t("Due date")}
                   defaultValue={item.dueDate ?? ""}
-                  className="h-8 text-xs"
+                  data-empty={!item.dueDate || undefined}
                   onBlur={(event) =>
                     event.target.value !== (item.dueDate ?? "") &&
                     onChange(item, { dueDate: event.target.value || null })
                   }
                 />
+                {item.segmentIds.length > 0 && (
+                  <CitationBadges citations={item.segmentIds} segmentStarts={segmentStarts} onCitation={onCitation} />
+                )}
               </div>
-              {item.segmentIds.length > 0 && (
-                <CitationBadges citations={item.segmentIds} segmentStarts={segmentStarts} onCitation={onCitation} />
-              )}
             </div>
           </div>
         );

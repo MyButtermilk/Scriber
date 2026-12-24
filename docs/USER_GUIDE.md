@@ -66,6 +66,9 @@ summary, decisions, action items, cited chat answers, and reusable exports.
 - Optional offline Sherpa-ONNX speaker separation for STT models without native
   diarization; the signed app supplies an isolated static worker while only the
   models are downloaded, shared by File, YouTube, Meetings, and Meeting imports
+- A finished meeting opens with its whole brief beside the transcript: summary,
+  decisions, action items, risks and open questions. A click on a time shows the
+  cited passage next to it
 - Import an existing audio or video recording directly into the Meeting workspace
 - **Ctrl+Shift+M** opens, restores, and focuses the Meeting workspace on a fresh
   install; an existing custom shortcut remains unchanged

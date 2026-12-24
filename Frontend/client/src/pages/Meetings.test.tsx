@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -1738,6 +1738,66 @@ it("shows a cited passage in the full transcript without starting playback", asy
   Object.defineProperty(audio, "seeking", { value: false });
   fireEvent.timeUpdate(audio);
   expect(follow).toBeChecked();
+});
+
+it("opens a finished meeting with its whole brief beside the transcript", async () => {
+  const detail = meeting();
+  const text = "Ask the electricians whether they can also work on Saturday";
+  detail.outputs = [
+    {
+      id: "analysis-1",
+      kind: "analysis",
+      schemaVersion: "1",
+      version: 1,
+      supersedesId: null,
+      transcriptRevision: "canonical",
+      transcriptEditVersion: 0,
+      provider: "test",
+      status: "completed",
+      payload: {
+        executiveSummary: "The launch moves to Friday.",
+        decisions: [{ text: "Move the launch", segmentIds: ["segment-2"] }],
+        openQuestions: ["Who tells the customers?"],
+      },
+      errorMessage: "",
+      updatedAt: detail.updatedAt,
+    },
+  ];
+  detail.actionItems = [
+    {
+      id: "task-1",
+      meetingId: detail.id,
+      text,
+      owner: null,
+      ownerSpeakerId: null,
+      dueDate: null,
+      status: "open",
+      segmentIds: [],
+      userModified: false,
+      provenance: "automatic",
+      createdAt: detail.createdAt,
+      updatedAt: detail.updatedAt,
+    },
+  ];
+  Element.prototype.scrollIntoView = vi.fn();
+  renderMeeting(detail);
+  const overview = screen.getByTestId("meeting-workspace-tab-overview");
+  expect(overview).toHaveAttribute("aria-current", "page");
+  const brief = document.querySelector<HTMLElement>(".meeting-brief")!;
+  expect(brief.parentElement).toHaveAttribute("data-split");
+  for (const part of ["The launch moves to Friday.", "Move the launch", "Who tells the customers?"])
+    expect(within(brief).getByText(part)).toBeVisible();
+  expect(within(brief).getByRole("textbox", { name: "Action item" })).toHaveValue(text);
+  expect(screen.getByTestId("meeting-review-search")).toBeInTheDocument();
+
+  // The cited passage appears beside the brief. The reader keeps the place.
+  fireEvent.click(within(brief).getByRole("button", { name: "Segment A · from 0:20" }));
+  await waitFor(() => expect(observed.scrollToIndex).toHaveBeenLastCalledWith(2, { align: "center" }));
+  expect(overview).toHaveAttribute("aria-current", "page");
+
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
+  expect(document.querySelector(".meeting-brief")).toBeNull();
+  expect(screen.getByTestId("meeting-review-search")).toBeInTheDocument();
 });
 
 it("names a source that a new transcription removed instead of offering a dead button", () => {

@@ -1073,6 +1073,87 @@ class FrontendSmokeBackend:
         meeting["transcriptionMode"] = "live_final"
         meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
         meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
+        if meeting_id == "example-brief":
+            base = meeting["segments"]
+            sentences = [
+                "Der Vermieter hat den Einzug für den 1. März zugesagt, wenn wir bis Ende Januar unterschreiben.",
+                "Dann sollten wir die Ausstellung auf den 14. März legen. Vorher sind die Räume nicht fertig.",
+                "Die Elektriker brauchen noch eine Woche länger, das macht den Zeitplan eng.",
+                "Ich frage morgen nach, ob sie am Samstag arbeiten können.",
+                "Beim Budget liegen wir bei 18.400 Euro. Die Beleuchtung ist darin noch nicht enthalten.",
+                "Das klären wir mit der Buchhaltung, bevor wir bestellen.",
+            ]
+            meeting["segments"] = [
+                {
+                    **base[i % 2],
+                    "id": f"brief-{i}",
+                    "sequence": i + 1,
+                    "startMs": i * 700,
+                    "endMs": i * 700 + 600,
+                    "text": sentences[i % len(sentences)],
+                }
+                for i in range(14)
+            ]
+            now = datetime.now(UTC).isoformat()
+            meeting["outputs"] = [
+                {
+                    "id": "output-brief",
+                    "kind": "analysis",
+                    "schemaVersion": "MeetingAnalysisV1",
+                    "version": 1,
+                    "supersedesId": None,
+                    "transcriptRevision": "canonical",
+                    "transcriptEditVersion": meeting["transcriptEditVersion"],
+                    "provider": "synthetic",
+                    "status": "completed",
+                    "payload": {
+                        "executiveSummary": (
+                            "Der Umzug ins neue Büro findet am 1. März statt. Die Ausstellung eröffnet zwei Wochen "
+                            "später, damit die Elektriker ihre Arbeit abschließen können. Das Budget von 18.400 Euro "
+                            "reicht für den Umzug, die Beleuchtung muss noch freigegeben werden."
+                        ),
+                        "decisions": [
+                            {"text": "Der Mietvertrag wird bis Ende Januar unterschrieben.", "segmentIds": ["brief-0"]},
+                            {
+                                "text": "Die Ausstellung eröffnet am 14. März.",
+                                "segmentIds": ["brief-1", "brief-7"],
+                            },
+                        ],
+                        "risks": [
+                            {"text": "Die Elektriker brauchen eine Woche länger.", "segmentIds": ["brief-2"]},
+                        ],
+                        "openQuestions": [
+                            {"text": "Wer gibt die Kosten für die Beleuchtung frei?", "segmentIds": ["brief-4"]},
+                        ],
+                    },
+                    "errorMessage": "",
+                    "updatedAt": now,
+                }
+            ]
+            meeting["actionItems"] = [
+                {
+                    "id": f"action-brief-{i}",
+                    "meetingId": meeting_id,
+                    "text": text,
+                    "owner": owner,
+                    "dueDate": None,
+                    "status": status,
+                    "segmentIds": [f"brief-{i + 3}"],
+                    "userModified": False,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+                for i, (text, owner, status) in enumerate(
+                    [
+                        (
+                            "Bei den Elektrikern nachfragen, ob sie auch am Samstag arbeiten können",
+                            "Jana Weber",
+                            "open",
+                        ),
+                        ("Angebot für die Beleuchtung einholen", None, "done"),
+                    ]
+                )
+            ]
         if meeting_id in {"example-speakers", "example-people"}:
             meeting["captureMetadata"]["calendarEvent"] = None
             speakers = meeting["speakers"]
@@ -10358,6 +10439,7 @@ LAYOUT_PAGES = {
     "/podcasts#shelf": "main .podcast-subscription",
     "/podcasts#resume": "main .podcast-episode .episode-play",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
+    "/meetings/example-brief": "main .meeting-brief",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-speakers": "main [data-testid='meeting-speaker-assignments']",
