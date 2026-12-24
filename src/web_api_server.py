@@ -377,6 +377,7 @@ async def _background_init(controller: ScriberWebController) -> None:
         _load_startup_data(),
         _prewarm_overlay(),
         _prewarm_provider_http_transport(),
+        _prewarm_meeting_finalizer(),
         _maintain_database(controller),
     ]
     if _wa()._prewarm_models_on_startup():
@@ -393,6 +394,15 @@ async def _background_init(controller: ScriberWebController) -> None:
 
 _STARTUP_JOB_SCAN_RETRY_SECONDS = (2.0, 10.0, 30.0)
 _DATABASE_MAINTENANCE_DELAY_SECONDS = 60.0
+
+
+async def _prewarm_meeting_finalizer() -> None:
+    # Its first use would otherwise import it on the event loop.
+    try:
+        if (_wa().data_dir() / "meetings").is_dir():
+            await asyncio.to_thread(_wa()._lazy_export, "MeetingFinalizer")
+    except Exception as e:
+        _wa().logger.debug(f"Meeting finalizer import skipped: {e}")
 
 
 async def _maintain_database(controller: ScriberWebController) -> None:

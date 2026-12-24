@@ -522,11 +522,21 @@ def collect_native_capture_endpoint_inventory(audio_utilities: Any | None = None
     """
     if audio_utilities is None:
         try:
+            import comtypes  # type: ignore
             from pycaw.pycaw import AudioUtilities  # type: ignore
-
-            audio_utilities = AudioUtilities
         except Exception:
             return []
+        # COM belongs to a thread. Without this, only the thread that happened to
+        # import comtypes first would see any endpoint.
+        try:
+            comtypes.CoInitialize()
+        except OSError:
+            # Another apartment type is active here, so COM is ready to use.
+            return collect_native_capture_endpoint_inventory(AudioUtilities)
+        try:
+            return collect_native_capture_endpoint_inventory(AudioUtilities)
+        finally:
+            comtypes.CoUninitialize()
 
     get_all_devices = getattr(audio_utilities, "GetAllDevices", None)
     if not callable(get_all_devices):
