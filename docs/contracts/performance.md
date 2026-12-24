@@ -29,7 +29,9 @@ Already implemented and should not be regressed:
   versions and interrupted imports through their partial indexes, and leave the
   full id comparison to `verify_search_index()` in the delayed maintenance task.
 - Hash the packaged local-polishing runtime before each spawn, not while the
-  controller is constructed.
+  controller is constructed. The check of the private copy and of the model
+  directly before the spawn decides what may run; do not add earlier full reads
+  of the same files, because the first local polishing waits for them.
 - The frozen launcher redirects bytecode of the application layer to
   `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
   `.pyc` files inside `backend/app`; its file set must match the manifest exactly.

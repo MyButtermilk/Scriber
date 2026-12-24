@@ -304,32 +304,39 @@ def _runtime_file_specs(binary: RuntimeBinary) -> tuple[RuntimeFile, ...]:
     return (RuntimeFile(executable.name, size_bytes, binary.sha256),)
 
 
-def _verify_runtime_source(binary: RuntimeBinary) -> tuple[RuntimeFile, ...]:
-    specs = _runtime_file_specs(binary)
-    root = binary.executable.parent
-    actual: set[str] = set()
-    for item in specs:
-        path = root / item.name
-        try:
-            metadata = os.lstat(path)
-        except OSError as exc:
-            raise LlamaRuntimeError("runtime file is unavailable") from exc
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or _is_reparse_point(metadata)
-            or metadata.st_nlink != 1
-            or metadata.st_size != item.size_bytes
-            or _file_sha256(path) != item.sha256
-        ):
-            raise LlamaRuntimeError("runtime file hash mismatch")
-        actual.add(item.name)
-    if binary.executable.name not in actual:
-        raise LlamaRuntimeError("runtime executable is not manifest-bound")
-    return specs
+def _copy_verified_runtime_file(source: Path, destination: Path, item: RuntimeFile) -> None:
+    """Copy one packaged file and hash the bytes that reach the snapshot."""
+
+    try:
+        metadata = os.lstat(source)
+    except OSError as exc:
+        raise LlamaRuntimeError("runtime file is unavailable") from exc
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or _is_reparse_point(metadata)
+        or metadata.st_nlink != 1
+        or metadata.st_size != item.size_bytes
+    ):
+        raise LlamaRuntimeError("runtime file hash mismatch")
+    digest = hashlib.sha256()
+    with source.open("rb") as reader, destination.open("xb") as writer:
+        while block := reader.read(1024 * 1024):
+            digest.update(block)
+            writer.write(block)
+    if digest.hexdigest() != item.sha256:
+        raise LlamaRuntimeError("runtime file hash mismatch")
 
 
 def _create_runtime_snapshot(binary: RuntimeBinary) -> _RuntimeSnapshot:
-    specs = _verify_runtime_source(binary)
+    """Copy the packaged runtime into a private folder.
+
+    The copy rejects altered sources early. It does not clear the snapshot for
+    execution: callers run ``_verify_runtime_snapshot`` directly before a spawn.
+    """
+
+    specs = _runtime_file_specs(binary)
+    if binary.executable.name not in {item.name for item in specs}:
+        raise LlamaRuntimeError("runtime executable is not manifest-bound")
     workspace = Path(tempfile.mkdtemp(prefix="scriber-llama-runtime-")).resolve(strict=True)
     runtime_root = workspace / "runtime"
     temporary_root = workspace / "temp"
@@ -338,15 +345,7 @@ def _create_runtime_snapshot(binary: RuntimeBinary) -> _RuntimeSnapshot:
     try:
         source_root = binary.executable.parent
         for item in specs:
-            source = source_root / item.name
-            destination = runtime_root / item.name
-            with source.open("rb") as reader, destination.open("xb") as writer:
-                shutil.copyfileobj(reader, writer, length=1024 * 1024)
-                writer.flush()
-                os.fsync(writer.fileno())
-            if destination.stat().st_size != item.size_bytes or _file_sha256(destination) != item.sha256:
-                raise LlamaRuntimeError("private runtime snapshot hash mismatch")
-        _verify_runtime_source(binary)
+            _copy_verified_runtime_file(source_root / item.name, runtime_root / item.name, item)
         snapshot_binary = RuntimeBinary(
             binary.name,
             runtime_root / binary.executable.name,
@@ -355,12 +354,10 @@ def _create_runtime_snapshot(binary: RuntimeBinary) -> _RuntimeSnapshot:
             binary.gpu_layers,
             specs,
         )
-        snapshot = _RuntimeSnapshot(workspace, runtime_root, temporary_root, snapshot_binary)
-        _verify_runtime_snapshot(snapshot)
         for item in specs:
             os.chmod(runtime_root / item.name, stat.S_IREAD)
         os.chmod(runtime_root, stat.S_IREAD | stat.S_IEXEC)
-        return snapshot
+        return _RuntimeSnapshot(workspace, runtime_root, temporary_root, snapshot_binary)
     except BaseException:
         _remove_runtime_snapshot(workspace)
         raise
@@ -415,13 +412,9 @@ async def _stop_probe_process(process: asyncio.subprocess.Process) -> None:
 
 
 async def _run_vulkan_device_probe(
-    binary: RuntimeBinary,
+    snapshot: _RuntimeSnapshot,
     environment_overrides: Mapping[str, str],
 ) -> VulkanDeviceProbeResult | None:
-    try:
-        snapshot = await asyncio.to_thread(_create_runtime_snapshot, binary)
-    except LlamaRuntimeError, OSError:
-        return None
     try:
         await asyncio.to_thread(_verify_runtime_snapshot, snapshot)
         process = await asyncio.create_subprocess_exec(
@@ -439,19 +432,15 @@ async def _run_vulkan_device_probe(
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError, LlamaRuntimeError:
-        await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
         return None
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=10.0)
     except TimeoutError:
         await _stop_probe_process(process)
-        await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
         return None
     except BaseException:
         await _stop_probe_process(process)
-        await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
         raise
-    await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
     if len(stdout) > 16 * 1024 or len(stderr) > 16 * 1024:
         return None
     try:
@@ -478,7 +467,23 @@ async def select_preferred_vulkan_device(
             return None
     except LlamaRuntimeError, OSError:
         return None
-    probe_runner = probe or _run_vulkan_device_probe
+    if probe is not None:
+        return await _select_probed_vulkan_device(binary, probe)
+    try:
+        snapshot = await asyncio.to_thread(_create_runtime_snapshot, binary)
+    except LlamaRuntimeError, OSError:
+        return None
+
+    async def probe_snapshot(_binary: RuntimeBinary, overrides: Mapping[str, str]) -> VulkanDeviceProbeResult | None:
+        return await _run_vulkan_device_probe(snapshot, overrides)
+
+    try:
+        return await _select_probed_vulkan_device(binary, probe_snapshot)
+    finally:
+        await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
+
+
+async def _select_probed_vulkan_device(binary: RuntimeBinary, probe_runner: VulkanDeviceProbe) -> int | None:
     initial = await probe_runner(binary, {})
     if initial is None or initial.returncode != 0 or initial.stderr:
         return None
@@ -717,18 +722,11 @@ class LlamaServerRuntime:
             return b""
 
     async def start(self) -> None:
-        snapshot: _RuntimeSnapshot | None = None
         try:
             snapshot = await asyncio.to_thread(_create_runtime_snapshot, self._binary)
-            if await asyncio.to_thread(_file_sha256, self._model_path) != self._model_sha256:
-                raise LlamaRuntimeError("GGUF model hash mismatch")
-            await asyncio.to_thread(_verify_runtime_snapshot, snapshot)
         except BaseException:
             self._release_port_reservation()
-            if snapshot is not None:
-                await asyncio.to_thread(_remove_runtime_snapshot, snapshot.workspace)
             raise
-        assert snapshot is not None
         self._runtime_snapshot = snapshot
         command = self._launch_spec.command(
             binary=snapshot.binary,
@@ -736,10 +734,13 @@ class LlamaServerRuntime:
             port=self._port,
             api_key=self._api_key,
         )
-        await asyncio.to_thread(_verify_runtime_snapshot, snapshot)
-        if await asyncio.to_thread(_file_sha256, self._model_path) != self._model_sha256:
+        try:
+            await asyncio.to_thread(_verify_runtime_snapshot, snapshot)
+            if await asyncio.to_thread(_file_sha256, self._model_path) != self._model_sha256:
+                raise LlamaRuntimeError("GGUF model changed immediately before spawn")
+        except BaseException:
             await self.close()
-            raise LlamaRuntimeError("GGUF model changed immediately before spawn")
+            raise
         self._release_port_reservation()
         try:
             self._process = await asyncio.create_subprocess_exec(
