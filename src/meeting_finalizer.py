@@ -8,7 +8,6 @@ import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -797,17 +796,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if full_reprocess:
             tracks = await self._prepare_tracks_from_retained_archive(meeting_id)
         if not tracks:
-            raw = await asyncio.to_thread(self._validated_chunks, meeting_id, "microphone")
-            clean = await asyncio.to_thread(self._validated_chunks, meeting_id, "mic_clean")
-            if raw or clean:
-                gaps = await asyncio.to_thread(self.store.audio_gaps, meeting_id) if raw and clean else []
-                chunks, inputs = self._microphone_chunk_plan(raw, clean, gaps)
-                source = "mic_clean" if inputs == ("mic_clean",) else "microphone"
-                track = await self._prepare_lossless_track(meeting_id, source, chunks)
-                tracks[source] = replace(track, input_sources=inputs)
-            system = await asyncio.to_thread(self._validated_chunks, meeting_id, "system")
-            if system:
-                tracks["system"] = await self._prepare_lossless_track(meeting_id, "system", system)
+            tracks = await self._prepare_captured_tracks(meeting_id)
             if tracks:
                 # Transcription reads the verified tracks, never this mix.
                 self._playback_mix_task = asyncio.create_task(

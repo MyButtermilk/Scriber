@@ -403,13 +403,13 @@ Audio format is intentionally tiered rather than conflated with model input:
   present. Its manifest distinguishes mixed audio, microphone-only capture and
   system-only capture or import. Transcript playback, citation seeks and audio
   export use that same recording.
-- Finalization prepares sources sequentially. It concatenates one source to a
+- Finalization prepares the microphone and system sources side by side, or in
+  turn when less than 4 GiB are free. For each source it concatenates a
   task-scoped PCM WAV, hashes its canonical decoded samples, encodes a
   `*.work.flac`, decodes that FLAC again to prove sample-count and PCM-hash
-  equality, and removes the full WAV before preparing the next source. This
-  bounds the normal peak to checkpoint chunks, compressed working tracks, and
-  at most one full-length PCM source instead of retaining every concatenated
-  WAV simultaneously.
+  equality, and removes the full WAV. This bounds the normal peak to checkpoint
+  chunks, compressed working tracks, and one full-length PCM copy for each
+  source being prepared.
 - Provider upload derivatives are created from the verified working FLAC.
   Optional WAV-only consumers such as local voice embeddings receive one
   job-scoped decoded WAV per track and delete it in a `finally` boundary. A

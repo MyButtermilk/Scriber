@@ -766,11 +766,13 @@ async def test_write_upload_stream_batches_writes_and_stops_before_oversized_chu
     chunks = [bytes((index, index + 1)) for index in range(0, 20, 2)]
     real_to_thread = asyncio.to_thread
     write_calls = 0
+    written: list[list[bytes]] = []
 
     async def tracking_to_thread(func, /, *args, **kwargs):
         nonlocal write_calls
         if getattr(func, "__name__", "") == "write":
             write_calls += 1
+            written.append(args[0])
         return await real_to_thread(func, *args, **kwargs)
 
     monkeypatch.setattr(file_transcription_routes.asyncio, "to_thread", tracking_to_thread)
@@ -784,6 +786,8 @@ async def test_write_upload_stream_batches_writes_and_stops_before_oversized_chu
     assert (bytes_read, too_large) == (20, False)
     assert batched.read_bytes() == b"".join(chunks)
     assert write_calls == 4
+    # The event loop only hands over the received chunks. The worker joins them.
+    assert [id(chunk) for batch in written for chunk in batch] == [id(chunk) for chunk in chunks]
 
 
 @pytest.mark.asyncio
