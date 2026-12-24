@@ -81,7 +81,10 @@ export function useYoutubeChannels() {
   /** Whether the search was answered. Not finding anything is an answer too. */
   async function searchByName(name: string, signal: AbortSignal) {
     const items = await searchYoutubeChannels(name, signal);
-    if (!signal.aborted) setResults({ name, items });
+    if (signal.aborted) return;
+    // An open channel would hide the results.
+    setSelection(null);
+    setResults({ name, items });
   }
 
   // `find` and `load` are the only network entry points. They are called by
@@ -143,15 +146,17 @@ export function useYoutubeChannels() {
         } catch (error) {
           if (signal.aborted) return;
           if (lookup && read.fromResult) setQuery(source); // Keep the failed lookup retryable.
-          const code = error instanceof YoutubeChannelError ? error.code : "youtube_api_error";
+          let code = error instanceof YoutubeChannelError ? error.code : "youtube_api_error";
           // People type a name with an @ in front. Search once for a handle
           // that does not exist, instead of only reporting it as missing.
           if (lookup && !read.fromResult && code === "youtube_channel_not_found" && source.startsWith("@")) {
             try {
               await searchByName(source.slice(1), signal);
               continue;
-            } catch {
+            } catch (failure) {
               if (signal.aborted) return;
+              // The reason why the search failed helps more than the missing handle.
+              code = failure instanceof YoutubeChannelError ? failure.code : "youtube_api_error";
             }
           }
           if (sharedFailures.has(code)) stopped = true;

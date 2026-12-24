@@ -260,6 +260,28 @@ it("searches once for a handle that does not exist, and says when nothing has th
   expect(request).toHaveBeenCalledTimes(4);
 });
 
+it("shows the results for a missing handle instead of an open subscription, or why the search failed", async () => {
+  const missing = () => Response.json({ code: "youtube_channel_not_found" }, { status: 404 });
+  store.subscribe(first, "Science");
+  request
+    .mockResolvedValueOnce(Response.json(page(first, "Science", 2)))
+    .mockResolvedValueOnce(missing())
+    .mockResolvedValueOnce(Response.json({ code: "youtube_quota_exceeded" }, { status: 429 }))
+    .mockResolvedValueOnce(missing())
+    .mockResolvedValueOnce(Response.json({ items: [hit(second, "Harbour")] }));
+  mount();
+  click("Subscriptions (1)");
+  click("Science");
+  expect(await screen.findByRole("button", { name: "Unsubscribe" })).toBeVisible();
+  submit("@Harbour", true);
+  expect(await screen.findByRole("alert")).toHaveTextContent("YouTube quota reached");
+  submit("@Harbour", true);
+  expect(await screen.findByRole("button", { name: "Subscribe to Harbour" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Unsubscribe" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(request).toHaveBeenCalledTimes(5);
+});
+
 it("keeps keyboard focus on the active view and returns it to channel search after removal", async () => {
   const user = userEvent.setup();
   request.mockResolvedValueOnce(Response.json(page(first, "Science", 2)));
