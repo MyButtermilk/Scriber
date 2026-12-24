@@ -38,7 +38,7 @@ interface UseTranscriptHistoryPanelStateOptions {
 
 export function useTranscriptHistoryPanelState({
   defaultViewMode,
-  debounceMs = 300,
+  debounceMs = 200,
 }: UseTranscriptHistoryPanelStateOptions) {
   const [viewMode, setViewMode] = useUrlQueryState<TranscriptHistoryViewMode>("view", defaultViewMode, {
     // Another history tab can change the shared preference while this list is hidden.
@@ -47,7 +47,8 @@ export function useTranscriptHistoryPanelState({
   const [searchValue, setSearchValue] = useUrlQueryState("q", "", {
     parse: (raw) => raw ?? "",
     serialize: serializeTranscriptHistorySearch,
-    syncDelayMs: 250,
+    // Write the URL before the results appear, so Back from an opened result keeps the search.
+    syncDelayMs: 150,
   });
   const search = searchValue.trim();
   const [debouncedSearch, setDebouncedSearch] = useState(search);

@@ -60,3 +60,18 @@ it("loads a bookmarked query immediately, debounces edits and clears the URL bef
   expect(window.history.state).toEqual({ visit: 2 });
   expect(storageRead.mock.calls.filter(([key]) => key === TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY)).toHaveLength(1);
 });
+
+it("searches 200 ms after the last key, with the search already in the URL", () => {
+  const { result } = renderHook(() => useTranscriptHistoryPanelState({ defaultViewMode: "grid" }));
+  for (const text of ["r", "re", "report"]) {
+    act(() => result.current.setSearchValue(text));
+    act(() => vi.advanceTimersByTime(140));
+    expect(result.current.debouncedSearch).toBe("morning");
+    expect(window.location.search).toContain("q=morning");
+  }
+  act(() => vi.advanceTimersByTime(59));
+  expect(result.current.debouncedSearch).toBe("morning");
+  expect(window.location.search).toContain("q=report");
+  act(() => vi.advanceTimersByTime(1));
+  expect(result.current.debouncedSearch).toBe("report");
+});
