@@ -117,10 +117,14 @@ export function SpeakerAttendeeAssignments({
   const focusReady = Boolean(
     focusRequest && assignmentsQuery.data?.items.some((item) => item.speakerId === focusRequest.speakerId),
   );
+  const answeredRequest = useRef<typeof focusRequest>(null);
   useEffect(() => {
-    if (!focusRequest || !focusReady) return;
-
-    setPanelOpen(true);
+    if (!focusRequest || !focusReady || answeredRequest.current === focusRequest) return;
+    // The rows are mounted with the open panel. Focus them only after that render.
+    if (!panelOpen) {
+      setPanelOpen(true);
+      return;
+    }
     let nestedFrame = 0;
     let clearHighlightTimer = 0;
     const focusFrame = window.requestAnimationFrame(() => {
@@ -131,6 +135,7 @@ export function SpeakerAttendeeAssignments({
           : null;
         if (!row) return;
 
+        answeredRequest.current = focusRequest;
         setHighlightedSpeakerId(focusRequest.speakerId);
         row.scrollIntoView({
           behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -146,9 +151,12 @@ export function SpeakerAttendeeAssignments({
     return () => {
       window.cancelAnimationFrame(focusFrame);
       if (nestedFrame) window.cancelAnimationFrame(nestedFrame);
-      if (clearHighlightTimer) window.clearTimeout(clearHighlightTimer);
+      if (clearHighlightTimer) {
+        window.clearTimeout(clearHighlightTimer);
+        setHighlightedSpeakerId("");
+      }
     };
-  }, [focusReady, focusRequest]);
+  }, [focusReady, focusRequest, panelOpen]);
 
   const suggestKey = ["/api/meetings", meetingId, "suggest-speakers"];
   const suggestMutation = useMutation({

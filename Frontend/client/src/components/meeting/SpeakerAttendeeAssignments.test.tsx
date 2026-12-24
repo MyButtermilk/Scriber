@@ -338,3 +338,49 @@ it("previews the retained saved name, makes cancel inert and sends a single cano
   ]);
   await waitFor(() => expect(summary).not.toBeInTheDocument());
 });
+
+it("opens the panel and focuses the requested speaker once, even when frames outrun the render", async () => {
+  const scrollIntoView = vi.fn();
+  Element.prototype.scrollIntoView = scrollIntoView;
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const frames = vi.spyOn(window, "requestAnimationFrame").mockImplementation((run) => {
+    run(0);
+    return 0;
+  });
+  try {
+    client.setQueryData(query, assignments());
+    loadAssignments.mockImplementation(async () => Response.json(assignments()));
+    const request = { speakerId: "id-1", requestId: 1 };
+    const view = (focusRequest: typeof request | null) => (
+      <QueryClientProvider client={client}>
+        <LocaleProvider>
+          <SpeakerAttendeeAssignments
+            meetingId="test-meeting"
+            calendarEvent={null}
+            playableSpeakerIds={new Set()}
+            onPlaySpeaker={vi.fn()}
+            onStopSample={vi.fn()}
+            focusRequest={focusRequest}
+          />
+        </LocaleProvider>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(null));
+    rerender(view(request));
+    await waitFor(() => expect(screen.getAllByRole("textbox")[1]).toHaveFocus());
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    // Closing the panel must not count as another request.
+    const panel = screen.getByTestId<HTMLDetailsElement>("meeting-speaker-assignments");
+    act(() => {
+      panel.open = false;
+      fireEvent(panel, new Event("toggle"));
+    });
+    await waitFor(() => expect(screen.queryAllByRole("textbox")).toHaveLength(0));
+    expect(panel.open).toBe(false);
+  } finally {
+    frames.mockRestore();
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
+});
