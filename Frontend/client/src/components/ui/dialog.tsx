@@ -4,7 +4,7 @@ import { X } from "lucide-react";
 
 import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
-import { modalBackdrop, modalClose, modalPanel } from "./modal-styles";
+import { useBackdrop, modalBackdrop, modalClose, modalPanel } from "./modal-styles";
 import { useI18n } from "@/i18n";
 
 const Dialog = DialogPrimitive.Root;
@@ -16,9 +16,10 @@ const DialogPortal = DialogPrimitive.Portal;
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Overlay ref={ref} className={cn(modalBackdrop, className)} {...props} />
-));
+>(({ className, ...props }, ref) => {
+  useBackdrop();
+  return <DialogPrimitive.Overlay ref={ref} className={cn(modalBackdrop, className)} {...props} />;
+});
 DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
 
 const DialogContent = React.forwardRef<

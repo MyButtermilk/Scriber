@@ -115,6 +115,58 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Lessons from T3 Code (2026-12-24)
+
+[T3 Code](https://github.com/pingdotgg/t3code) stays responsive because it reacts before
+its server answers, reads ahead on intent, keeps process launches and log writes away from
+its event loop and uses half of the logical processors for local speech recognition.
+This change applies those points where a measurement showed a gain. All values are from
+one Windows 11 workstation (Ryzen AI 9 HX 370, 12 cores, 24 logical processors).
+
+Local dictation with Cohere Transcribe 2 (Q4, synthetic German speech, ONNX Runtime 1.32):
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Recognize 8.6 s of speech, median of 2 | 17.4 s | 5.2 s |
+| Same with eight other busy processes, one run | 18.3 s | 5.0 s |
+| Dictate 38.4 s in real time, wait after stop, one run | 76.3 s | 12.4 s |
+
+- The dictation returned 403 characters in every variant. With 12 threads but
+  without recognition during the recording the wait was 18.8 s.
+- Two threads used 32 s of CPU time for the short clip and twelve used 41 s.
+- The two-thread value from 2026-12-12 below was 4.36 s for the same clip. The
+  processor ran much slower this time, so compare only values from one session.
+
+Interface, production builds in Edge at 1240 × 820 with a warm browser profile, median of
+three runs and a simulated 60 ms response to the deletion:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| First Ctrl+K until the search dialog is painted | 629 ms | 192 ms |
+| Every later Ctrl+K | 210 ms | 88 ms |
+| Confirmed deletion until the row is gone | 554 ms | 111 ms |
+| Transcripts requested while the pointer crosses six rows | 6 | 0 |
+
+- Radix set `pointer-events` and the scroll lock set a custom property on the body. Both
+  are inherited, so each modal restyled about 1,100 elements twice. Style calculation for
+  one opening fell from about 150 to 35 ms.
+- In a new browser profile the first dialog takes about two seconds in both builds while
+  Edge compiles its GPU pipelines. The installed app keeps that cache.
+- The sidebar appears with the window and a page can be chosen while the backend starts.
+  The backend itself does not start faster.
+
+Backend during a dictation:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Longest event-loop hold while FFmpeg starts, median of 29 | 49.8 ms | 1.4 ms |
+| One log record with and without the copy for the shell, median | 0.47 ms | 0.22 ms |
+
+- Half of the 5,028 records in a real log were Pipecat DEBUG messages. They are no
+  longer written.
+- Not adopted: a faster model preload, because recording start already loads the model,
+  and unloading an idle model, because the next dictation would wait for it.
+
 ### Section signs on one canvas (2026-12-24)
 
 The Live Mic waveform and contours used to be SVG paths that received a new transform

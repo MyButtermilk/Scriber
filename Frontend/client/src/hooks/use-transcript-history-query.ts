@@ -1,7 +1,14 @@
 import { useMemo } from "react";
-import { infiniteQueryOptions, keepPreviousData, useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
+import {
+  infiniteQueryOptions,
+  keepPreviousData,
+  useInfiniteQuery,
+  useQueryClient,
+  type InfiniteData,
+} from "@tanstack/react-query";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { useHiddenTranscripts } from "@/lib/hidden-transcripts";
 import { ApiRequestError } from "@/lib/request-errors";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 
@@ -130,7 +137,7 @@ export function transcriptHistoryOptions<TItem>({ type, q, pageSize }: Transcrip
   });
 }
 
-export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptions) {
+export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options: TranscriptHistoryOptions) {
   // Read only the fields used by the tabs so background status changes don't
   // subscribe the whole page to every property of the query observer.
   const {
@@ -148,13 +155,19 @@ export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptio
     ...transcriptHistoryOptions<TItem>(options),
     placeholderData: keepPreviousData,
   });
-  const items = useMemo(() => {
+  const hidden = useHiddenTranscripts(useQueryClient());
+  const loaded = useMemo(() => {
     const pages = data?.pages ?? [];
     return pages.length === 1 ? pages[0].items : pages.flatMap((page) => page.items);
   }, [data]);
+  // Keep the cached array itself unless a deletion affects this very list.
+  const items = useMemo(
+    () => (loaded.some(({ id }) => id && hidden.has(id)) ? loaded.filter(({ id }) => !id || !hidden.has(id)) : loaded),
+    [loaded, hidden],
+  );
   return {
     items,
-    total: data?.pages[0]?.total ?? 0,
+    total: Math.max(0, (data?.pages[0]?.total ?? 0) - (loaded.length - items.length)),
     isLoading,
     isPlaceholderData,
     isError,

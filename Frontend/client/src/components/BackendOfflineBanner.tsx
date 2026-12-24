@@ -45,7 +45,7 @@ function RetryConnection({ compact = false }: { compact?: boolean }) {
   );
 }
 
-function WaitingForService() {
+function WaitingForService({ starting }: { starting: ReactNode }) {
   const { t } = useI18n();
   const { error, backendStarting } = useBackendStatus();
   const [delayed, setDelayed] = useState(false);
@@ -57,7 +57,7 @@ function WaitingForService() {
   const restricted = error === DESKTOP_SESSION_REQUIRED;
   const incompatible = error === "Incompatible service version";
   if (!restricted && !incompatible && !delayed && (backendStarting || !error || WAIT_FOR_SERVICE.has(error))) {
-    return <StartingScriber />;
+    return starting;
   }
 
   // Never interpolate process diagnostics, URLs or server response text here.
@@ -89,11 +89,18 @@ function WaitingForService() {
   );
 }
 
-export function BackendOfflineBanner({ children }: { children: ReactNode }) {
+export function BackendOfflineBanner({
+  children,
+  starting = <StartingScriber />,
+}: {
+  children: ReactNode;
+  /** Shown until the first health and session check succeeds. It must not read the service. */
+  starting?: ReactNode;
+}) {
   const { t } = useI18n();
   const { isOnline, hasConnected, error } = useBackendStatus();
   if (!isOnline && (!hasConnected || error === DESKTOP_SESSION_REQUIRED)) {
-    return <WaitingForService />;
+    return <WaitingForService starting={starting} />;
   }
   // Keep the existing document, draft inputs and recording controls mounted
   // through transient outages. The notice takes its own space in the frame.

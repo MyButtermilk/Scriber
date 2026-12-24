@@ -1680,10 +1680,9 @@ configuration.
   second launch performs no backend/audio initialization, signals the primary
   process, and exits; the primary then shows, unminimizes, and focuses its main
   window through the same tray-safe path.
-- Intercept the main window's close request and hide that WebView to the tray
-  instead of destroying it. A tray action or second-instance signal can then
-  reveal the same window; explicit Quit still drains backend/audio work before
-  process exit.
+- Closing the main window destroys its WebView while the shell and backend keep
+  running. A tray action or second-instance signal recreates the window;
+  explicit Quit still drains backend/audio work before process exit.
 - Register the three global shortcuts through Tauri after authenticated backend
   readiness. Fresh defaults are `Ctrl+Shift+D` (Live Mic), `Ctrl+Shift+F`
   (post-processing), and `Ctrl+Shift+M` (Meetings); existing `.env` and saved

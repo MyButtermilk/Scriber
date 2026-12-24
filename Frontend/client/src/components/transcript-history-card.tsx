@@ -14,7 +14,7 @@ export function TranscriptHistoryCard({
   viewMode,
   isDeleting,
   onNavigate,
-  onHover,
+  onIntent,
   children,
   className,
 }: TranscriptHistoryCardProps & { children: ReactNode; className: string }) {
@@ -25,7 +25,11 @@ export function TranscriptHistoryCard({
         inert={isDeleting}
         aria-busy={isDeleting}
         onClick={(event) => onNavigate(item.id, event.currentTarget)}
-        onMouseEnter={() => onHover(item.id)}
+        onMouseEnter={() => onIntent(item.id)}
+        onMouseLeave={() => onIntent(null)}
+        onPointerDown={() => onIntent(item.id, true)}
+        onFocus={() => onIntent(item.id)}
+        onBlur={() => onIntent(null)}
       >
         {children}
       </Card>
@@ -84,7 +88,7 @@ export function TranscriptHistoryActions({
         />
       )}
       <DeleteActionButton
-        onClick={(event) => onDelete(event, item.id)}
+        onClick={(event) => onDelete(event, item.id, item.status)}
         disabled={isDeleting}
         loading={isDeleting}
         title={t("Delete transcript")}

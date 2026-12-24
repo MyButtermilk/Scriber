@@ -3,7 +3,7 @@ import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/us
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
-import { preloadRouteChunk } from "@/lib/route-preload";
+import { preloadCommandPalette, preloadRouteChunk } from "@/lib/route-preload";
 import { meetingHistoryOptions } from "@/components/meeting/meeting-helpers";
 import { podcastEpisodeOptions } from "@/hooks/use-podcast-episodes";
 import { isPodcastIdentifier, PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
@@ -58,6 +58,8 @@ export function preloadPrimaryTabData(queryClient: QueryClient): () => void {
 
 async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => boolean) {
   if (isCancelled()) return;
+  // Ctrl+K gives no hint in advance. Do not queue its code behind the lists.
+  void preloadCommandPalette().catch(() => undefined);
   // Settings/device discovery, active Meeting state, and history are independent.
   // Keep history requests sequential and yield between them, but do not let a
   // slow device or Meeting response block every primary tab's history cache.

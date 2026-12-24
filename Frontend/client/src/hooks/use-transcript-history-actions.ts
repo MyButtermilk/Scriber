@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { toast } from "@/hooks/use-toast";
@@ -7,6 +7,8 @@ import { useI18n } from "@/i18n";
 import type { TranscriptDeleteResponse, TranscriptHistoryItem, TranscriptType } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { hideTranscript } from "@/lib/hidden-transcripts";
+import { preloadRouteChunk } from "@/lib/route-preload";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
 import { forgetTranscript, invalidateTranscripts } from "@/lib/transcript-cache";
 import { friendlyError } from "@/lib/request-errors";
@@ -18,19 +20,22 @@ export interface TranscriptHistoryCardProps {
   isDeleting: boolean;
   isCopying: boolean;
   copied: boolean;
-  onDelete: (event: MouseEvent, id: string) => void;
+  onDelete: (event: MouseEvent, id: string, status: string) => void;
   onCopy: (event: MouseEvent, id: string) => void;
   onNavigate: (id: string, card: HTMLElement) => void;
-  onHover: (id: string) => void;
+  onIntent: (id: string | null, now?: boolean) => void;
   onTranscriptChange: (id: string) => void;
 }
+
+/** Long enough to skip rows the pointer only crosses, short enough to finish before a click. */
+export const INTENT_DWELL_MS = 150;
 
 export function useTranscriptHistoryActions(type: TranscriptType, viewMode: TranscriptHistoryViewMode) {
   const [, setLocation] = useLocation();
   const client = useQueryClient();
   const { t } = useI18n();
-  const [deletingId, setDeletingId] = useState<string | null>(null);
-  const deletingRef = useRef<string | null>(null);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(new Set());
+  const deletingRef = useRef(new Set<string>());
   const { copy, cancelCopy, copiedId, isCopying } = useTranscriptCopy(type);
 
   const refreshHistory = useCallback(
@@ -39,12 +44,16 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
   );
 
   const deleteTranscript = useCallback(
-    async (event: MouseEvent, id: string) => {
+    async (event: MouseEvent, id: string, status: string) => {
       event.stopPropagation();
-      if (deletingRef.current) return;
+      const deleting = deletingRef.current;
+      if (deleting.has(id)) return;
       cancelCopy(id);
-      deletingRef.current = id;
-      setDeletingId(id);
+      deleting.add(id);
+      setDeletingIds(new Set(deleting));
+      // Stopping a running job can take seconds and may be refused, so its row
+      // stays visible as busy. A finished transcript only needs the disk write.
+      const restore = status === "processing" ? undefined : hideTranscript(client, id);
       try {
         const res = await fetchWithTimeout(
           apiUrl(`/api/transcripts/${encodeURIComponent(id)}`),
@@ -59,10 +68,11 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
         refreshHistory();
         toast({ title: t("Deleted"), description: t("Transcript removed successfully."), duration: 2000 });
       } catch (error) {
+        restore?.();
         toast({ title: t("Delete failed"), description: t(friendlyError(error, "Delete failed")), duration: 4000 });
       } finally {
-        deletingRef.current = null;
-        setDeletingId(null);
+        deleting.delete(id);
+        setDeletingIds(new Set(deleting));
       }
     },
     [cancelCopy, client, refreshHistory, t],
@@ -71,7 +81,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
   const copyTranscript = useCallback(
     (event: MouseEvent, id: string) => {
       event.stopPropagation();
-      if (deletingRef.current !== id) void copy(id);
+      if (!deletingRef.current.has(id)) void copy(id);
     },
     [copy],
   );
@@ -86,30 +96,38 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
     },
     [setLocation],
   );
+  const intent = useRef<number | undefined>(undefined);
   const preloadTranscript = useCallback(
-    (id: string) => {
-      void import("@/pages/TranscriptDetail");
-      void client.prefetchQuery({ queryKey: ["/api/transcripts", id] });
+    (id: string | null, now = false) => {
+      window.clearTimeout(intent.current);
+      if (!id) return;
+      const load = () => {
+        void preloadRouteChunk("/transcript/")?.catch(() => undefined);
+        void client.prefetchQuery({ queryKey: ["/api/transcripts", id] });
+      };
+      if (now) load();
+      else intent.current = window.setTimeout(load, INTENT_DWELL_MS);
     },
     [client],
   );
+  useEffect(() => () => window.clearTimeout(intent.current), []);
 
   const cardProps = useCallback(
     (item: TranscriptHistoryItem): TranscriptHistoryCardProps => ({
       item,
       viewMode,
-      isDeleting: deletingId === item.id,
+      isDeleting: deletingIds.has(item.id),
       isCopying,
       copied: copiedId === item.id,
       onDelete: deleteTranscript,
       onCopy: copyTranscript,
       onNavigate: navigateToTranscript,
-      onHover: preloadTranscript,
+      onIntent: preloadTranscript,
       onTranscriptChange: refreshHistory,
     }),
     [
       viewMode,
-      deletingId,
+      deletingIds,
       isCopying,
       copiedId,
       deleteTranscript,
