@@ -106,6 +106,8 @@ export class SignPlayer {
       // An open sign stays open, also when no sound asks for another frame.
       this.strings.update(this.open, this.time, this.voiceTrail.slots, this.othersTrail.slots, 0, this.reduced);
     }
+    // About a finger's breadth on screen, whatever the size of the sign.
+    this.strings.limit = Math.min(110, Math.max(44, (9 * SIGN_WIDTH) / width));
     this.hairline = (0.5 * ratio) / this.scale;
     // Setting the size clears the canvas, so paint before the browser does.
     this.paint();
@@ -184,17 +186,22 @@ export class SignPlayer {
   }
 
   /** The pointer moved between two points, in CSS pixels of the canvas. */
-  strum(ax: number, ay: number, bx: number, by: number, elapsedMs: number) {
-    if (this.calm?.matches || !this.scale) return;
+  strum(ax: number, ay: number, bx: number, by: number) {
+    if (this.reduced || !this.scale) return;
     const unit = SIGN_WIDTH / this.canvas.clientWidth;
-    const speed = (Math.hypot(bx - ax, by - ay) * unit) / Math.max(4, elapsedMs);
-    if (this.strings.strum(ax * unit, ay * unit, bx * unit, by * unit, Math.min(13, 2 + speed * 1.4))) this.wake();
+    if (this.strings.strum(ax * unit, ay * unit, bx * unit, by * unit)) this.wake();
   }
 
-  /** A soft strike from the core outwards. */
-  burst(energy = 7) {
-    if (this.calm?.matches || !this.scale) return;
-    this.strings.burst(SIGN_WIDTH / 2, SIGN_HEIGHT / 2, energy);
+  /** The pointer left. Whatever it held rings out. */
+  letGo() {
+    if (this.strings.release()) this.wake();
+  }
+
+  /** A strike from the core outwards, or from a point in CSS pixels of the canvas. */
+  burst(energy = 7, at?: { x: number; y: number }) {
+    if (this.reduced || !this.scale) return;
+    const unit = SIGN_WIDTH / this.canvas.clientWidth;
+    this.strings.burst(at ? at.x * unit : SIGN_WIDTH / 2, at ? at.y * unit : SIGN_HEIGHT / 2, energy);
     this.wake();
   }
 
@@ -449,6 +456,16 @@ export class SignPlayer {
       ctx.globalAlpha = 1;
       ctx.lineWidth = thin * 1.5;
       ctx.stroke();
+      // A string that sounds catches more light than its neighbours.
+      for (let row = 0; row < rows; row++) {
+        const heat = this.strings.heat[index][row];
+        if (heat < 0.04) continue;
+        ctx.beginPath();
+        this.row(start + row * columns, a, b, from, to);
+        ctx.globalAlpha = heat;
+        ctx.lineWidth = thin * (1 + 0.7 * heat);
+        ctx.stroke();
+      }
     }
     ctx.globalAlpha = 1;
   }
