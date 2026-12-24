@@ -220,7 +220,8 @@
     "icon title title" minmax(2.25rem, auto)
     "icon meta actions" auto / auto minmax(0, 1fr) auto;
   gap: 0 0.875rem;
-  padding: 0.875rem 0.5rem 0.4375rem 0.875rem;
+  /* One inset on every edge keeps the icon concentric with the card corner. */
+  padding: var(--file-padding);
 }
 
 .file-history-card .history-title {
@@ -237,7 +238,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 0.25rem 0.625rem;
-  padding-right: 0.375rem;
   min-width: 0;
   font-size: var(--font-size-ui-caption);
 }
@@ -255,7 +255,6 @@
 @container entry (min-width: 34rem) {
   [data-view="list"] > .file-history-card {
     align-items: center;
-    padding-block: 0.75rem;
     grid-template:
       "icon title actions" auto
       "icon meta actions" auto / auto minmax(0, 1fr) auto;
