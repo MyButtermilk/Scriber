@@ -62,6 +62,10 @@ export const SoundSign = memo(function SoundSign({
       current.resize(canvas.clientWidth, canvas.clientHeight);
     };
     watchDensity();
+    // A contrast theme of Windows replaces the colors without a change of our theme.
+    const contrast = window.matchMedia?.("(forced-colors: active)");
+    const recolor = () => current.refreshInk();
+    contrast?.addEventListener?.("change", recolor);
 
     const sight =
       typeof IntersectionObserver === "function"
@@ -99,6 +103,7 @@ export const SoundSign = memo(function SoundSign({
       surface.removeEventListener("pointerleave", leave);
       observer?.disconnect();
       density?.removeEventListener?.("change", watchDensity);
+      contrast?.removeEventListener?.("change", recolor);
       sight?.disconnect();
       current.destroy();
       player.current = null;

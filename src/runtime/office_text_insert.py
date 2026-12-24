@@ -21,6 +21,7 @@ from functools import cache
 from loguru import logger
 
 from src.core.logging_setup import emit_event
+from src.runtime.com_apartment import load_comtypes
 from src.runtime.windows_editor import (
     DirectInsertOutcome as OfficeInsertOutcome,
     editor_api as _user32,
@@ -332,8 +333,7 @@ def try_insert_office_text(
     outcome = OfficeInsertOutcome.UNAVAILABLE
     window = None
     try:
-        import comtypes
-
+        comtypes = load_comtypes()
         comtypes.CoInitializeEx(comtypes.COINIT_APARTMENTTHREADED)
         initialized = True
         ole32 = ctypes.OleDLL("ole32")

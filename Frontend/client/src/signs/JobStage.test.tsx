@@ -27,16 +27,16 @@ const job = { id: "job", type: "file", status: "processing" } as TranscriptHisto
 function mount() {
   const client = new QueryClient();
   const feed = mediaProgressFor(client);
-  const ui = (jobs: TranscriptHistoryItem[]) => (
+  const ui = (jobs: TranscriptHistoryItem[], importing: number | null = null) => (
     <QueryClientProvider client={client}>
-      <JobStage sign={fileSign} jobs={jobs}>
+      <JobStage sign={fileSign} jobs={jobs} importing={importing}>
         {null}
       </JobStage>
     </QueryClientProvider>
   );
   const view = render(ui([job]));
   const pushes = vi.spyOn(shown.voice as SoundSource, "pulse");
-  return { feed, pushes, show: (jobs: TranscriptHistoryItem[]) => view.rerender(ui(jobs)) };
+  return { feed, pushes, show: (...state: Parameters<typeof ui>) => view.rerender(ui(...state)) };
 }
 
 function sample(second: number, completed: number) {
@@ -75,4 +75,15 @@ it("keeps the last measurement when the connection drops or a job ends", () => {
   expect(pushes).not.toHaveBeenCalled();
   show([]);
   expect(shown.progress).toBeNull();
+});
+
+it("shows only a new share of an import as movement", () => {
+  const { pushes, show } = mount();
+  show([job], 0.4);
+  expect(pushes).toHaveBeenCalledOnce();
+  // A search in the history recreates the list while the import stands still.
+  show([{ ...job }], 0.4);
+  expect(pushes).toHaveBeenCalledOnce();
+  show([job], 0.5);
+  expect(pushes).toHaveBeenCalledTimes(2);
 });

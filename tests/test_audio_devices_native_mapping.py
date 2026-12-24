@@ -257,14 +257,16 @@ def test_collect_native_capture_endpoint_inventory_suppresses_pycaw_property_noi
     assert any(item.category is _UnrelatedInventoryWarning for item in caught)
 
 
-@pytest.mark.parametrize("other_apartment", [False, True])
-def test_inventory_prepares_com_for_the_calling_thread(monkeypatch, other_apartment):
+@pytest.mark.parametrize("problem", ["", "other apartment", "failure"])
+def test_inventory_prepares_com_for_the_calling_thread(monkeypatch, problem):
     events: list[str] = []
 
     def initialize() -> None:
         events.append("init")
-        if other_apartment:
-            raise OSError("RPC_E_CHANGED_MODE")
+        if problem:
+            error = OSError("COM")
+            error.winerror = -2147417850 if problem == "other apartment" else -2147221008
+            raise error
 
     comtypes = types.ModuleType("comtypes")
     comtypes.CoInitialize = initialize
@@ -277,4 +279,5 @@ def test_inventory_prepares_com_for_the_calling_thread(monkeypatch, other_apartm
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
     assert collect_native_capture_endpoint_inventory() == []
-    assert events == (["init", "read"] if other_apartment else ["init", "read", "uninit"])
+    expected = {"": ["init", "read", "uninit"], "other apartment": ["init", "read"], "failure": ["init"]}
+    assert events == expected[problem]

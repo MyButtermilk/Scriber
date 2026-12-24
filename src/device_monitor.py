@@ -14,6 +14,7 @@ from typing import Any
 from loguru import logger
 
 from src.audio_devices import InputDeviceInventory, normalize_device_name, sounddevice_available
+from src.runtime.com_apartment import load_comtypes
 
 # Keep public overrides for embedded runtimes. Only the monitor worker imports PortAudio.
 HAS_SOUNDDEVICE = sounddevice_available()
@@ -641,6 +642,7 @@ class DeviceMonitor:
             return False
         if self._pycaw_audio_utilities is None:
             try:
+                load_comtypes()
                 from pycaw.callbacks import MMNotificationClient  # type: ignore
                 from pycaw.pycaw import AudioUtilities  # type: ignore
 
@@ -659,8 +661,7 @@ class DeviceMonitor:
         if not self._load_native_notifications():
             return
         try:
-            import comtypes  # type: ignore
-
+            comtypes = load_comtypes()
             self._comtypes_module = comtypes
             comtypes.CoInitialize()
             self._com_initialized = True

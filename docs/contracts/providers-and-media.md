@@ -431,6 +431,9 @@ Validate accepted authentication with a real download before reporting sign-in r
   Frozen OpenRouter work on version 2 or 1.5 retains its exact capability and request model.
   All new file/YouTube and buffered live uploads use MP3 regardless of duration.
   Non-MP3 imports and live WAV spools use mono 64-kbit/s MP3 before upload.
+  A capture-time file is optional. An error while Scriber reads it selects the
+  PCM fallback, and an error while Scriber closes it never discards a finished
+  text or repeats a paid request.
   A dictation that fits one request reuses the evidence of its capture-time MP3;
   every other MP3 is probed before it is planned or sent.
   The 2.5 route reserves 4,096 bytes for JSON fields before budgeting for base64.
@@ -572,9 +575,11 @@ Validate accepted authentication with a real download before reporting sign-in r
   VAD frames to trigger ONNX recognition. Long files and Live Mic dictations
   beyond five minutes flush each completed chunk and preserve every sample.
   Cohere splits audio into clips of up to 30 seconds anyway, so its dictations
-  recognize each full clip while the user still speaks. Text is still
-  inserted only after stop. A stop during such a clip keeps the remaining audio
-  and its order.
+  recognize each full clip while the user still speaks. A stop during such a
+  clip keeps the remaining audio and its order. A dictation delivers one joined
+  final after stop, because consumers drop a repeated final and equal words in
+  two clips are real speech. If one clip fails, it delivers only the error:
+  a part of the text must never be inserted.
   The service looks for a quiet 100 ms interval in the last ten seconds to
   reduce cuts inside words. Cancellation and the skip flag discard the buffer
   without inference. StartFrame preloads only an installed model. The stop

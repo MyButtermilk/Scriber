@@ -221,8 +221,10 @@ class _MeetingFinalizerAudioMixin:
         return destination
 
     async def _prepare_microphone_track(self, meeting_id: str) -> dict[str, PreparedMeetingTrack]:
-        raw = await asyncio.to_thread(self._validated_chunks, meeting_id, "microphone")
-        clean = await asyncio.to_thread(self._validated_chunks, meeting_id, "mic_clean")
+        # These workers move and write files. A retry or a deletion may start only
+        # after they have ended, so a cancellation waits for them.
+        raw = await to_thread_cancellation_barrier(self._validated_chunks, meeting_id, "microphone")
+        clean = await to_thread_cancellation_barrier(self._validated_chunks, meeting_id, "mic_clean")
         if not raw and not clean:
             return {}
         gaps = await asyncio.to_thread(self.store.audio_gaps, meeting_id) if raw and clean else []
@@ -232,7 +234,7 @@ class _MeetingFinalizerAudioMixin:
         return {source: replace(track, input_sources=inputs)}
 
     async def _prepare_system_track(self, meeting_id: str) -> dict[str, PreparedMeetingTrack]:
-        chunks = await asyncio.to_thread(self._validated_chunks, meeting_id, "system")
+        chunks = await to_thread_cancellation_barrier(self._validated_chunks, meeting_id, "system")
         return {"system": await self._prepare_lossless_track(meeting_id, "system", chunks)} if chunks else {}
 
     def _has_room_for_two_pcm_tracks(self) -> bool:
@@ -263,18 +265,18 @@ class _MeetingFinalizerAudioMixin:
         chunks: list[dict[str, Any]],
     ) -> PreparedMeetingTrack:
         """Publish a verified FLAC working track and drop its full PCM copy."""
-        wav_path, duration_ms, timeline_origin_ms = await asyncio.to_thread(
+        wav_path, duration_ms, timeline_origin_ms = await to_thread_cancellation_barrier(
             self._concatenate_wav,
             meeting_id,
             source,
             chunks,
         )
-        expected = await asyncio.to_thread(self._pcm_wav_fingerprint, wav_path)
+        expected = await to_thread_cancellation_barrier(self._pcm_wav_fingerprint, wav_path)
         track = await self._verified_working_flac(
             wav_path, wav_path.with_name(f"{source}.work.flac"), duration_ms, timeline_origin_ms, expected
         )
         # Checkpoint WAVs remain available until canonical readiness.
-        await asyncio.to_thread(wav_path.unlink)
+        await to_thread_cancellation_barrier(wav_path.unlink)
         return track
 
     async def _verified_working_flac(

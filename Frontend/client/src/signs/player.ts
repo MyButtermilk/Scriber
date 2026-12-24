@@ -54,6 +54,11 @@ export class SignPlayer {
   /** Dark strings on a light panel instead of bright ones on a dark one. */
   private day = false;
   private onScreen = true;
+  /** Sound from before this moment is over, even if its source still holds it. */
+  private since = -Infinity;
+  private asleep = false;
+  /** What the last frame showed with reduced motion. */
+  private still = "";
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -98,6 +103,8 @@ export class SignPlayer {
     if (density !== this.geometry.density) {
       this.geometry = signGeometry(this.geometry.sign, density);
       this.strings = new SignStrings(this.geometry);
+      // An open sign stays open, also when no sound asks for another frame.
+      this.strings.update(this.open, this.time, this.voiceTrail.slots, this.othersTrail.slots, 0, this.reduced);
     }
     this.hairline = (0.5 * ratio) / this.scale;
     // Setting the size clears the canvas, so paint before the browser does.
@@ -147,9 +154,18 @@ export class SignPlayer {
     this.awake();
   }
 
+  private get reduced() {
+    return this.calm?.matches ?? false;
+  }
+
   /** What was heard before a pause must not appear after it. */
   private readonly awake = () => {
-    if (this.onScreen && !document.hidden) return this.wake();
+    if (this.onScreen && !document.hidden) {
+      if (this.asleep) this.since = performance.now();
+      this.asleep = false;
+      return this.wake();
+    }
+    this.asleep = true;
     this.voiceTrail.reset();
     this.othersTrail.reset();
     this.strings.still();
@@ -158,6 +174,7 @@ export class SignPlayer {
   update(state: SignState) {
     const { listening, progress } = this.state;
     this.state = state;
+    if (state.listening && !listening) this.since = performance.now();
     if (listening !== state.listening || progress !== state.progress) this.wake();
   }
 
@@ -198,12 +215,19 @@ export class SignPlayer {
       this.frame = requestAnimationFrame(this.draw);
       return;
     }
-    const calm = this.calm?.matches ?? false;
+    const calm = this.reduced;
     const interval = calm ? CALM_FRAME_MS : FRAME_MS;
     this.nextFrame += (Math.floor((deadline - this.nextFrame) / interval) + 1) * interval;
     const delta = Math.min(100, Math.max(0, now - this.lastFrame));
     this.lastFrame = now;
     if (this.advance(now, delta, calm)) this.frame = requestAnimationFrame(this.draw);
+    if (calm) {
+      // Without motion only a visible change of the light needs another frame.
+      const lights = [this.voiceTrail.level, this.othersTrail.level].map((level) => Math.ceil(level * 50));
+      const still = [this.open, this.work, this.shown, ...lights].join();
+      if (still === this.still) return;
+      this.still = still;
+    } else this.still = "";
     this.paint();
   };
 
@@ -249,9 +273,12 @@ export class SignPlayer {
       this.voiceTrail.reset();
       this.othersTrail.reset();
     }
-    const heard = !closed && this.voiceTrail.advance(active ? (this.voice?.read(now) ?? 0) : 0, now, delta, calm);
+    const heard =
+      !closed && this.voiceTrail.advance(active ? (this.voice?.read(now, this.since) ?? 0) : 0, now, delta, calm);
     const answered =
-      this.others && !closed ? this.othersTrail.advance(active ? this.others.read(now) : 0, now, delta, calm) : false;
+      this.others && !closed
+        ? this.othersTrail.advance(active ? this.others.read(now, this.since) : 0, now, delta, calm)
+        : false;
     this.strings.update(this.open, this.time, this.voiceTrail.slots, this.othersTrail.slots, seconds, calm);
     return (
       opening ||
@@ -314,7 +341,8 @@ export class SignPlayer {
       ctx.fill();
       ctx.globalCompositeOperation = "source-over";
     }
-    const level = Math.max(this.voiceTrail.level, this.othersTrail.level) * Math.min(1, this.open);
+    // With reduced motion the strings grow brighter and nothing changes its size.
+    const level = this.reduced ? 0 : Math.max(this.voiceTrail.level, this.othersTrail.level) * Math.min(1, this.open);
     for (const { core: shape, path } of this.cores) {
       const { x, y, radius = 100, ring } = shape;
       const size = 1 + ((radius || (ring ?? 0)) > 70 ? 0.08 : 0.22) * level;
@@ -366,6 +394,8 @@ export class SignPlayer {
     const { band, start, rows, columns, spans } = ribbon;
     const last = start + (rows - 1) * columns;
     const solid = band.strings === 0;
+    const film = this.day ? 0.36 : 0.42;
+    const glow = this.reduced ? (ribbon.others ? this.othersTrail : this.voiceTrail).level : 0;
     if (contact) {
       if (to - from > 8) {
         // Only what is already drawn receives the shade, never the background.
@@ -397,7 +427,7 @@ export class SignPlayer {
       ctx.beginPath();
       this.outline(ribbon, a, b);
       ctx.fillStyle = solid ? paint.string : paint.film;
-      ctx.globalAlpha = solid ? 1 : this.day ? 0.36 : 0.42;
+      ctx.globalAlpha = solid ? 1 : film + (0.95 - film) * glow;
       ctx.fill();
       if (solid) continue;
       ctx.strokeStyle = paint.string;
@@ -406,7 +436,7 @@ export class SignPlayer {
         ctx.beginPath();
         for (let row = part * group; row < Math.min(rows, (part + 1) * group); row++)
           this.row(edge + row * inwards, a, b, from, to);
-        ctx.globalAlpha = FALL[part];
+        ctx.globalAlpha = FALL[part] + (1 - FALL[part]) * glow;
         ctx.stroke();
       }
       ctx.beginPath();

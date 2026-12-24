@@ -223,7 +223,8 @@ describe("File transcription recovery", () => {
     const files = ["/api/transcripts", { type: "file", q: "test", infinite: true }];
     const other = ["/api/transcripts", { type: "youtube", q: "test" }];
     const search = ["/api/transcripts", { q: "test", limit: 5 }];
-    for (const key of [detail, files, other, search]) client.setQueryData(key, "cached");
+    for (const key of [detail, other, search]) client.setQueryData(key, "cached");
+    client.setQueryData(files, { pages: [], pageParams: [] });
     const button = screen.getByRole("button", { name: "Delete transcript Test.wav" });
     request.mockResolvedValueOnce(Response.json({ success: false, message: "Still busy" }));
     fireEvent.click(button);
@@ -249,8 +250,8 @@ describe("File transcription recovery", () => {
     request.mockResolvedValueOnce(new Response(null, { status: 204 }));
     fireEvent.click(button);
     fireEvent.click(button);
-    await waitFor(() => expect(client.getQueryData(detail)).toBeUndefined());
-    expect(client.getQueryState(files)?.isInvalidated).toBe(true);
+    await waitFor(() => expect(client.getQueryState(files)?.isInvalidated).toBe(true));
+    expect(client.getQueryData(detail)).toBeUndefined();
     expect(client.getQueryState(search)?.isInvalidated).toBe(true);
     expect(client.getQueryState(other)?.isInvalidated).toBe(false);
   });

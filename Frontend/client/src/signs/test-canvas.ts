@@ -5,6 +5,7 @@ export function stubSignCanvas({ reduced = false } = {}) {
   let clock = 1_000;
   let id = 0;
   let frame: number[] = [];
+  let light = 0;
   let paints = 0;
   const pending = new Map<number, FrameRequestCallback>();
   const gradient = { addColorStop() {} };
@@ -13,7 +14,11 @@ export function stubSignCanvas({ reduced = false } = {}) {
     createRadialGradient: () => gradient,
     clearRect() {
       frame = [];
+      light = 0;
       paints++;
+    },
+    stroke() {
+      light += Number(known.globalAlpha);
     },
     quadraticCurveTo(x: number, y: number) {
       frame.push(Math.round(x * 10) / 10, Math.round(y * 10) / 10);
@@ -28,9 +33,10 @@ export function stubSignCanvas({ reduced = false } = {}) {
       arc() {}
     },
   );
+  const media = new Map<string, () => void>();
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: reduced && query.includes("prefers-reduced-motion"),
-    addEventListener: vi.fn(),
+    addEventListener: (_: string, run: () => void) => void media.set(query, run),
     removeEventListener: vi.fn(),
   }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as never);
@@ -61,6 +67,10 @@ export function stubSignCanvas({ reduced = false } = {}) {
     wait(milliseconds: number) {
       clock += milliseconds;
     },
+    /** Reports a change of a media query to the sign. */
+    report(query: string) {
+      media.get(query)?.();
+    },
     get scheduled() {
       return pending.size;
     },
@@ -70,6 +80,10 @@ export function stubSignCanvas({ reduced = false } = {}) {
     /** All curve points of the latest frame. */
     get strings() {
       return frame.join();
+    },
+    /** How bright the strings of the latest frame are, all together. */
+    get light() {
+      return light;
     },
   };
 }

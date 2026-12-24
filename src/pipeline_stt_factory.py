@@ -987,6 +987,7 @@ class _ScriberPipelineSttFactoryMixin:
                 # Cohere splits every recording into clips of up to 30 seconds. In a
                 # dictation, recognize each full clip while the user still speaks.
                 max_buffer_secs=30 if for_file or model_name == cohere.MODEL_ID else 300,
+                one_result=not for_file,
             )
 
         else:

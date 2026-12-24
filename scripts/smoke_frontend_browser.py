@@ -10517,9 +10517,11 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
                     const disc = card.querySelector('.recorder-disc')?.getBoundingClientRect();
                     const model = card.querySelector('.recorder-pref-full');
                     const preview = card.querySelector('.recorder-text');
-                    const ok = disc && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
+                    const action = card.querySelector('.recorder-action'), hint = card.querySelector('.recorder-shortcut');
+                    const gap = hint && hint.getBoundingClientRect().top - action.getBoundingClientRect().bottom;
+                    const ok = disc && (gap === null || gap >= 0) && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
                       ? !model : model?.textContent.includes('Microsoft MAI'));
-                    return {{ok, height:rect.height, buttonY:disc?.top-rect.top,
+                    return {{ok, gap, height:rect.height, buttonY:disc?.top-rect.top,
                       wrapped:model && model.offsetHeight > 1.5 * parseFloat(getComputedStyle(model).lineHeight),
                       scrollable:preview.scrollHeight > preview.clientHeight, previewHeight:preview.clientHeight}};
                 }})()""",

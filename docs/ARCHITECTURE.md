@@ -2369,8 +2369,9 @@ is the only local STT provider exposed in Settings; full NeMo/Torch remains
 excluded from the standard sidecar because it would dominate installer size.
 ONNX file jobs decode media to mono PCM and feed the buffered service in
 bounded 30-second chunks; Live Mic uses five-minute chunks. Each completed
-chunk ends in the quietest 100 ms of its last 10 seconds and emits a final
-transcript frame, and the terminal frame flushes the remainder. This path does
+chunk ends in the quietest 100 ms of its last 10 seconds, and the terminal
+frame flushes the remainder. File jobs emit one final transcript frame per
+chunk, a dictation joins them into one after stop. This path does
 not rely on the removed Pipecat transport-level VAD hook and does not discard
 earlier audio from long files or dictations when the buffer limit is reached.
 
