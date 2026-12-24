@@ -473,4 +473,3 @@ async def test_mp3_frame_index_matches_ffprobe_and_fails_closed_on_corrupt_bytes
     monkeypatch.setattr(audio, "_scan_mp3_frames", lambda _path: None)
     fallback_manifest = await audio.plan_mp3_audio_parts(recording, max_audio_bytes=maximum)
     assert fast_manifest == fallback_manifest
-
