@@ -246,12 +246,16 @@ async def test_gemini_and_meta_realtime_detach_close_handshake():
         async def send_str(self, raw: str) -> None:
             payload = json.loads(raw)
             if "setup" in payload:
-                await self._queue.put(aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"setupComplete": {}}), None))
+                await self._queue.put(
+                    aiohttp.WSMessage(aiohttp.WSMsgType.TEXT, json.dumps({"setupComplete": {}}), None)
+                )
             elif payload == {"realtimeInput": {"audioStreamEnd": True}}:
                 await self._queue.put(
                     aiohttp.WSMessage(
                         aiohttp.WSMsgType.TEXT,
-                        json.dumps({"serverContent": {"inputTranscription": {"text": "Gemini text", "finished": True}}}),
+                        json.dumps(
+                            {"serverContent": {"inputTranscription": {"text": "Gemini text", "finished": True}}}
+                        ),
                         None,
                     )
                 )

@@ -724,9 +724,7 @@ class ModulateRealtimeSTTService(FrameProcessor):
                             except asyncio.CancelledError:
                                 raise
                             except Exception as exc:
-                                logger.debug(
-                                    f"Modulate session cleanup warning: {redact_modulate_error(exc, api_key)}"
-                                )
+                                logger.debug(f"Modulate session cleanup warning: {redact_modulate_error(exc, api_key)}")
 
                     if (ws and not ws.closed) or (owned_session and not owned_session.closed):
                         await close_transport_in_background(

@@ -209,6 +209,7 @@ Windows 11 workstation, using synthetic capture (no microphone or camera opened)
 | Rust audio worker `prewarmStart`, warm cache median of 7 | 106.0 ms | 29.5 ms |
 | First cold `captureStart` before OS/EDR cache, one run | 1,083.7 ms | 1.0 ms |
 | Streaming stop after final text (120 ms close RTT, median of 7): Modulate / Smallest / Soniox / Gemini | 123.9 / 124.0 / 124.0 / 140.0 ms | 0.3 / 0.2 / 0.3 / 15.0 ms |
+| HTTP upload after stop with 50 ms WAN RTT TLS 1.3 (cold vs prewarmed socket, median of 7) | 155.1 ms | 63.2 ms |
 
 - The Tauri shell keeps one idle `scriber-audio-sidecar --stdio` standby worker ready without
   sending any audio command (~1.94 MB private bytes, 0% CPU, exits with code 0 on `stdin` EOF).
@@ -220,6 +221,12 @@ Windows 11 workstation, using synthetic capture (no microphone or camera opened)
   supervisor instead of delaying post-processing or deferred insertion for a remote close RTT
   (or up to 2–30 s on a stalled close). Shutdown drains all pending closes before closing the
   shared HTTP transport. Measured with local fake WebSockets, not real provider connections.
+- Unauthenticated empty `OPTIONS` prewarming and keep-warm renewal now cover the remaining HTTP
+  STT routes (regional Soniox async, Mistral, AssemblyAI, Gemini STT, Gladia async, Smallest
+  async, Modulate async, Meta async, configured Speechmatics batch) plus Meta and OpenAI
+  post-processing; OpenAI SDK calls reuse one loop-bound `DefaultAsyncHttpxClient` pool across
+  dictations and close it at shutdown. Measured with a local TLS 1.3 server behind a 50 ms RTT
+  proxy, not real provider endpoints.
 
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%

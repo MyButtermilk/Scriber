@@ -139,6 +139,13 @@ Validate accepted authentication with a real download before reporting sign-in r
 - Direct aiohttp provider calls created by the production controller share one
   `ProviderHttpTransport` on the owning asyncio event loop. Keep its bounded
   Happy-Eyeballs/DNS/connection pool and close it during backend shutdown.
+  Live Mic recording prewarms and renews unauthenticated empty `OPTIONS`
+  sockets for all HTTP STT upload routes (including regional Soniox async,
+  Mistral, AssemblyAI, Gemini STT, Gladia async, Smallest async, Modulate
+  async, Meta async, and configured Speechmatics batch endpoints) and cloud
+  post-processing routes (including Meta and OpenAI's loop-bound shared
+  `DefaultAsyncHttpxClient`, which keeps idle sockets for 120 s instead of
+  the SDK's five and also closes during backend shutdown).
   Diagnostics may retain only a bounded provider label, opaque flow id, hashed
   origin, connection/DNS outcome, chunk counts, and timings; never URL paths,
   queries, headers, filenames, request bodies, or transcripts. Once
