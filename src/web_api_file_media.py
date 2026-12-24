@@ -828,6 +828,7 @@ class _WebApiFileMediaMixin:
             provider=provider,
             language=_wa().Config.LANGUAGE or "auto",
         )
+        _wa()._preload_scriber_pipeline_runtime()
         return FileUploadPlan(
             route=route,
             limits=file_upload_limits(provider, source_is_video=source_is_video),
@@ -1177,6 +1178,8 @@ class _WebApiFileMediaMixin:
         recovered_content = await self._recover_bound_provider_result(rec, route)
         if recovered_content is not None:
             return recovered_content
+        # A resumed job has no upload that already started this.
+        _wa()._preload_scriber_pipeline_runtime()
         if frozen_route is not None and _wa().supports_direct_file_upload(provider):
             if not route.provider_audio_capability_id:
                 raise ValueError("The frozen provider/model route has no verified batch audio capability.")

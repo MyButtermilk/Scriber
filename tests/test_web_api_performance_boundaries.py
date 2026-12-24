@@ -1,6 +1,8 @@
 import asyncio
+import sys
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -103,6 +105,69 @@ async def test_cancelled_file_pipeline_construction_waits_and_cleans_up(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(build_task, timeout=1.0)
     assert pipeline.stop_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_pipeline_preload_runs_once_off_loop_and_the_factory_joins_it(monkeypatch):
+    import_started = threading.Event()
+    finish_import = threading.Event()
+    import_threads: list[int] = []
+    pipeline = _UnstartedPipeline()
+
+    class ColdPipelineModule:
+        _AnalyzerCache = SimpleNamespace(discard_vad_cache=lambda: None)
+
+        @staticmethod
+        def invalidate_mic_device_resolution_cache():
+            return None
+
+        @property
+        def ScriberPipeline(self):
+            import_threads.append(threading.get_ident())
+            import_started.set()
+            assert finish_import.wait(timeout=5.0)
+            return lambda **_kwargs: pipeline
+
+    monkeypatch.setattr(web_api, "ScriberPipeline", None)
+    monkeypatch.setattr(web_api, "_invalidate_mic_device_resolution_cache_impl", None)
+    monkeypatch.setattr(web_api, "_discard_vad_cache_impl", None)
+    monkeypatch.setitem(sys.modules, "src.pipeline", ColdPipelineModule())
+
+    web_api._preload_scriber_pipeline_runtime()
+    assert await asyncio.to_thread(import_started.wait, 5.0)
+    web_api._preload_scriber_pipeline_runtime()
+    build = asyncio.create_task(web_api._create_scriber_pipeline_off_loop(service_name="test"))
+    await asyncio.sleep(0.02)
+    assert not build.done()
+
+    finish_import.set()
+    assert await asyncio.wait_for(build, timeout=5.0) is pipeline
+    web_api._preload_scriber_pipeline_runtime()
+    assert len(import_threads) == 1
+    assert import_threads[0] != threading.get_ident()
+
+
+@pytest.mark.asyncio
+async def test_failed_pipeline_preload_stays_silent_and_the_factory_reports_the_error(monkeypatch):
+    attempts: list[int] = []
+    attempted = threading.Event()
+
+    def fail():
+        attempts.append(threading.get_ident())
+        attempted.set()
+        raise RuntimeError("damaged runtime")
+
+    monkeypatch.setattr(web_api, "ScriberPipeline", None)
+    monkeypatch.setattr(web_api, "_load_scriber_pipeline_runtime", fail)
+    unhandled: list[dict] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    web_api._preload_scriber_pipeline_runtime()
+    assert await asyncio.to_thread(attempted.wait, 5.0)
+    with pytest.raises(RuntimeError, match="damaged runtime"):
+        await web_api._create_scriber_pipeline_off_loop(service_name="test")
+    assert len(attempts) == 2
+    assert unhandled == []
 
 
 @pytest.mark.asyncio

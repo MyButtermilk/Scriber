@@ -345,6 +345,24 @@ def _load_scriber_pipeline_runtime() -> Any:
     return ScriberPipeline
 
 
+def _preload_scriber_pipeline_runtime() -> None:
+    """Start the cold import beside earlier local work of a File, YouTube or Meeting job.
+
+    This only warms the cache. The factory joins a running import and repeats a
+    failed one, so the job reports the error at its usual place.
+    """
+    if ScriberPipeline is not None or _pipeline_runtime_import_lock.locked():
+        return
+
+    def load() -> None:
+        try:
+            _load_scriber_pipeline_runtime()
+        except Exception as exc:
+            logger.debug("Pipeline preload failed ({})", type(exc).__name__)
+
+    asyncio.get_running_loop().run_in_executor(None, load)
+
+
 def _create_scriber_pipeline(*args: Any, **kwargs: Any) -> Any:
     """Load the heavy Pipecat-backed pipeline only when transcription needs it."""
     pipeline_class = _load_scriber_pipeline_runtime()

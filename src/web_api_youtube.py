@@ -607,6 +607,7 @@ class _WebApiYoutubeMixin:
         provider_result_attempt_id = ""
         provider_request_fence_persisted = False
         try:
+            _wa()._preload_scriber_pipeline_runtime()
             audio_path = await self._youtube_audio_source(rec, provider, out_dir)
             workflow_phase = "preparing"
             rec.step = "Preparing transcription..."
