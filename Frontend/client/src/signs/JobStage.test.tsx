@@ -73,6 +73,12 @@ it("keeps the last measurement when the connection drops or a job ends", () => {
   act(() => feed.clear("job"));
   expect(shown.progress).toBe(0.8);
   expect(pushes).not.toHaveBeenCalled();
+  // A search in the history recreates the list of jobs meanwhile.
+  show([{ ...job }]);
+  expect(shown.progress).toBe(0.8);
+  // Another attempt of the same job starts from the beginning.
+  show([{ ...job, processingStartedAt: "2026-12-24T11:00:00.000Z" }]);
+  expect(shown.progress).toBe(0);
   show([]);
   expect(shown.progress).toBeNull();
 });

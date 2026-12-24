@@ -351,8 +351,8 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     lastJump.current = focusTarget;
     if (isLive && !filtering) setFollowLatest(false);
     scrollToSegment(focusTarget.id);
-    // A citation disappears with its view. Continue at the passage, but never
-    // take the focus from a search field or a button that is still there.
+    // Continue at the passage, also when the citation disappeared with its
+    // view, but never take the focus from where the user moved it meanwhile.
     // The page around the transcript scrolls as well. Rows are measured as they
     // appear, so repeat the reveal until the passage has settled.
     let attempts = 0;
@@ -363,7 +363,8 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
       const row = scrollRef.current?.querySelector<HTMLElement>(".meeting-segment[data-requested]");
       if (row) {
         if (focusTarget.reveal) row.scrollIntoView?.({ block: "center" });
-        if (!document.activeElement || document.activeElement === document.body) row.focus({ preventScroll: true });
+        const focused = document.activeElement;
+        if (!focused || focused === document.body || focused === focusTarget.from) row.focus({ preventScroll: true });
         const next = row.getBoundingClientRect().top;
         settled = Math.abs(next - top) < 1 ? settled + 1 : 0;
         top = next;

@@ -62,9 +62,11 @@ Already implemented and should not be regressed:
   recording. The loop only appends PCM to a bounded queue. That thread reaps its
   child, also when the launch returns only after stop. After stop, wait at most
   three seconds for the encoder: the shortest stop budget is twelve seconds and
-  must still hold the PCM fallback and the provider. Encoded speech lives in
+  must still hold the PCM fallback and the provider. A block that the encoder
+  did not take ends the candidate: a recording with a gap must never be
+  uploaded. Encoded speech and the files of one provider upload live in
   `scriber-capture` below the temporary directory. Remove leftovers by their
-  exact file name and age, during startup maintenance and after a recording.
+  exact name and age, during startup maintenance and after a recording.
 - Do not write Pipecat's DEBUG records or a third copy of the log during normal
   use. An explicit `SCRIBER_LOG_LEVEL` restores both.
 - Cached VAD/analyzer setup. Keep `SileroVADAnalyzer`, `LocalSmartTurnAnalyzerV3`,
