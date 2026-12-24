@@ -544,12 +544,13 @@ bytes.
    provider retries. The ordinary summary budget remains 240 seconds and is not
    widened for File, YouTube, chat, or other text generation.
    Every REST and live WebSocket segment carries `startMs`, `endMs`, and the
-   derived `durationMs`. Transcript rows and AI citations always seek the
-   complete playback-mix asset. Offsets at or above one
+   derived `durationMs`. Transcript timestamps always seek the
+   complete playback-mix asset. An AI citation shows its passage in the transcript
+   without starting playback. Offsets at or above one
    hour render as unambiguous `H:MM:SS`; each row exposes start, end, and duration
-   while retaining click-to-seek. Analysis citations render as stable
-   alphabetical chips plus the canonical audio start offset instead of exposing
-   internal segment ids. Anonymous technical speaker ids similarly render as
+   while retaining click-to-seek. Analysis citations render as the
+   canonical start offset instead of exposing internal segment ids. Citations of one
+   entry that share an offset add their stable alphabetical label. Anonymous technical speaker ids similarly render as
    localized `Speaker A`, `Speaker B`, and so on until the user assigns a name.
    Speaker-identification previews expand short
    utterances with surrounding mix context to a five-to-eight-second window.

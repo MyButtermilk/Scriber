@@ -136,21 +136,27 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 ).map((option) => {
                   const selected = meetingTranscriptionMode === option.value;
                   return (
-                    <button
+                    <label
                       key={option.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      onClick={() => void updateMeetingPreferences({ meetingTranscriptionMode: option.value })}
                       className={cn(
-                        "rounded-xl px-3.5 py-3 text-left outline-none transition-[background-color,box-shadow,transform] duration-150 focus-visible:ring-2 focus-visible:ring-primary/60 active:scale-[0.99]",
+                        "flex cursor-pointer flex-col rounded-xl px-3.5 py-3 text-left transition-[background-color,box-shadow] duration-150 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-ring",
                         selected
-                          ? "bg-primary/[0.08] ring-1 ring-inset ring-primary/60"
+                          ? "bg-primary/[0.08] ring-1 ring-inset ring-primary"
                           : "bg-muted/65 ring-1 ring-inset ring-border/80 hover:bg-muted",
                       )}
                     >
-                      <span className="flex items-start justify-between gap-3">
-                        <span className="text-xs font-semibold text-foreground">{option.title}</span>
+                      <span className="flex items-start gap-2.5">
+                        <input
+                          type="radio"
+                          name="meeting-transcription-mode"
+                          value={option.value}
+                          checked={selected}
+                          onChange={() => void ctrl.selectMeetingTranscriptionMode(option.value)}
+                          className="mt-px h-4 w-4 shrink-0 cursor-pointer accent-primary outline-none"
+                        />
+                        <span className="min-w-0 flex-1 text-xs font-semibold leading-[1.125rem] text-foreground">
+                          {option.title}
+                        </span>
                         <Badge variant="outline" className="shrink-0 text-ui-micro">
                           {option.badge}
                         </Badge>
@@ -158,10 +164,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       <span className="mt-1.5 block text-ui-micro leading-4 text-muted-foreground">
                         {option.description}
                       </span>
-                      <span className="mt-2 block font-mono text-ui-micro font-semibold text-foreground">
+                      <span className="mt-auto block pt-2 text-ui-caption font-semibold tabular-nums text-foreground">
                         {formatMeetingHourlyCost(option.cost, localeTag, t)}
                       </span>
-                    </button>
+                    </label>
                   );
                 })}
               </div>
@@ -180,7 +186,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 <p className="text-xs font-semibold text-foreground">
                   {meetingTranscriptionMode === "live_final" ? "Soniox Realtime" : t("Off")}
                 </p>
-                <p className="font-mono text-ui-micro text-muted-foreground">
+                <p className="text-ui-micro text-muted-foreground">
                   {meetingTranscriptionMode === "live_final" ? ctrl.sonioxRealtimeModel : t("No live provider cost")}
                 </p>
               </div>
@@ -291,7 +297,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   )}
                 </p>
                 {finalAvailable && (
-                  <p className="mt-1.5 font-mono text-ui-micro text-muted-foreground">
+                  <p className="mt-1.5 text-ui-micro leading-4 text-muted-foreground">
                     {localFinal ? localName : selectedMeetingFinalOption.model}.{" "}
                     {selectedMeetingFinalOption.nativeDiarization
                       ? t("Includes speaker names and exact timing.")
@@ -309,7 +315,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 <div className="mt-2.5 grid gap-1 border-t border-border pt-2.5 text-ui-micro sm:grid-cols-3">
                   <span className="text-muted-foreground">
                     {t("During meeting")}{" "}
-                    <strong className="block font-mono font-semibold text-foreground">
+                    <strong className="block text-ui-caption font-semibold tabular-nums text-foreground">
                       {formatMeetingHourlyCost(
                         meetingTranscriptionMode === "live_final" ? meetingCostEstimate?.livePreviewPerMeetingHour : 0,
                         localeTag,
@@ -319,13 +325,13 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   </span>
                   <span className="text-muted-foreground">
                     {t("After meeting")}{" "}
-                    <strong className="block font-mono font-semibold text-foreground">
+                    <strong className="block text-ui-caption font-semibold tabular-nums text-foreground">
                       {formatMeetingHourlyCost(finalOnlyHourlyCost, localeTag, t)}
                     </strong>
                   </span>
                   <span className="text-muted-foreground">
                     {t("Estimated total")}{" "}
-                    <strong className="block font-mono font-semibold text-primary">
+                    <strong className="block text-ui-caption font-semibold tabular-nums text-primary">
                       {formatMeetingHourlyCost(
                         meetingTranscriptionMode === "live_final" ? ctrl.liveAndFinalHourlyCost : finalOnlyHourlyCost,
                         localeTag,
@@ -417,7 +423,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     )}
                   </div>
                   {diarizationComponent?.installed && (
-                    <p className="mt-2 font-mono text-ui-micro text-muted-foreground">
+                    <p className="mt-2 text-ui-micro tabular-nums text-muted-foreground">
                       {t("v{{version}} · {{size}} MB installed locally", {
                         version: diarizationComponent.version,
                         size: formatNumber(diarizationComponent.byteSize / 1_048_576, {
@@ -875,7 +881,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
               )}
               {outlookQuery.data?.lastSyncAt && (
                 <p
-                  className="mt-1.5 font-mono text-ui-micro text-muted-foreground"
+                  className="mt-1.5 text-ui-micro leading-4 text-muted-foreground"
                   title={formatTimestamp(outlookQuery.data.lastSyncAt).title}
                 >
                   {t("Last sync ·")} {formatTimestamp(outlookQuery.data.lastSyncAt).label}

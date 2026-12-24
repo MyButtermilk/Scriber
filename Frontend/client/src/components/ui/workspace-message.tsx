@@ -2,8 +2,25 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 
-const waveform =
-  "M2 32v.1 M9 29v6 M16 32v.1 M23 25v14 M30 19v26 M37 28v8 M44 10v44 M51 23v18 M58 16v32 M65 25v14 M72 30v4 M79 28v8";
+/** One half of the live sign as plain lines. The signs themselves are part of
+ * the pages, and this screen has to appear before any page is loaded. */
+function strings(count: number, upper: number[], lower: number[]) {
+  return Array.from({ length: count }, (_, index) => {
+    const at = upper.map((value, i) => Math.round(value + ((lower[i] - value) * index) / (count - 1)));
+    const [x, y, ax, ay, bx, by, cx, cy, dx, dy, ex, ey, fx, fy] = at;
+    return `M${x} ${y}C${ax} ${ay} ${bx} ${by} ${cx} ${cy}S${dx} ${dy} ${ex} ${ey}L${fx} ${fy}`;
+  }).join("");
+}
+const far = strings(
+  8,
+  [-77, 360, 154, 245, 230, 583, 426, 546, 545, 493, 600, 512, 612, 512],
+  [-77, 521, 100, 413, 230, 775, 465, 599, 580, 518, 600, 512, 612, 512],
+);
+const near = strings(
+  8,
+  [-77, 540, 111, 639, 192, 261, 396, 360, 500, 497, 600, 512, 612, 512],
+  [-77, 636, 184, 785, 238, 394, 434, 469, 572, 512, 600, 512, 612, 512],
+);
 
 interface WorkspaceMessageProps {
   title: string;
@@ -32,9 +49,13 @@ export function WorkspaceMessage({ title, description, icon: Icon, alert, childr
     >
       <div>
         <div className="workspace-state-art" aria-hidden="true">
-          <svg viewBox="0 0 260 64" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth="3.5">
-            <path d={waveform} />
-            <path transform="translate(260 64) rotate(180)" d={waveform} />
+          <svg viewBox="0 262 1536 500" fill="none" strokeWidth="5">
+            {[undefined, "rotate(180 768 512)"].map((turn) => (
+              <g key={turn ?? "left"} transform={turn}>
+                <path className="workspace-state-far" d={far} />
+                <path className="workspace-state-near" d={near} />
+              </g>
+            ))}
           </svg>
           {Icon ? (
             <Icon strokeWidth={1.7} className="workspace-state-icon" />

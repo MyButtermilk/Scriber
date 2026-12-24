@@ -962,6 +962,22 @@ it("marks failed recordings and never copies a legacy failure message as transcr
   expect(writeText).not.toHaveBeenCalled();
 });
 
+it("names the language of a dictation only where it differs from the interface", () => {
+  setHistoryViewport();
+  window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
+  const base = { type: "mic", status: "completed", date: "2026-10-06", duration: "0:12" } as const;
+  history.push(
+    { ...base, id: "same", title: "English words", language: "en" },
+    { ...base, id: "auto", title: "Detected words", language: "auto" },
+    { ...base, id: "other", title: "German words", language: "de" },
+  );
+  mount();
+  const meta = (title: string) => screen.getByRole("button", { name: title }).closest("article, .history-card")!;
+  expect(meta("German words")).toHaveTextContent("German");
+  expect(meta("English words").querySelectorAll(".history-meta > *")).toHaveLength(2);
+  expect(meta("Detected words").querySelectorAll(".history-meta > *")).toHaveLength(2);
+});
+
 it("keeps real words and replaces only empty or diagnostic previews in list history", () => {
   setHistoryViewport();
   window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");

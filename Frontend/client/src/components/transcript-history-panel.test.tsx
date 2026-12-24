@@ -77,6 +77,21 @@ describe("TranscriptHistoryPanel", () => {
     expect(container.querySelector(".transcript-history-reveal")).toHaveAttribute("aria-busy", "false");
   });
 
+  it("shows no count while the number of entries is still unknown", () => {
+    const { container, rerender } = render(panel({ isLoading: true, items: [], total: 0 }));
+    expect(container.querySelector(".transcription-history-toolbar")).not.toHaveTextContent(/\d/);
+    rerender(panel({ total: 12 }));
+    expect(container.querySelector(".transcription-history-toolbar")).toHaveTextContent("12");
+    // The former count does not answer a new search.
+    for (const pending of [
+      panel({ total: 12 }, { searchPending: true }),
+      panel({ total: 12, isPlaceholderData: true }),
+    ]) {
+      rerender(pending);
+      expect(container.querySelector(".transcription-history-toolbar")).not.toHaveTextContent("12");
+    }
+  });
+
   it("keeps previous rows mounted but inert while filtering", () => {
     const { rerender } = render(panel({}, { searchPending: true }));
     const action = screen.getByText("Transcript row");
@@ -228,6 +243,8 @@ describe("Local transcript history requests", () => {
     mountHistory(search);
     expect(await screen.findByRole("alert")).toHaveTextContent("500 characters");
     expect(screen.getByRole("searchbox")).toHaveValue(search);
+    // Nothing was searched, so there is no number of results.
+    expect(document.querySelector(".transcription-history-toolbar")).not.toHaveTextContent("0");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });

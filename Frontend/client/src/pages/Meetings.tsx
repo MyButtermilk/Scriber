@@ -145,7 +145,7 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
           <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
           <div>
             <p className="font-semibold">{t("Native meeting capture is not connected")}</p>
-            <p className="mt-0.5 opacity-80">
+            <p className="mt-0.5">
               {t(
                 "Meeting recording requires the installed Windows app and its private audio sidecar. History and notes remain available.",
               )}

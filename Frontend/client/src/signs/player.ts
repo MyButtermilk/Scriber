@@ -12,7 +12,7 @@ const TOLERANCE_MS = 1.5;
 const OPEN_SPRING = 150;
 const OPEN_DAMPING = 19;
 /** The strings lose light across a ribbon, away from its lit edge. */
-const FALL = [1, 0.8, 0.62, 0.46];
+const FALL = [1, 0.88, 0.75, 0.62];
 /** How far the shade of a ribbon reaches onto the one below. */
 const CONTACT = [26, 13];
 const INKS = ["near", "far", "spark", "core"] as const;
@@ -143,7 +143,7 @@ export class SignPlayer {
       };
       // Polished metal: a deep tone for most of the way, a narrow highlight.
       return this.day
-        ? { film: paint((value) => 0.5 + value * 0.5), string: paint((value) => 0.12 + 0.83 * value ** 1.25) }
+        ? { film: paint((value) => 0.45 + value * 0.4), string: paint((value) => 0.14 + 0.6 * value ** 1.25) }
         : { film: paint((value) => value * 0.6), string: paint((value) => 0.27 + 0.73 * value ** 1.5) };
     });
   }
@@ -399,7 +399,7 @@ export class SignPlayer {
     const { band, start, rows, columns, spans } = ribbon;
     const last = start + (rows - 1) * columns;
     const solid = band.strings === 0;
-    const film = this.day ? 0.14 : 0.3;
+    const film = this.day ? 0.36 : 0.42;
     const glow = this.reduced ? (ribbon.others ? this.othersTrail : this.voiceTrail).level : 0;
     if (contact) {
       if (to - from > 8) {

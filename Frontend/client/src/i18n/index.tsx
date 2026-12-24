@@ -200,7 +200,8 @@ export function formatRelativeDateLabel(
   const tag = LOCALE_TAGS[locale];
   const now = options.now ?? new Date();
   const withTime = options.time !== false;
-  const time = dateFormatter(tag, { hour: "2-digit", minute: "2-digit" }).format(date);
+  // "7:49 PM" is how a 12-hour time is written; "07:49" keeps its two digits.
+  const time = dateFormatter(tag, { hour: locale === "de" ? "2-digit" : "numeric", minute: "2-digit" }).format(date);
   const dayDelta = Math.round((startOfLocalDay(now) - startOfLocalDay(date)) / 86_400_000);
   if (dayDelta === 0 || dayDelta === 1 || dayDelta === -1) {
     // Tomorrow covers scheduled times such as the next update check.

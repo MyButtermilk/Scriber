@@ -28,6 +28,9 @@
   height: 1.125rem;
   color: hsl(var(--primary));
 }
+.podcast-overview .podcast-overview-failed {
+  color: hsl(var(--warning));
+}
 .podcast-overview [role="status"]:empty {
   display: none;
 }

@@ -467,7 +467,9 @@ export default function TranscriptDetail() {
   });
 
   const source = t(routeTitleSource(home));
-  const title = transcript.title || t("Transcript");
+  // A stored title such as "Live Mic 2026-12-23 22:57" only repeats the source and the date beside it.
+  const untitledDictation = transcript.type === "mic" && /^Live Mic(?: [\d-]+ [\d:]+)?$/.test(transcript.title);
+  const title = untitledDictation ? t("Dictation") : transcript.title || t("Transcript");
   const showOriginal = !accordionValue.includes("transcript") || accordionValue.includes("summary");
   const titleHeading = (
     <h1 className="reader-title" title={title}>

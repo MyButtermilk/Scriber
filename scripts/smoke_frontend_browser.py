@@ -1088,6 +1088,7 @@ class FrontendSmokeBackend:
                     "startMs": i * 6_000,
                     "endMs": i * 6_000 + base[i % 2]["durationMs"],
                     "text": f"{i + 1}. " + base[i % 2]["text"],
+                    "alignmentQuality": "estimated",
                 }
                 for i in range(260)
             ]
@@ -10544,7 +10545,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
                     const action = card.querySelector('.recorder-action'), hint = card.querySelector('.recorder-shortcut');
                     const gap = hint && hint.getBoundingClientRect().top - action.getBoundingClientRect().bottom;
                     const ok = disc && (gap === null || gap >= 0) && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
-                      ? !model : model?.textContent.includes('Microsoft MAI'));
+                      ? !model : model?.textContent.includes('Smallest AI'));
                     return {{ok, gap, height:rect.height, buttonY:disc?.top-rect.top,
                       wrapped:model && model.offsetHeight > 1.5 * parseFloat(getComputedStyle(model).lineHeight),
                       scrollable:preview.scrollHeight > preview.clientHeight, previewHeight:preview.clientHeight}};
@@ -10581,7 +10582,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     # Only the desktop shell renders the draggable title bar. Its left edge
     # must follow the actual navigation rail, including when zoom hides it.
     original_settings = backend.settings
-    backend.settings = dict(original_settings, defaultSttService="azure_mai", language="de")
+    backend.settings = dict(original_settings, defaultSttService="smallest", language="de")
     for width, route, ready in (
         (1280, "/meetings", ".meeting-stage"),
         (1280, "/", ".recorder-console"),

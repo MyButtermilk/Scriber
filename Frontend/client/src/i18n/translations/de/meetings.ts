@@ -191,6 +191,10 @@ export const meetingsTranslations = {
   "Estimated recording time": "Geschätzte Aufnahmezeit",
   "Estimated timing": "Geschätzte Zeitangabe",
   "Every {{seconds}} s": "Alle {{seconds}} s",
+  "≈ marks estimated times. Exact word timing was not available.":
+    "≈ kennzeichnet geschätzte Zeiten. Genaue Wortzeiten lagen nicht vor.",
+  "Source no longer in the transcript": "Quelle nicht mehr im Transkript",
+  "Show this passage in the transcript": "Diese Stelle im Transkript zeigen",
   "Exact word timing was not available, so this time was estimated.":
     "Es waren keine genauen Wortzeitstempel verfügbar, daher wurde diese Zeit geschätzt.",
   "Export failed": "Export fehlgeschlagen",

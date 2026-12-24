@@ -215,22 +215,21 @@
 
 .file-history-card {
   display: grid;
-  min-height: 10.75rem;
+  align-content: start;
   grid-template:
-    "icon date date" auto
-    "title title title" 1fr
-    "meta meta actions" auto / auto minmax(0, 1fr) auto;
-  gap: 0.625rem 0.75rem;
+    "icon title title" minmax(2.25rem, auto)
+    "icon meta actions" auto / auto minmax(0, 1fr) auto;
+  gap: 0 0.875rem;
+  /* One inset on every edge keeps the icon concentric with the card corner. */
   padding: var(--file-padding);
 }
 
-.file-history-card .history-title,
-.file-history-card .history-date {
-  padding-right: 0.375rem;
+.file-history-card .history-title {
+  padding-right: 0.5rem;
 }
 
-.file-history-card .history-date {
-  justify-self: end;
+.file-history-state .history-failure[open] {
+  flex-basis: 100%;
 }
 
 .file-history-state {
@@ -239,31 +238,27 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 0.25rem 0.625rem;
-  padding-right: 0.375rem;
   min-width: 0;
   font-size: var(--font-size-ui-caption);
 }
 
-[data-view="list"] > .file-history-card {
-  min-height: 0;
-  align-items: center;
-  grid-template:
-    "icon title title" auto
-    "meta meta actions" auto
-    "date date actions" auto / auto minmax(0, 1fr) auto;
-  gap: 0.125rem 0.625rem;
-}
-
-[data-view="list"] > .file-history-card .history-date {
-  justify-self: start;
+/* A narrow card gives the date and length the full width below the icon. */
+@container entry (max-width: 21rem) {
+  .file-history-card {
+    grid-template:
+      "icon title title" minmax(3rem, auto)
+      "meta meta actions" auto / auto minmax(0, 1fr) auto;
+    row-gap: 0.25rem;
+  }
 }
 
 @container entry (min-width: 34rem) {
   [data-view="list"] > .file-history-card {
+    align-items: center;
     grid-template:
-      "icon title date actions" auto
-      "icon meta date actions" auto / auto minmax(0, 1fr) auto auto;
-    gap: 0.25rem 0.875rem;
+      "icon title actions" auto
+      "icon meta actions" auto / auto minmax(0, 1fr) auto;
+    row-gap: 0.125rem;
   }
   [data-view="list"] > .file-history-card .file-history-state {
     grid-column: 2 / -1;

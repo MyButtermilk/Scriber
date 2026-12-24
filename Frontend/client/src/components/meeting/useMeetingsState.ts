@@ -66,6 +66,7 @@ import {
   removeMeetingQueriesAfterRouteCommit,
   type MeetingReprocessMode,
   type MeetingWorkspaceView,
+  type ReviewTarget,
 } from "./meeting-helpers";
 
 // Live speech changes only the transcript panel. Keep its segments in the
@@ -110,7 +111,7 @@ export function useMeetingsState(selectedId: string) {
   const [reviewSpeakerId, setReviewSpeakerId] = useState("");
   const [reviewTimeRange, setReviewTimeRange] = useState<ReviewTimeRange>("all");
   // A new request can intentionally revisit the same passage.
-  const [reviewTarget, setReviewTarget] = useState<{ id: string } | null>(null);
+  const [reviewTarget, setReviewTarget] = useState<ReviewTarget | null>(null);
   const [followPlayback, setFollowPlayback] = useState(true);
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);

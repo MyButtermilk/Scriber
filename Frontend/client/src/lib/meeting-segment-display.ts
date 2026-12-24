@@ -2,6 +2,11 @@ import type { MeetingSegment } from "./api-types";
 
 export type DisplayMeetingSegment = MeetingSegment & { label: string };
 
+/** Identifies one voice, even before the speaker has a name. */
+export function voiceKey(segment: Pick<DisplayMeetingSegment, "speakerId" | "label">) {
+  return segment.speakerId || segment.label;
+}
+
 /** Preserve display identity for unchanged immutable query-cache segments. */
 export function createMeetingSegmentProjector() {
   // Weak keys release removed segments with their query snapshots. Keep this

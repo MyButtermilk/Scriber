@@ -150,10 +150,6 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
         </div>
       </Stage>
       <div className="meeting-setup-body">
-        <MeetingAudioSetup ctrl={ctrl} />
-        <div className="meeting-options meeting-card">
-          <MeetingSetupOptions ctrl={ctrl} />
-        </div>
         <OutlookMeetingPicker
           status={outlookQuery.data}
           events={outlookEventsQuery.data}
@@ -182,6 +178,10 @@ export function MeetingNewSetupPanel({ ctrl }: { ctrl: MeetingsController }) {
           }}
           onOpenSettings={ctrl.openMeetingSettings}
         />
+        <MeetingAudioSetup ctrl={ctrl} />
+        <div className="meeting-options meeting-card">
+          <MeetingSetupOptions ctrl={ctrl} />
+        </div>
       </div>
     </div>
   );

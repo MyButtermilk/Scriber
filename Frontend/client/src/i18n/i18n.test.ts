@@ -124,7 +124,7 @@ test("formats list dates relative to today with one shared shape", () => {
   assert.equal(formatRelativeDateLabel("de", new Date(2026, 10, 17, 14, 44), { now }), "17. Nov., 14:44");
   assert.equal(formatRelativeDateLabel("de", new Date(2026, 10, 17, 14, 44), { now, time: false }), "17. Nov.");
   assert.equal(formatRelativeDateLabel("de", new Date(2025, 10, 17, 14, 44), { now }), "17. Nov. 2025");
-  assert.equal(formatRelativeDateLabel("en", new Date(2026, 10, 20, 9, 32), { now }), "Today, 09:32 AM");
+  assert.equal(formatRelativeDateLabel("en", new Date(2026, 10, 20, 9, 32), { now }), "Today, 9:32 AM");
   assert.equal(formatRelativeDateLabel("de", "not a date", { now }), "");
   assert.match(formatFullDateTimeLabel("de", new Date(2026, 10, 20, 9, 32)), /Freitag, 20\. November 2026/);
 });

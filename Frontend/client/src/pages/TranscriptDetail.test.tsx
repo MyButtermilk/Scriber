@@ -589,6 +589,15 @@ describe("failed transcript", () => {
     expect(screen.queryByText("Summarization interrupted") !== null).toBe(!running);
   });
 
+  it.each([
+    ["Live Mic", "Dictation"],
+    ["Live Mic 2026-12-23 22:57", "Dictation"],
+    ["Live Mic check with Anna", "Live Mic check with Anna"],
+  ])("does not use the generated name %s as a title", async (title, heading) => {
+    mount("Saved words.", "", "", "mic", { status: "completed", title });
+    expect(await screen.findByRole("heading", { name: heading })).toBeInTheDocument();
+  });
+
   it("never suggests a summary on an empty transcript", async () => {
     mount("", "", "", "youtube", { status: "completed", summaryStatus: "failed" });
     await screen.findByRole("heading", { name: "Live Mic" });
@@ -963,7 +972,7 @@ describe("failed transcript", () => {
     "does not offer resume without an eligible terminal file: %j",
     async (overrides) => {
       mount("Retained speech.", "", "", "file", overrides);
-      await screen.findByRole("heading", { name: "Live Mic" });
+      await screen.findByText("Retained speech.");
       expect(screen.queryByRole("button", { name: "Resume transcription" })).toBeNull();
     },
   );

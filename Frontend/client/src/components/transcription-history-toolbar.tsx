@@ -11,7 +11,8 @@ import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-p
 
 interface TranscriptionHistoryToolbarProps {
   title: string;
-  total: number;
+  /** Unknown while the history is still loading. */
+  total?: number;
   searchRef?: RefObject<HTMLInputElement | null>;
   showControls?: boolean;
   itemLabel: string;
@@ -40,10 +41,14 @@ export function TranscriptionHistoryToolbar({
 }: TranscriptionHistoryToolbarProps) {
   const { formatNumber, t } = useI18n();
   if (!showControls) return <SectionHeading title={title} />;
-  const formattedTotal = formatNumber(total);
+  const formattedTotal = total === undefined ? undefined : formatNumber(total);
   return (
     <header className={cn("transcription-history-toolbar", className)}>
-      <SectionHeading title={title} count={formattedTotal} countLabel={`${formattedTotal} ${itemLabel}`} />
+      <SectionHeading
+        title={title}
+        count={formattedTotal}
+        countLabel={formattedTotal && `${formattedTotal} ${itemLabel}`}
+      />
       <div className="transcription-history-controls">
         <TranscriptHistorySearch
           inputRef={searchRef}

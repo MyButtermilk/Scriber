@@ -36,21 +36,34 @@ export function CitationBadges({
   onCitation?: (id: string) => void;
 }) {
   const { t } = useI18n();
+  const passages = citations.flatMap((citation, index) => {
+    const startMs = segmentStarts.get(citation);
+    return startMs == null ? [] : [{ citation, label: alphabeticalLabel(index), time: formatMeetingOffset(startMs) }];
+  });
   return (
     <div className="mt-2 flex flex-wrap gap-1.5">
-      {citations.map((citation, index) => {
-        const startMs = segmentStarts.get(citation);
-        const label = alphabeticalLabel(index);
+      {passages.map(({ citation, label, time }) => {
+        const shared = passages.some((other) => other.citation !== citation && other.time === time);
         return (
-          <button type="button" key={citation} onClick={() => onCitation?.(citation)}>
-            <Badge variant="outline" className="meetings-citation text-ui-micro">
-              {startMs == null
-                ? t("Segment {{label}}", { label })
-                : t("Segment {{label}} · from {{time}}", { label, time: formatMeetingOffset(startMs) })}
+          <button
+            type="button"
+            key={citation}
+            aria-label={t("Segment {{label}} · from {{time}}", { label, time })}
+            title={t("Show this passage in the transcript")}
+            onClick={() => onCitation?.(citation)}
+          >
+            <Badge variant="outline" className="meetings-citation text-ui-micro tabular-nums">
+              {shared ? `${time} · ${label}` : time}
             </Badge>
           </button>
         );
       })}
+      {/* A new transcription can replace the passage that an edited entry cites. */}
+      {passages.length < citations.length && (
+        <Badge variant="outline" className="text-ui-micro font-normal text-muted-foreground">
+          {t("Source no longer in the transcript")}
+        </Badge>
+      )}
     </div>
   );
 }
