@@ -125,10 +125,14 @@ class CaptureTimeFfmpegEncoder:
                 max_size=max(1, int(output_memory_limit)),
                 mode="w+b",
             )
-        # Guards the queue counters, the process handle and the stop flag.
+        # Guards the queue counters, the process handle, the stop flag and the
+        # ownership of the output. Never held during file work.
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
         self._stopped = False
+        # While the encoder thread runs, only it may close the output. A slow
+        # disk could otherwise hold the file, and with it the event loop.
+        self._thread_owns_output = False
         self._runner: Future[None] | None = None
         self._accepting = True
         self._finished = False
@@ -175,6 +179,7 @@ class CaptureTimeFfmpegEncoder:
         if self._runner is None:
             runner: Future[None] = Future()
             runner.set_running_or_notify_cancel()
+            self._thread_owns_output = True
             try:
                 threading.Thread(
                     target=self._run,
@@ -183,6 +188,7 @@ class CaptureTimeFfmpegEncoder:
                     daemon=True,
                 ).start()
             except RuntimeError, MemoryError:
+                self._thread_owns_output = False
                 self._invalidate("encoderThreadUnavailable")
                 return False
             self._runner = runner
@@ -241,19 +247,18 @@ class CaptureTimeFfmpegEncoder:
         """Give the candidate up. Its thread stops and reaps the process."""
 
         self._accepting = False
-        self._stop_process()
-        self._close_output()
-        self._finished = True
-
-    def _stop_process(self) -> None:
         with self._lock:
             # A launch still in progress sees this flag and kills its own child.
             self._stopped = True
+            thread_closes_output = self._thread_owns_output
             process = self._process
             if process is not None:
                 with contextlib.suppress(OSError):
                     process.kill()
         self._queue.put(self._SENTINEL)
+        if not thread_closes_output:
+            self._close_output()
+        self._finished = True
 
     def _invalidate(self, code: str) -> None:
         if self._error_code is None:
@@ -277,6 +282,11 @@ class CaptureTimeFfmpegEncoder:
             if self._error_code is None:
                 self._error_code = type(exc).__name__
         finally:
+            with self._lock:
+                self._thread_owns_output = False
+                abandoned = self._stopped
+            if abandoned:
+                self._close_output()
             runner.set_result(None)
             if self._output_suffix is not None:
                 remove_abandoned_uploads()
@@ -350,7 +360,7 @@ class CaptureTimeFfmpegEncoder:
         try:
             while chunk := process.stdout.read(64 * 1024):
                 output = self._output
-                if output is None:
+                if output is None or self._stopped:
                     raise CaptureTimeEncoderError("capture-time encoder output closed")
                 output.write(chunk)
         except Exception as exc:

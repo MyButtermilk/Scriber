@@ -225,6 +225,29 @@ it("does not show a held sample again after a short time outside the window", ()
   expect(canvas.strings).not.toBe(silent);
 });
 
+it("starts silent when a recording goes on before the sign has closed", () => {
+  const canvas = stubSignCanvas({ reduced: true });
+  const voice = createSoundSource();
+  const { container, update } = mount({ voice, listening: true });
+  const sign = container.querySelector("canvas")!;
+  canvas.settle();
+  const silent = canvas.light;
+  for (let k = 0; k < 40; k++) {
+    voice.setRms(0.08);
+    canvas.step();
+  }
+  expect(canvas.light).toBeGreaterThan(silent * 1.05);
+  update({ listening: false });
+  // Contrast themes hide a sign without this mark. This one has no label.
+  expect(sign).not.toHaveAttribute("data-active");
+  canvas.step();
+  update({ listening: true });
+  expect(sign).toHaveAttribute("data-active");
+  // Reduced motion draws ten times per second.
+  canvas.step(100);
+  expect(canvas.light).toBeCloseTo(silent);
+});
+
 it("does not carry a held sample from one recording into the next", () => {
   const canvas = stubSignCanvas();
   const voice = createSoundSource(1_500);

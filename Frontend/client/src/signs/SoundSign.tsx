@@ -119,6 +119,7 @@ export const SoundSign = memo(function SoundSign({
       ref={canvasRef}
       className={cn("sound-sign", className)}
       data-sign={sign.name}
+      data-active={listening || progress !== null || undefined}
       role={label ? "img" : undefined}
       aria-label={label}
       aria-hidden={!label}
