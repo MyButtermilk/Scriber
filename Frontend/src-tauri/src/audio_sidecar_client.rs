@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
         Mutex, MutexGuard, OnceLock,
     },
@@ -34,8 +34,10 @@ use windows_sys::Win32::{
 };
 
 const AUDIO_SIDECAR_EXE_ENV: &str = "SCRIBER_AUDIO_SIDECAR_EXE";
+const AUDIO_SIDECAR_STANDBY_ENV: &str = "SCRIBER_AUDIO_SIDECAR_STANDBY";
 const AUDIO_SIDECAR_PROTOCOL_VERSION: &str = "1";
 const AUDIO_SIDECAR_NAME: &str = "scriber-audio-sidecar";
+const AUDIO_STANDBY_REFILL_DELAY: Duration = Duration::from_millis(250);
 const SIDECAR_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIDECAR_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const SIDECAR_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -47,6 +49,123 @@ const PREWARM_STOP_RESULT_CACHE_MAX_ENTRIES: usize = 8;
 static AUDIO_LIFECYCLE_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct StandbyAudioSidecar {
+    program: PathBuf,
+    sidecar: ActiveAudioSidecar,
+}
+
+struct StandbyAudioSidecarSlot {
+    entry: Mutex<Option<StandbyAudioSidecar>>,
+    suspended: AtomicBool,
+    refill_in_flight: AtomicBool,
+}
+
+struct StandbyRefillGuard {
+    slot: &'static StandbyAudioSidecarSlot,
+}
+
+impl Drop for StandbyRefillGuard {
+    fn drop(&mut self) {
+        self.slot.refill_in_flight.store(false, Ordering::Release);
+    }
+}
+
+impl StandbyAudioSidecarSlot {
+    fn new() -> Self {
+        Self {
+            entry: Mutex::new(None),
+            suspended: AtomicBool::new(false),
+            refill_in_flight: AtomicBool::new(false),
+        }
+    }
+
+    fn lock_entry(&self) -> MutexGuard<'_, Option<StandbyAudioSidecar>> {
+        self.entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn refill_allowed(&self, current_epoch: u64) -> bool {
+        audio_sidecar_standby_enabled()
+            && !self.suspended.load(Ordering::Acquire)
+            && current_epoch.is_multiple_of(2)
+    }
+
+    fn store_if_current(
+        &self,
+        program: &Path,
+        mut sidecar: ActiveAudioSidecar,
+        spawn_epoch: u64,
+        current_epoch: u64,
+    ) -> bool {
+        let mut slot = self.lock_entry();
+        let still_valid =
+            current_epoch == spawn_epoch && self.refill_allowed(current_epoch) && slot.is_none();
+        if still_valid {
+            *slot = Some(StandbyAudioSidecar {
+                program: program.to_path_buf(),
+                sidecar,
+            });
+            true
+        } else {
+            drop(slot);
+            stop_standby_sidecar_process(&mut sidecar, "standbySpawnDiscarded");
+            false
+        }
+    }
+
+    fn take(&self, program: &Path) -> Option<ActiveAudioSidecar> {
+        if !audio_sidecar_standby_enabled() {
+            return None;
+        }
+        let mut standby = self.lock_entry().take()?;
+        if standby.program != program {
+            stop_standby_sidecar_process(&mut standby.sidecar, "standbyExecutableChanged");
+            return None;
+        }
+        match standby.sidecar.child.try_wait() {
+            Ok(None) => {
+                standby.sidecar.started_at = Instant::now();
+                Some(standby.sidecar)
+            }
+            Ok(Some(_)) => None,
+            Err(_) => {
+                let _ = standby.sidecar.child.kill();
+                let _ = standby.sidecar.child.wait();
+                None
+            }
+        }
+    }
+
+    fn suspend(&self, reason: &str) -> usize {
+        self.suspended.store(true, Ordering::Release);
+        let standby = self.lock_entry().take();
+        if let Some(mut standby) = standby {
+            stop_standby_sidecar_process(&mut standby.sidecar, reason);
+            1
+        } else {
+            0
+        }
+    }
+
+    fn resume(&self) {
+        self.suspended.store(false, Ordering::Release);
+    }
+
+    fn drain_for_shutdown(&self, reason: &str) -> usize {
+        if is_terminal_shutdown_reason(reason) {
+            self.suspended.store(true, Ordering::Release);
+        }
+        let standby = self.lock_entry().take();
+        if let Some(mut standby) = standby {
+            stop_standby_sidecar_process(&mut standby.sidecar, reason);
+            1
+        } else {
+            0
+        }
+    }
+}
 
 struct ActiveAudioSidecar {
     child: Child,
@@ -252,6 +371,128 @@ fn call_audio_sidecar_command_unlocked(command: &str, payload: Value) -> AudioSi
     call_audio_sidecar_command_once(&program, command, payload)
 }
 
+fn is_terminal_shutdown_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "shellExit" | "shellQuit" | "shellMenuSmokeQuit" | "shellRestartApp" | "desktopUpdateInstall"
+    )
+}
+
+fn audio_sidecar_standby_enabled() -> bool {
+    match env::var(AUDIO_SIDECAR_STANDBY_ENV) {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => true,
+    }
+}
+
+fn standby_audio_sidecar_slot() -> &'static StandbyAudioSidecarSlot {
+    static STANDBY: OnceLock<StandbyAudioSidecarSlot> = OnceLock::new();
+    STANDBY.get_or_init(StandbyAudioSidecarSlot::new)
+}
+
+fn stop_standby_sidecar_process(sidecar: &mut ActiveAudioSidecar, reason: &str) {
+    stop_sidecar_process("", sidecar, reason);
+}
+
+fn warm_standby_audio_sidecar_for(program: &Path) -> bool {
+    let slot_state = standby_audio_sidecar_slot();
+    let initial_epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
+    if !slot_state.refill_allowed(initial_epoch) {
+        return false;
+    }
+    let stale = {
+        let mut slot = slot_state.lock_entry();
+        if let Some(existing) = slot.as_mut() {
+            if existing.program == program && matches!(existing.sidecar.child.try_wait(), Ok(None))
+            {
+                return true;
+            }
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut stale) = stale {
+        stop_standby_sidecar_process(&mut stale.sidecar, "standbyReplaced");
+    }
+    let spawn_epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
+    if !slot_state.refill_allowed(spawn_epoch) {
+        return false;
+    }
+    let path_hash = Some(hash_sensitive_identifier(&program.display().to_string()));
+    let Ok(sidecar) = spawn_audio_sidecar_process(program, path_hash) else {
+        return false;
+    };
+    let current_epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
+    slot_state.store_if_current(program, sidecar, spawn_epoch, current_epoch)
+}
+
+fn schedule_standby_audio_sidecar_refill(delay: Duration) {
+    let slot_state = standby_audio_sidecar_slot();
+    if !slot_state.refill_allowed(AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire)) {
+        return;
+    }
+    if slot_state.lock_entry().is_some() {
+        return;
+    }
+    let Some(program) = find_audio_sidecar_executable() else {
+        return;
+    };
+    if slot_state
+        .refill_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = thread::Builder::new()
+        .name("scriber-audio-sidecar-standby".to_string())
+        .spawn(move || {
+            let _guard = StandbyRefillGuard { slot: slot_state };
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
+            let _ = warm_standby_audio_sidecar_for(&program);
+        });
+    if spawned.is_err() {
+        slot_state.refill_in_flight.store(false, Ordering::Release);
+    }
+}
+
+pub fn warm_standby_audio_sidecar_async() {
+    schedule_standby_audio_sidecar_refill(Duration::ZERO);
+}
+
+pub fn suspend_standby_audio_sidecar(reason: &str) -> usize {
+    standby_audio_sidecar_slot().suspend(reason)
+}
+
+pub fn resume_standby_audio_sidecar() {
+    standby_audio_sidecar_slot().resume();
+    schedule_standby_audio_sidecar_refill(Duration::ZERO);
+}
+
+fn take_or_spawn_audio_sidecar(
+    program: &Path,
+    path_hash: Option<String>,
+) -> Result<(ActiveAudioSidecar, bool), AudioSidecarCallResult> {
+    if let Some(mut sidecar) = standby_audio_sidecar_slot().take(program) {
+        sidecar.path_hash = path_hash;
+        return Ok((sidecar, true));
+    }
+    spawn_audio_sidecar_process(program, path_hash).map(|sidecar| (sidecar, false))
+}
+
+fn standby_failure_allows_fresh_retry(result: &AudioSidecarCallResult) -> bool {
+    matches!(
+        result.error_code.as_deref(),
+        Some("audioSidecarWriteFailed" | "audioSidecarEmptyResponse")
+    )
+}
+
 pub fn shutdown_all_audio_sidecars(reason: &str) -> usize {
     // Keep shutdown ordered with every owner mutation. The fixed Microphone -> Meeting order is
     // also used by all future multi-domain work to prevent lock inversion.
@@ -281,6 +522,7 @@ pub fn shutdown_all_audio_sidecars(reason: &str) -> usize {
         stop_meeting_sidecar_process(&meeting_capture_id, &mut sidecar, reason);
         stopped = stopped.saturating_add(1);
     }
+    stopped = stopped.saturating_add(standby_audio_sidecar_slot().drain_for_shutdown(reason));
     cleanup_all_capture_artifacts();
     stopped
 }
@@ -628,11 +870,23 @@ fn start_audio_sidecar_capture(payload: Value) -> AudioSidecarCallResult {
 
 fn start_audio_sidecar_capture_at(program: &Path, payload: Value) -> AudioSidecarCallResult {
     let path_hash = Some(hash_sensitive_identifier(&program.display().to_string()));
-    let sidecar = match spawn_audio_sidecar_process(program, path_hash) {
-        Ok(sidecar) => sidecar,
+    let (sidecar, from_standby) = match take_or_spawn_audio_sidecar(program, path_hash.clone()) {
+        Ok(result) => result,
         Err(result) => return result,
     };
-    start_audio_sidecar_capture_with_sidecar(sidecar, payload)
+    let retry_payload = from_standby.then(|| payload.clone());
+    let mut response = start_audio_sidecar_capture_with_sidecar(sidecar, payload);
+    if from_standby && !response.success && standby_failure_allows_fresh_retry(&response) {
+        if let Some(fresh_payload) = retry_payload {
+            if let Ok(fresh_sidecar) = spawn_audio_sidecar_process(program, path_hash) {
+                response = start_audio_sidecar_capture_with_sidecar(fresh_sidecar, fresh_payload);
+            }
+        }
+    }
+    if response.success {
+        schedule_standby_audio_sidecar_refill(AUDIO_STANDBY_REFILL_DELAY);
+    }
+    response
 }
 
 fn start_audio_sidecar_capture_with_sidecar(
@@ -741,11 +995,39 @@ fn start_audio_sidecar_meeting_capture(payload: Value) -> AudioSidecarCallResult
             None,
         );
     };
+    start_audio_sidecar_meeting_capture_at(&program, payload)
+}
+
+fn start_audio_sidecar_meeting_capture_at(
+    program: &Path,
+    payload: Value,
+) -> AudioSidecarCallResult {
     let path_hash = Some(hash_sensitive_identifier(&program.display().to_string()));
-    let mut sidecar = match spawn_audio_sidecar_process(&program, path_hash.clone()) {
-        Ok(sidecar) => sidecar,
+    let (sidecar, from_standby) = match take_or_spawn_audio_sidecar(program, path_hash.clone()) {
+        Ok(result) => result,
         Err(result) => return result,
     };
+    let retry_payload = from_standby.then(|| payload.clone());
+    let mut response = start_audio_sidecar_meeting_capture_with_sidecar(sidecar, payload);
+    if from_standby && !response.success && standby_failure_allows_fresh_retry(&response) {
+        if let Some(fresh_payload) = retry_payload {
+            if let Ok(fresh_sidecar) = spawn_audio_sidecar_process(program, path_hash) {
+                response =
+                    start_audio_sidecar_meeting_capture_with_sidecar(fresh_sidecar, fresh_payload);
+            }
+        }
+    }
+    if response.success {
+        schedule_standby_audio_sidecar_refill(AUDIO_STANDBY_REFILL_DELAY);
+    }
+    response
+}
+
+fn start_audio_sidecar_meeting_capture_with_sidecar(
+    mut sidecar: ActiveAudioSidecar,
+    payload: Value,
+) -> AudioSidecarCallResult {
+    let path_hash = sidecar.path_hash.clone();
     let request_id = Uuid::new_v4().simple().to_string();
     let request = sidecar_request(&request_id, "meetingCaptureStart", payload);
     if let Err(error) = write_sidecar_json_line(&mut sidecar.stdin, &request) {
@@ -928,10 +1210,30 @@ fn start_prewarm_then_reconcile_capture(
 
 fn start_audio_sidecar_prewarm_at(program: &Path, payload: Value) -> AudioSidecarCallResult {
     let path_hash = Some(hash_sensitive_identifier(&program.display().to_string()));
-    let mut sidecar = match spawn_audio_sidecar_process(program, path_hash.clone()) {
-        Ok(sidecar) => sidecar,
+    let (sidecar, from_standby) = match take_or_spawn_audio_sidecar(program, path_hash.clone()) {
+        Ok(result) => result,
         Err(result) => return result,
     };
+    let retry_payload = from_standby.then(|| payload.clone());
+    let mut response = start_audio_sidecar_prewarm_with_sidecar(sidecar, payload);
+    if from_standby && !response.success && standby_failure_allows_fresh_retry(&response) {
+        if let Some(fresh_payload) = retry_payload {
+            if let Ok(fresh_sidecar) = spawn_audio_sidecar_process(program, path_hash) {
+                response = start_audio_sidecar_prewarm_with_sidecar(fresh_sidecar, fresh_payload);
+            }
+        }
+    }
+    if response.success {
+        schedule_standby_audio_sidecar_refill(AUDIO_STANDBY_REFILL_DELAY);
+    }
+    response
+}
+
+fn start_audio_sidecar_prewarm_with_sidecar(
+    mut sidecar: ActiveAudioSidecar,
+    payload: Value,
+) -> AudioSidecarCallResult {
+    let path_hash = sidecar.path_hash.clone();
     let request_id = Uuid::new_v4().simple().to_string();
     let request = sidecar_request(&request_id, "prewarmStart", payload);
 

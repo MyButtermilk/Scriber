@@ -167,6 +167,7 @@ fn stop_audio_sidecar_capture(payload: Value) -> AudioSidecarCallResult {
     }
     finalize_capture_artifact_handoff(&mut result, artifact_lease, artifact_handoff_requested);
     cache_capture_stop_result(&stream_id, &result);
+    schedule_standby_audio_sidecar_refill(Duration::ZERO);
     result
 }
 

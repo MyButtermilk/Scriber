@@ -200,6 +200,21 @@ workstation. Compare the columns, not the absolute values. Dictation used a loca
 - Not adopted: AVX-512 for echo cancellation (no gain), fewer worker threads for it (better mean,
   worse 99th percentile) and permanent `content-visibility` (shifts text and slows the first scroll).
 
+**Dictation path (2026-12-24).** Alternating runs pinned to logical processors 0–3 on the same
+Windows 11 workstation, using synthetic capture (no microphone or camera opened).
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Rust audio worker `captureStart`, warm cache median of 7 | 89.1 ms | 1.3 ms |
+| Rust audio worker `prewarmStart`, warm cache median of 7 | 106.0 ms | 29.5 ms |
+| First cold `captureStart` before OS/EDR cache, one run | 1,083.7 ms | 1.0 ms |
+
+- The Tauri shell keeps one idle `scriber-audio-sidecar --stdio` standby worker ready without
+  sending any audio command (~1.94 MB private bytes, 0% CPU, exits with code 0 on `stdin` EOF).
+  Updates, quit, exit, restart, crashed standby workers, path changes, and lifecycle-epoch races
+  are covered in `audio_sidecar_client_test.rs`. Not tested with physical WASAPI hardware or the
+  installed app.
+
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
 scale, best of three:

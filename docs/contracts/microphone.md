@@ -339,3 +339,14 @@
   array channels can cancel audible speech. Preserve that selection across an
   Always-On-Mic prewarm adoption. System loopback remains an all-channel
   average; do not apply microphone selection semantics to rendered audio.
+- The Tauri shell may keep at most one idle `scriber-audio-sidecar --stdio`
+  standby worker spawned in the background without issuing any audio, COM, or
+  WASAPI command so microphone, camera, and headset privacy lights stay off.
+  Claiming the standby worker for `captureStart`, `prewarmStart`, or
+  `meetingCaptureStart` must verify the executable path and process liveness,
+  reset session uptime, retry at most once with a fresh process only on a
+  pre-response pipe failure or EOF, and schedule background replenishment after
+  use. Shell quit, exit, restart, backend replacement, and desktop update
+  installation must shut down any idle standby worker and fence concurrent
+  refills by lifecycle epoch and update suspension; `SCRIBER_AUDIO_SIDECAR_STANDBY=0`
+  disables the standby slot.
