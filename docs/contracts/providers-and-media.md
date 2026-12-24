@@ -572,9 +572,11 @@ Validate accepted authentication with a real download before reporting sign-in r
   VAD frames to trigger ONNX recognition. Long files and Live Mic dictations
   beyond five minutes flush each completed chunk and preserve every sample.
   Cohere splits audio into clips of up to 30 seconds anyway, so its dictations
-  recognize each full clip while the user still speaks. Text is still
-  inserted only after stop. A stop during such a clip keeps the remaining audio
-  and its order.
+  recognize each full clip while the user still speaks. A stop during such a
+  clip keeps the remaining audio and its order. A dictation delivers one joined
+  final after stop, because consumers drop a repeated final and equal words in
+  two clips are real speech. If one clip fails, it delivers only the error:
+  a part of the text must never be inserted.
   The service looks for a quiet 100 ms interval in the last ten seconds to
   reduce cuts inside words. Cancellation and the skip flag discard the buffer
   without inference. StartFrame preloads only an installed model. The stop

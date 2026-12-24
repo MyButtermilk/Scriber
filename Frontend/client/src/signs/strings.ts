@@ -183,7 +183,8 @@ export class SignStrings {
         let sine = 0;
         let cosine = 0;
         if (motion && ribbon.moving) {
-          const level = levels[ribbon.slot[column]];
+          // Reduced motion shows the level as light, never as a new position.
+          const level = calm ? 0 : levels[ribbon.slot[column]];
           if (!calm) {
             const { sinA, cosA, sinB, cosB } = ribbon;
             const power = open * motion.swing * level;

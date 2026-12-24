@@ -131,7 +131,8 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
     """Buffer audio and transcribe on stop for manual start/stop recordings.
 
     Recordings longer than ``max_buffer_secs`` are transcribed in completed
-    chunks, so no recorded speech is dropped.
+    chunks, so no recorded speech is dropped. With ``one_result`` the chunks stay
+    an internal matter: stop delivers one joined text, or one error and no text.
     """
 
     def __init__(
@@ -143,12 +144,16 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
         sample_rate: int = 16000,
         channels: int = 1,
         max_buffer_secs: int = 300,
+        one_result: bool = False,
         **kwargs,
     ):
         super().__init__(
             model_name=model_name, language=language, quantization=quantization, sample_rate=sample_rate, **kwargs
         )
         self._buffer = bytearray()
+        self._one_result = one_result
+        self._results: list[TranscriptionFrame] = []
+        self._failure: ErrorFrame | None = None
         self._channels = max(1, int(channels or 1))
         self._max_buffer_secs = max(5, int(max_buffer_secs))
         self._max_buffer_bytes = 0
@@ -159,7 +164,7 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
     async def start(self, frame):
         await super().start(frame)
         self._max_buffer_bytes = int(self.sample_rate * self._channels * 2 * self._max_buffer_secs)
-        self._buffer.clear()
+        self._reset_buffer()
         self._skip_terminal_transcription = False
         # Load the model while the user speaks instead of after stop.
         try:
@@ -169,6 +174,8 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
 
     def _reset_buffer(self) -> None:
         self._buffer.clear()
+        self._results.clear()
+        self._failure = None
 
     async def process_audio_frame(self, frame: AudioRawFrame, direction: FrameDirection):
         if self._muted:
@@ -225,7 +232,30 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
         if len(audio_bytes) < self._min_flush_bytes:
             logger.debug("OnnxLocal buffered audio too short to transcribe")
             return
-        await self.process_generator(self.run_stt(audio_bytes))
+        if not self._one_result:
+            await self.process_generator(self.run_stt(audio_bytes))
+            return
+        if self._failure is not None:
+            return
+        async for frame in self.run_stt(audio_bytes):
+            if isinstance(frame, ErrorFrame):
+                self._failure = frame
+            elif isinstance(frame, TranscriptionFrame):
+                self._results.append(frame)
+
+    async def _deliver_result(self) -> None:
+        """Hand over the whole recording at once.
+
+        Two chunks can hold the same words, and consumers drop a repeated final.
+        A part of the text must not be inserted when another part has failed.
+        """
+        results, failure = self._results.copy(), self._failure
+        self._reset_buffer()
+        if failure is not None:
+            await self.push_error_frame(failure)
+        elif results:
+            results[-1].text = " ".join(frame.text for frame in results)
+            await self.push_frame(results[-1])
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         # Keep terminal frames under this service's control so buffered audio is
@@ -260,8 +290,9 @@ class OnnxLocalBufferedSTTService(_OnnxRecognition):
         ):
             # Cancelled and aborted sessions discard their PCM without running
             # inference, like the other buffered providers.
-            self._buffer.clear()
+            self._reset_buffer()
         elif isinstance(frame, (StopFrame, EndFrame)):
             await self._flush_buffer()
+            await self._deliver_result()
 
         await self.push_frame(frame, direction)

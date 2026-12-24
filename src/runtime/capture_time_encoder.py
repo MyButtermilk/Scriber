@@ -9,6 +9,10 @@ FFmpeg starts at the first PCM block, just as the recording becomes visible.
 Creating a process can hold its caller for more than 100 ms under endpoint
 protection, so one thread per recording owns the launch and the pipes. The
 event loop only appends to a queue.
+
+Nobody waits for that thread without a limit. A candidate that is late or
+invalid is given up at once, and its thread stops and reaps the process, also
+when the launch itself returns only later.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import asyncio
 import contextlib
 import os
 import queue
+import re
 import subprocess
 import tempfile
 import threading
@@ -35,18 +40,29 @@ class CaptureTimeEncoderError(RuntimeError):
     """The local capture-time candidate could not be completed safely."""
 
 
-_TEMPORARY_PREFIX = "scriber-capture-"
+_TEMPORARY_DIRECTORY = "scriber-capture"
+# Only names that mkstemp created here. Anything else is not ours to delete.
+_TEMPORARY_NAME = re.compile(r"speech-[a-z0-9_]{8}\.(?:mp3|webm)")
 _ABANDONED_AFTER_SECONDS = 3600.0
 
+# After Stop only the tail is left to encode. The user waits for the text, so a
+# stalled encoder may use only a small part of the shortest stop budget.
+_FINISH_TIMEOUT_SECONDS = 3.0
+_REAP_TIMEOUT_SECONDS = 1.0
 
-def _remove_abandoned_outputs() -> None:
+
+def _temporary_directory() -> Path:
+    return Path(tempfile.gettempdir()) / _TEMPORARY_DIRECTORY
+
+
+def remove_abandoned_uploads() -> None:
     """Delete encoded speech that a killed backend could not remove itself."""
     oldest = time.time() - _ABANDONED_AFTER_SECONDS
     with contextlib.suppress(OSError):
-        for path in Path(tempfile.gettempdir()).glob(f"{_TEMPORARY_PREFIX}*"):
+        for path in _temporary_directory().iterdir():
             # Windows also refuses to delete the file of a running encoder.
             with contextlib.suppress(OSError):
-                if path.stat().st_mtime < oldest:
+                if _TEMPORARY_NAME.fullmatch(path.name) and path.is_file() and path.stat().st_mtime < oldest:
                     path.unlink()
 
 
@@ -78,7 +94,7 @@ class CaptureTimeFfmpegEncoder:
         queue_capacity: int = 128,
         queued_pcm_limit: int = 4 * 1024 * 1024,
         output_memory_limit: int = 10 * 1024 * 1024,
-        finish_timeout_seconds: float = 30.0,
+        finish_timeout_seconds: float = _FINISH_TIMEOUT_SECONDS,
         output_suffix: str | None = None,
     ) -> None:
         if not command:
@@ -159,13 +175,17 @@ class CaptureTimeFfmpegEncoder:
         if self._runner is None:
             runner: Future[None] = Future()
             runner.set_running_or_notify_cancel()
+            try:
+                threading.Thread(
+                    target=self._run,
+                    args=(runner,),
+                    name="capture-time-ffmpeg-encoder",
+                    daemon=True,
+                ).start()
+            except RuntimeError, MemoryError:
+                self._invalidate("encoderThreadUnavailable")
+                return False
             self._runner = runner
-            threading.Thread(
-                target=self._run,
-                args=(runner,),
-                name="capture-time-ffmpeg-encoder",
-                daemon=True,
-            ).start()
         return True
 
     async def finish(self) -> IO[bytes]:
@@ -173,41 +193,36 @@ class CaptureTimeFfmpegEncoder:
 
         self._accepting = False
         if self._error_code is not None:
-            error_code = self._error_code
-            await self.abort()
-            raise CaptureTimeEncoderError(error_code)
+            self.close_nowait()
+            raise CaptureTimeEncoderError(self._error_code)
         if self._finished:
             raise CaptureTimeEncoderError("capture-time encoder already finalized")
         runner = self._runner
         if runner is None:
-            await self.abort()
+            self.close_nowait()
             raise CaptureTimeEncoderError("capture-time encoder received no PCM")
 
         self._queue.put(self._SENTINEL)
         try:
-            await asyncio.wait_for(
-                asyncio.shield(asyncio.wrap_future(runner)),
-                timeout=self._finish_timeout_seconds,
-            )
+            await asyncio.wait_for(asyncio.wrap_future(runner), timeout=self._finish_timeout_seconds)
         except TimeoutError:
             self._error_code = "captureTimeEncoderFinishTimeout"
-            await self.abort()
+            self.close_nowait()
             raise CaptureTimeEncoderError(self._error_code) from None
         except asyncio.CancelledError:
-            await self.abort()
+            self.close_nowait()
             raise
 
         if self._error_code is not None:
-            error_code = self._error_code
-            await self.abort()
-            raise CaptureTimeEncoderError(error_code)
+            self.close_nowait()
+            raise CaptureTimeEncoderError(self._error_code)
         output = self._output
         if output is None:
-            await self.abort()
+            self.close_nowait()
             raise CaptureTimeEncoderError("capture-time encoder output unavailable")
         output.seek(0, 2)
         if output.tell() <= 0:
-            await self.abort()
+            self.close_nowait()
             raise CaptureTimeEncoderError("capture-time encoder output empty")
         output.seek(0)
         self._output = None
@@ -215,18 +230,15 @@ class CaptureTimeFfmpegEncoder:
         return output
 
     async def abort(self) -> None:
-        """Stop, join, and close every candidate-owned resource."""
+        """Give the candidate up and allow its thread a moment to reap the process."""
 
-        self._accepting = False
-        self._stop_process()
-        runner = self._runner
-        if runner is not None:
-            await asyncio.shield(asyncio.wrap_future(runner))
-        self._close_output()
-        self._finished = True
+        self.close_nowait()
+        if self._runner is not None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.wrap_future(self._runner), timeout=_REAP_TIMEOUT_SECONDS)
 
     def close_nowait(self) -> None:
-        """Best-effort emergency cleanup for disposal paths without an await."""
+        """Give the candidate up. Its thread stops and reaps the process."""
 
         self._accepting = False
         self._stop_process()
@@ -256,35 +268,60 @@ class CaptureTimeFfmpegEncoder:
                 output.close()
 
     def _run(self, runner: Future[None]) -> None:
-        """Own the FFmpeg process on its thread, from launch to reaping."""
-        process: subprocess.Popen[bytes] | None = None
-        reader: threading.Thread | None = None
-        command = self._command
-        output_path: str | None = None
         try:
+            if self._output_suffix is None:
+                self._encode(self._command)
+            else:
+                self._encode_to_file(self._output_suffix)
+        except Exception as exc:
+            if self._error_code is None:
+                self._error_code = type(exc).__name__
+        finally:
+            runner.set_result(None)
             if self._output_suffix is not None:
-                descriptor, output_path = tempfile.mkstemp(prefix=_TEMPORARY_PREFIX, suffix=self._output_suffix)
-                os.close(descriptor)
-                command = (*command, output_path)
-            process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=0,
-                **hidden_subprocess_kwargs(),
-            )
+                remove_abandoned_uploads()
+
+    def _encode_to_file(self, suffix: str) -> None:
+        directory = _temporary_directory()
+        directory.mkdir(exist_ok=True)
+        descriptor, path = tempfile.mkstemp(prefix="speech-", suffix=suffix, dir=directory)
+        handed_over = False
+        try:
+            os.close(descriptor)
+            self._encode((*self._command, path))
+            with self._lock:
+                if not self._stopped:
+                    self._output = _open_then_delete(path)
+                    handed_over = True
+        finally:
+            if not handed_over:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+    def _encode(self, command: Sequence[str]) -> None:
+        """Own the FFmpeg process on this thread, from launch to reaping."""
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            **hidden_subprocess_kwargs(),
+        )
+        reader: threading.Thread | None = None
+        try:
             with self._lock:
                 self._process = process
                 if self._stopped:
                     return
-            reader = threading.Thread(
+            output_thread = threading.Thread(
                 target=self._capture_output,
                 args=(process,),
                 name="capture-time-ffmpeg-output",
                 daemon=True,
             )
-            reader.start()
+            output_thread.start()
+            reader = output_thread
             assert process.stdin is not None
             while (chunk := self._queue.get()) is not self._SENTINEL:
                 with self._lock:
@@ -297,30 +334,16 @@ class CaptureTimeFfmpegEncoder:
             reader.join()
             if process.wait() != 0:
                 raise CaptureTimeEncoderError("capture-time encoder exited nonzero")
-            if output_path is not None:
-                with self._lock:
-                    if not self._stopped:
-                        self._output, output_path = _open_then_delete(output_path), None
-        except Exception as exc:
-            if self._error_code is None:
-                self._error_code = type(exc).__name__
         finally:
-            if process is not None:
-                with contextlib.suppress(OSError):
-                    process.kill()
-                if reader is not None:
-                    reader.join()
-                for pipe in (process.stdin, process.stdout):
-                    if pipe is not None:
-                        with contextlib.suppress(OSError):
-                            pipe.close()
-                process.wait()
-            if output_path is not None:
-                with contextlib.suppress(OSError):
-                    os.unlink(output_path)
-            runner.set_result(None)
-            if self._output_suffix is not None:
-                _remove_abandoned_outputs()
+            with contextlib.suppress(OSError):
+                process.kill()
+            if reader is not None:
+                reader.join()
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
+            process.wait()
 
     def _capture_output(self, process: subprocess.Popen[bytes]) -> None:
         assert process.stdout is not None
@@ -364,7 +387,11 @@ class CaptureTimeUpload:
                     self._available = False
                     return
                 self._encoder = CaptureTimeFfmpegEncoder(
-                    command, sample_rate=sample_rate, channels=channels, output_suffix=self._suffix
+                    command,
+                    sample_rate=sample_rate,
+                    channels=channels,
+                    finish_timeout_seconds=_FINISH_TIMEOUT_SECONDS,
+                    output_suffix=self._suffix,
                 )
             self._available = self._encoder.offer(pcm, sample_rate=sample_rate, channels=channels)
             problem = self._encoder.error_code
@@ -380,9 +407,11 @@ class CaptureTimeUpload:
             return None
         try:
             return await encoder.finish()
-        except CaptureTimeEncoderError as exc:
+        except (CaptureTimeEncoderError, OSError) as exc:
+            encoder.close_nowait()
             if self._available:
-                logger.warning("{} capture-time upload failed ({}); encoding after stop", self._provider, exc)
+                reason = str(exc) if isinstance(exc, CaptureTimeEncoderError) else type(exc).__name__
+                logger.warning("{} capture-time upload failed ({}); encoding after stop", self._provider, reason)
             return None
 
     def reset(self) -> None:

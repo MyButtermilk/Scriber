@@ -910,7 +910,7 @@ class AzureMaiTranscribeSTTService(STTService):
         self._capture_encoder = None
         if encoder is None or self._capture_encoder_disabled:
             if encoder is not None:
-                await encoder.abort()
+                encoder.close_nowait()
             return None
         try:
             return await encoder.finish()

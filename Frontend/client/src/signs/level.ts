@@ -35,9 +35,10 @@ export function createSoundSource(holdMs = 160) {
       arrived = performance.now();
       if (level) wake();
     },
-    read(now: number) {
+    /** A sample that arrived up to `since` belongs to the time before a pause. */
+    read(now: number, since = -Infinity) {
       if (level && now - arrived > holdMs) level = 0;
-      return level;
+      return arrived > since ? level : 0;
     },
     subscribe(notify: () => void) {
       listeners.add(notify);

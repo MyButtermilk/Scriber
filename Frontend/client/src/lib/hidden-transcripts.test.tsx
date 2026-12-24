@@ -7,14 +7,23 @@ import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { transcriptHistoryQueryKey, useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { INTENT_DWELL_MS, useTranscriptHistoryActions } from "@/hooks/use-transcript-history-actions";
 
-const { request, toast } = vi.hoisted(() => ({ request: vi.fn(), toast: vi.fn() }));
+const { request, pageRequest, toast } = vi.hoisted(() => ({ request: vi.fn(), pageRequest: vi.fn(), toast: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ toast }));
 vi.mock("@/lib/fetch-with-timeout", async (original) => ({
   ...(await original<typeof import("@/lib/fetch-with-timeout")>()),
   fetchWithTimeout: request,
+  fetchJsonWithTimeout: pageRequest,
 }));
 
 const row = (id: string, status = "completed") => ({ id, type: "file" as const, title: id, status });
+const page = (items: ReturnType<typeof row>[]) => ({
+  items,
+  total: items.length,
+  offset: 0,
+  limit: 100,
+  hasMore: false,
+});
+const list = (items: ReturnType<typeof row>[]) => ({ pages: [page(items)], pageParams: [0] });
 const click = () => ({ stopPropagation: vi.fn() }) as unknown as MouseEvent;
 
 function setup() {
@@ -22,7 +31,7 @@ function setup() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, queryFn, staleTime: Infinity } } });
   const key = transcriptHistoryQueryKey("file", "");
   const items = [row("a"), row("b"), row("c", "processing")];
-  client.setQueryData(key, { pages: [{ items, total: 3, offset: 0, limit: 100, hasMore: false }], pageParams: [0] });
+  client.setQueryData(key, list(items));
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
       <LocaleProvider>{children}</LocaleProvider>
@@ -43,6 +52,7 @@ function setup() {
 beforeEach(() => {
   window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   request.mockReset();
+  pageRequest.mockReset();
   toast.mockReset();
 });
 afterEach(() => vi.useRealTimers());
@@ -61,13 +71,60 @@ describe("deleting from a history", () => {
     expect(result.current.history.total).toBe(1);
     expect(request).toHaveBeenCalledTimes(2);
     // A list that was read before the deletion arrives late.
-    act(() => {
-      client.setQueryData(key, {
-        pages: [{ items: [...items], total: 3, offset: 0, limit: 100, hasMore: false }],
-        pageParams: [0],
-      });
-    });
+    act(() => client.setQueryData<unknown>(key, list([items[0], items[1], { ...items[2], title: "Late" }])));
+    await waitFor(() => expect(result.current.history.items[0].title).toBe("Late"));
     expect(ids()).toEqual(["c"]);
+  });
+
+  it.each([
+    ["a", "b"],
+    ["b", "a"],
+  ])("drops an older read when %s and then %s is confirmed, and shows a reused ID again", async (first, second) => {
+    const { ids, card, client, items, key, result } = setup();
+    const answers = new Map<string, () => void>();
+    request.mockImplementation(
+      (url: string) =>
+        new Promise((resolve) => answers.set(url.split("/").at(-1)!, () => resolve(Response.json({ success: true })))),
+    );
+    act(() => {
+      card("a").onDelete(click(), "a", "completed");
+      card("b").onDelete(click(), "b", "completed");
+    });
+    // This read began before the service deleted anything and ends after both confirmations.
+    const late = Promise.withResolvers<unknown>();
+    pageRequest.mockReturnValueOnce(late.promise).mockResolvedValue(page([items[2]]));
+    act(() => void client.invalidateQueries({ queryKey: key }));
+    await act(async () => answers.get(first)!());
+    expect(ids()).toEqual(["c"]);
+    await act(async () => answers.get(second)!());
+    await act(async () => late.resolve(page(items)));
+    await waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+    expect(ids()).toEqual(["c"]);
+    expect(result.current.history.total).toBe(1);
+
+    act(() => client.setQueryData<unknown>(key, list([{ ...items[0], status: "processing" }, items[2]])));
+    await waitFor(() => expect(ids()).toEqual(["a", "c"]));
+  });
+
+  it("does not replace a failure with the success of a deletion that ran at the same time", async () => {
+    const { ids, card } = setup();
+    const accepted = Promise.withResolvers<Response>();
+    request
+      .mockResolvedValueOnce(Response.json({ message: "Still busy" }, { status: 409 }))
+      .mockReturnValueOnce(accepted.promise)
+      .mockResolvedValueOnce(Response.json({ success: true }));
+    pageRequest.mockResolvedValue(page([row("a"), row("c", "processing")]));
+    act(() => {
+      card("a").onDelete(click(), "a", "completed");
+      card("b").onDelete(click(), "b", "completed");
+    });
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Delete failed" })));
+    await act(async () => accepted.resolve(Response.json({ success: true })));
+    await waitFor(() => expect(ids()).toEqual(["a", "c"]));
+    expect(toast).toHaveBeenCalledOnce();
+    // The next deletion reports again.
+    await act(async () => card("a").onDelete(click(), "a", "completed"));
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith(expect.objectContaining({ title: "Deleted" })));
   });
 
   it("restores the row when the service refuses or cannot be reached", async () => {
