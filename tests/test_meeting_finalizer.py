@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+import subprocess
 import threading
 import wave
 from array import array
@@ -1738,6 +1739,121 @@ async def test_next_upload_is_encoded_during_the_current_one_and_never_leaks(mon
         assert uploads == ["microphone", "system"]
     assert sorted(encoded) == ["microphone", "system"]
     assert _final_media(audio_root, meeting_id) == {"playback.opus"}
+    database._close_all_connections()
+
+
+def _packets(path: Path) -> bytes:
+    """Codec configuration, timestamps and every encoded packet, without the random WebM ids."""
+    ffmpeg = str(require_media_tool("ffmpeg"))
+    command = [ffmpeg, "-v", "error", "-i", str(path), "-map", "0", "-c", "copy", "-f", "framehash", "-"]
+    return subprocess.run(command, check=True, capture_output=True, timeout=30).stdout
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["webm_opus_task_derivative", "mp3_task_derivative"])
+async def test_upload_encoded_from_the_pcm_copy_equals_one_from_the_verified_flac(tmp_path, transport):
+    finalizer = MeetingFinalizer(None, tmp_path, AsyncMock(), AsyncMock(), artifact_store=SimpleNamespace())
+    chunk = tmp_path / "m" / "audio" / "system-000000.wav"
+    chunk.parent.mkdir(parents=True)
+    frames = 5 * 16_000 + 123
+    with wave.open(str(chunk), "wb") as output:
+        output.setparams((1, 2, 16_000, 0, "NONE", "not compressed"))
+        output.writeframes(array("h", ((i * i // 7) % 24_000 - 12_000 for i in range(frames))).tobytes())
+    chunks = [{"relativePath": "m/audio/system-000000.wav", "startedAtMs": 0, "endedAtMs": 5_007}]
+    encoded_from: list[str] = []
+    create = finalizer._create_provider_derivative
+
+    async def after_the_flac(path, **kwargs):
+        # Worst case: the PCM copy is still needed when the FLAC is finished.
+        while not path.with_name("system.work.flac").exists():
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        encoded_from.append(path.name)
+        return await create(path, **kwargs)
+
+    finalizer._create_provider_derivative = after_the_flac
+    finalizer._upload_transport = transport
+    track = await finalizer._prepare_lossless_track("m", "system", chunks)
+    upload = await finalizer._provider_derivative_tasks["system"]
+
+    reference = await create(track.path, source="system", transport=transport)
+    assert encoded_from == ["system.wav"]
+    assert _packets(upload) == _packets(reference)
+    assert not track.path.with_name("system.wav").exists()
+
+
+@pytest.mark.asyncio
+async def test_first_uploads_are_encoded_early_but_a_retry_encodes_only_the_missing_track(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path, provider="soniox_async")
+    monkeypatch.setattr(MeetingFinalizer, "_has_room_for_two_pcm_tracks", lambda _self: True)
+    final = audio_root / meeting_id / "final"
+    fail_system = True
+    requests: list[str] = []
+
+    class Pipeline(FakePipeline):
+        last_structured_transcript_payload = {"words": [{"text": "Hello", "start": 0.1, "end": 0.4}]}
+
+        async def transcribe_file_direct(self, path: str):
+            # No request may start before both tracks are verified.
+            assert {"microphone.work.flac", "system.work.flac"} <= {item.name for item in final.iterdir()}
+            requests.append(Path(path).name.split(".")[1])
+            if fail_system and requests[-1] == "system":
+                raise RuntimeError("upload rejected")
+            await super().transcribe_file_direct(path)
+
+    def finalizer(encoded):
+        result = MeetingFinalizer(
+            store, audio_root, lambda *, on_transcription, **_kwargs: Pipeline("Hello", on_transcription), AsyncMock()
+        )
+        create = result._create_provider_derivative
+
+        async def record(path, **kwargs):
+            encoded.append(path.name)
+            return await create(path, **kwargs)
+
+        monkeypatch.setattr(result, "_create_provider_derivative", record)
+        return result
+
+    first: list[str] = []
+    with pytest.raises(RuntimeError, match="upload rejected"):
+        await finalizer(first).run(meeting_id, _no_progress)
+    assert sorted(first) == ["microphone.wav", "system.wav"]
+    assert _final_media(audio_root, meeting_id) == {"playback.opus"}
+
+    fail_system = False
+    store.transition(meeting_id, "finalization_failed")
+    store.transition(meeting_id, "finalizing")
+    retry: list[str] = []
+    assert (await finalizer(retry).run(meeting_id, _no_progress))["state"] == "ready"
+    assert retry == ["system.work.flac"]
+    assert requests == ["microphone", "system", "system"]
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_failed_preparation_stops_early_uploads_and_keeps_the_checkpoints(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path, provider="soniox_async")
+    monkeypatch.setattr(MeetingFinalizer, "_has_room_for_two_pcm_tracks", lambda _self: True)
+    finalizer = _counting_finalizer(store, audio_root, calls := [])
+    stopped: list[str] = []
+
+    async def endless(_path, *, source, transport):
+        assert transport == "webm_opus_task_derivative"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(source)
+
+    monkeypatch.setattr(finalizer, "_create_provider_derivative", endless)
+    monkeypatch.setattr(finalizer, "_verified_working_flac", AsyncMock(side_effect=RuntimeError("encode failed")))
+    with pytest.raises(RuntimeError, match="encode failed"):
+        await finalizer.run(meeting_id, _no_progress)
+
+    assert sorted(stopped) == ["microphone", "system"]
+    assert calls == []
+    assert not [task for task in asyncio.all_tasks() if task.get_name().startswith("meeting-")]
+    for source in ("microphone", "system"):
+        assert all((audio_root / item["relativePath"]).is_file() for item in store.audio_chunks(meeting_id, source))
     database._close_all_connections()
 
 

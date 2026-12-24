@@ -133,6 +133,9 @@
   and YouTube must share the frozen route's transport preparation. Soniox async
   may use a task-scoped WebM/Opus derivative for efficient upload, but that file
   is deleted after provider release and never becomes canonical local evidence.
+  A first Meeting finalization may encode it from the PCM copy while the FLAC
+  of the same samples is verified. No request starts before that verification.
+  A Meeting with earlier provider results encodes only the tracks still missing.
 - Successful local Meeting diarization is persisted separately from its provider
   track result. Keep `transcription_track_derivations` immutable and bound to
   the parent result digest plus frozen route/worker manifest; recovery must reuse

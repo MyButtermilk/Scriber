@@ -239,6 +239,26 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         actual = evidence.get("sourceAudio") if isinstance(evidence, dict) else None
         return actual == cls._track_audio_evidence(track)
 
+    def _first_upload_transport(self, meeting: dict[str, Any]) -> str | None:
+        """Return the upload encoding every track needs, unless earlier results may replace a request."""
+        meeting_id = str(meeting["id"])
+        try:
+            if not supports_direct_file_upload(str(meeting["finalProvider"])):
+                return None
+            transport = self._frozen_meeting_route(meeting).transport
+            if (
+                transport not in _DERIVATIVE_TRANSPORTS
+                or self.artifact_store.get_head(meeting_id) is not None
+                or self.artifact_store.latest_recoverable_for_transcript(meeting_id) is not None
+                or self.artifact_store.latest_resumable_track_attempt(meeting_id) is not None
+            ):
+                return None
+        except Exception as exc:
+            # The attempt claim reports this error, after the recording is playable.
+            logger.debug("Early Meeting upload encoding skipped ({})", type(exc).__name__)
+            return None
+        return transport
+
     def _begin_artifact_attempt(
         self, meeting: dict[str, Any]
     ) -> tuple[AttemptRecord, str, RecoveryBundle | TrackRecoveryBundle | None, dict[str, Any]]:
@@ -799,6 +819,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if full_reprocess:
             tracks = await self._prepare_tracks_from_retained_archive(meeting_id)
         if not tracks:
+            self._upload_transport = await asyncio.to_thread(self._first_upload_transport, meeting)
             tracks = await self._prepare_captured_tracks(meeting_id)
             if tracks:
                 # Transcription reads the verified tracks, never this mix.
@@ -891,12 +912,10 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 # Provider calls stay sequential; only the local encoding of
                 # the following uploads overlaps the current one.
                 for source in [item for item in transcription_tracks if item in pending][1:]:
-                    self._provider_derivative_tasks[source] = asyncio.create_task(
-                        self._create_provider_derivative(
+                    if source not in self._provider_derivative_tasks:
+                        self._start_provider_derivative(
                             transcription_tracks[source].path, source=source, transport=transport
-                        ),
-                        name=f"meeting-provider-derivative-{source}",
-                    )
+                        )
             if pending and provider == "onnx_local" and execution_route.get("model") == cohere.MODEL_ID:
                 from src.onnx_stt import model_session
 
