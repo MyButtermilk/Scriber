@@ -2,6 +2,13 @@ import { useSyncExternalStore } from "react";
 import type { InfiniteData, Query, QueryClient } from "@tanstack/react-query";
 import type { TranscriptType } from "@/lib/api-types";
 
+interface HistoryPage {
+  items: { id?: string }[];
+  total: number;
+  offset: number;
+  hasMore: boolean;
+}
+
 const NONE: ReadonlySet<string> = new Set();
 const stores = new WeakMap<QueryClient, { ids: ReadonlySet<string>; listeners: Set<() => void> }>();
 
@@ -40,18 +47,22 @@ export async function dropDeletedTranscript(client: QueryClient, type: Transcrip
   };
   // A read that started before the deletion still contains the row.
   await client.cancelQueries(lists);
-  client.setQueriesData<InfiniteData<{ items: { id?: string }[]; total: number }>>(lists, (list) =>
-    list?.pages.some(({ items }) => items.some((item) => item.id === id))
-      ? {
-          ...list,
-          pages: list.pages.map((page) => ({
-            ...page,
-            items: page.items.filter((item) => item.id !== id),
-            total: Math.max(0, page.total - 1),
-          })),
-        }
-      : list,
-  );
+  client.setQueriesData<InfiniteData<HistoryPage, number>>(lists, (list) => {
+    if (!list?.pages.some(({ items }) => items.some((item) => item.id === id))) return list;
+    // The service has moved every later row up by one. Move the offsets as well,
+    // or the next page would start one row too far and skip it.
+    let offset = 0;
+    const pages = list.pages
+      .map((page) => ({ ...page, items: page.items.filter((item) => item.id !== id) }))
+      .filter((page, index) => !index || page.items.length)
+      .map((page) => {
+        const total = Math.max(0, page.total - 1);
+        const moved = { ...page, total, offset, hasMore: offset + page.items.length < total };
+        offset += page.items.length;
+        return moved;
+      });
+    return { ...list, pages, pageParams: pages.map((page) => page.offset) };
+  });
 }
 
 export function useHiddenTranscripts(client: QueryClient): ReadonlySet<string> {

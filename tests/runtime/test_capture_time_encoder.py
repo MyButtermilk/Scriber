@@ -138,6 +138,36 @@ async def test_finish_timeout_stops_the_child():
 
 
 @pytest.mark.asyncio
+async def test_a_stalled_disk_never_holds_the_event_loop_after_the_timeout():
+    encoder = _encoder("import sys, time; print('x', flush=True); time.sleep(60)", finish_timeout_seconds=1)
+    writing, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+    class StalledFile:
+        def write(self, chunk):
+            writing.set()
+            assert release.wait(20)
+            return len(chunk)
+
+        def close(self):
+            # A real file waits here for the write that is still running.
+            assert release.wait(20)
+            closed.set()
+
+    encoder._output.close()
+    encoder._output = StalledFile()
+    assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
+    assert await asyncio.to_thread(writing.wait, 20)
+    started = time.monotonic()
+    with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
+        await encoder.finish()
+    assert time.monotonic() - started < 5
+    assert not closed.is_set()
+    release.set()
+    # The encoder thread closes the abandoned file after its last write.
+    assert await asyncio.to_thread(closed.wait, 20)
+
+
+@pytest.mark.asyncio
 async def test_finish_timeout_includes_a_launch_that_hangs_and_reaps_the_late_child(monkeypatch):
     release = threading.Event()
     children = []
@@ -209,6 +239,14 @@ async def test_seekable_output_is_handed_over_open_and_disappears_on_close(priva
         path.write_bytes(b"old")
     for path in (abandoned, notes, outside):
         os.utime(path, (1, 1))
+    old_upload, running_upload, other = (
+        uploads / name for name in ("upload-abcd1234", "upload-abcd1235", "upload-notes")
+    )
+    for path in (old_upload, running_upload, other):
+        path.mkdir()
+        (path / "capture.wav").write_bytes(b"old")
+    for path in (old_upload, other):
+        os.utime(path, (1, 1))
     encoder = _encoder(_COPY_TO_FILE, output_suffix=".webm")
     parts = [bytes([index, 0]) * 160 for index in range(20)]
     for part in parts:
@@ -216,7 +254,35 @@ async def test_seekable_output_is_handed_over_open_and_disappears_on_close(priva
     with await encoder.finish() as output:
         assert output.read() == b"".join(parts)
     await asyncio.to_thread(_join_encoder_threads)
-    assert {path for path in private_temp.rglob("*") if path.is_file()} == {recent, notes, outside}
+    kept = {recent, notes, outside, running_upload / "capture.wav", other / "capture.wav"}
+    assert {path for path in private_temp.rglob("*") if path.is_file()} == kept
+    assert not old_upload.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_open_of_the_finished_file_never_holds_the_event_loop(private_temp, monkeypatch):
+    opened, opening, release = capture_time_encoder._open_then_delete, threading.Event(), threading.Event()
+    streams = []
+
+    def slow_open(path):
+        opening.set()
+        release.wait(20)
+        streams.append(opened(path))
+        return streams[-1]
+
+    monkeypatch.setattr(capture_time_encoder, "_open_then_delete", slow_open)
+    encoder = _encoder(_COPY_TO_FILE, output_suffix=".webm", finish_timeout_seconds=1)
+    assert encoder.offer(b"\1\0" * 1600, sample_rate=16000, channels=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
+            await encoder.finish()
+        assert opening.is_set() and time.monotonic() - started < 5
+    finally:
+        release.set()
+    await asyncio.to_thread(_join_encoder_threads)
+    assert streams[0].closed
+    assert not any(path.is_file() for path in private_temp.rglob("*"))
 
 
 @pytest.mark.asyncio

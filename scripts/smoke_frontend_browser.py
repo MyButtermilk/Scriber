@@ -6168,6 +6168,28 @@ async def exercise_dictation_navigation(
             raise RuntimeError(f"The Live Mic sign is not centred on its button or covers the label: {peak}")
         await backend.broadcast_event({"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0})
 
+    async def stop_label(width: int) -> None:
+        # A long shortcut and a long translation wrap to several lines.
+        await size(width, 760)
+        gaps = await cdp.evaluate(
+            r"""(()=>{
+    const hint=document.querySelector('.recorder-hint'), label=document.querySelector('.recorder-action');
+    const disc=document.querySelector('.recorder-disc'), sign=document.querySelector('.recorder .sound-sign');
+    const measure=()=>{
+      const text=document.createRange(); text.selectNodeContents(hint);
+      const button=disc.getBoundingClientRect(), art=sign.getBoundingClientRect();
+      return {gap:text.getBoundingClientRect().top-label.getBoundingClientRect().bottom,
+        centre:Math.abs(button.y+button.height/2-art.y-art.height/2)};
+    };
+    const usual=measure(), copies=[1,2].map(()=>hint.firstElementChild.cloneNode(true));
+    hint.append(...copies); const long=measure(); copies.forEach(node=>node.remove());
+    return {usual,long};
+})()"""
+        )
+        results[f"stopLabel{width}"] = gaps
+        if any(row["gap"] < 2 or row["centre"] > 0.6 for row in gaps.values()):
+            raise RuntimeError(f"The Live Mic shortcut covers the label of its button at {width}px: {gaps}")
+
     content = "\n".join(f"Section {i}. Let's review the drawings with the client on Friday." for i in range(1, 66))
     backend.live_mic_controls.clear()
     backend.live_mic_state.update(
@@ -6194,6 +6216,8 @@ async def exercise_dictation_navigation(
             {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
         )
         try:
+            await stop_label(320)
+            await stop_label(390)
             await peak_sign(390)
             await peak_sign(1280)
         finally:

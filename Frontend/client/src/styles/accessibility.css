@@ -108,7 +108,7 @@
   .recorder-status::before {
     background: CanvasText;
   }
-  .sound-sign[aria-hidden="true"],
+  .sound-sign[aria-hidden="true"]:not([data-active]),
   .segmented-control::before {
     display: none;
   }
