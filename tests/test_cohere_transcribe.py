@@ -166,14 +166,21 @@ def test_cpu_preprocessing_greedy_decode_and_utf8_byte_fallback(model_dir, model
     np.testing.assert_array_equal(graphs.features[0], graphs.features[1])
 
 
+@pytest.mark.parametrize(("logical", "threads"), [(None, 2), (1, 2), (4, 2), (8, 4), (16, 8), (24, 12), (64, 12)])
+def test_speech_graphs_use_half_of_the_logical_processors(monkeypatch, logical, threads):
+    monkeypatch.setattr(cohere.os, "process_cpu_count", lambda: logical)
+    assert cohere._speech_threads() == threads
+
+
 def test_cpu_only_sessions_dont_spin_retry_or_print_native_errors(model_dir, monkeypatch):
     seen = []
+    monkeypatch.setattr(cohere.os, "process_cpu_count", lambda: 16)
 
     def create(path, *, sess_options, providers, enable_fallback=True, **_kwargs):
         assert enable_fallback is False
         assert providers == ["CPUExecutionProvider"]
         assert sess_options.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-        assert sess_options.intra_op_num_threads == (1 if isinstance(path, bytes) else 2)
+        assert sess_options.intra_op_num_threads == (1 if isinstance(path, bytes) else 8)
         assert sess_options.inter_op_num_threads == 1
         assert sess_options.log_severity_level == 4
         for kind in ("intra_op", "inter_op"):

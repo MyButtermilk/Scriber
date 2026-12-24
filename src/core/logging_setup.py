@@ -31,6 +31,7 @@ _DIAGNOSTIC_WRITE_LOCK = threading.RLock()
 # .log/.jsonl suffixes remain discoverable by the Debug Console/support bundle.
 _LOG_ROTATION_BYTES = 5 * 1024 * 1024
 _LOG_RETENTION_FILES = 3
+_LIBRARY_LEVEL = 20  # Loguru's INFO
 
 
 class _BoundedDiagnosticSink:
@@ -271,6 +272,29 @@ def _normalize_level(level: str | None) -> str:
     return "INFO"
 
 
+def _admit_record(record: Any) -> bool:
+    if not _LOGGING_ENABLED:
+        return False
+    # Pipecat narrates every pipeline link and frame processor at DEBUG. That
+    # was half of all records, written while a dictation starts. Set
+    # SCRIBER_LOG_LEVEL explicitly to get it back.
+    if record["level"].no < _LIBRARY_LEVEL and not os.getenv("SCRIBER_LOG_LEVEL"):
+        return not (record["name"] or "").startswith("pipecat.")
+    return True
+
+
+def _stderr_level(level_name: str) -> str:
+    """Keep the shell's copy to warnings and native crash output.
+
+    Both log files already hold every record. Under the desktop shell, stderr
+    is a pipe that the shell writes to a third file.
+    """
+    supervised = os.getenv("SCRIBER_RUNTIME_MODE", "").strip().lower() == "tauri-supervised"
+    if supervised and not os.getenv("SCRIBER_LOG_LEVEL"):
+        return "WARNING"
+    return level_name
+
+
 def _log_paths() -> tuple[Path, Path]:
     base_dir = logs_dir()
     return base_dir / "latest.log", base_dir / "latest.structured.jsonl"
@@ -354,13 +378,13 @@ def _setup_logging(
     if add_stderr:
         logger.add(
             sys.stderr,
-            level=level_name,
+            level=_stderr_level(level_name),
             format=fmt,
             colorize=False,
             enqueue=False,
             backtrace=False,
             diagnose=False,
-            filter=lambda _record: _LOGGING_ENABLED,
+            filter=_admit_record,
         )
 
     logger.add(
@@ -371,7 +395,7 @@ def _setup_logging(
         enqueue=False,
         backtrace=False,
         diagnose=False,
-        filter=lambda _record: _LOGGING_ENABLED,
+        filter=_admit_record,
     )
 
     logger.add(
@@ -381,7 +405,7 @@ def _setup_logging(
         enqueue=False,
         backtrace=False,
         diagnose=False,
-        filter=lambda _record: _LOGGING_ENABLED,
+        filter=_admit_record,
     )
 
     _CONFIGURED = True

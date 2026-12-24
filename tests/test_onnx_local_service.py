@@ -1,3 +1,4 @@
+import asyncio
 import types
 from dataclasses import dataclass
 from unittest.mock import AsyncMock
@@ -7,6 +8,7 @@ import pytest
 from pipecat.frames.frames import (
     CancelFrame,
     DataFrame,
+    EndFrame,
     InputAudioRawFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
@@ -249,6 +251,7 @@ def test_frozen_local_file_model_keeps_a_compatible_format(monkeypatch, selected
     assert service._max_buffer_secs == 30
     live = ScriberPipeline(service_name="onnx_local")._create_stt_service(object())
     assert live._model_name == selected and live._quantization == format_name
+    assert live._max_buffer_secs == (30 if selected == "cohere-transcribe-2" else 300)
 
 
 @dataclass
@@ -284,3 +287,39 @@ async def test_aborted_live_dictation_skips_terminal_inference(recognized):
 
     assert chunks == []
     assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_completed_chunk_keeps_the_rest_in_order(recognized, monkeypatch):
+    chunks, _preloads = recognized
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_first_chunk(audio_bytes, **_kwargs):
+        index = len(chunks) + 1
+        chunks.append(audio_bytes)
+        if index == 1:
+            started.set()
+            await asyncio.wait_for(release.wait(), 10)
+        return f"chunk {index}"
+
+    monkeypatch.setattr(onnx_local_service, "transcribe_audio_bytes", slow_first_chunk)
+
+    class _ReleaseAfterEnd(FrameProcessor):
+        """Stop arrives while the first chunk is still being recognized."""
+
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, EndFrame):
+                await asyncio.wait_for(started.wait(), 10)
+                asyncio.get_running_loop().call_later(0.2, release.set)
+            await self.push_frame(frame, direction)
+
+    source = _speech(8.05)
+    down, _up = await run_test(
+        Pipeline([_ReleaseAfterEnd(), _live_service(max_buffer_secs=5)]),
+        frames_to_send=_audio_frames(source),
+    )
+
+    assert b"".join(chunks) == source
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == ["chunk 1", "chunk 2"]

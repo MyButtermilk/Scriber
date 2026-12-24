@@ -43,7 +43,9 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
     if origin and not origin_allowed(origin):
         return web.json_response({"message": "Origin not allowed"}, status=403)
 
-    websocket = web.WebSocketResponse(heartbeat=30)
+    # Loopback only: deflating every meter frame costs CPU on both ends and
+    # saves no network time.
+    websocket = web.WebSocketResponse(heartbeat=30, compress=False)
     await websocket.prepare(request)
     controller = request.app[APP_WEBSOCKET_SERVICE].controller
     await controller.add_client(websocket)

@@ -437,3 +437,37 @@ def test_off_waits_for_an_admitted_synchronous_file_sink(monkeypatch, isolated_l
     logger.enable("")
     logger.error("after-off-forbidden")
     assert {path.name: path.read_bytes() for path in isolated_logging.iterdir()} == before
+
+
+@pytest.mark.parametrize("explicit", [None, "DEBUG"])
+def test_library_debug_records_need_an_explicit_level(monkeypatch, isolated_logging, explicit):
+    if explicit is None:
+        monkeypatch.delenv("SCRIBER_LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("SCRIBER_LOG_LEVEL", explicit)
+    logging_setup.setup_logging(component="test", force=True, add_stderr=False)
+    library = logger.patch(lambda record: record.update(name="pipecat.pipeline.pipeline"))
+    library.debug("library-debug-marker")
+    library.info("library-info-marker")
+    library.warning("library-warning-marker")
+    logger.debug("own-debug-marker")
+    for name in ("latest.log", "latest.structured.jsonl"):
+        contents = (isolated_logging / name).read_text(encoding="utf-8")
+        assert ("library-debug-marker" in contents) is (explicit is not None)
+        for marker in ("library-info-marker", "library-warning-marker", "own-debug-marker"):
+            assert marker in contents
+
+
+@pytest.mark.parametrize(
+    ("mode", "level", "info"), [("tauri-supervised", "", False), ("tauri-supervised", "INFO", True), ("", "", True)]
+)
+def test_shell_copy_of_the_log_starts_at_warning(monkeypatch, capsys, isolated_logging, mode, level, info):
+    monkeypatch.setenv("SCRIBER_RUNTIME_MODE", mode)
+    monkeypatch.setenv("SCRIBER_LOG_LEVEL", level)
+    logging_setup.setup_logging(component="test", force=True, add_stderr=True)
+    logger.info("info-marker")
+    logger.warning("warning-marker")
+    shell_copy = capsys.readouterr().err
+    assert ("info-marker" in shell_copy) is info
+    assert "warning-marker" in shell_copy
+    assert "info-marker" in (isolated_logging / "latest.log").read_text(encoding="utf-8")
