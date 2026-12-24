@@ -34,7 +34,6 @@ import {
   SettingLine,
   SettingsSubsection,
 } from "./SettingsPrimitives";
-import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 import type { SettingsController } from "./useSettingsController";
 
 const CleanupModelSelect = memo(function CleanupModelSelect({
@@ -123,9 +122,8 @@ function TextSettings({ ctrl }: PanelProps) {
   const { t, locale, postProcessingEnabled, missingCredentialReason } = ctrl;
   return (
     <SectionPanel
-      id="settings-cleanup"
+      section="cleanup"
       title={t("Vocabulary & cleanup")}
-      icon={SETTINGS_SECTION_ICONS.cleanup}
       description={t("Teach Scriber your terminology and choose how to polish live dictation.")}
     >
       <div id="setting-vocabulary" tabIndex={-1}>
@@ -567,10 +565,9 @@ function ProviderSettings({ ctrl }: PanelProps) {
   }, [ctrl.displayedProviderGroups, matchesLocalModel, term]);
   return (
     <SectionPanel
-      id="settings-providers"
+      section="providers"
       title={t("Speech-to-text provider")}
       description={t("Choose the primary transcription provider.")}
-      icon={SETTINGS_SECTION_ICONS.providers}
     >
       <div className="provider-selection">
         <div className="min-w-0">
@@ -685,10 +682,9 @@ function RecordingSettings({ ctrl }: PanelProps) {
   const { t, hotkey, sileroDisabledForSelectedProvider } = ctrl;
   return (
     <SectionPanel
-      id="settings-transcription"
+      section="transcription"
       title={t("Recording")}
       description={t("Control how audio is captured and how the recording hotkey behaves.")}
-      icon={SETTINGS_SECTION_ICONS.transcription}
     >
       <div className="space-y-3">
         <SettingsSubsection id="setting-mic" title={t("Microphone input")} icon={Mic}>

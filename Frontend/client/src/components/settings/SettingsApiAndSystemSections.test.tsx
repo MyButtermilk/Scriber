@@ -48,6 +48,13 @@ beforeEach(() => {
   mocks.tray.mockResolvedValue({ updateInstalling: false });
   vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal(
     "fetch",
     vi.fn(async (path: string) => {
       if (path === "/api/settings") return Response.json({ apiKeys: {} });

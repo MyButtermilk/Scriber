@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CheckCheck, CircleAlert, ExternalLink, ListVideo, Plus, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { useI18n } from "@/i18n";
+import type { TranscriptHistoryItem } from "@/lib/api-types";
 import type { YoutubeChannels } from "@/hooks/use-youtube-channels";
 import { youtubeChannelRecovery, type MediaRecovery } from "@/lib/media-recovery";
 import type { YoutubeChannel } from "@/lib/youtube-channel";
@@ -62,13 +63,18 @@ function ChannelProblems({ channels, offline }: ChannelProps & { offline: boolea
   );
 }
 
-export function YoutubeChannelLookup({ channels, offline }: ChannelProps & { offline: boolean }) {
+export function YoutubeChannelLookup({
+  channels,
+  offline,
+  jobs,
+}: ChannelProps & { offline: boolean; jobs: TranscriptHistoryItem[] }) {
   const { t, formatNumber } = useI18n();
   const { query, progress, sessionOnly } = channels;
 
   return (
     <>
       <YoutubeSearch
+        jobs={jobs}
         channels
         fieldRef={channels.fieldRef}
         query={query}

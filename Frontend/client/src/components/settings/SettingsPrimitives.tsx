@@ -17,6 +17,9 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { cn } from "@/lib/utils";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import { useI18n } from "@/i18n";
+import { SETTINGS_SECTION_IDS, type SettingsSectionKey } from "@/lib/settings-presentation";
+import { settingsSigns } from "@/signs/catalog";
+import { Stage } from "@/signs/Stage";
 import {
   API_KEY_HELP_LINKS,
   credentialAnchor,
@@ -169,17 +172,33 @@ type SettingGroup = {
   className?: string;
 };
 
-export function SectionPanel({ title, description, icon: Icon, children, className, id }: SettingGroup) {
+/** One area of the settings: its stage with title and purpose, then the settings themselves. */
+export function SectionPanel({
+  section,
+  hidden,
+  title,
+  description,
+  children,
+}: {
+  section: SettingsSectionKey;
+  /** Keeps the dialogs of an area available without drawing its sign. */
+  hidden?: boolean;
+  title: string;
+  description: string;
+  children: ReactNode;
+}) {
+  const id = SETTINGS_SECTION_IDS[section];
   return (
-    <section id={id} aria-labelledby={id && id + "-title"} tabIndex={-1} className={cn("settings-section", className)}>
-      <header className="settings-intro">
-        {Icon && <Icon aria-hidden="true" />}
-        <div>
-          <h2 id={id && id + "-title"}>{title}</h2>
-          {description && <p>{description}</p>}
-        </div>
-      </header>
-      {children}
+    <section id={id} aria-labelledby={id + "-title"} tabIndex={-1} hidden={hidden} className="settings-area">
+      {!hidden && (
+        <Stage size="compact" sign={settingsSigns[section]}>
+          <div className="stage-heading">
+            <h2 id={id + "-title"}>{title}</h2>
+            <p>{description}</p>
+          </div>
+        </Stage>
+      )}
+      <div className="settings-section">{children}</div>
     </section>
   );
 }

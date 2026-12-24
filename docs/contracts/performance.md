@@ -107,20 +107,25 @@ Already implemented and should not be regressed:
 - Live Mic interim text, elapsed time, status and warnings stay inside the
   memoized `LiveMicStage`; history query, search and cards stay in the page.
   The stage receives only the history refresh callback for a finished session.
-  The command palette and recorder share the settings cache. Live Mic uses
-  the existing session's level events to animate the waveform, decorative
-  contours and halo without opening a device, reading layout or re-rendering
-  the page. Build the waveform and contour paths once. Keep the same artwork
-  and stacking order from idle through stop. Transform all contours, fine
-  outlines, guide lines and the flat-at-rest waveform from the same level
-  sample. Let CSS settle them back to rest even when stopped mid-syllable.
-  Stop scheduling frames after decay, on hide and on stop. Reduced motion
-  uses halo opacity only. The bar count belongs to the classic overlay.
+  The command palette and recorder share the settings cache. The bar count
+  belongs to the classic overlay.
   Keep the recorder and microphone position stable across normal start and
   stop. A wrapped provider name takes space from the scrollable transcript
   preview. Explicit expansion and warnings can still enlarge the card.
   Manual transcript scrolling pauses following until the user returns to
   the bottom, jumps to the latest text, or starts a new recording.
+- Section signs (`Frontend/client/src/signs/`) show the level events of the
+  running session on one canvas per stage. They open no device, read no layout
+  per frame and never re-render the page. Build a sign's geometry once per
+  string density and share it. `SignPlayer` schedules frames only while a
+  string still moves: levels wake it only while the sign listens, a closed sign
+  comes to rest without swinging past it, and hidden or offscreen signs stop
+  and forget what they heard. An unchanged level or progress value must not
+  repaint. Cap the drawing at 60 frames per second. Reduced motion keeps every
+  position and size and shows the level through brightness alone. A sample
+  from before a pause or an offscreen time must not appear afterwards, even
+  while its source still holds it. A contrast theme replaces the colors.
+  `signs.test.ts` and `SoundSign.test.tsx` guard these limits.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
   without subscribing to drafts; `MeetingNotesEditor` subscribes through
   `useMeetingNotesAutosaveSnapshot`. Restart the delay only when draft text or
@@ -190,10 +195,9 @@ Already implemented and should not be regressed:
   preserve all samples or surface a capture error.
 - Subscribe visible Meeting meters to bounded samples and the compact
   recording indicator to activity only. Each Meeting trace starts flat and
-  follows only its own meter. Either input moves all three bands and both
-  fine lines, with the corresponding band leading. Use the existing meter
-  clock for sustained sound. The artwork stays still with reduced motion
-  and returns to rest on pause, missing samples or silence. On returning to
+  follows only its own meter. In the sign, one ring follows the microphone and
+  the other the system audio; neither input moves the ring of the other. The
+  rings return to rest on pause, missing samples or silence. On returning to
   the Meetings library during a recording, reuse the status pill's 1 Hz
   presence samples without requesting a full meter stream. Hidden pages can
   suspend meter events, playback indexing and UI updates. Reconcile transcript

@@ -1,23 +1,35 @@
+import type { LucideIcon } from "lucide-react";
 import {
-  AudioLines,
-  BookOpenText,
-  KeyRound,
-  Languages,
-  Mic,
-  MonitorCog,
-  Sparkles,
-  type LucideIcon,
-} from "lucide-react";
-import { MeetingsIcon } from "@/components/icons/NavIcons";
+  GlobeIcon,
+  KeyIcon,
+  MeetingsIcon,
+  MicrophoneIcon,
+  SpeechIcon,
+  SummaryIcon,
+  UpdateIcon,
+  VocabularyIcon,
+} from "@/components/icons/NavIcons";
 import type { SettingsSectionKey } from "@/lib/settings-presentation";
 
 export const SETTINGS_SECTION_ICONS = {
-  transcription: Mic,
-  providers: AudioLines,
-  cleanup: BookOpenText,
+  transcription: MicrophoneIcon,
+  providers: SpeechIcon,
+  cleanup: VocabularyIcon,
   meetings: MeetingsIcon,
-  summarization: Sparkles,
-  apiKeys: KeyRound,
-  language: Languages,
-  updates: MonitorCog,
+  summarization: SummaryIcon,
+  apiKeys: KeyIcon,
+  language: GlobeIcon,
+  updates: UpdateIcon,
 } satisfies Record<SettingsSectionKey, LucideIcon>;
+
+/** The colors of an area. Recording, meetings and the app itself keep those of their page. */
+export const SETTINGS_SECTION_ACCENTS = {
+  transcription: "voice",
+  providers: "providers",
+  cleanup: "cleanup",
+  meetings: "meetings",
+  summarization: "summarization",
+  apiKeys: "apiKeys",
+  language: "language",
+  updates: "settings",
+} satisfies Record<SettingsSectionKey, string>;

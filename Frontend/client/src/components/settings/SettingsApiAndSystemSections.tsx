@@ -35,7 +35,6 @@ import {
   SettingsSubsection,
   DraftTextarea,
 } from "./SettingsPrimitives";
-import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 import type { SettingsController } from "./useSettingsController";
 
 type PanelProps = { ctrl: SettingsController };
@@ -46,9 +45,7 @@ export function SettingsApiAndSystemSections({ ctrl }: PanelProps) {
       {/* Credential dialogs use a portal. Keep their triggers available without
         navigating away from a provider that needs a key. */}
       {(section === "apiKeys" || ctrl.credentialDialogProvider) && (
-        <div hidden={section !== "apiKeys"}>
-          <CredentialSettings ctrl={ctrl} />
-        </div>
+        <CredentialSettings ctrl={ctrl} hidden={section !== "apiKeys"} />
       )}
       {section === "summarization" && <SummarySettings ctrl={ctrl} />}
       {section === "updates" && <SystemSettings ctrl={ctrl} />}
@@ -57,14 +54,14 @@ export function SettingsApiAndSystemSections({ ctrl }: PanelProps) {
   );
 }
 
-function CredentialSettings({ ctrl }: PanelProps) {
+function CredentialSettings({ ctrl, hidden }: PanelProps & { hidden: boolean }) {
   const { t } = ctrl;
   return (
     <SectionPanel
-      id="settings-api-keys"
+      section="apiKeys"
+      hidden={hidden}
       title={t("API keys")}
       description={t("Add or update access to your transcription and summary providers.")}
-      icon={SETTINGS_SECTION_ICONS.apiKeys}
     >
       <div className="flex flex-1 flex-col gap-3.5">
         {ctrl.missingActiveCredentialRequirements.length > 0 && (
@@ -172,10 +169,9 @@ function SummarySettings({ ctrl }: PanelProps) {
   const { t } = ctrl;
   return (
     <SectionPanel
-      id="settings-summaries"
+      section="summarization"
       title={t("Summarization")}
       description={t("Choose the model and automatic summary behavior.")}
-      icon={SETTINGS_SECTION_ICONS.summarization}
     >
       <div className="flex flex-1 flex-col justify-between gap-3">
         <div className="divide-y divide-border">
@@ -285,10 +281,9 @@ function SystemSettings({ ctrl }: PanelProps) {
     isTauriRuntime() && desktopUpdate.available && !installing ? desktopUpdateBlockReason(activity) : null;
   return (
     <SectionPanel
-      id="settings-updates"
+      section="updates"
       title={t("App & updates")}
       description={t("Keep Scriber current without interrupting recordings.")}
-      icon={SETTINGS_SECTION_ICONS.updates}
     >
       <div className="flex flex-1 flex-col justify-between gap-3">
         <div id="setting-updates" tabIndex={-1} className="divide-y divide-border">
@@ -469,10 +464,9 @@ function LanguageSettings({ ctrl }: PanelProps) {
   const cohere = ctrl.transcriptionModel === "onnx_local" && ctrl.onnxModel === COHERE_TRANSCRIBE_2.id;
   return (
     <SectionPanel
-      id="settings-language"
+      section="language"
       title={t("Language")}
       description={t("Choose the interface and spoken languages separately.")}
-      icon={SETTINGS_SECTION_ICONS.language}
     >
       <SettingLine id="setting-interface" label={t("Interface language")}>
         <LanguageToggle />

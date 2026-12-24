@@ -1541,7 +1541,7 @@ Key modules:
 - `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
   Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
   transcript detail and not-found load on demand.
-- `Frontend/client/src/pages/LiveMic.tsx`: live recording UI, canvas waveform,
+- `Frontend/client/src/pages/LiveMic.tsx`: live recording UI on the shared stage,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
 - `Frontend/client/src/pages/Meetings.tsx`: responsive preflight, durable live

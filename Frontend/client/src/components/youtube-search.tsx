@@ -4,10 +4,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
+import { youtubeSign } from "@/signs/catalog";
+import { JobStage } from "@/signs/JobStage";
+import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { youtubeChannelQuery, youtubeChannelSource } from "@/lib/youtube-channel";
 import { normalizeYoutubeSourceUrl } from "@/lib/youtube-source";
 
 interface YoutubeSearchProps {
+  jobs: TranscriptHistoryItem[];
   channels?: boolean;
   fieldRef?: RefObject<HTMLInputElement | null>;
   query: string;
@@ -16,7 +20,15 @@ interface YoutubeSearchProps {
   onSubmit: () => void;
 }
 
-export function YoutubeSearch({ channels = false, fieldRef, query, busy, onChange, onSubmit }: YoutubeSearchProps) {
+export function YoutubeSearch({
+  jobs,
+  channels = false,
+  fieldRef,
+  query,
+  busy,
+  onChange,
+  onSubmit,
+}: YoutubeSearchProps) {
   const { t } = useI18n();
   const channelLookup = channels || !!youtubeChannelQuery(query);
   const inputId = channels ? "youtube-channel-search" : "youtube-source-search";
@@ -60,85 +72,81 @@ export function YoutubeSearch({ channels = false, fieldRef, query, busy, onChang
   };
 
   return (
-    <form
-      className="youtube-lookup"
-      onSubmit={(event) => {
-        event.preventDefault();
-        onSubmit();
-      }}
-      aria-label={channels ? t("Find a YouTube channel") : t("Find a YouTube video")}
-    >
-      <div className="video-source-icon" aria-hidden="true">
-        <svg viewBox="0 0 32 24" fill="none">
-          <rect x="1" y="1" width="30" height="22" rx="7" fill="currentColor" />
-          <path d="m13 7 8 5-8 5Z" fill="white" stroke="white" strokeLinejoin="round" />
-        </svg>
-      </div>
-      <label htmlFor={inputId}>{channels ? t("YouTube channel") : t("YouTube URL or search terms")}</label>
-      <div className="youtube-field neu-search-inset">
-        <Input
-          id={inputId}
-          ref={inputRef}
-          value={query}
-          onChange={(event) => updateQuery(event.target.value)}
-          placeholder={channels ? t("@handle or channel link") : t("Link, video title or channel")}
-          aria-describedby={pasteMessage ? "youtube-paste-message" : undefined}
-          autoComplete="off"
-          spellCheck={false}
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && !event.nativeEvent.isComposing && (query || pasteMessage)) {
-              event.preventDefault();
-              clear();
-            }
-          }}
-          className="min-w-0 flex-1 border-0 shadow-none focus-visible:ring-0"
-        />
-        {query ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            onClick={clear}
-            aria-label={channels ? t("Clear channel search") : t("Clear YouTube search")}
-          >
-            <X aria-hidden="true" />
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={pasteLink}
-            aria-label={t("Paste YouTube link")}
-            title={t("Paste YouTube link")}
-          >
-            <ClipboardPaste aria-hidden="true" />
-            <span>{t("Paste link")}</span>
-          </Button>
-        )}
-      </div>
-      <Button
-        className="youtube-submit"
-        disabled={!query.trim() || busy}
-        type="submit"
-        aria-label={busy ? busyLabel : submitLabel}
-        aria-busy={busy}
+    <JobStage className="youtube-stage" sign={youtubeSign} jobs={jobs}>
+      <form
+        className="youtube-lookup"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onSubmit();
+        }}
+        aria-label={channels ? t("Find a YouTube channel") : t("Find a YouTube video")}
       >
-        {busy ? <WavePhysicsLoader size="inline" /> : <Search aria-hidden="true" />}
-        {busy ? (channels ? busyLabel : t("Searching")) : submitLabel}
-      </Button>
-      {pasteMessage && (
-        <p id="youtube-paste-message" role="status">
-          {pasteMessage}
-        </p>
-      )}
-      {channels && (
-        <p className="youtube-local-note">
-          {t(
-            "Subscriptions stay on this device. Your YouTube account is unchanged. Transcription starts only when you click Transcribe and may incur charges.",
+        <label htmlFor={inputId}>{channels ? t("YouTube channel") : t("YouTube URL or search terms")}</label>
+        <div className="youtube-field neu-search-inset">
+          <Input
+            id={inputId}
+            ref={inputRef}
+            value={query}
+            onChange={(event) => updateQuery(event.target.value)}
+            placeholder={channels ? t("@handle or channel link") : t("Link, video title or channel")}
+            aria-describedby={pasteMessage ? "youtube-paste-message" : undefined}
+            autoComplete="off"
+            spellCheck={false}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing && (query || pasteMessage)) {
+                event.preventDefault();
+                clear();
+              }
+            }}
+            className="min-w-0 flex-1 border-0 shadow-none focus-visible:ring-0"
+          />
+          {query ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={clear}
+              aria-label={channels ? t("Clear channel search") : t("Clear YouTube search")}
+            >
+              <X aria-hidden="true" />
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={pasteLink}
+              aria-label={t("Paste YouTube link")}
+              title={t("Paste YouTube link")}
+            >
+              <ClipboardPaste aria-hidden="true" />
+              <span>{t("Paste link")}</span>
+            </Button>
           )}
-        </p>
-      )}
-    </form>
+        </div>
+        <Button
+          className="youtube-submit"
+          disabled={!query.trim() || busy}
+          type="submit"
+          aria-label={busy ? busyLabel : submitLabel}
+          aria-busy={busy}
+        >
+          {busy ? <WavePhysicsLoader size="inline" /> : <Search aria-hidden="true" />}
+          {busy ? (channels ? busyLabel : t("Searching")) : submitLabel}
+        </Button>
+        {pasteMessage && (
+          <p id="youtube-paste-message" role="status">
+            {pasteMessage}
+          </p>
+        )}
+        {channels && (
+          <p className="youtube-local-note">
+            {t(
+              "Subscriptions stay on this device. Your YouTube account is unchanged. Transcription starts only when you click Transcribe and may incur charges.",
+            )}
+          </p>
+        )}
+      </form>
+    </JobStage>
   );
 }

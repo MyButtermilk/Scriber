@@ -36,9 +36,12 @@ import { Switch } from "@/components/ui/switch";
 import { PageIntro } from "@/components/page-intro";
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
 import { PipelineDiagnostics } from "@/components/debug/PipelineDiagnostics";
+import { useLogSignal } from "@/components/debug/use-log-signal";
 import { useRuntimeLogs } from "@/components/debug/use-runtime-logs";
 import { RuntimeLogMessage } from "@/components/debug/RuntimeLogMessage";
 import { toast } from "@/hooks/use-toast";
+import { consoleSign } from "@/signs/catalog";
+import { Stage } from "@/signs/Stage";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 
@@ -153,6 +156,8 @@ export default function DebugConsole() {
     [localeTag],
   );
   const indexedLogs = useMemo(() => indexRuntimeLogs(logs), [logs]);
+  const live = autoRefresh && loggingEnabled && !loadFailed && !!lastUpdated;
+  const signal = useLogSignal(indexedLogs, live, !!lastUpdated);
   const countsByWorkflow = useMemo(() => workflowCounts(indexedLogs), [indexedLogs]);
   const orderedLogs = useMemo(() => orderRuntimeLogs(indexedLogs, newestFirst), [indexedLogs, newestFirst]);
   const filteredLogs = useMemo(() => {
@@ -410,21 +415,6 @@ export default function DebugConsole() {
       <div className="app-page-shell debug-console-page" data-page-accent="debug" data-page-shell="console">
         <PageIntro
           title={t("Debug console")}
-          titleAccessory={
-            <span
-              className="debug-connection"
-              data-live={autoRefresh && loggingEnabled && !loadFailed && !!lastUpdated}
-            >
-              {loadFailed
-                ? t("Update failed")
-                : !loggingEnabled
-                  ? t("Logging is off")
-                  : autoRefresh
-                    ? t("Live")
-                    : t("Paused")}
-              {lastUpdated && <time>{formatDate(lastUpdated, { timeStyle: "medium" })}</time>}
-            </span>
-          }
           actions={
             <>
               <Button
@@ -456,65 +446,109 @@ export default function DebugConsole() {
         />
 
         <section className="debug-controls" aria-label={t("Log controls")}>
-          <div className="debug-toolbar">
-            <TranscriptHistorySearch
-              value={query}
-              onChange={setQuery}
-              placeholder={t("Search logs")}
-              ariaLabel={t("Filter logs")}
-              clearLabel={t("Clear search")}
-            />
-            <div className="debug-selects">
-              <Select
-                value={selectedWorkflow}
-                onValueChange={(value) => setSelectedWorkflow(value as DiagnosticWorkflow)}
-              >
-                <SelectTrigger aria-label={t("Filter by workflow")}>
-                  <SelectValue>
-                    {selectedWorkflow === "all" ? t("All areas") : t(DIAGNOSTIC_WORKFLOWS[selectedWorkflow])}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {(Object.entries(DIAGNOSTIC_WORKFLOWS) as Array<[DiagnosticWorkflow, string]>)
-                    .filter(
-                      ([workflow]) => workflow === "all" || workflow === selectedWorkflow || countsByWorkflow[workflow],
-                    )
-                    .map(([workflow, label]) => (
-                      <SelectItem key={workflow} value={workflow}>
-                        {t(label)} ({formatNumber(countsByWorkflow[workflow] || 0)})
+          <Stage sign={consoleSign} size="compact" voice={signal} listening={live}>
+            <div className="debug-status">
+              <div className="debug-connection stage-heading" data-live={live}>
+                <h2>
+                  {loadFailed
+                    ? t("Update failed")
+                    : !loggingEnabled
+                      ? t("Logging is off")
+                      : autoRefresh
+                        ? t("Live")
+                        : t("Paused")}
+                </h2>
+                {lastUpdated && <time>{formatDate(lastUpdated, { timeStyle: "medium" })}</time>}
+              </div>
+              <div className="debug-level-counts">
+                <button
+                  type="button"
+                  data-level="error"
+                  data-none={!errors || undefined}
+                  aria-pressed={selectedLevel === "ISSUES"}
+                  aria-label={t(
+                    errors === 1 ? "1 error including critical events" : "{{count}} errors including critical events",
+                    { count: formatNumber(errors) },
+                  )}
+                  onClick={() => setSelectedLevel(selectedLevel === "ISSUES" ? "ALL" : "ISSUES")}
+                >
+                  <OctagonAlert aria-hidden="true" />
+                  {formatNumber(errors)} <span>{t(errors === 1 ? "Error" : "Errors")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-level="warning"
+                  data-none={!warnings || undefined}
+                  aria-pressed={selectedLevel === "WARNING"}
+                  aria-label={t(warnings === 1 ? "1 warning" : "{{count}} warnings", { count: formatNumber(warnings) })}
+                  onClick={() => setSelectedLevel(selectedLevel === "WARNING" ? "ALL" : "WARNING")}
+                >
+                  <AlertTriangle aria-hidden="true" />
+                  {formatNumber(warnings)} <span>{t(warnings === 1 ? "Warning" : "Warnings")}</span>
+                </button>
+              </div>
+            </div>
+            <div className="debug-toolbar">
+              <TranscriptHistorySearch
+                value={query}
+                onChange={setQuery}
+                placeholder={t("Search logs")}
+                ariaLabel={t("Filter logs")}
+                clearLabel={t("Clear search")}
+              />
+              <div className="debug-selects">
+                <Select
+                  value={selectedWorkflow}
+                  onValueChange={(value) => setSelectedWorkflow(value as DiagnosticWorkflow)}
+                >
+                  <SelectTrigger aria-label={t("Filter by workflow")}>
+                    <SelectValue>
+                      {selectedWorkflow === "all" ? t("All areas") : t(DIAGNOSTIC_WORKFLOWS[selectedWorkflow])}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {(Object.entries(DIAGNOSTIC_WORKFLOWS) as Array<[DiagnosticWorkflow, string]>)
+                      .filter(
+                        ([workflow]) =>
+                          workflow === "all" || workflow === selectedWorkflow || countsByWorkflow[workflow],
+                      )
+                      .map(([workflow, label]) => (
+                        <SelectItem key={workflow} value={workflow}>
+                          {t(label)} ({formatNumber(countsByWorkflow[workflow] || 0)})
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+                <Select value={selectedLevel} onValueChange={(value) => setSelectedLevel(value as LogLevel)}>
+                  <SelectTrigger aria-label={t("Filter by severity")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {LEVELS.map((level) => (
+                      <SelectItem key={level} value={level}>
+                        {debugLevelLabel(level, t)}
                       </SelectItem>
                     ))}
-                </SelectContent>
-              </Select>
-              <Select value={selectedLevel} onValueChange={(value) => setSelectedLevel(value as LogLevel)}>
-                <SelectTrigger aria-label={t("Filter by severity")}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {LEVELS.map((level) => (
-                    <SelectItem key={level} value={level}>
-                      {debugLevelLabel(level, t)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+                  </SelectContent>
+                </Select>
+              </div>
+              <Button
+                className="debug-options"
+                type="button"
+                size="sm"
+                variant="outline"
+                aria-label={t("Log settings")}
+                title={t("Log settings")}
+                aria-expanded={advanced}
+                aria-controls="log-settings"
+                onClick={() => setAdvanced(!advanced)}
+              >
+                <SlidersHorizontal aria-hidden="true" />
+                <span>{t("View options")}</span>
+                {filterCount > 0 && <strong>{formatNumber(filterCount)}</strong>}
+              </Button>
             </div>
-            <Button
-              className="debug-options"
-              type="button"
-              size="sm"
-              variant="outline"
-              aria-label={t("Log settings")}
-              title={t("Log settings")}
-              aria-expanded={advanced}
-              aria-controls="log-settings"
-              onClick={() => setAdvanced(!advanced)}
-            >
-              <SlidersHorizontal aria-hidden="true" />
-              <span>{t("View options")}</span>
-              {filterCount > 0 && <strong>{formatNumber(filterCount)}</strong>}
-            </Button>
-          </div>
+          </Stage>
           <div className="debug-options-panel" id="log-settings" hidden={!advanced}>
             <div className="debug-options-grid">
               <Select value={selectedSource} onValueChange={setSelectedSource}>
@@ -642,40 +676,15 @@ export default function DebugConsole() {
 
         <section className="debug-log-panel" aria-label={t("Runtime log stream")}>
           <header className="debug-log-header">
-            <div className="debug-level-counts">
-              <span className="debug-visible-count" aria-live="polite">
-                <span className="debug-visible-full">
-                  {dateFilter === defaultDateFilter && t("Today") + " · "}
-                  {countText}
-                </span>
-                <span className="debug-visible-short" title={countText}>
-                  {formatNumber(displayedLogs.length)}/{formatNumber(logs.length)}
-                </span>
+            <span className="debug-visible-count" aria-live="polite">
+              <span className="debug-visible-full">
+                {dateFilter === defaultDateFilter && t("Today") + " · "}
+                {countText}
               </span>
-              <button
-                type="button"
-                data-level="error"
-                aria-pressed={selectedLevel === "ISSUES"}
-                aria-label={t(
-                  errors === 1 ? "1 error including critical events" : "{{count}} errors including critical events",
-                  { count: formatNumber(errors) },
-                )}
-                onClick={() => setSelectedLevel(selectedLevel === "ISSUES" ? "ALL" : "ISSUES")}
-              >
-                <OctagonAlert aria-hidden="true" />
-                {formatNumber(errors)} <span>{t(errors === 1 ? "Error" : "Errors")}</span>
-              </button>
-              <button
-                type="button"
-                data-level="warning"
-                aria-pressed={selectedLevel === "WARNING"}
-                aria-label={t(warnings === 1 ? "1 warning" : "{{count}} warnings", { count: formatNumber(warnings) })}
-                onClick={() => setSelectedLevel(selectedLevel === "WARNING" ? "ALL" : "WARNING")}
-              >
-                <AlertTriangle aria-hidden="true" />
-                {formatNumber(warnings)} <span>{t(warnings === 1 ? "Warning" : "Warnings")}</span>
-              </button>
-            </div>
+              <span className="debug-visible-short" title={countText}>
+                {formatNumber(displayedLogs.length)}/{formatNumber(logs.length)}
+              </span>
+            </span>
             <div className="debug-log-tools" aria-label={t("Console actions")}>
               {hasActiveFilters && (
                 <Button

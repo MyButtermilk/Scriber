@@ -53,6 +53,10 @@
   container: settings / inline-size;
   font-size: var(--font-size-ui-body-sm);
   --line: hsl(var(--border));
+}
+/* The tint follows the color of the area, not that of the page around it. */
+.settings-page,
+.settings-content {
   --tint: hsl(var(--primary) / 0.08);
 }
 .settings-page .page-intro {
@@ -112,7 +116,6 @@
     min-height: 2.75rem;
     gap: 0.625rem;
     border-radius: 0.625rem;
-    color: hsl(var(--muted-foreground));
     font-weight: 500;
     text-decoration: none;
     line-height: 1.35;
@@ -120,13 +123,7 @@
   .settings-nav svg {
     flex: none;
   }
-  .settings-nav a:hover {
-    color: hsl(var(--foreground));
-    background: hsl(var(--muted));
-  }
   .settings-nav a[aria-current] {
-    background: var(--tint);
-    color: hsl(var(--primary));
     font-weight: 600;
   }
   .settings-nav a:nth-child(4),
@@ -212,6 +209,24 @@
     width: 100%;
   }
 }
+.settings-area {
+  outline: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .settings-area > .settings-section,
+  .settings-area .stage-heading {
+    animation: settings-area-in 220ms var(--ease-smooth-out) backwards;
+  }
+  .settings-area > .settings-section {
+    animation-delay: 30ms;
+  }
+  @keyframes settings-area-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+}
 .settings-section {
   container: setting / inline-size;
   padding: clamp(1rem, 2.4cqw, 1.875rem);
@@ -222,32 +237,11 @@
   box-shadow: var(--surface-shadow);
   overflow-wrap: anywhere;
 }
-.settings-intro,
 .settings-subheading {
   display: flex;
   gap: 0.75rem;
   align-items: flex-start;
 }
-.settings-intro {
-  padding-bottom: 1.25rem;
-  margin-bottom: 1.25rem;
-  border-bottom: 1px solid var(--line);
-}
-.settings-intro > svg {
-  color: hsl(var(--primary));
-  width: 2.5rem;
-  height: 2.5rem;
-  background: var(--tint);
-  border-radius: 0.8rem;
-  padding: 0.625rem;
-  flex: none;
-}
-.settings-intro h2 {
-  font-size: 1.25rem;
-  letter-spacing: -0.03em;
-  line-height: 1.32;
-}
-.settings-intro p,
 .settings-subheading p,
 .settings-line > div:first-child p {
   margin-top: 0.25rem;
@@ -257,7 +251,7 @@
   max-width: 66ch;
 }
 .settings-subsection + .settings-subsection,
-.settings-section > :not(header) + .settings-subsection {
+.settings-section > * + .settings-subsection {
   margin-top: 1.25rem;
   padding-top: 1.25rem;
   border-top: 1px solid var(--line);
@@ -452,7 +446,6 @@
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: start;
   }
-  .settings-intro > svg,
   .settings-subheading > svg {
     display: none;
   }

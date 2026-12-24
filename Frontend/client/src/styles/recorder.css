@@ -2,59 +2,36 @@
   container: dictation / inline-size;
 }
 
-.recorder {
-  display: grid;
-  grid-template-columns: clamp(300px, 39%, 440px) minmax(0, 1fr);
-  overflow: hidden;
-  border: 1px solid hsl(var(--border));
-  border-radius: 20px;
-  background: hsl(var(--card));
-  box-shadow: var(--surface-shadow);
+/* Fixed to the size of the button, so that the ribbons always end at its ring. */
+.recorder .sound-sign {
+  width: 440px;
+  height: auto;
+}
+
+.recorder .stage-body {
+  display: block;
+  padding: 0;
 }
 
 .recorder-console {
-  --signal: light-dark(#ae5709, #f0ad55);
-  --console-base: light-dark(#fff7e9, #0a1623);
-  --ring-fill: light-dark(rgb(255 254 248 / 0.94), rgb(7 17 29 / 0.78));
-  --ring-stroke: light-dark(rgb(184 99 10 / 0.4), rgb(255 215 145 / 0.38));
-  --ring-tint: light-dark(rgb(255 203 116 / 0.22), rgb(7 17 29 / 0.36));
-  --ribbon-edge: light-dark(#b7480b, #ff923e);
-  --ribbon-core: light-dark(#ed8a12, #ffde9e);
-  --disc: 86px;
-  --halo-gap: 16px;
+  --signal: hsl(var(--primary));
+  --disc: 84px;
   position: relative;
-  isolation: isolate;
-  overflow: clip;
-  display: flex;
-  min-height: 264px;
-  min-width: 0;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  background:
-    radial-gradient(ellipse at 34% 24%, light-dark(#fffefb, #2a3a4b), transparent 70%),
-    radial-gradient(ellipse at 82% 50%, light-dark(#ffe8c5, #1a3043), transparent 68%), var(--console-base);
-  color: light-dark(#302b25, #faf9f7);
-}
-
-.recorder-console::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background-image: radial-gradient(circle, currentColor 0.75px, transparent 1px);
-  opacity: 0.15;
-  background-size: 15px 15px;
-  mask-image: linear-gradient(transparent, black 44%, transparent);
+  display: grid;
+  /* Both outer rows grow alike for a long shortcut. The button stays on its sign. */
+  grid-template-rows: minmax(min-content, 1fr) var(--disc) minmax(min-content, 1fr);
+  justify-items: center;
+  height: 100%;
+  min-height: var(--stage-height);
 }
 
 .recorder-readout {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 0.5rem;
   width: 100%;
-  padding: 1.125rem 1.375rem 0.25rem;
+  padding: 1.125rem 1.375rem 0;
 }
 
 .recorder-status {
@@ -68,23 +45,24 @@
 .recorder-status::before {
   content: "";
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--signal);
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--signal) 13%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--signal) 14%, transparent);
+  transition: background-color var(--duration-fast);
 }
 
 .recorder[data-phase="recording"] .recorder-console {
-  --signal: light-dark(#c63f30, #ff8078);
+  --signal: hsl(var(--destructive));
 }
 
 .recorder[data-phase="pending"] .recorder-status {
-  --signal: light-dark(#276598, #a4d6ff);
+  --signal: hsl(var(--info));
 }
 
 .recorder[data-phase="offline"] .recorder-status {
-  --signal: light-dark(#596572, #b7c8ce);
+  --signal: hsl(var(--muted-foreground));
 }
 
 .recorder-clock {
@@ -94,131 +72,12 @@
   letter-spacing: 0.025em;
 }
 
-.recorder-switch {
-  --rim: calc(var(--disc) / 2 + var(--halo-gap));
-  position: relative;
-  display: grid;
-  width: 100%;
-  justify-items: center;
-  margin-block: auto 0.25rem;
-  padding-top: 2rem;
-}
-
-.recorder-art {
-  --voice-lift: 0;
-  --voice-drift: 0;
-  position: absolute;
-  pointer-events: none;
-  width: 100%;
-  height: 160px;
-  top: calc(2rem + var(--disc) / 2);
-  transform: translateY(-50%);
-}
-
-.voice-contours,
-.recorder-ribbon {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-}
-
-.voice-contours {
-  color: light-dark(#d59542, #d09b5f);
-  mask-image: radial-gradient(circle, transparent calc(var(--rim) - 6px), black calc(var(--rim) + 10px));
-}
-
-.recorder-ribbon g {
-  transform-origin: 50% 50%;
-  transform: scaleY(0);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  /* Interpolate between meter samples. Return to rest from the current
-     position even when Stop cancels the frame loop mid-syllable. */
-  .recorder[data-phase="recording"] .recorder-switch {
-    --meter-response: 64ms;
-  }
-  .voice-crest,
-  .voice-fold,
-  .voice-echo,
-  .voice-outlines path,
-  .recorder-guide,
-  .recorder-ribbon g,
-  .recorder-halo {
-    transition: transform var(--meter-response, 170ms) var(--ease-smooth-out);
-  }
-  .voice-contours :is(.voice-crest, .voice-fold, .voice-echo) {
-    transform-origin: 169px 90px;
-  }
-  .voice-crest {
-    transform: rotate(calc(var(--voice-lift) * 6deg + var(--voice-drift) * 2deg))
-      scaleX(calc(1 + var(--voice-lift) * 0.06 - var(--voice-drift) * 0.06));
-  }
-  .voice-fold {
-    transform: rotate(calc(var(--voice-lift) * -5deg + var(--voice-drift) * 2deg))
-      scaleX(calc(1 + var(--voice-lift) * 0.07 + var(--voice-drift) * 0.07));
-  }
-  .voice-echo {
-    transform: rotate(calc(var(--voice-lift) * -2.5deg - var(--voice-drift) * 1.5deg));
-  }
-  /* The fine outlines pivot at the rim on their own side of the microphone. */
-  .voice-outlines path {
-    transform-origin: 169px 90px;
-    transform: rotate(calc(var(--voice-lift) * 4deg + var(--voice-drift) * 3deg));
-  }
-  .voice-outlines--right path {
-    transform-origin: 231px 90px;
-  }
-  .voice-outlines path:last-child {
-    transform: rotate(calc(var(--voice-lift) * 2deg - var(--voice-drift) * 1.6deg))
-      scaleX(calc(1 + var(--voice-lift) * 0.06));
-  }
-  .recorder-guide {
-    transform-origin: 50% 50%;
-    transform: rotate(calc(var(--voice-lift) * 3deg + var(--voice-drift) * 2deg));
-  }
-  .recorder-guide:nth-of-type(2) {
-    transform: rotate(calc(var(--voice-lift) * -1deg - var(--voice-drift) * 2deg));
-  }
-  .recorder-guide:nth-of-type(3) {
-    transform: rotate(calc(var(--voice-lift) * -4deg + var(--voice-drift) * 1.5deg));
-  }
-  .recorder-ribbon g {
-    transform: translateX(calc(var(--voice-drift) * 10px)) scaleY(var(--voice-lift));
-  }
-  .recorder-ribbon g:last-child {
-    transform: translateX(calc(var(--voice-drift) * -12px)) scaleY(var(--voice-lift));
-  }
-}
-
-.recorder-ribbon {
-  color: light-dark(#546f80, #c7ddea);
-  mask-image:
-    radial-gradient(circle, transparent calc(var(--rim) - 6px), #0004 var(--rim), black calc(var(--rim) + 32px)),
-    linear-gradient(90deg, transparent, black 13% 87%, transparent);
-  mask-composite: intersect;
-}
-
-@media (forced-colors: none) {
-  .recorder-ribbon {
-    opacity: 0.44;
-  }
-}
-
 .recorder-trigger {
   position: relative;
-  display: inline-flex;
-  max-width: 100%;
-  flex-direction: column;
-  align-items: center;
-  gap: calc(var(--halo-gap) + 8px);
-  padding: 0 0.75rem;
+  grid-row: 2;
+  display: grid;
+  justify-items: center;
   color: inherit;
-  font-size: 1rem;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  text-wrap: balance;
 }
 
 .recorder-trigger:disabled {
@@ -231,74 +90,97 @@
 }
 
 .recorder-disc {
-  position: relative;
   display: grid;
   place-items: center;
   width: var(--disc);
   height: var(--disc);
   border-radius: 50%;
-  color: #192536;
-  background: linear-gradient(158deg, #ffe2a1, #ffc361 28%, var(--action) 59%, light-dark(#ff781c, #cd701d));
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.82),
-    inset 0 -2px 3px rgb(131 52 11 / 0.24),
-    0 0 0 6px var(--ring-fill),
-    0 0 0 7px var(--ring-stroke),
-    0 0 0 14px var(--ring-tint),
-    0 8px 22px light-dark(rgb(130 63 8 / 0.21), rgb(7 17 29 / 0.42));
+  color: var(--brass-ink);
+  background: var(--brass);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brass), black 14%);
 }
 
-.recorder-halo {
-  position: absolute;
-  inset: calc(-1 * var(--halo-gap));
-  pointer-events: none;
-  border-radius: 50%;
-  border: 1px solid var(--ring-stroke);
+.recorder-disc > svg {
+  grid-area: 1 / 1;
+  width: 32px;
+  height: 32px;
+  stroke-width: 1.6;
 }
 
-.recorder-trigger:focus-visible .recorder-disc {
-  outline: 3px solid light-dark(#743701, #fff);
-  outline-offset: 6px;
+.recorder-disc > svg.lucide-square {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
+}
+
+.recorder-trigger:not([data-stop="true"]) .lucide-square,
+.recorder-trigger[data-stop="true"] .lucide-mic {
+  opacity: 0;
+  transform: scale(0.84);
 }
 
 .recorder-trigger[data-stop="true"] .recorder-disc {
-  --ring-stroke: light-dark(rgb(191 54 28 / 0.45), rgb(255 183 177 / 0.6));
-  --ring-tint: light-dark(rgb(255 133 101 / 0.15), rgb(7 17 29 / 0.36));
-  background: linear-gradient(150deg, #ffb59d, #ff796d);
-  color: #480f16;
+  color: hsl(var(--destructive-foreground));
+  background: hsl(var(--destructive));
+  box-shadow: 0 0 0 1px color-mix(in oklab, hsl(var(--destructive)), black 14%);
+}
+
+/* The label sits below the ring and belongs to the button. */
+.recorder-action {
+  position: absolute;
+  top: calc(100% + 1.375rem);
+  width: max-content;
+  max-width: 17rem;
+  text-align: center;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+.recorder-trigger:focus-visible .recorder-disc {
+  outline: 2px solid hsl(var(--foreground));
+  outline-offset: 5px;
 }
 
 @media (hover: hover) {
   .recorder-trigger:not(:disabled):hover .recorder-disc {
-    filter: brightness(1.09);
+    filter: brightness(1.06);
   }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .recorder-disc {
     transition:
-      filter 140ms,
-      transform 140ms;
+      filter var(--duration-quick),
+      background-color var(--duration-fast),
+      transform 160ms ease-out;
+  }
+  .recorder-disc > svg {
+    transition:
+      opacity 90ms,
+      transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .recorder-trigger:not(:disabled):hover .recorder-disc {
+    transform: scale(1.015);
   }
   .recorder-trigger:not(:disabled):active .recorder-disc {
-    transform: scale(0.94);
+    transform: scale(0.97);
+    transition-duration: 90ms;
   }
 }
 
 .recorder-hint {
   display: grid;
-  /* The stop hint can wrap above the keys even when the idle hint fits. */
-  min-height: 44px;
-  width: 100%;
+  align-self: end;
   place-items: center;
-  margin-bottom: auto;
-  padding: 0 1rem 0.5rem;
-  box-sizing: content-box;
-  max-width: calc(100% - 2rem);
+  min-height: 24px;
+  /* Room for the label of the button, also when the shortcut wraps. */
+  padding: 3rem 1rem 1rem;
   text-align: center;
   text-wrap: balance;
   font-size: 0.8125rem;
-  color: light-dark(#64513c, #e5e5df);
+  color: hsl(var(--muted-foreground));
 }
 
 .recorder-shortcut {
@@ -321,21 +203,16 @@
 .hotkey-keycap {
   min-width: 24px;
   padding: 2px 6px;
-  border: 1px solid rgb(255 244 228 / 0.23);
-  border-bottom-width: 2px;
+  border: 1px solid hsl(var(--foreground) / 0.17);
   border-radius: 6px;
   font: 500 0.75rem/1.35 var(--font-sans);
-  background: rgb(255 255 255 / 0.07);
-}
-
-.recorder-console .hotkey-keycap {
-  background: light-dark(rgb(255 255 255 / 0.76), rgb(255 255 255 / 0.07));
-  border-color: light-dark(#d5bea1, rgb(255 244 228 / 0.23));
+  background: hsl(var(--foreground) / 0.055);
 }
 
 .recorder-document {
   container: document / inline-size;
   display: flex;
+  height: 100%;
   flex-direction: column;
   min-width: 0;
   gap: 0.75rem;
@@ -613,15 +490,17 @@ body:has(.active-dictation) .toast-viewport {
   cursor: wait;
 }
 
-@container dictation (max-width: 625px) {
-  .recorder {
-    grid-template-columns: minmax(0, 1fr);
-    border-radius: 16px;
+/* The shortcut needs a second line here while recording. Reserve it from the
+   start, so that the button stays where it is. */
+@container dictation (max-width: 54rem) {
+  .recorder.stage {
+    --stage-height: 296px;
   }
+}
 
-  .recorder-console {
-    --disc: 72px;
-    min-height: 226px;
+@container dictation (max-width: 40rem) {
+  .recorder.stage > .stage-art {
+    height: auto;
   }
 
   .recorder-document {

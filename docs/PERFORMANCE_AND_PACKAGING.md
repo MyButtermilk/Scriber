@@ -115,6 +115,32 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Section signs on one canvas (2026-12-24)
+
+The Live Mic waveform and contours used to be SVG paths that received a new transform
+for every level. Each frame recalculated the style of the whole drawing. The signs in
+`Frontend/client/src/signs/` draw their strings on one canvas instead.
+
+Measured on one Windows 11 workstation in Edge 1240 × 820 at 150% scale with GPU
+compositing, using production builds of v0.5.180 and this change. The Live Mic page
+received synthetic levels about 60 times per second for eight seconds, one run each:
+
+| Milliseconds per second | Before | After |
+| --- | ---: | ---: |
+| Main thread while speaking | 580 | 204 |
+| of which style recalculation | 263 | 0 |
+| Renderer process CPU while speaking | 821 | 352 |
+| GPU process CPU while speaking | 560 | 661 |
+| Main thread while recording silence | 11 | 7 |
+
+- An earlier run of the same benchmark gave 663 and 240 ms/s for the main thread, so
+  read these values as a ratio.
+- The GPU process does more work than before. The sum of both processes fell from about
+  1,380 to 1,010 ms/s.
+- Small signs use fewer strings. The geometry is built once per sign and density.
+- `idle` is not listed because Edge still compiles its GPU pipelines in the first
+  seconds after a cold start. That cost disappears after about 12 seconds in both builds.
+
 ### Frozen event loop while ONNX Runtime loads (2026-12-23)
 
 ONNX Runtime enumerates graphics adapters while its extension module is

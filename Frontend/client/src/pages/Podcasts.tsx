@@ -33,6 +33,8 @@ import { podcastProblem } from "@/lib/podcast-recovery";
 import { forgetPodcastSubscription } from "@/lib/podcast-bookmarks";
 import { cn } from "@/lib/utils";
 import { PageIntro } from "@/components/page-intro";
+import { PodcastOverview } from "@/components/podcasts/PodcastOverview";
+import { PodcastStage } from "@/components/podcasts/PodcastStage";
 import { PodcastHeader } from "@/components/podcasts/PodcastHeader";
 import { PodcastEpisodeRow } from "@/components/podcasts/PodcastEpisodeRow";
 import { PodcastDirectory } from "@/components/podcasts/PodcastDirectory";
@@ -52,6 +54,7 @@ import {
 
 const podcastChanges = { mutationKey: ["podcasts", "change"] };
 const noSubscriptions: PodcastLibrary["subscriptions"] = [];
+const noEpisodes: PodcastEpisode[] = [];
 
 type PodcastChange = {
   method: "POST" | "PATCH" | "DELETE";
@@ -140,6 +143,8 @@ export default function Podcasts() {
   const [view, setView] = useState<PodcastEpisodeView>(returnTo?.view ?? "all");
   const [search, setSearch] = useState<PodcastLibrarySearch | undefined>(returnTo?.search);
   const [directoryOpen, setDirectoryOpen] = useState(false);
+  const [directoryResults, setDirectoryResults] = useState<HTMLDivElement | null>(null);
+  const [shelfOpen, setShelfOpen] = useState(false);
   const [removeId, setRemoveId] = useState<string | null>(null);
   const episodeSectionRef = useRef<HTMLElement>(null);
   // Episodes stay marked "New" for this visit after the server records them as seen.
@@ -257,7 +262,7 @@ export default function Podcasts() {
   }, [episodes.data, pageVisible, requestedSubscription, queryClient, selected?.id, search]);
 
   const { requestErrorMessage } = usePodcastFeedback();
-  const listedEpisodes = episodes.data?.items ?? [];
+  const listedEpisodes = episodes.data?.items ?? noEpisodes;
   // A playing episode can disappear from this unread page on its first "playing" event.
   // Keep the row here only, never inject it into a different page or filter.
   const shownEpisodes =
@@ -398,6 +403,7 @@ export default function Podcasts() {
   }, []);
   const showOverviewEpisodes = useCallback(
     (kind: "new" | "unread") => {
+      setShelfOpen(false);
       if (kind === "unread") {
         setDirectoryOpen(false);
         changeSearch({ query: "", filter: "unread" });
@@ -473,18 +479,26 @@ export default function Podcasts() {
           {requestErrorMessage(mutation.error, t(podcastProblem(mutation.error, "refresh")))}
         </p>
       )}
-      {directoryOpen || !selected ? (
-        <PodcastDirectory
-          autoFocus={directoryOpen}
-          subscriptions={subscriptions}
-          libraryReady={library.isSuccess}
-          pending={pending}
-          onSubscribe={subscribe}
-          requestErrorMessage={requestErrorMessage}
-        />
-      ) : (
-        <PodcastLibrarySearchBar value={search} onChange={changeSearch} />
-      )}
+      <PodcastStage activeCount={library.data?.activeCount ?? 0} episodes={listedEpisodes}>
+        {directoryOpen || !selected || !library.data ? (
+          <PodcastDirectory
+            autoFocus={directoryOpen}
+            subscriptions={subscriptions}
+            libraryReady={library.isSuccess}
+            libraryLoading={library.isLoading}
+            results={directoryResults}
+            pending={pending}
+            onSubscribe={subscribe}
+            requestErrorMessage={requestErrorMessage}
+          />
+        ) : (
+          <>
+            <PodcastOverview library={library.data} onOverview={showOverviewEpisodes} />
+            <PodcastLibrarySearchBar value={search} onChange={changeSearch} />
+          </>
+        )}
+      </PodcastStage>
+      <div ref={setDirectoryResults} className="podcast-directory" />
 
       {library.error && (
         <div role="alert" className="rounded-2xl border border-border p-6 text-sm text-muted-foreground">
@@ -505,18 +519,14 @@ export default function Podcasts() {
           </Button>
         </div>
       )}
-      {library.isLoading ? (
-        <div className="flex min-h-48 items-center justify-center gap-3 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 motion-safe:animate-spin" />
-          {t("Loading podcasts…")}
-        </div>
-      ) : !selected || !library.data ? null : (
+      {selected && library.data && (
         <div className="podcast-library">
           <SubscriptionShelf
-            library={library.data}
+            subscriptions={subscriptions}
             currentId={currentId}
-            onOverview={showOverviewEpisodes}
             onSelect={selectSubscription}
+            expanded={shelfOpen}
+            onExpandedChange={setShelfOpen}
           />
 
           <section

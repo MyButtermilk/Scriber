@@ -64,6 +64,13 @@ function mount(fetchMock: typeof fetch, withSubscription = false) {
 }
 
 beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
 });
 afterEach(() => {

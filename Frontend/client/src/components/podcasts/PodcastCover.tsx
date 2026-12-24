@@ -3,7 +3,7 @@ import { mediaSeed } from "@/lib/media-art";
 import { apiUrl } from "@/lib/backend";
 import { cn } from "@/lib/utils";
 
-export type PodcastCoverSize = "rail" | "result" | "header" | "hero";
+export type PodcastCoverSize = "rail" | "result" | "header";
 
 // Remember covers that already decoded in this session so switching back to
 // Podcasts renders cached artwork immediately without a fallback-icon flash.

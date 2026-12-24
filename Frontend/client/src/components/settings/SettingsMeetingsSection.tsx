@@ -1,4 +1,5 @@
 import {
+  CalendarDays,
   ChevronRight,
   Download,
   ExternalLink,
@@ -37,7 +38,6 @@ import {
   SettingLine,
   SettingsSubsection,
 } from "./SettingsPrimitives";
-import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 import type { SettingsController } from "./useSettingsController";
 
 export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) {
@@ -90,12 +90,11 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
 
   return (
     <SectionPanel
-      id="settings-meetings"
+      section="meetings"
       title={t("Meetings")}
       description={t(
         "Choose how new meetings are transcribed, summarized, protected, and connected to Outlook. Changes apply to new meetings.",
       )}
-      icon={SETTINGS_SECTION_ICONS.meetings}
     >
       <div className="settings-meeting-groups">
         <SettingsSubsection
@@ -803,7 +802,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
           description={t(
             "Connect Outlook once. Scriber then suggests meeting titles and participants and addresses recap emails for you.",
           )}
-          icon={SETTINGS_SECTION_ICONS.meetings}
+          icon={CalendarDays}
         >
           <div className="space-y-3">
             <div className="rounded-lg bg-muted/65 px-3 py-2.5 ring-1 ring-inset ring-border/80">

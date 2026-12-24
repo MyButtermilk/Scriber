@@ -5,7 +5,11 @@ import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import DebugConsole from "./DebugConsole";
 
-const observed = vi.hoisted(() => ({ keys: 0 }));
+const observed = vi.hoisted(() => ({ keys: 0, pulse: vi.fn() }));
+vi.mock("@/signs/level", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/signs/level")>();
+  return { ...actual, createSoundSource: () => ({ ...actual.createSoundSource(), pulse: observed.pulse }) };
+});
 vi.mock("@/lib/fetch-with-timeout", () => ({ fetchWithTimeout: vi.fn() }));
 // Keep the real virtualizer; count its key work without changing callback identity.
 vi.mock("@tanstack/react-virtual", async (importOriginal) => {
@@ -232,4 +236,57 @@ it("searches the localized severity shown in the list", async () => {
   fireEvent.change(input, { target: { value: "Fehler" } });
   await waitFor(() => expect(screen.queryByText("Test event 2")).toBeNull());
   expect(screen.getByText("Test event 1")).toBeInTheDocument();
+});
+
+it("holds the status, counts and filters once, on the stage", async () => {
+  const view = mountConsole();
+  await screen.findByText("Event 1199");
+  const stage = within(view.container.querySelector<HTMLElement>(".stage")!);
+  expect(stage.getByRole("heading", { name: "Live" })).toBeVisible();
+  for (const [role, name] of [
+    ["searchbox", "Filter logs"],
+    ["combobox", "Filter by workflow"],
+    ["combobox", "Filter by severity"],
+    ["button", "Log settings"],
+    ["button", "0 errors including critical events"],
+    ["button", "0 warnings"],
+  ] as const) {
+    expect(screen.getAllByRole(role, { name })).toEqual([stage.getByRole(role, { name })]);
+  }
+});
+
+it("moves the sign only for lines that arrive while updates are live, and more for an error", async () => {
+  const items = [sample(1, "ERROR")];
+  vi.mocked(fetchWithTimeout).mockImplementation(async () => Response.json({ items, sources: ["test.log"] }));
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1_000);
+  mountConsole();
+  await screen.findByText("Test event 1");
+  const refresh = async (text: string) => {
+    fireEvent.click(screen.getByRole("button", { name: "Refresh logs" }));
+    await screen.findByText(text);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh logs" })).not.toBeDisabled());
+  };
+  // History and an unchanged answer are not news.
+  await refresh("Test event 1");
+  expect(observed.pulse).not.toHaveBeenCalled();
+  items.push(sample(2));
+  await refresh("Test event 2");
+  expect(observed.pulse).toHaveBeenCalledTimes(1);
+  // At most three pushes within one second.
+  clock.mockReturnValue(1_200);
+  items.push(sample(3));
+  await refresh("Test event 3");
+  expect(observed.pulse).toHaveBeenCalledTimes(1);
+  clock.mockReturnValue(1_400);
+  items.push(sample(4, "ERROR"));
+  await refresh("Test event 4");
+  expect(observed.pulse).toHaveBeenCalledTimes(2);
+  expect(observed.pulse.mock.calls[1][0]).toBeGreaterThan(observed.pulse.mock.calls[0][0]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Log settings" }));
+  fireEvent.click(screen.getByLabelText("Toggle auto refresh"));
+  clock.mockReturnValue(3_000);
+  items.push(sample(5, "ERROR"));
+  await refresh("Test event 5");
+  expect(observed.pulse).toHaveBeenCalledTimes(2);
 });

@@ -1,0 +1,58 @@
+/* The parts of a navigation icon answer the pointer on their link, each in the
+   way the thing itself would move. Lengths are units of the 24-unit grid. */
+@media (prefers-reduced-motion: no-preference) {
+  .neu-nav-item [class*="icon-"] {
+    transform-box: view-box;
+    transform-origin: center;
+    transition:
+      transform 300ms var(--ease-bounce),
+      opacity var(--duration-quick) var(--ease-smooth-out);
+  }
+
+  .neu-nav-item:is(:hover, :focus-visible) {
+    .icon-lift {
+      transform: translateY(-1px);
+    }
+    .icon-shift {
+      transform: translateX(1.25px);
+    }
+    .icon-from-left {
+      transform: translateX(0.9px);
+    }
+    .icon-from-right {
+      transform: translateX(-0.9px);
+    }
+    /* An eighth of a turn puts every tooth in the place of the next one. */
+    .icon-turn {
+      transform: rotate(45deg);
+    }
+    .icon-swell {
+      transform: scale(1.1);
+    }
+    .icon-wave-near {
+      transform: scale(1.08);
+    }
+    .icon-wave-far {
+      transform: scale(1.04);
+    }
+    .icon-bars {
+      transform: scaleY(0.8);
+    }
+    .icon-bars-between {
+      transform: scaleY(1.24);
+    }
+    .icon-spin {
+      transform: scaleX(0.7);
+    }
+    .icon-blink {
+      opacity: 0.35;
+    }
+    .icon-unlock {
+      transform: rotate(-14deg);
+    }
+  }
+
+  .neu-nav-item .icon-unlock {
+    transform-origin: 8px 16px;
+  }
+}

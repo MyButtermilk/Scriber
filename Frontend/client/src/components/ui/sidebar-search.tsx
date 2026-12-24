@@ -1,4 +1,4 @@
-import { Search } from "lucide-react";
+import { SearchIcon } from "@/components/icons/NavIcons";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 
@@ -24,7 +24,7 @@ export function SidebarSearch({ compact = false, onOpenCommandPalette }: Sidebar
       aria-keyshortcuts="Control+K Meta+K"
       onClick={onOpenCommandPalette}
     >
-      <Search className="size-[17px] shrink-0" aria-hidden="true" />
+      <SearchIcon className="size-[17px] shrink-0" aria-hidden="true" />
       {!compact && (
         <>
           <span className="flex-1 text-sm">{t("Search")}</span>

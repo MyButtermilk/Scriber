@@ -14,8 +14,6 @@ import { useTranscriptHistoryActions, type TranscriptHistoryCardProps } from "@/
 import { RecordingHeader } from "@/components/live-mic/RecordingHeader";
 import { RecordingPreferences } from "@/components/live-mic/RecordingPreferences";
 import { LiveTranscript } from "@/components/live-mic/LiveTranscript";
-import { SoundRibbon } from "@/components/live-mic/SoundRibbon";
-import { VoiceContours } from "@/components/live-mic/VoiceContours";
 import { TranscriptHistoryPanel } from "@/components/transcript-history-panel";
 import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
@@ -47,7 +45,10 @@ import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period"
 import { useLiveMicCommand } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
-import { useMicMeter } from "@/hooks/use-mic-meter";
+import { liveSign } from "@/signs/catalog";
+import { createSoundSource } from "@/signs/level";
+import type { SoundSignHandle } from "@/signs/SoundSign";
+import { Stage } from "@/signs/Stage";
 import { HotkeyKeycaps, HotkeySentence } from "@/components/hotkey-keycaps";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 
@@ -199,7 +200,15 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     recordingState === "finalizing";
   const isMicCaptureActive =
     nativeCleanupPending || recordingState === "initializing" || recordingState === "recording";
-  const { updateLevel, artworkRef, haloRef } = useMicMeter(isRecording);
+  // Samples go straight to the drawing. They never render the transcript.
+  const [voice] = useState(() => createSoundSource());
+  const updateLevel = useCallback((rms: number) => voice.setRms(rms > 1 ? rms / 100 : rms), [voice]);
+  const signRef = useRef<SoundSignHandle>(null);
+  const wasRecording = useRef(false);
+  useEffect(() => {
+    if (isRecording !== wasRecording.current) signRef.current?.burst(isRecording ? 9 : 5);
+    wasRecording.current = isRecording;
+  }, [isRecording]);
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
   // Finishing, deleting or reconnecting must not let an older provider own the preview.
@@ -665,27 +674,31 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   return (
     <>
       <RecordingHeader active={canStop} queued={micStartPending} control={toggleRef} elapsed={clock} />
-      <section className="recorder" data-phase={phase} aria-label={t("Live transcription")}>
-        <div className="recorder-console">
-          <div className="recorder-readout">
-            <span className="recorder-status">{prompt.status}</span>
-            {!meetingInUse && (
-              <span role="timer" className="recorder-clock">
-                {clock}
-              </span>
-            )}
-          </div>
-          <div className="recorder-switch">
-            <div className="recorder-art" ref={artworkRef}>
-              <SoundRibbon label={isRecording ? t("Recording audio level") : undefined} />
-              <VoiceContours />
+      <Stage
+        className="recorder"
+        data-phase={phase}
+        aria-label={t("Live transcription")}
+        sign={liveSign}
+        signRef={signRef}
+        signLabel={isRecording ? t("Recording audio level") : undefined}
+        voice={voice}
+        listening={isRecording}
+        panel={
+          <div className="recorder-console">
+            <div className="recorder-readout">
+              <span className="recorder-status">{prompt.status}</span>
+              {!meetingInUse && (
+                <span role="timer" className="recorder-clock">
+                  {clock}
+                </span>
+              )}
             </div>
             {meetingInUse ? (
               <Link href={meetingInUse.path} className="recorder-trigger">
                 <span className="recorder-disc">
-                  <CalendarClock className="size-9" aria-hidden="true" />
+                  <CalendarClock aria-hidden="true" />
                 </span>
-                <span>{prompt.action}</span>
+                <span className="recorder-action">{prompt.action}</span>
               </Link>
             ) : (
               <button
@@ -701,25 +714,23 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                 data-stop={canStop}
               >
                 <span className="recorder-disc">
-                  <span className="recorder-halo" ref={haloRef} />
-                  {canStop ? (
-                    <Square className="size-7 fill-current" aria-hidden="true" />
-                  ) : (
-                    <Mic className="size-9" aria-hidden="true" />
-                  )}
+                  <Mic aria-hidden="true" />
+                  <Square aria-hidden="true" />
                 </span>
-                <span>{prompt.action}</span>
+                <span className="recorder-action">{prompt.action}</span>
               </button>
             )}
+            {phase === "ready" && (
+              <span id="dictation-insertion-tip" className="sr-only">
+                {t(
+                  "To insert the text, place the cursor in the destination field and stop dictation with the shortcut.",
+                )}
+              </span>
+            )}
+            <div className="recorder-hint">{prompt.hint}</div>
           </div>
-          {phase === "ready" && (
-            <span id="dictation-insertion-tip" className="sr-only">
-              {t("To insert the text, place the cursor in the destination field and stop dictation with the shortcut.")}
-            </span>
-          )}
-          <div className="recorder-hint">{prompt.hint}</div>
-        </div>
-
+        }
+      >
         <div className="recorder-document">
           <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
             {nativeCleanupPending
@@ -771,7 +782,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           )}
           {!hasActiveSession && <RecordingPreferences settings={settings} />}
         </div>
-      </section>
+      </Stage>
     </>
   );
 });

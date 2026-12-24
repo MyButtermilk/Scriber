@@ -455,6 +455,7 @@ html[data-theme-reveal-active="true"] *::after {
 }
 
 .neu-nav-item {
+  position: relative;
   transition:
     color var(--duration-quick),
     background-color var(--duration-quick);
@@ -462,13 +463,23 @@ html[data-theme-reveal-active="true"] *::after {
 
 .neu-nav-item:hover {
   color: hsl(var(--primary));
-  background: hsl(var(--accent) / 0.53);
+  background: hsl(var(--primary) / 0.07);
 }
 
+/* The active entry lies in the light of its section, with one string beside it. */
 .neu-nav-active,
 .neu-nav-active:hover {
   color: hsl(var(--accent-foreground));
-  background: hsl(var(--accent));
+  background: color-mix(in oklab, var(--section-mark) 15%, transparent);
+}
+
+a.neu-nav-active::before {
+  content: "";
+  position: absolute;
+  inset: 28% auto 28% 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--section-mark);
 }
 
 @media (forced-colors: none) {

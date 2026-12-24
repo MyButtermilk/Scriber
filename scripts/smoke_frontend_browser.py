@@ -4625,6 +4625,7 @@ async def exercise_meeting_end_to_end(
     ok: !!row && !!trigger && panel?.open === true && document.activeElement === trigger,
     panelOpen: panel?.open === true,
     triggerFocused: document.activeElement === trigger,
+    focused: document.activeElement?.outerHTML.slice(0, 200), trigger: trigger?.outerHTML.slice(0, 300),
   };
 })()
 """,
@@ -5625,7 +5626,7 @@ async def exercise_meeting_settings(
         )
 
     await choose("Final meeting transcription model", "AssemblyAI")
-    await choose("Meeting summary model", "Gemini 3.5 Flash")
+    await choose("Meeting summary model", "OpenRouter · Gemini 3.8 Flash")
     for label in (
         "Keep meeting live sentences together across short pauses",
         "Clean up meeting audio",
@@ -5659,7 +5660,7 @@ async def exercise_meeting_settings(
   const text = section.textContent || '';
   return {
     ok: (finalTrigger.textContent || '').includes('AssemblyAI')
-      && (analysisTrigger.textContent || '').includes('Gemini 3.5 Flash')
+      && (analysisTrigger.textContent || '').includes('OpenRouter · Gemini 3.8 Flash')
       && (retentionTrigger.textContent || '').includes('30 days')
       && smartTurn.getAttribute('aria-checked') === 'false'
       && aec.getAttribute('aria-checked') === 'false'
@@ -5680,7 +5681,7 @@ async def exercise_meeting_settings(
     deadline = time.monotonic() + timeout_sec
     required = {
         "meetingFinalProvider": "assemblyai",
-        "meetingAnalysisModel": "gemini-3.5-flash",
+        "meetingAnalysisModel": "google/gemini-3.8-flash",
         "meetingSmartTurnEnabled": False,
         "meetingAecEnabled": False,
         "meetingAutoAnalyze": False,
@@ -6089,6 +6090,19 @@ async def exercise_live_mic_consecutive_recordings(
     }
 
 
+# The signs are drawn on a canvas. A checksum of a vertical slice tells whether
+# its strings moved between two frames, without storing any picture.
+SIGN_FINGERPRINT = r"""
+    const fingerprint=(canvas,from,to)=>{
+      const x=Math.round(canvas.width*from), width=Math.max(1,Math.round(canvas.width*(to-from)));
+      const {data}=canvas.getContext('2d').getImageData(x,0,width,canvas.height);
+      let sum=0;
+      for(let i=3;i<data.length;i+=4) if(data[i]) sum=(Math.imul(sum,31)+i+data[i])|0;
+      return sum;
+    };
+"""
+
+
 async def exercise_dictation_navigation(
     cdp: CdpClient, *, backend: FrontendSmokeBackend, timeout_sec: float, screenshot_dir: Path | None
 ) -> dict[str, Any]:
@@ -6117,66 +6131,64 @@ async def exercise_dictation_navigation(
             {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
         )
 
-    async def peak_halo(width: int) -> None:
+    async def peak_sign(width: int) -> None:
         await size(width, 760)
-        # Observe the real animation, including the loudest legal input. No microphone access.
+        # Observe the real drawing at the loudest legal input. No microphone access.
         readings = []
         for _ in range(24):
             await backend.broadcast_event(
                 {"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0.02}
             )
             readings.append(
-                await cdp.evaluate(r"""
-new Promise(resolve=>requestAnimationFrame(()=>{
+                await cdp.evaluate(
+                    "new Promise(resolve=>requestAnimationFrame(()=>{"
+                    + SIGN_FINGERPRINT
+                    + r"""
     const disc=document.querySelector('#live-mic-toggle-button .recorder-disc');
-    const inner=disc.getBoundingClientRect();
-    const ring=disc.querySelector('.recorder-halo').getBoundingClientRect();
-    const label=disc.nextElementSibling.getBoundingClientRect();
-    const centerError=Math.max(Math.abs(ring.width-ring.height), Math.abs(inner.width-inner.height),
-      Math.abs(inner.x+inner.width/2-ring.x-ring.width/2), Math.abs(inner.y+inner.height/2-ring.y-ring.height/2));
-    const wave=document.querySelector('.recorder-ribbon[role="img"] g:last-child');
-    const crest=document.querySelector('.voice-contours .voice-crest');
-    const box=wave?.ownerSVGElement.getBoundingClientRect();
-    const fan=wave?.getBoundingClientRect();
-    const poses=Array.from(document.querySelectorAll('.recorder-art svg path'), path=>{
-      const {a,b,c,d,e,f}=path.getCTM();
-      return [a,b,c,d,e,f].join(',');
-    });
-    const bounds=crest.ownerSVGElement.getBoundingClientRect();
-    const outlineMargin=Math.min(...Array.from(document.querySelectorAll('.voice-outlines path'), path=>{
-      const {top,bottom}=path.getBoundingClientRect();
-      return Math.min(top-bounds.top,bounds.bottom-bottom);
-    }));
-    resolve({centerError,poses,outlineMargin,radius:inner.width/2,ringRadius:ring.width/2,clearance:label.top-ring.bottom,
-      lift:crest?.getCTM()?.b ?? 0, opacity:getComputedStyle(crest.ownerSVGElement).opacity,
-      curve:wave && getComputedStyle(wave).transform,margin:box && Math.min(fan.top-box.top,box.bottom-fan.bottom)});
-}))
-""")
+    const inner=disc.getBoundingClientRect(), sign=document.querySelector('.recorder .sound-sign[role="img"]');
+    const box=sign.getBoundingClientRect(), label=disc.nextElementSibling.getBoundingClientRect();
+    // The ring around the button swells by up to eight percent.
+    const ringRadius=box.width*198/1536*1.08, middle=inner.y+inner.height/2;
+    resolve({centerError:Math.max(Math.abs(inner.width-inner.height),
+        Math.abs(inner.x+inner.width/2-box.x-box.width/2), Math.abs(middle-box.y-box.height/2)),
+      left:fingerprint(sign,0.15,0.4), right:fingerprint(sign,0.6,0.85), painted:fingerprint(sign,0,1)!==0,
+      radius:inner.width/2, ringRadius, clearance:label.top-middle-ringRadius});
+}))"""
+                )
             )
-        curves = {row.pop("curve", None) for row in readings}
-        if None in curves or len(curves) < 3:
-            raise RuntimeError("The Live Mic ribbon did not respond to the recording level")
-        # Inspect the actual path matrices, including inherited group transforms.
-        poses = list(zip(*(row.pop("poses") for row in readings), strict=True))
-        still = [i for i, frames in enumerate(poses) if len(set(frames)) < 3]
-        if not poses or still:
-            raise RuntimeError(f"Static paths in the Live Mic artwork at {width}px: {still}")
-        if min(row["margin"] for row in readings) < 2:
-            raise RuntimeError("The recording ribbon extends beyond its viewBox")
-        if min(row["outlineMargin"] for row in readings) < 1:
-            raise RuntimeError("The Live Mic outlines extend beyond the artwork")
-        if not any(row["lift"] > 0 for row in readings):
-            raise RuntimeError("The Live Mic illustration did not respond to speech")
-        if any(row["opacity"] != "1" for row in readings):
-            raise RuntimeError("The coloured Live Mic contours faded out during recording")
-        peak = max(readings, key=lambda row: row["ringRadius"])
-        peak["distinctCurves"] = len(curves)
-        peak["movingPaths"] = len(poses)
-        results[f"halo{width}"] = peak
+        if not all(row.pop("painted") for row in readings):
+            raise RuntimeError("The Live Mic sign is empty")
+        sides = {side: len({row.pop(side) for row in readings}) for side in ("left", "right")}
+        if min(sides.values()) < 3:
+            raise RuntimeError(f"The Live Mic strings did not respond to speech at {width}px: {sides}")
+        peak = {**max(readings, key=lambda row: row["centerError"]), "distinctFrames": sides}
+        results[f"sign{width}"] = peak
         await picture(f"peak-{width}")
-        if peak["centerError"] > 0.1 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 16:
-            raise RuntimeError(f"Dictation halo is not centered, responsive or clear of the action label: {peak}")
+        if peak["centerError"] > 0.6 or peak["clearance"] < 2 or peak["ringRadius"] <= peak["radius"] + 8:
+            raise RuntimeError(f"The Live Mic sign is not centred on its button or covers the label: {peak}")
         await backend.broadcast_event({"apiVersion": "1", "type": "audio_level", "sessionId": session_id, "rms": 0})
+
+    async def stop_label(width: int) -> None:
+        # A long shortcut and a long translation wrap to several lines.
+        await size(width, 760)
+        gaps = await cdp.evaluate(
+            r"""(()=>{
+    const hint=document.querySelector('.recorder-hint'), label=document.querySelector('.recorder-action');
+    const disc=document.querySelector('.recorder-disc'), sign=document.querySelector('.recorder .sound-sign');
+    const measure=()=>{
+      const text=document.createRange(); text.selectNodeContents(hint);
+      const button=disc.getBoundingClientRect(), art=sign.getBoundingClientRect();
+      return {gap:text.getBoundingClientRect().top-label.getBoundingClientRect().bottom,
+        centre:Math.abs(button.y+button.height/2-art.y-art.height/2)};
+    };
+    const usual=measure(), copies=[1,2].map(()=>hint.firstElementChild.cloneNode(true));
+    hint.append(...copies); const long=measure(); copies.forEach(node=>node.remove());
+    return {usual,long};
+})()"""
+        )
+        results[f"stopLabel{width}"] = gaps
+        if any(row["gap"] < 2 or row["centre"] > 0.6 for row in gaps.values()):
+            raise RuntimeError(f"The Live Mic shortcut covers the label of its button at {width}px: {gaps}")
 
     content = "\n".join(f"Section {i}. Let's review the drawings with the client on Friday." for i in range(1, 66))
     backend.live_mic_controls.clear()
@@ -6204,8 +6216,10 @@ new Promise(resolve=>requestAnimationFrame(()=>{
             {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
         )
         try:
-            await peak_halo(390)
-            await peak_halo(1280)
+            await stop_label(320)
+            await stop_label(390)
+            await peak_sign(390)
+            await peak_sign(1280)
         finally:
             await cdp.call("Emulation.setEmulatedMedia", {"features": []})
         await cdp.evaluate("document.querySelector('#live-dictation-text').scrollTop = 90")
@@ -6356,7 +6370,7 @@ async def select_settings_section(cdp: CdpClient, section: str, *, timeout_sec: 
         label=f"settings-section-{section}",
         expression=f"""(() => {{
           const current = document.querySelector({json.dumps(selector)});
-          const panels = [...document.querySelectorAll('.settings-section')].filter(node => node.offsetWidth);
+          const panels = [...document.querySelectorAll('.settings-area')].filter(node => node.offsetWidth);
           return {{
             ok: current?.getAttribute('aria-current') === 'location'
               && current.hash === location.hash
@@ -8490,6 +8504,9 @@ async def exercise_transcript_detail_actions(
         expect_history_virtualized=False,
         timeout_sec=timeout_sec,
     )
+    deadline = time.monotonic() + timeout_sec
+    while backend.settings_get_count == 0 and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
     await asyncio.sleep(0.1)
     settings_request_state = {
         # One request is the app-wide bootstrap. The transcript detail must not
@@ -8727,6 +8744,7 @@ async def exercise_transcript_detail_actions(
     const exportButton = Array.from(document.querySelectorAll('button'))
       .find((node) => (node.textContent || '').includes('Export'));
     if (!exportButton) return { ok: false, reason: 'missing export button' };
+    if (exportButton.disabled || document.querySelector('[role="menu"]')) return { ok: false, reason: 'pdf export still running' };
     window.__scriberSmokeDocxExportClicked = true;
     activate(exportButton);
     return { ok: false, waitingForMenu: true };
@@ -10523,9 +10541,11 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
                     const disc = card.querySelector('.recorder-disc')?.getBoundingClientRect();
                     const model = card.querySelector('.recorder-pref-full');
                     const preview = card.querySelector('.recorder-text');
-                    const ok = disc && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
+                    const action = card.querySelector('.recorder-action'), hint = card.querySelector('.recorder-shortcut');
+                    const gap = hint && hint.getBoundingClientRect().top - action.getBoundingClientRect().bottom;
+                    const ok = disc && (gap === null || gap >= 0) && card.dataset.phase === '{phase}' && (card.dataset.phase === 'recording'
                       ? !model : model?.textContent.includes('Microsoft MAI'));
-                    return {{ok, height:rect.height, buttonY:disc?.top-rect.top,
+                    return {{ok, gap, height:rect.height, buttonY:disc?.top-rect.top,
                       wrapped:model && model.offsetHeight > 1.5 * parseFloat(getComputedStyle(model).lineHeight),
                       scrollable:preview.scrollHeight > preview.clientHeight, previewHeight:preview.clientHeight}};
                 }})()""",
@@ -10563,7 +10583,7 @@ if (windowFlags.has('tray') || windowFlags.has('shellFixture')) {
     original_settings = backend.settings
     backend.settings = dict(original_settings, defaultSttService="azure_mai", language="de")
     for width, route, ready in (
-        (1280, "/meetings", ".meeting-start-bar"),
+        (1280, "/meetings", ".meeting-stage"),
         (1280, "/", ".recorder-console"),
         (1160, "/", ".recorder-console"),
         (960, "/", ".recorder-console"),
@@ -12160,58 +12180,49 @@ async def exercise_cohere(
 
 
 async def exercise_meeting_signal(cdp: CdpClient, backend: FrontendSmokeBackend, timeout_sec: float) -> None:
-    """Each input must move the entire weave while the traces stay independent."""
+    """Each ring of the sign follows its own input while the other one rests."""
     assert backend.meeting is not None
     meeting_id = backend.meeting["id"]
 
-    async def level(source: str, rms: float) -> None:
-        await backend.broadcast_event(
-            {
-                "apiVersion": "1",
-                "type": "meeting_audio_level",
-                "meetingId": meeting_id,
-                "source": source,
-                "rms": rms,
-            }
-        )
-
-    # A previous viewport may still be displaying the two-channel sample.
-    await level("system", 0)
-    for source in ("microphone", "system"):
-        for active in (True, False):
-            await level(source, 0.32 if active else 0)
-            await wait_for_interaction_state(
-                cdp,
-                label=f"weave-{source}-{'active' if active else 'rest'}",
-                timeout_sec=timeout_sec,
-                expression=f"""(() => {{
-                  const weave = document.querySelector('.meetings-page .meeting-weave');
-                  const layers = weave.querySelectorAll('path[class], g[class]');
-                  const moving = Array.from(layers).filter(el => {{
-                    const transform = getComputedStyle(el).transform;
-                    return transform !== 'none' && !new DOMMatrix(transform).isIdentity;
-                  }}).length;
-                  const traces = document.querySelectorAll('.meetings-page .meeting-trace svg');
-                  const heights = Array.from(traces, el => el.getBoundingClientRect().height);
-                  const channel = {0 if source == "microphone" else 1};
-                  return {{ok: layers.length === 5 && moving === {5 if active else 0}
-                    && heights[channel] {"> 10" if active else "=== 0"} && heights[1-channel] === 0, moving, heights}};
-                }})()""",
+    async def frames(source: str, rms: float) -> dict[str, int]:
+        """Play a level for a moment and count the different pictures of both rings."""
+        seen: dict[str, set[int]] = {"microphone": set(), "system": set()}
+        for _ in range(12):
+            await backend.broadcast_event(
+                {
+                    "apiVersion": "1",
+                    "type": "meeting_audio_level",
+                    "meetingId": meeting_id,
+                    "source": source,
+                    "rms": rms,
+                }
             )
-    await level("microphone", 0.32)
-    await level("system", 0.08)
-    await wait_for_interaction_state(
-        cdp,
-        label="recording-signal",
-        timeout_sec=timeout_sec,
-        expression="""(() => {
-          const traces = document.querySelectorAll('.meetings-page .meeting-trace svg');
-          const [mic, system] = Array.from(traces, el=>el.getBoundingClientRect().height);
-          const tilt = source => document.querySelector('.meetings-page .meeting-fold--'+source)?.getCTM()?.b;
-          const blue = tilt('microphone'), teal = tilt('system');
-          return {ok: mic > system && system > 10 && -blue > teal && teal > 0, mic, system, blue, teal};
-        })()""",
-    )
+            sample = await cdp.evaluate(
+                "new Promise(resolve=>setTimeout(()=>requestAnimationFrame(()=>{"
+                + SIGN_FINGERPRINT
+                + r"""
+                const sign=document.querySelector('.meetings-page .sound-sign[data-sign="meetings"]');
+                resolve({microphone:fingerprint(sign,0.2,0.36), system:fingerprint(sign,0.64,0.8)});
+              }),40))"""
+            )
+            for side, value in sample.items():
+                seen[side].add(value)
+        return {side: len(values) for side, values in seen.items()}
+
+    async def rest() -> None:
+        deadline = time.monotonic() + timeout_sec
+        while max((await frames("microphone", 0)).values()) > 1:
+            if time.monotonic() > deadline:
+                raise RuntimeError("The meeting sign keeps moving in silence")
+
+    for source, other in (("microphone", "system"), ("system", "microphone")):
+        # A previous viewport may still be displaying the two-channel sample.
+        await rest()
+        moved = await frames(source, 0.32)
+        if moved[source] < 4 or moved[other] != 1:
+            raise RuntimeError(f"The meeting sign does not separate its inputs ({source}): {moved}")
+        await frames(source, 0)
+    await rest()
 
 
 async def inspect_layouts(
@@ -12421,16 +12432,25 @@ async def inspect_layouts(
     return [getComputedStyle(link).color, getComputedStyle(glyph).stroke,
       ...Array.from(link.querySelectorAll('span'), label=>getComputedStyle(label).color)];
   }));
+  // Selections can be translucent and use any color space. Paint them over
+  // their surroundings to read the color that is really on screen.
+  const swatch = document.createElement('canvas').getContext('2d', {willReadFrequently:true});
+  const painted = (node, ...colors) => {
+    const layers = [...colors].reverse();
+    for (let parent = node; parent; parent = parent.parentElement) layers.push(getComputedStyle(parent).backgroundColor);
+    for (const color of layers.reverse()) { swatch.fillStyle = color; swatch.fillRect(0, 0, 1, 1); }
+    return `rgb(${[...swatch.getImageData(0, 0, 1, 1).data].slice(0, 3).join(', ')})`;
+  };
   const palette = {
     page: page?.dataset.pageAccent, section: active?.dataset.pageAccent,
-    text: selection?.color, background: selection?.backgroundColor,
-    glyph: glyph && getComputedStyle(glyph).stroke,
+    text: active && painted(active, selection.color), background: active && painted(active),
+    glyph: glyph && painted(active, getComputedStyle(glyph).stroke),
     neutral: ink.size === 1 && resting.length >= 5,
     distinct: new Set(links.filter(link => !['settings', 'debug'].includes(link.dataset.pageAccent)).map(accent)).size,
     matched: selected.length===1 && !!page && active.dataset.pageAccent===page.dataset.pageAccent
       && accent(page)===accent(active),
   };
-  const startPanel = document.querySelector('.recorder-console, .meeting-start-bar');
+  const startPanel = document.querySelector('.stage');
   const panelColors = startPanel && getComputedStyle(startPanel);
   const isLight = color => {
     const rgb = color.match(/[\d.]+/g).map(Number);
@@ -12439,28 +12459,22 @@ async def inspect_layouts(
   const startPanelTheme = panelColors && !matchMedia('(forced-colors: active)').matches && {
     background: panelColors.backgroundColor,
     text: panelColors.color,
-    artwork: startPanel.querySelector('.voice-contours, .meeting-weave')?.getBoundingClientRect().height > 0,
-    flat: !startPanel.matches('.meeting-start-bar') || (
-      startPanel.querySelectorAll('.meeting-trace svg').length === 2 &&
-      [...startPanel.querySelectorAll('.meeting-trace svg')].every(el => el.getBoundingClientRect().height < 0.1)
-    ),
+    artwork: startPanel.querySelector('.sound-sign')?.getBoundingClientRect().height > 0,
     matched: isLight(panelColors.backgroundColor) !== root.classList.contains('dark')
       && isLight(panelColors.color) === root.classList.contains('dark'),
   };
-  const halo = document.querySelector('.recorder-halo');
-  let micRadii = null;
-  if (halo && halo.getBoundingClientRect().width) {
-    const ring = halo.getBoundingClientRect(), disc = halo.parentElement.getBoundingClientRect();
-    const gaps = [disc.left-ring.left, disc.top-ring.top, ring.right-disc.right, ring.bottom-disc.bottom];
-    const idleLines = Array.from(document.querySelectorAll('.recorder-ribbon[aria-hidden="true"] g'));
-    const button = getComputedStyle(halo.parentElement);
+  const micDisc = document.querySelector('.recorder-disc');
+  let micSign = null;
+  if (micDisc?.getBoundingClientRect().width) {
+    const disc = micDisc.getBoundingClientRect();
+    const box = document.querySelector('.recorder .sound-sign').getBoundingClientRect();
     const dot = getComputedStyle(document.querySelector('.recorder-status'), '::before');
-    micRadii = {inner:disc.width/2,outer:ring.width/2,padding:gaps[0],
-      painted: matchMedia('(forced-colors: active)').matches || (button.backgroundImage.includes('linear-gradient')
-        && button.boxShadow !== 'none' && dot.backgroundColor !== 'rgba(0, 0, 0, 0)'),
-      flat: idleLines.length > 0 && idleLines.every(line=>line.getBoundingClientRect().height < 0.1),
-      concentric: gaps.every(gap=>Math.abs(gap-gaps[0])<0.1) && ring.height===ring.width && disc.height===disc.width
-        && getComputedStyle(halo).borderRadius==='50%' && getComputedStyle(halo.parentElement).borderRadius==='50%'};
+    const contrast = matchMedia('(forced-colors: active)').matches;
+    micSign = {radius: disc.width/2, ring: box.width*198/1536,
+      painted: contrast || (getComputedStyle(micDisc).backgroundColor !== 'rgba(0, 0, 0, 0)'
+        && dot.backgroundColor !== 'rgba(0, 0, 0, 0)'),
+      concentric: disc.width===disc.height && getComputedStyle(micDisc).borderRadius==='50%' && (contrast
+        || Math.max(Math.abs(disc.x+disc.width/2-box.x-box.width/2), Math.abs(disc.y+disc.height/2-box.y-box.height/2)) < 0.6)};
   }
   // Check pairs which intentionally share a corner. DOMRect includes the
   // outer border, so a one-pixel stroke must be part of the measured inset.
@@ -12537,7 +12551,7 @@ async def inspect_layouts(
     sticky: document.querySelector('[data-testid="meeting-detail-actions"]').offsetHeight,
   };
   return {
-    palette, headingOffset, micRadii, startPanelTheme, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
+    palette, headingOffset, micSign, startPanelTheme, languageMargins, appearance, nestedCorners, cornerErrors, liveTranscript,
     width: innerWidth, height: innerHeight, locale: root.lang, theme: root.classList.contains('dark') ? 'dark' : 'light',
     introHeight: header?.offsetHeight, firstItemY: firstItem?.getBoundingClientRect().top, overflow,
     mountedHistoryCards: document.querySelectorAll('main .perf-scroll-item').length,
@@ -12548,7 +12562,9 @@ async def inspect_layouts(
       const box = node.getBoundingClientRect();
       return box.width > 2 && box.height > 2 && box.top < innerHeight && box.bottom > 0
         && node.scrollWidth - node.clientWidth > 3 && node.offsetWidth >= 40
-        && node.tagName === 'BUTTON' && !node.classList.contains('truncate');
+        && node.tagName === 'BUTTON' && !node.classList.contains('truncate')
+        // Its label is meant to be wider than the round button.
+        && node.id !== 'live-mic-toggle-button';
     }).map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
     clipped: clipped.map(n => (n.ariaLabel || n.innerText || '').slice(0, 64)),
     pageErrors, unhandledRejections,
@@ -12564,9 +12580,7 @@ async def inspect_layouts(
                     or route not in {"/", "/file", "/youtube", "/podcasts", "/meetings", "/debug", "/settings"}
                     or (state["headingOffset"] is not None and abs(state["headingOffset"]) <= 1)
                 )
-                and (
-                    not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["flat"] and panel["artwork"])
-                )
+                and (not (panel := state["startPanelTheme"]) or (panel["matched"] and panel["artwork"]))
                 and state["locale"] == locale
                 and state["overflow"] <= 2
                 and not state["clipped"]
@@ -12646,15 +12660,8 @@ async def inspect_layouts(
                     and positions["firstActionBottom"] <= state["height"]
                     and (has_people or positions["secondActionBottom"] <= state["height"])
                 )
-            if radii := state["micRadii"]:
-                state["ok"] = (
-                    state["ok"]
-                    and radii["concentric"]
-                    and radii["painted"]
-                    and radii["flat"]
-                    and radii["padding"] == 16
-                    and radii["inner"] + radii["padding"] == radii["outer"]
-                )
+            if sign := state["micSign"]:
+                state["ok"] = state["ok"] and sign["concentric"] and sign["painted"]
             if route == "/meetings/example-live" and not args.accessibility:
                 await exercise_meeting_signal(cdp, backend, args.page_timeout_sec)
             state["screenshot"] = await capture_page_screenshot(

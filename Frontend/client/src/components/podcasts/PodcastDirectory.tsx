@@ -1,4 +1,5 @@
 import { useRef, useState, type FormEvent } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Check, Loader2, Plus, Rss, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,9 @@ import { PodcastCover } from "./PodcastCover";
 interface PodcastDirectoryProps {
   subscriptions: PodcastLibrary["subscriptions"];
   libraryReady: boolean;
+  libraryLoading: boolean;
+  /** Matches need the full page width, below the stage that holds the form. */
+  results: HTMLElement | null;
   autoFocus?: boolean;
   pending: boolean;
   onSubscribe: (
@@ -29,6 +33,8 @@ interface PodcastDirectoryProps {
 export function PodcastDirectory({
   subscriptions,
   libraryReady,
+  libraryLoading,
+  results: slot,
   autoFocus,
   pending,
   onSubscribe,
@@ -69,6 +75,8 @@ export function PodcastDirectory({
     refetchOnWindowFocus: false,
   });
   const results = submitted ? search.data : undefined;
+  const empty = libraryReady && !subscriptions.length;
+  const welcome = empty && !submitted && !rss;
   const feeds = results?.length ? new Set(subscriptions.map((item) => item.feedUrl)) : undefined;
   function edit() {
     draft.current++;
@@ -121,7 +129,13 @@ export function PodcastDirectory({
   }
 
   return (
-    <section className="podcast-directory" aria-label={t("Find a podcast")}>
+    <section className="podcast-find" aria-label={t("Find a podcast")}>
+      <div className="stage-heading" data-empty-library={empty || undefined}>
+        <h2 role={libraryLoading ? "status" : undefined}>
+          {t(libraryLoading ? "Loading podcasts…" : welcome ? "Listen to podcasts and read along" : "Find a podcast")}
+        </h2>
+        <p>{t("Search by title or creator, or add a public RSS feed.")}</p>
+      </div>
       <form className="podcast-search" noValidate onSubmit={submit}>
         <div className="relative min-w-0 flex-1">
           {rss ? <Rss aria-hidden="true" /> : <Search aria-hidden="true" />}
@@ -194,49 +208,15 @@ export function PodcastDirectory({
           <span>{t(rss ? "Cancel" : "Add RSS feed")}</span>
         </Button>
       </form>
-      {libraryReady && !subscriptions.length && !submitted && !rss && (
-        <div className="podcast-welcome" data-empty-library>
-          <div className="podcast-welcome-art" aria-hidden="true">
-            {["Wave", "Radio", "Sound"].map((title) => (
-              <PodcastCover key={title} title={title} size="hero" hasArtwork={false} />
-            ))}
-          </div>
-          <h2>{t("Listen to podcasts and read along")}</h2>
-          <p>{t("Search by title or creator, or add a public RSS feed.")}</p>
-          <p>
-            {t(
-              "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.",
-            )}
-          </p>
-        </div>
-      )}
-      {(rss || !!results?.length) && (
-        <div className="podcast-subscribe-options">
-          <label>
-            <Switch
-              aria-describedby="podcast-subscription-note"
-              checked={automatic}
-              onCheckedChange={setAutomatic}
-              disabled={pending}
-            />
-            {t("Transcribe new episodes automatically")}
-          </label>
-          <p id="podcast-subscription-note" role="status">
-            {automatic
-              ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
-              : t("Choose episodes yourself or preview rules after subscribing.")}
-          </p>
-        </div>
-      )}
       {problem && (
-        <p id="podcast-subscription-error" role="alert" className="mt-4 text-sm text-destructive">
+        <p id="podcast-subscription-error" role="alert" className="text-sm text-destructive">
           {problem === "invalid"
             ? t("Enter a valid public podcast feed URL.")
             : requestErrorMessage(problem, t(podcastProblem(problem, "subscribe")))}
         </p>
       )}
       {submitted && search.error && (
-        <div role="alert" className="mt-4 text-sm text-destructive">
+        <div role="alert" className="text-sm text-destructive">
           {requestErrorMessage(search.error, t(podcastProblem(search.error, "search")))}
           <Button
             type="button"
@@ -249,43 +229,74 @@ export function PodcastDirectory({
           </Button>
         </div>
       )}
-      {results && (
-        <div className="podcast-results">
-          <p role="status" className="mb-2 text-ui-caption text-muted-foreground">
-            {results.length
-              ? t("Podcast directory · {{count}} results", { count: formatNumber(results.length) })
-              : t("No podcasts found. Try another title or add a public RSS feed.")}
-          </p>
-          <div className="podcast-matches">
-            {results.map((result) => {
-              const subscribed = feeds?.has(result.feedUrl);
-              return (
-                <div key={result.id} className="podcast-search-result">
-                  <PodcastCover title={result.title} id={result.id} size="result" />
-                  <div className="min-w-0 flex-1">
-                    <h2 className="line-clamp-2 text-sm font-medium" title={result.title}>
-                      {result.title}
-                    </h2>
-                    <p className="mt-0.5 truncate text-ui-caption text-muted-foreground" title={result.author}>
-                      {result.author}
-                    </p>
-                  </div>
-                  <Button
-                    variant={subscribed ? "ghost" : "outline"}
-                    size="sm"
-                    disabled={subscribed || pending}
-                    aria-describedby={subscribed ? undefined : "podcast-subscription-note"}
-                    onClick={() => subscribe(result.feedUrl)}
-                  >
-                    {subscribed ? <Check aria-hidden="true" /> : <Plus aria-hidden="true" />}
-                    {t(subscribed ? "Subscribed" : "Subscribe")}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
+      {welcome && (
+        <p className="podcast-find-note">
+          {t(
+            "When you subscribe, choose whether to transcribe new episodes automatically. Your provider may charge for transcription and summaries.",
+          )}
+        </p>
       )}
+      {slot &&
+        createPortal(
+          <>
+            {(rss || !!results?.length) && (
+              <div className="podcast-subscribe-options">
+                <label>
+                  <Switch
+                    aria-describedby="podcast-subscription-note"
+                    checked={automatic}
+                    onCheckedChange={setAutomatic}
+                    disabled={pending}
+                  />
+                  {t("Transcribe new episodes automatically")}
+                </label>
+                <p id="podcast-subscription-note" role="status">
+                  {automatic
+                    ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
+                    : t("Choose episodes yourself or preview rules after subscribing.")}
+                </p>
+              </div>
+            )}
+            {results && (
+              <div className="podcast-results">
+                <p role="status" className="mb-2 text-ui-caption text-muted-foreground">
+                  {results.length
+                    ? t("Podcast directory · {{count}} results", { count: formatNumber(results.length) })
+                    : t("No podcasts found. Try another title or add a public RSS feed.")}
+                </p>
+                <div className="podcast-matches">
+                  {results.map((result) => {
+                    const subscribed = feeds?.has(result.feedUrl);
+                    return (
+                      <div key={result.id} className="podcast-search-result">
+                        <PodcastCover title={result.title} id={result.id} size="result" />
+                        <div className="min-w-0 flex-1">
+                          <h2 className="line-clamp-2 text-sm font-medium" title={result.title}>
+                            {result.title}
+                          </h2>
+                          <p className="mt-0.5 truncate text-ui-caption text-muted-foreground" title={result.author}>
+                            {result.author}
+                          </p>
+                        </div>
+                        <Button
+                          variant={subscribed ? "ghost" : "outline"}
+                          size="sm"
+                          disabled={subscribed || pending}
+                          aria-describedby={subscribed ? undefined : "podcast-subscription-note"}
+                          onClick={() => subscribe(result.feedUrl)}
+                        >
+                          {subscribed ? <Check aria-hidden="true" /> : <Plus aria-hidden="true" />}
+                          {t(subscribed ? "Subscribed" : "Subscribe")}
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </>,
+          slot,
+        )}
     </section>
   );
 }

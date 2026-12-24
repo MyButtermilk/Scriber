@@ -14,6 +14,10 @@ if (markedGlobal[fileContextMarker]) {
 }
 markedGlobal[fileContextMarker] = true;
 
+// jsdom has no canvas and reports every request for a context as an error.
+// Tests that look at a drawing install their own context.
+HTMLCanvasElement.prototype.getContext = () => null;
+
 afterEach(() => {
   cleanup();
 });

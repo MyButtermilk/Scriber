@@ -49,7 +49,7 @@ export function MeetingAudioSetup({ ctrl }: { ctrl: MeetingsController }) {
   ] as const;
 
   return (
-    <section className="meeting-devices" aria-label={t("Audio devices")}>
+    <section className="meeting-devices meeting-card" aria-label={t("Audio devices")}>
       <div className="meeting-inputs">
         {devices.map(
           ({ source, id, icon: Icon, title, endpoints, value, setValue, missing, loading, fallback, hint }) => {

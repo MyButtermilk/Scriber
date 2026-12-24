@@ -175,7 +175,7 @@ export function OutlookMeetingPicker({
     !selectedEventId
   ) {
     return (
-      <div className="meetings-option-line">
+      <div className="meetings-option-line meeting-card">
         <CalendarClock aria-hidden="true" />
         <details className="min-w-0 flex-1 basis-40">
           <summary className="cursor-pointer text-sm font-medium">{t("Today in Outlook")}</summary>
@@ -197,11 +197,8 @@ export function OutlookMeetingPicker({
   }
 
   return (
-    <section
-      className="overflow-hidden rounded-2xl border border-border/70 bg-background/55"
-      aria-labelledby="outlook-meeting-picker-title"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3.5">
+    <section className="meeting-outlook meeting-card" aria-labelledby="outlook-meeting-picker-title">
+      <div className="meeting-outlook-head">
         <div className="flex min-w-0 items-start gap-3">
           <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
             <CalendarClock className="h-4 w-4" aria-hidden="true" />

@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ComponentProps } from "react";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import type { SoundSign } from "@/signs/SoundSign";
 import type { MeetingDetail, MeetingImportJob, MeetingSegment } from "@/lib/api-types";
 import { MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
@@ -22,7 +24,19 @@ const observed = vi.hoisted(() => ({
   workspaceRenders: 0,
   scrollToIndex: vi.fn(),
   apiRequest: vi.fn(),
+  sign: null as ComponentProps<typeof SoundSign> | null,
 }));
+// The real drawing, with a view of what drives it.
+vi.mock("@/signs/SoundSign", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/signs/SoundSign")>();
+  return {
+    ...actual,
+    SoundSign: (props: ComponentProps<typeof SoundSign>) => {
+      observed.sign = props;
+      return <actual.SoundSign {...props} />;
+    },
+  };
+});
 vi.mock("@/i18n", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/i18n")>();
   type Formatter = ReturnType<typeof actual.useI18n>["formatNumber"];
@@ -178,6 +192,7 @@ beforeEach(() => {
   observed.transcriptRenders = 0;
   observed.itemKeys = [];
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   client = new QueryClient({
     defaultOptions: { queries: { enabled: false, retry: false }, mutations: { retry: false } },
   });
@@ -185,6 +200,7 @@ beforeEach(() => {
 afterEach(() => {
   observed.connected = true;
   observed.receive = null;
+  observed.sign = null;
   vi.useRealTimers();
   client.clear();
   vi.unstubAllGlobals();
@@ -602,58 +618,113 @@ it("defers history, the import inbox and delivery records until their sections c
   expect(observed.stream).toBe("events");
 });
 
-it("moves the mounted meeting weave on either steady input and settles on silence, pause and signal loss", () => {
+/** What the rings of the sign hear now: the microphone and the system audio. */
+function rings() {
+  const { voice, others, listening } = observed.sign!;
+  const now = performance.now();
+  return { listening, microphone: voice!.read(now), system: others!.read(now) };
+}
+
+/** Gives the canvas a size and returns a checksum of the points last drawn. */
+function recordFrames() {
+  let points = 0;
+  const canvas = new Proxy(
+    {},
+    {
+      set: () => true,
+      get: (_, name) =>
+        name === "createLinearGradient" || name === "createRadialGradient"
+          ? () => ({ addColorStop: () => undefined })
+          : (x: number, y: number) => {
+              if (name === "clearRect") points = 0;
+              if (name === "lineTo") points = (points * 31 + Math.round(x * 100) + Math.round(y * 100) * 17) | 0;
+            },
+    },
+  ) as CanvasRenderingContext2D;
+  vi.stubGlobal(
+    "Path2D",
+    class {
+      arc() {}
+    },
+  );
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(canvas as never);
+  const spies = [
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(240),
+    vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(160),
+  ];
+  onTestFinished(() => spies.forEach((spy) => spy.mockRestore()));
+  return () => points;
+}
+
+it("moves the mounted meeting sign on either steady input and settles on silence, pause and signal loss", () => {
   vi.useFakeTimers();
+  const frame = recordFrames();
   const live = liveMeeting();
   const { container, rerender } = renderMeeting(live);
-  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
-  const weave = signal.querySelector(".meeting-weave")!;
-  const curves = Array.from(weave.querySelectorAll("path"));
-  const drift = () => signal.style.getPropertyValue("--meeting-drift");
+  const canvas = container.querySelector(".meeting-detail-header canvas")!;
   const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
-  expect(curves.length).toBeGreaterThan(0);
-  expect(drift()).toBe("");
+  /** Plays a steady level at the rate of the visible meters. */
+  const play = (source: "microphone" | "system", rms: number, count: number) => {
+    for (let i = 0; i < count; i++) {
+      level(source, rms);
+      advance(100);
+    }
+  };
+  const settled = () => {
+    advance(3_000);
+    const before = frame();
+    advance(1_000);
+    expect(frame()).toBe(before);
+    return before;
+  };
+  expect(canvas).toHaveAttribute("aria-hidden", "true");
+  const rest = settled();
+  expect(rest).not.toBe(0);
   for (const source of ["microphone", "system"] as const) {
-    level(source, 0.1);
-    advance(100);
-    const first = drift();
-    expect(first).not.toBe("");
-    level(source, 0.1);
-    advance(100);
-    expect(drift()).not.toBe(first);
+    play(source, 0.1, 5);
+    expect(rings()).toMatchObject({ [source]: expect.closeTo(0.99, 1), listening: true });
+    const first = frame();
+    expect(first).not.toBe(rest);
+    play(source, 0.1, 1);
+    expect(frame()).not.toBe(first);
     level(source, 0);
-    advance(100);
-    expect(drift()).toBe("");
+    expect(rings()).toMatchObject({ microphone: 0, system: 0 });
+    expect(settled()).toBe(rest);
   }
   level("microphone", 0.1);
   level("system", 0.1);
-  advance(100);
-  expect(drift()).not.toBe("");
   const key = ["/api/meetings", live.id];
   client.setQueryData(key, { ...live, state: "paused" });
   rerender(workspace(live.id));
-  expect(drift()).toBe("");
+  expect(rings()).toEqual({ listening: false, microphone: 0, system: 0 });
   client.setQueryData(key, live);
   rerender(workspace(live.id));
-  advance(100);
-  expect(drift()).toBe("");
+  expect(rings()).toEqual({ listening: true, microphone: 0, system: 0 });
   level("system", 0.2);
-  advance(100);
-  expect(drift()).not.toBe("");
+  expect(rings().system).toBeGreaterThan(0);
   advance(1_600);
-  expect(drift()).toBe("");
-  expect(signal.querySelector(".meeting-weave")).toBe(weave);
-  expect(curves.every((path) => weave.contains(path))).toBe(true);
+  expect(rings()).toEqual({ listening: true, microphone: 0, system: 0 });
+  expect(settled()).toBe(rest);
+  expect(container.querySelector(".meeting-detail-header canvas")).toBe(canvas);
 });
 
 it("keeps the artwork still with reduced motion while the actual meters still report", () => {
   vi.useFakeTimers();
   vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
-  const { container } = renderMeeting(liveMeeting());
-  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
-  level("microphone", 0.1);
-  act(() => vi.advanceTimersByTime(200));
-  expect(signal.style.getPropertyValue("--meeting-drift")).toBe("");
+  const frame = recordFrames();
+  renderMeeting(liveMeeting());
+  const play = (count: number) => {
+    for (let i = 0; i < count; i++) {
+      level("microphone", 0.1);
+      act(() => vi.advanceTimersByTime(100));
+    }
+  };
+  play(60);
+  // A steady voice keeps its width. Nothing waves or rings on.
+  const before = frame();
+  expect(before).not.toBe(0);
+  play(5);
+  expect(frame()).toBe(before);
   expect(screen.getByText("Signal received")).toBeVisible();
 });
 
@@ -663,9 +734,7 @@ it("paints only changed meter widths while both audio sources continue to report
   const writes = vi.fn();
   const bars = container.querySelectorAll<HTMLDivElement>(".meetings-level-bar");
   expect(bars).toHaveLength(2);
-  const signal = container.querySelector<HTMLElement>(".meeting-metadata .meeting-signal")!;
-  expect(signal).not.toHaveAttribute("data-microphone");
-  expect(signal).not.toHaveAttribute("data-system");
+  expect(rings()).toEqual({ listening: true, microphone: 0, system: 0 });
   for (const bar of bars) Object.defineProperty(bar.style, "transform", { configurable: true, set: writes });
   for (let frame = 0; frame < 100; frame++) {
     level("microphone", 0.1);
@@ -675,21 +744,20 @@ it("paints only changed meter widths while both audio sources continue to report
   expect(screen.getByText("Signal received")).toBeVisible();
   expect(screen.getByText("Quiet")).toBeVisible();
   expect(writes.mock.calls.length).toBe(1);
-  expect(signal).toHaveAttribute("data-microphone");
-  expect(signal).not.toHaveAttribute("data-system");
-  expect(signal.style.getPropertyValue("--microphone")).toBe("0.67");
+  const steady = rings();
+  expect(steady.microphone).toBeGreaterThan(0);
+  expect(steady.system).toBe(0);
   level("microphone", 1);
   act(() => vi.advanceTimersByTime(100));
   expect(writes).toHaveBeenLastCalledWith("scaleX(1)");
-  expect(signal.style.getPropertyValue("--microphone")).toBe("1");
+  expect(rings().microphone).toBe(1);
   level("microphone", 0);
   level("system", 0.1);
   act(() => vi.advanceTimersByTime(100));
-  expect(signal).not.toHaveAttribute("data-microphone");
-  expect(signal).toHaveAttribute("data-system");
+  expect(rings().microphone).toBe(0);
+  expect(rings().system).toBeGreaterThan(0);
   act(() => vi.advanceTimersByTime(1_600));
-  expect(signal).not.toHaveAttribute("data-system");
-  expect(signal.style.getPropertyValue("--system")).toBe("");
+  expect(rings()).toEqual({ listening: true, microphone: 0, system: 0 });
 });
 
 it("keeps live clocks and meters asleep while hidden and grants both sources fresh time to report", () => {
@@ -704,7 +772,7 @@ it("keeps live clocks and meters asleep while hidden and grants both sources fre
   expect(screen.getByText("Signal received")).toBeVisible();
   expect(screen.getByText("Quiet")).toBeVisible();
   show(false);
-  expect(document.querySelector(".meeting-signal[data-microphone]")).toBeNull();
+  expect(rings()).toEqual({ listening: false, microphone: 0, system: 0 });
   vi.mocked(readMeetingLevel).mockClear();
   observed.i18nReads = 0;
   for (let second = 0; second < 10; second++) advance(1_000);
@@ -741,35 +809,36 @@ it("animates the library illustration from presence samples only while the match
   const live = liveMeeting();
   const key = ["/api/meetings/capabilities"];
   client.setQueryData(key, { activeMeeting: live });
-  const { container, rerender } = render(workspace(""));
-  const signal = container.querySelector<HTMLElement>(".meeting-start-bar .meeting-signal")!;
-  const drift = () => signal.style.getPropertyValue("--meeting-drift");
+  const { rerender } = render(workspace(""));
+  const silent = { microphone: 0, system: 0 };
   expect(observed.stream).toBe("meeting_audio_presence");
   level("system", 0.1, "another-meeting");
-  expect(signal).not.toHaveAttribute("data-system");
-  expect(drift()).toBe("");
+  expect(rings()).toEqual({ listening: true, ...silent });
   level("microphone", 0.1);
-  expect(signal.style.getPropertyValue("--microphone")).toBe("0.67");
-  expect(drift()).not.toBe("");
+  expect(rings().microphone).toBeGreaterThan(0);
+  expect(rings().system).toBe(0);
+  // One sample per second is enough to keep a ring moving.
   act(() => vi.advanceTimersByTime(1_000));
+  expect(rings().microphone).toBeGreaterThan(0);
   level("system", 1);
   act(() => vi.advanceTimersByTime(600));
-  expect(signal).not.toHaveAttribute("data-microphone");
-  expect(signal).toHaveAttribute("data-system");
-  expect(drift()).not.toBe("");
+  expect(rings()).toEqual({ listening: true, microphone: 0, system: 1 });
   show(false);
   expect(observed.stream).toBe("events");
-  expect(signal).not.toHaveAttribute("data-system");
-  expect(drift()).toBe("");
+  expect(rings()).toEqual({ listening: false, ...silent });
   level("microphone", 0.1);
-  expect(signal).not.toHaveAttribute("data-microphone");
+  expect(rings()).toEqual({ listening: false, ...silent });
   show(true);
+  expect(rings()).toEqual({ listening: true, ...silent });
   level("system", 1);
-  expect(signal).toHaveAttribute("data-system");
+  expect(rings().system).toBe(1);
   client.setQueryData(key, { activeMeeting: { ...live, state: "paused" } });
   rerender(workspace(""));
   expect(observed.stream).toBe("events");
-  expect(container.querySelector(".meeting-signal")).not.toHaveAttribute("data-system");
+  expect(rings()).toEqual({ listening: false, ...silent });
+  client.setQueryData(key, { activeMeeting: live });
+  rerender(workspace(""));
+  expect(rings()).toEqual({ listening: true, ...silent });
 });
 
 it("keeps the active bar quiet while hidden and starts its warning window when visible again", () => {

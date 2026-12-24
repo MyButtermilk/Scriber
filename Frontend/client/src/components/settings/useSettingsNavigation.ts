@@ -15,7 +15,7 @@ export function useSettingsNavigation(loaded: boolean) {
   const requestSettingsSection = useCallback((section: SettingsSectionKey, target?: string) => {
     // Trigger blur saves before unmounting a prompt or a custom vocabulary field.
     const focused = document.activeElement;
-    if (focused instanceof HTMLElement && focused.closest(".settings-section")) focused.blur();
+    if (focused instanceof HTMLElement && focused.closest(".settings-area")) focused.blur();
     setDestination({ section, target });
     if (location.pathname === "/settings") {
       const direct = target && settingsDestination("#" + target);
