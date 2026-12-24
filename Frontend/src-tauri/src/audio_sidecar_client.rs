@@ -374,7 +374,11 @@ fn call_audio_sidecar_command_unlocked(command: &str, payload: Value) -> AudioSi
 fn is_terminal_shutdown_reason(reason: &str) -> bool {
     matches!(
         reason,
-        "shellExit" | "shellQuit" | "shellMenuSmokeQuit" | "shellRestartApp" | "desktopUpdateInstall"
+        "shellExit"
+            | "shellQuit"
+            | "shellMenuSmokeQuit"
+            | "shellRestartApp"
+            | "desktopUpdateInstall"
     )
 }
 

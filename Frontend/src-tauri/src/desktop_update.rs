@@ -95,7 +95,8 @@ fn begin<R: Runtime>(app: &AppHandle<R>, owner: Owner) -> bool {
     if admitted {
         // Release any idle standby audio worker before download/install so the
         // Windows updater never hits a locked audio sidecar binary.
-        let stopped = crate::audio_sidecar_client::suspend_standby_audio_sidecar("desktopUpdateBegin");
+        let stopped =
+            crate::audio_sidecar_client::suspend_standby_audio_sidecar("desktopUpdateBegin");
         write_shell_log(&format!(
             "desktop update installation admitted (mode=quiet, source={owner:?}, stopped_standby={stopped})"
         ));
