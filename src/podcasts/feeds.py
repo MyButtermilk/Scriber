@@ -166,7 +166,10 @@ def _feed_artwork(channel: ET.Element) -> str:
 
 
 def _plain(value: str, limit: int = 1600) -> str:
-    return " ".join(unescape(re.sub(r"<[^>]*>", " ", value or "")).split())[:limit]
+    # Text after the last ">" holds no complete tag. Searching it from each "<" would
+    # take quadratic time, and one long call to re stops every other thread.
+    markup, end, rest = (value or "").rpartition(">")
+    return " ".join(unescape(re.sub(r"<[^>]*>", " ", markup + end) + rest).split())[:limit]
 
 
 def _episode_duration(item: ET.Element) -> int | None:

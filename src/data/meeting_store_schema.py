@@ -102,8 +102,10 @@ class _MeetingStoreSchemaMixin:
         fts_count = int(conn.execute("SELECT COUNT(*) FROM meeting_segments_fts_docsize").fetchone()[0])
         needs_rebuild = segment_count != fts_count
         if not needs_rebuild:
+            # Walk the timeline index, whose rowids mostly ascend. SQLite would pick
+            # the random segment ids and look up the index rows all over the file.
             missing = conn.execute(
-                """SELECT 1 FROM meeting_segments s
+                """SELECT 1 FROM meeting_segments s INDEXED BY idx_meeting_segments_timeline
                    LEFT JOIN meeting_segments_fts_docsize f ON f.id=s.rowid
                    WHERE f.id IS NULL LIMIT 1"""
             ).fetchone()
@@ -484,6 +486,10 @@ class _MeetingStoreSchemaMixin:
                 );
                 CREATE INDEX IF NOT EXISTS idx_meeting_segment_edits_history
                     ON meeting_segment_edits(meeting_id,segment_id,edit_version DESC);
+                -- Without these two, SQLite reads both tables of all meetings
+                -- for every single segment that is replaced or deleted.
+                CREATE INDEX IF NOT EXISTS idx_meeting_segment_edits_segment
+                    ON meeting_segment_edits(segment_id);
                 CREATE TABLE IF NOT EXISTS meeting_speakers (
                     id TEXT PRIMARY KEY,
                     meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
@@ -531,6 +537,8 @@ class _MeetingStoreSchemaMixin:
                     ON speaker_profile_observations(meeting_id, profile_id, similarity, segment_id);
                 CREATE INDEX IF NOT EXISTS idx_speaker_profile_observations_profile
                     ON speaker_profile_observations(profile_id);
+                CREATE INDEX IF NOT EXISTS idx_speaker_profile_observations_segment
+                    ON speaker_profile_observations(segment_id);
                 CREATE TABLE IF NOT EXISTS speaker_profile_previews (
                     profile_id TEXT PRIMARY KEY REFERENCES speaker_profiles(id) ON DELETE CASCADE,
                     audio_blob BLOB NOT NULL,
