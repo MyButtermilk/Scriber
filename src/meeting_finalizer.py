@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
@@ -633,6 +634,8 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             direct_file_expected_duration_seconds=duration_ms / 1_000.0,
             provider_http_transport=self.provider_http_transport,
         )
+        if inspect.isawaitable(pipeline):
+            pipeline = await pipeline
         direct_upload = supports_direct_file_upload(provider)
         provider_input = path
         provider_derivative: Path | None = None

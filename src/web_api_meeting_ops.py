@@ -617,7 +617,7 @@ class _WebApiMeetingOpsMixin:
         finalizer = _wa()._lazy_export("MeetingFinalizer")(
             self._meeting_store,
             _wa().data_dir() / "meetings",
-            _wa()._create_scriber_pipeline,
+            _wa()._create_scriber_pipeline_off_loop,
             generate_text_with_model,
             self._speaker_model,
             self._speaker_diarizer,
