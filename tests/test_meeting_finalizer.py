@@ -1744,8 +1744,9 @@ async def test_next_upload_is_encoded_during_the_current_one_and_never_leaks(mon
 
 def _packets(path: Path) -> bytes:
     """Codec configuration, timestamps and every encoded packet, without the random WebM ids."""
-    ffmpeg = str(require_media_tool("ffmpeg"))
-    command = [ffmpeg, "-v", "error", "-i", str(path), "-map", "0", "-c", "copy", "-f", "framehash", "-"]
+    ffprobe = str(require_media_tool("ffprobe"))
+    entries = "stream=codec_name,extradata_hash:packet=pts_time,duration_time,size,data_hash"
+    command = [ffprobe, "-v", "error", "-show_entries", entries, "-show_data_hash", "sha256", "-of", "csv", str(path)]
     return subprocess.run(command, check=True, capture_output=True, timeout=30).stdout
 
 
