@@ -261,8 +261,22 @@ def _candidate_tool_dirs() -> list[Path]:
     return unique
 
 
+# Found tool paths with the settings they were found under.
+_FOUND_TOOLS: dict[str, tuple[tuple[object, ...], str]] = {}
+
+
+def _search_settings(tool: str) -> tuple[object, ...]:
+    names = (_TOOL_ENV.get(tool), _TOOLS_DIR_ENV, "PATH", "PATHEXT")
+    return (*(os.getenv(name) if name else None for name in names), os.getcwd(), app_root(), repo_root())
+
+
 def find_media_tool(tool: str) -> str | None:
-    """Find a bundled or system media executable."""
+    """Find a bundled or system media executable.
+
+    The search resolves up to a dozen paths, and dictations ask for FFmpeg on
+    the event loop. An unchanged search returns the previous file while it
+    exists. A missing tool is always searched for again.
+    """
     tool = tool.strip()
     if not tool:
         return None
@@ -274,6 +288,19 @@ def find_media_tool(tool: str) -> str | None:
         # installed fallback, even when inherited through env or PATH.
         return None
 
+    settings = _search_settings(tool)
+    previous = _FOUND_TOOLS.get(tool)
+    if previous is not None and previous[0] == settings and os.path.isfile(previous[1]):
+        return previous[1]
+    found = _search_media_tool(tool)
+    if found is None:
+        _FOUND_TOOLS.pop(tool, None)
+    else:
+        _FOUND_TOOLS[tool] = (settings, found)
+    return found
+
+
+def _search_media_tool(tool: str) -> str | None:
     env_name = _TOOL_ENV.get(tool)
     if env_name:
         raw_tool_path = os.getenv(env_name, "").strip()
