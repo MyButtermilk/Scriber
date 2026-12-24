@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from backend_runtime.yt_dlp_compat import _bounded_ejs_input, apply_compatibility_fixes
 
 
@@ -81,6 +83,54 @@ def test_caption_requests_leave_media_urls_undecoded(monkeypatch):
         other.initialize()
         other._jsc_director.bulk_solve(["n"])
         assert solved == [["n"]]
+
+
+def _audio(itag, *, query="", cipher=False, language=None):
+    media = {"itag": itag, "mimeType": 'audio/webm; codecs="opus"'}
+    if language:
+        media["audioTrack"] = {"id": language}
+    if cipher:
+        media["signatureCipher"] = "s=abc"
+    else:
+        media["url"] = f"https://media.example/videoplayback?itag={itag}{query}"
+    return media
+
+
+@pytest.mark.parametrize(
+    ("clients", "solves"),
+    [
+        pytest.param([[_audio(251)], [_audio(251, query="&n=abc")]], False, id="protected-duplicate"),
+        pytest.param(
+            [[_audio(251)], [{"itag": 137, "mimeType": "video/mp4", "signatureCipher": "s"}]], False, id="video"
+        ),
+        pytest.param([[_audio(251)], [{"itag": 251, "mimeType": "audio/webm"}]], False, id="no-url-at-all"),
+        pytest.param([[_audio(251, query="&n=abc")]], True, id="only-protected"),
+        pytest.param([[_audio(251, cipher=True)]], True, id="only-signed"),
+        pytest.param([[_audio(140)], [_audio(251, query="&n=abc")]], True, id="better-track-protected"),
+        pytest.param([[_audio(251, language="en")], [_audio(251, cipher=True, language="de")]], True, id="language"),
+        pytest.param([[]], True, id="no-audio"),
+    ],
+)
+def test_audio_download_solves_challenges_only_without_open_audio(monkeypatch, clients, solves):
+    import yt_dlp
+    from yt_dlp.extractor.youtube._video import YoutubeIE
+    from yt_dlp.extractor.youtube.jsc._director import JsChallengeRequestDirector
+
+    from src.yt_dlp_client_compat import skip_challenges_beside_open_audio
+
+    solved = []
+    monkeypatch.setattr(JsChallengeRequestDirector, "bulk_solve", lambda _self, requests: solved.append(requests) or [])
+    monkeypatch.setattr(
+        YoutubeIE,
+        "_extract_formats_and_subtitles",
+        lambda self, _video_id, _responses, *_args, **_kwargs: self._jsc_director.bulk_solve(["n"]),
+    )
+    with yt_dlp.YoutubeDL({"quiet": True, "allowed_extractors": [r"youtube.*"]}) as audio:
+        skip_challenges_beside_open_audio(audio)
+        responses = [{"streamingData": {"adaptiveFormats": formats}} for formats in clients]
+        audio.get_info_extractor("Youtube")._extract_formats_and_subtitles("video", [{}, *responses])
+
+    assert solved == ([["n"]] if solves else [])
 
 
 def test_app_layer_youtube_client_compat_is_decoupled_from_frozen_runtime():

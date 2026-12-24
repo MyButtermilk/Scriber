@@ -28,6 +28,15 @@ from src.youtube_download import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _challenge_policy(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The fake downloaders have no extractor whose challenge solver could be adjusted."""
+
+    adjusted: list = []
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_challenges_beside_open_audio", adjusted.append)
+    return adjusted
+
+
 def test_auth_error_classification_does_not_turn_transient_failures_into_sign_in():
     assert "requires sign-in" in _youtube_auth_error("Sign in to confirm you’re not a bot.")
     assert "Connect a fresh YouTube sign-in" in _youtube_auth_error("The page needs to be reloaded.")
@@ -77,10 +86,11 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     monkeypatch.setattr("src.youtube_download._ensure_audio_only_file", AsyncMock(side_effect=lambda path: path))
     # The extractor reads the session cookies while it initializes, so they must be attached by then.
     initialized_with = []
-    monkeypatch.setattr(
-        "src.yt_dlp_client_compat.skip_media_url_challenges",
-        lambda ydl: initialized_with.append(list(ydl.cookiejar)),
-    )
+    for policy in ("skip_media_url_challenges", "skip_challenges_beside_open_audio"):
+        monkeypatch.setattr(
+            f"src.yt_dlp_client_compat.{policy}",
+            lambda ydl: initialized_with.append(list(ydl.cookiejar)),
+        )
 
     async def run():
         if audio:
@@ -96,8 +106,7 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     if not audio:
         assert seen_options[-1].get("ignore_no_formats_error") is True
     assert calls[-1][0].value == "private-session"
-    if not audio:
-        assert initialized_with[-1][0].value == "private-session"
+    assert initialized_with[-1][0].value == "private-session"
     calls[-1][0].value = "extractor-mutated"
     assert session.snapshot()[0].value == "private-session"
 
@@ -566,6 +575,7 @@ async def test_download_youtube_audio_uses_quickjs_and_current_default_clients(
 async def test_download_youtube_audio_reports_default_client_http_403_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    _challenge_policy: list,
 ):
     """The UI must see retry state while yt-dlp recovers from transient 403s."""
 
@@ -614,6 +624,8 @@ async def test_download_youtube_audio_reports_default_client_http_403_retries(
         )
 
     assert len(attempts) == 3
+    # A refused open URL must not be chosen alone again, so retries decode everything.
+    assert len(_challenge_policy) == 1
     assert "extractor_args" not in attempts[0]
     assert [event.status for event in progress_events] == ["retrying", "retrying"]
     assert [event.retry_attempt for event in progress_events] == [1, 2]

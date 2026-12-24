@@ -37,7 +37,9 @@ without relaxing the hardened wrapper bounds. Caption extraction sets
 `ignore_no_formats_error: True` so available subtitles are never discarded when
 media format selection yields no playable streams.
 Caption lookup keeps the same YouTube clients but leaves the media URLs undecoded
-(`skip_media_url_challenges`). Only an audio download runs QuickJS for them.
+(`skip_media_url_challenges`). An audio download runs QuickJS only if an audio
+track exists solely behind a protected URL (`skip_challenges_beside_open_audio`).
+Its retries always decode everything.
 Validate accepted authentication with a real download before reporting sign-in recovery.
 
 ## Provider requests and media processing

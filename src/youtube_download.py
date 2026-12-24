@@ -806,6 +806,8 @@ async def download_youtube_audio(
 
         import yt_dlp
 
+        from src.yt_dlp_client_compat import skip_challenges_beside_open_audio
+
         _apply_youtube_only_runtime_policy()
 
         final_path: Path | None = None
@@ -895,6 +897,7 @@ async def download_youtube_audio(
             nonlocal final_path
             max_retries = 3
             last_error = None
+            decode_everything = False
             try:
                 for format_selector in _FORMAT_SELECTORS:
                     ydl_opts["format"] = format_selector
@@ -902,6 +905,8 @@ async def download_youtube_audio(
                         try:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 attach_youtube_session(ydl)
+                                if not decode_everything:
+                                    skip_challenges_beside_open_audio(ydl)
                                 info = ydl.extract_info(url, download=True)
                                 if info:
                                     # Get the final filename (no post-processing, so ext comes from format)
@@ -911,6 +916,8 @@ async def download_youtube_audio(
                                 return  # Success
                         except Exception as e:
                             last_error = e
+                            # An open URL that fails must not be tried alone again.
+                            decode_everything = True
                             error_str = str(e)
 
                             auth_error = _youtube_auth_error(error_str)
