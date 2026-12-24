@@ -44,17 +44,32 @@
   gap: 0.5rem;
   min-width: 0;
 }
+.debug-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+}
 .debug-connection {
+  align-items: baseline;
   color: var(--dc-muted);
   font-size: var(--font-size-ui-caption);
   font-variant-numeric: tabular-nums;
 }
+.debug-connection h2 {
+  color: hsl(var(--foreground));
+}
 .debug-connection::before {
   content: "";
+  align-self: center;
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
   background: currentColor;
+  transition:
+    background-color var(--duration-fast),
+    box-shadow var(--duration-fast);
 }
 .debug-connection[data-live="true"]::before {
   background: hsl(var(--primary));
@@ -63,15 +78,18 @@
 .debug-controls {
   margin-bottom: 1rem;
 }
+.debug-controls .stage-host {
+  margin-bottom: 0;
+}
 .debug-toolbar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(19rem, 24rem) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(21rem, 1.1fr) auto;
 }
 .debug-selects {
   display: grid;
   min-width: 0;
   gap: 0.5rem;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
 }
 .debug-visible-short {
   display: none;
@@ -81,7 +99,7 @@
   width: 100%;
   min-width: 0;
   height: 2.5rem;
-  background: hsl(var(--card));
+  background: transparent;
 }
 .debug-controls [role="combobox"] > span {
   white-space: nowrap;
@@ -107,8 +125,8 @@
   margin-top: 0.75rem;
   background: hsl(var(--card));
   border: 1px solid var(--dc-stroke);
-  border-radius: 0.875rem;
-  padding: 0.875rem 0.875rem 0.5rem;
+  border-radius: 20px;
+  padding: 1rem 1.125rem 0.625rem;
 }
 .debug-options-grid {
   display: grid;
@@ -174,12 +192,12 @@
 
 .debug-log-panel {
   display: flex;
-  min-height: min(22rem, 60dvh);
+  min-height: min(18rem, 50dvh);
   flex: 1;
   flex-direction: column;
   background: hsl(var(--card));
   border: 1px solid var(--dc-stroke);
-  border-radius: 1rem;
+  border-radius: 20px;
   overflow: hidden;
   box-shadow: var(--surface-shadow);
 }
@@ -196,14 +214,15 @@
   font-variant-numeric: tabular-nums;
   gap: 0.25rem;
 }
-.debug-visible-count {
-  margin-right: 0.5rem;
-}
 .debug-log-tools {
   color: var(--dc-muted);
 }
+.debug-level-counts {
+  margin-inline: -0.5rem;
+}
 .debug-level-counts button {
-  min-height: 2.5rem;
+  min-height: 2.25rem;
+  transition: background-color var(--duration-quick);
   gap: 0.375rem;
   border-radius: 0.5rem;
   padding: 0.5rem;
@@ -249,19 +268,22 @@
   border-bottom: 1px solid var(--dc-stroke);
   line-height: 1.55;
 }
-.debug-log-panel [data-level] {
+.debug-console-page [data-level] {
   --level: var(--dc-muted);
 }
-.debug-log-panel [data-level="critical"],
-.debug-log-panel [data-level="error"] {
+.debug-console-page [data-level="critical"],
+.debug-console-page [data-level="error"] {
   --level: hsl(var(--destructive));
 }
-.debug-log-panel [data-level="warning"] {
+.debug-console-page [data-level="warning"] {
   --level: var(--dc-warning);
 }
-.debug-log-panel [data-level="success"],
-.debug-log-panel [data-level="info"] {
+.debug-console-page [data-level="success"],
+.debug-console-page [data-level="info"] {
   --level: hsl(var(--primary));
+}
+.debug-console-page [data-none] {
+  --level: var(--dc-muted);
 }
 .debug-log-origin,
 .debug-log-location,
@@ -585,12 +607,11 @@
   flex: none;
 }
 @container console (max-width: 59rem) {
-  .debug-options > span,
-  .debug-connection time {
+  .debug-options > span {
     display: none;
   }
 }
-@container console (max-width: 46rem) {
+@container stage-body (max-width: 38rem) {
   .debug-toolbar {
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -601,6 +622,8 @@
   .debug-selects {
     grid-column: span 2;
   }
+}
+@container console (max-width: 46rem) {
   .debug-reset span {
     display: none;
   }
@@ -611,10 +634,11 @@
   .debug-log-header {
     padding-inline: 0.875rem;
   }
-  .debug-timings span,
-  .debug-level-counts button span {
+  .debug-timings span {
     display: none;
   }
+}
+@container console (max-width: 40rem) {
   .debug-options-grid {
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -630,8 +654,7 @@
   .debug-console-page .page-intro {
     padding-bottom: 0.875rem;
   }
-  .debug-timings span,
-  .debug-connection time {
+  .debug-timings span {
     display: inline;
   }
   .debug-switches {
@@ -643,15 +666,6 @@
   }
   .debug-log-scroll {
     scrollbar-gutter: auto;
-  }
-  .debug-level-counts {
-    justify-content: space-between;
-    flex: auto;
-    min-width: max-content;
-    gap: 0;
-  }
-  .debug-visible-count {
-    margin-right: 0;
   }
   .debug-visible-short {
     display: inline;
@@ -681,8 +695,7 @@
   }
 }
 @container console (max-width: 21rem) {
-  .debug-timings span,
-  .debug-connection time {
+  .debug-timings span {
     display: none;
   }
   .debug-selects [role="combobox"] {

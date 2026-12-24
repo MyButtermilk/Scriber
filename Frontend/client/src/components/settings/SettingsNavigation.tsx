@@ -1,5 +1,6 @@
 import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Search, X } from "lucide-react";
+import { X } from "lucide-react";
+import { SearchIcon } from "@/components/icons/NavIcons";
 import { isTauriRuntime } from "@/lib/backend";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { useI18n } from "@/i18n";
@@ -10,7 +11,8 @@ import {
   type SettingsSectionKey,
 } from "@/lib/settings-presentation";
 import { API_CREDENTIAL_SPECS, credentialAnchor } from "./settings-catalog";
-import { SETTINGS_SECTION_ICONS } from "./settings-section-icons";
+import { cn } from "@/lib/utils";
+import { SETTINGS_SECTION_ACCENTS, SETTINGS_SECTION_ICONS } from "./settings-section-icons";
 
 const labels = {
   transcription: "Recording",
@@ -53,13 +55,15 @@ export function SettingsNavigation({ active, onChoose }: { active: SettingsSecti
               href={"#" + SETTINGS_SECTION_IDS[section]}
               aria-current={active === section ? "location" : undefined}
               data-settings-nav-section={section}
+              data-page-accent={SETTINGS_SECTION_ACCENTS[section]}
+              className={cn("neu-nav-item", active === section ? "neu-nav-active" : "text-muted-foreground")}
               onClick={(event) => {
                 if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                 event.preventDefault();
                 onChoose(section);
               }}
             >
-              <Icon aria-hidden="true" size={18} strokeWidth={active === section ? 2 : 1.75} />
+              <Icon aria-hidden="true" size={18} strokeWidth={active === section ? 1.85 : 1.65} />
               {t(labels[section])}
             </a>
           );
@@ -204,7 +208,7 @@ export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
         if (!event.currentTarget.contains(event.relatedTarget)) change("");
       }}
     >
-      <Search aria-hidden="true" size={16} />
+      <SearchIcon aria-hidden="true" size={16} />
       <input
         ref={input}
         value={query}

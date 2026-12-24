@@ -33,7 +33,7 @@
   .ui-selection-toggle[data-state="on"],
   .t-check[aria-checked="true"],
   .recorder-trigger:enabled .recorder-disc,
-  .meeting-start-bar button:enabled,
+  .meeting-stage .stage-actions button:enabled,
   mark {
     forced-color-adjust: none;
     color: HighlightText !important;
@@ -108,18 +108,15 @@
   .recorder-status::before {
     background: CanvasText;
   }
-  .meeting-signal,
-  .voice-contours,
-  .recorder-ribbon[aria-hidden="true"],
+  .sound-sign[aria-hidden="true"],
   .segmented-control::before {
     display: none;
   }
-  .meetings-page .meeting-start-bar {
-    background: Canvas;
-    border-bottom: 1px solid CanvasText;
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-  .recorder-ribbon g {
-    stroke: CanvasText;
+  /* A sign that shows a level or progress keeps its strings. */
+  .sound-sign {
+    --ribbon-near: CanvasText, CanvasText, CanvasText, CanvasText, CanvasText;
+    --ribbon-far: CanvasText, CanvasText, CanvasText, CanvasText, CanvasText;
+    --ribbon-spark: Highlight, Highlight, Highlight, Highlight, Highlight;
+    --ribbon-core: CanvasText, CanvasText, CanvasText, CanvasText, CanvasText;
   }
 }

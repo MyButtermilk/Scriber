@@ -394,6 +394,16 @@
   `components/meeting/`), YouTube, File, Podcasts, Settings (backed by
   `components/settings/`), Debug Console, Transcript Detail (backed by
   `components/transcript/`).
+- `Frontend/client/src/signs/`: the drawn signs that open every section.
+  `Stage.tsx` and `styles/stage.css` own the shared layout, and `JobStage.tsx`
+  adds the progress of transcription jobs. A page supplies its sign, its colors
+  through `data-page-accent` and its sound sources. `catalog.ts` describes the
+  signs, `shapes.ts` and `ribbon.ts` turn them into woven bands of strings,
+  `motion.ts` maps sound onto a sign, `strings.ts` owns the plucked strings and
+  `player.ts` the frame loop. Add a section by adding a catalog entry; do not
+  build a second header or animation. The small sidebar signs live in
+  `components/icons/NavIcons.tsx` and follow the same shapes. Color values stay
+  in `styles/palette.css`.
 - `Frontend/client/src/hooks/use-browser-youtube-import.ts` owns one-shot
   browser handoff consumption. It must subscribe to search-string changes so a
   second `scriber://` request is consumed even when the running app is already

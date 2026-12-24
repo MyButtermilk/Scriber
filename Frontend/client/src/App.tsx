@@ -1,4 +1,5 @@
 import "./styles/page-intro.css";
+import "./styles/stage.css";
 import "./styles/recorder.css";
 import "./styles/history.css";
 import "./styles/videos.css";

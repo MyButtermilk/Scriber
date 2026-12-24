@@ -132,6 +132,24 @@ function mount(subscriptions: PodcastSubscription[] = [], libraryError?: Error) 
 describe("Podcasts", () => {
   beforeAll(() => initializeLocaleCatalog());
 
+  it("holds the overview and the search once, on the stage", async () => {
+    const { container } = mount([subscription({ newCount: 1, attentionCount: 1 })]);
+    const overview = await screen.findByRole("region", { name: "Episode overview" });
+    const stage = container.querySelector(".stage")!;
+    const shelf = screen.getByRole("complementary", { name: "Your subscriptions" });
+    expect(stage).toContainElement(overview);
+    expect(stage).toContainElement(screen.getByRole("search", { name: "Search all subscriptions" }));
+    expect(stage).toContainElement(screen.getByRole("group", { name: "Filter across subscriptions" }));
+    expect(within(shelf).queryByRole("button", { name: /new episodes/ })).toBeNull();
+    const add = screen.getByRole("button", { name: "Add podcast" });
+    fireEvent.click(add);
+    expect(stage).toContainElement(screen.getByRole("region", { name: "Find a podcast" }));
+    expect(stage).toBeInTheDocument();
+    expect(screen.queryByRole("search")).toBeNull();
+    fireEvent.click(add);
+    expect(stage).toContainElement(screen.getByRole("search", { name: "Search all subscriptions" }));
+  });
+
   it("shows the linked attempt reference beside an episode error", async () => {
     const failed = episode({ status: "failed", transcriptId: "c".repeat(32), error: "Podcast processing failed." });
     request.mockImplementation(async (_method: string, path: string) => ({
@@ -162,6 +180,13 @@ describe("Podcasts", () => {
   });
 
   beforeEach(() => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
     window.history.replaceState(null, "", "/podcasts");
     request.mockReset();
@@ -909,7 +934,7 @@ describe("Podcasts", () => {
     const row = (await screen.findByText("Understanding tomorrow")).closest("article");
     expect(row).toHaveAttribute("data-unread", "true");
     expect(within(row!).getByText("Not read or listened")).toBeVisible();
-    expect(screen.getByText("2 still open")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Thoughtful conversations/ })).toHaveTextContent("2 still open");
 
     fireEvent.click(screen.getByRole("button", { name: "Still open (2)" }));
     await waitFor(() =>
@@ -1179,8 +1204,8 @@ describe("Podcasts", () => {
     const overview = await screen.findByRole("region", { name: "Episode overview" });
     const newEpisodes = within(overview).getByRole("button", { name: "Show 2 new episodes" });
     const openEpisodes = within(overview).getByRole("button", { name: "Show 4 open episodes" });
-    expect(within(newEpisodes).getByText("2")).toBeVisible();
-    expect(within(openEpisodes).getByText("4")).toBeVisible();
+    expect(newEpisodes).toHaveTextContent("2 new episodes");
+    expect(openEpisodes).toHaveTextContent("4 still open");
     expect(within(overview).getByText(/Viewing the list does not mark them as read/)).toBeVisible();
 
     fireEvent.click(openEpisodes);
@@ -1205,7 +1230,7 @@ describe("Podcasts", () => {
     );
   });
 
-  it("replaces the overview tiles with one quiet line when nothing is new or open", async () => {
+  it("replaces the overview actions with one quiet line when nothing is new or open", async () => {
     mount([subscription()]);
     const overview = await screen.findByRole("region", { name: "Episode overview" });
     expect(within(overview).getByText("All caught up — new episodes appear here automatically.")).toBeVisible();
@@ -1219,7 +1244,7 @@ describe("Podcasts", () => {
     await screen.findByText("Listen to podcasts and read along");
     expect(screen.queryByRole("region", { name: "Episode overview" })).toBeNull();
     expect(screen.getByText(/Your provider may charge/)).toBeVisible();
-    expect(document.querySelector(".podcast-welcome img")).toBeNull();
+    expect(document.querySelector("img")).toBeNull();
   });
 
   it("loads covers through the local backend and falls back to the podcast mark", async () => {

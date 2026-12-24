@@ -489,9 +489,9 @@ export default function Youtube() {
         }
       />
       {channelView ? (
-        <YoutubeChannelLookup channels={channels} offline={offline} />
+        <YoutubeChannelLookup channels={channels} offline={offline} jobs={active} />
       ) : (
-        <YoutubeSearch query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
+        <YoutubeSearch jobs={active} query={query} busy={isSearching} onChange={changeSearch} onSubmit={runSearch} />
       )}
       {isSearching && <RequestProgress label={t("Searching YouTube")} />}
       {showResults && searchError && (

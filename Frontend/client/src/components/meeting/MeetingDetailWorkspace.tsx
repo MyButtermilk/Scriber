@@ -1,4 +1,3 @@
-import { useRef } from "react";
 import {
   AlertTriangle,
   Check,
@@ -19,8 +18,9 @@ import {
 import { useInlineMeetingControls } from "@/contexts/MeetingControlsContext";
 import { AudioPlayer } from "@/components/audio-player";
 import { apiUrl } from "@/lib/backend";
+import { meetingsSign } from "@/signs/catalog";
+import { SoundSign } from "@/signs/SoundSign";
 import { MeetingTitle } from "./MeetingTitle";
-import { MeetingSignal } from "./MeetingSignal";
 import { meetingExportFolderName } from "@/lib/meeting-export";
 import { localizeMeetingErrorMessage } from "@/lib/meeting-error-message";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
@@ -48,8 +48,12 @@ import {
   MeetingWorkspaceTabs,
 } from "./MeetingWorkspaceWidgets";
 import { MeetingDetailSidebar } from "./MeetingDetailSidebar";
+import { useMeetingSign } from "./useMeetingSign";
 import { OPEN_STATES, formatMoment, stateLabel, stateTone } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
+
+/** The visible meters report ten times a second. */
+const METER_HOLD_MS = 250;
 
 export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
   const {
@@ -79,7 +83,9 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
     seekCitation,
   } = ctrl;
 
-  const signalRef = useRef<HTMLSpanElement>(null);
+  const recording = detail?.state === "recording";
+  const listening = recording && ctrl.visible;
+  const { signRef, sources } = useMeetingSign(recording, listening, METER_HOLD_MS);
   useInlineMeetingControls(detail && OPEN_STATES.has(detail.state) ? detail.id : undefined);
   if (!detail) return null;
   const capturing = detail.state === "recording" || detail.state === "paused";
@@ -96,7 +102,22 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
   };
   return (
     <div className="meeting-detail flex min-h-0 flex-col" data-capture-view={capturing ? workspaceView : undefined}>
-      <header className="meeting-detail-header" data-live={capturing || undefined}>
+      <header
+        className="meeting-detail-header"
+        data-live={capturing || undefined}
+        data-strings={capturing || undefined}
+      >
+        {capturing && (
+          <div className="stage-art">
+            <SoundSign
+              ref={signRef}
+              sign={meetingsSign}
+              voice={sources.microphone}
+              others={sources.system}
+              listening={listening}
+            />
+          </div>
+        )}
         <div className="meeting-heading min-w-0">
           <MeetingTitle key={detail.id} id={detail.id} title={detail.title} />
           <div className="meeting-metadata">
@@ -111,7 +132,6 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             >
               {formatMoment(detail.startedAt || detail.createdAt, formatDate)}
             </time>
-            {capturing && <MeetingSignal ref={signalRef} />}
           </div>
         </div>
         <div
@@ -247,6 +267,46 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
             )}
           </div>
         </div>
+        {capturing && (
+          <div className="meetings-audio-monitor">
+            <MeetingLevelMeters
+              key={detail.id}
+              paused={captureClock.paused}
+              visible={ctrl.visible}
+              sink={ctrl.levelSink}
+              sources={sources}
+            />
+            <MeetingCheckpointStatus
+              {...captureClock}
+              checkpoint={latestCheckpoint}
+              expectedTrackCount={ctrl.expectedCheckpointTrackCount}
+              intervalSeconds={ctrl.longSession?.checkpointIntervalSeconds ?? 30}
+              liveText={detail.transcriptionMode === "live_final"}
+            />
+            <div className="meeting-live-messages">
+              {(["microphone", "system"] as const).map(
+                (source) =>
+                  liveStatuses[source] && (
+                    <div
+                      key={`${source}-${liveStatuses[source]!.status}`}
+                      role="status"
+                      className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-success/35 bg-success/10 text-success" : "border-warning/35 bg-warning/10 text-warning"}`}
+                    >
+                      {source === "microphone" ? t("Microphone") : t("System audio")}:{" "}
+                      {liveStatuses[source]!.status === "reconnecting"
+                        ? t("live text is temporarily offline and reconnecting. Audio recording continues safely.")
+                        : liveStatuses[source]!.status === "degraded"
+                          ? t("live text may miss words for a moment. Audio recording continues safely.")
+                          : t("live text is back. The final transcript will be created from saved audio.")}
+                      {liveStatuses[source]!.reconnectCount > 0
+                        ? ` ${t("Attempt {{count}}.", { count: formatNumber(liveStatuses[source]!.reconnectCount) })}`
+                        : ""}
+                    </div>
+                  ),
+              )}
+            </div>
+          </div>
+        )}
       </header>
 
       {lastExport && (
@@ -310,47 +370,6 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                 <X className="h-3.5 w-3.5" />
               </Button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {capturing && (
-        <div className="meetings-audio-monitor">
-          <MeetingLevelMeters
-            key={detail.id}
-            paused={captureClock.paused}
-            visible={ctrl.visible}
-            sink={ctrl.levelSink}
-            signalRef={signalRef}
-          />
-          <MeetingCheckpointStatus
-            {...captureClock}
-            checkpoint={latestCheckpoint}
-            expectedTrackCount={ctrl.expectedCheckpointTrackCount}
-            intervalSeconds={ctrl.longSession?.checkpointIntervalSeconds ?? 30}
-            liveText={detail.transcriptionMode === "live_final"}
-          />
-          <div className="meeting-live-messages">
-            {(["microphone", "system"] as const).map(
-              (source) =>
-                liveStatuses[source] && (
-                  <div
-                    key={`${source}-${liveStatuses[source]!.status}`}
-                    role="status"
-                    className={`rounded-lg border px-3 py-2 text-xs ${liveStatuses[source]!.status === "recovered" ? "border-success/35 bg-success/10 text-success" : "border-warning/35 bg-warning/10 text-warning"}`}
-                  >
-                    {source === "microphone" ? t("Microphone") : t("System audio")}:{" "}
-                    {liveStatuses[source]!.status === "reconnecting"
-                      ? t("live text is temporarily offline and reconnecting. Audio recording continues safely.")
-                      : liveStatuses[source]!.status === "degraded"
-                        ? t("live text may miss words for a moment. Audio recording continues safely.")
-                        : t("live text is back. The final transcript will be created from saved audio.")}
-                    {liveStatuses[source]!.reconnectCount > 0
-                      ? ` ${t("Attempt {{count}}.", { count: formatNumber(liveStatuses[source]!.reconnectCount) })}`
-                      : ""}
-                  </div>
-                ),
-            )}
           </div>
         </div>
       )}

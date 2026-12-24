@@ -1,0 +1,163 @@
+/* Every section opens with the same stage: its sign on the left, the next step
+   on the right. The page below continues with the same list geometry. */
+.stage-host {
+  container: stage / inline-size;
+}
+
+.stage-host:has(> .stage) {
+  margin-bottom: 1.625rem;
+}
+
+.stage {
+  --stage-height: 264px;
+  position: relative;
+  display: grid;
+  grid-template-columns: clamp(280px, 38%, 440px) minmax(0, 1fr);
+  min-height: var(--stage-height);
+  overflow: hidden;
+  border: 1px solid hsl(var(--border));
+  border-radius: 20px;
+  background: hsl(var(--card));
+  box-shadow: var(--surface-shadow);
+}
+
+.stage[data-size="compact"] {
+  --stage-height: 156px;
+  grid-template-columns: clamp(200px, 27%, 300px) minmax(0, 1fr);
+}
+
+.stage-art {
+  position: relative;
+  isolation: isolate;
+  overflow: clip;
+  min-width: 0;
+  background:
+    radial-gradient(
+      ellipse 78% 82% at 50% 46%,
+      light-dark(
+        color-mix(in oklab, var(--stage-glow) 13%, transparent),
+        color-mix(in oklab, var(--stage-glow) 16%, transparent)
+      ),
+      transparent
+    ),
+    light-dark(hsl(var(--background)), #0a1521);
+}
+
+/* A hairline of light where the sign meets the page. */
+.stage-art::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 1px;
+  background: linear-gradient(
+    var(--seam, 180deg),
+    transparent,
+    color-mix(in oklab, var(--stage-glow) 45%, transparent) 50%,
+    transparent
+  );
+}
+
+.sound-sign {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  aspect-ratio: 3 / 2;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.stage-art > .sound-sign {
+  height: min(92%, calc(var(--stage-height) * 1.12));
+}
+
+/* The wave of this sign starts far to the left and must not be cut off. */
+.file-drop .stage-art > .sound-sign {
+  width: min(106%, calc(var(--stage-height) * 1.37));
+  height: auto;
+  transform: translate(-44%, -50%);
+}
+
+.stage-body {
+  container: stage-body / inline-size;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.875rem;
+  min-width: 0;
+  padding: clamp(1.125rem, 2.4vw, 1.75rem);
+}
+
+.stage-heading {
+  display: grid;
+  gap: 0.375rem;
+}
+
+.stage-heading h2 {
+  font-family: var(--font-heading);
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.stage-heading p {
+  max-width: 62ch;
+  font-size: var(--font-size-ui-caption);
+  line-height: 1.55;
+  color: hsl(var(--muted-foreground));
+  text-wrap: pretty;
+}
+
+.stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+@container stage (max-width: 40rem) {
+  .stage[data-size="compact"] {
+    --stage-height: 136px;
+    grid-template-columns: 11rem minmax(0, 1fr);
+  }
+  .stage:not([data-size="compact"]) {
+    --stage-height: 176px;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    border-radius: 16px;
+  }
+  .stage:not([data-size="compact"]) > .stage-art {
+    height: var(--stage-height);
+  }
+  .stage:not([data-size="compact"]) > .stage-art::after {
+    --seam: 90deg;
+    inset: auto 0 0;
+    width: auto;
+    height: 1px;
+  }
+}
+
+@container stage (max-width: 28rem) {
+  .stage[data-size="compact"] {
+    --stage-height: 118px;
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+    border-radius: 16px;
+  }
+  .stage[data-size="compact"] > .stage-art {
+    height: var(--stage-height);
+  }
+  .stage[data-size="compact"] > .stage-art::after {
+    --seam: 90deg;
+    inset: auto 0 0;
+    width: auto;
+    height: 1px;
+  }
+}
+
+@media (forced-colors: active) {
+  .stage-art::after {
+    display: none;
+  }
+}

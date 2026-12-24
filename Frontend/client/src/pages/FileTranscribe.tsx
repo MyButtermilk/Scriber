@@ -1,6 +1,6 @@
 import { transcriptHistoryStatus, type TranscriptHistoryStatus } from "@/lib/transcript-processing";
 import { TranscriptProgressDisplay } from "@/components/media-progress";
-import { useCallback, useEffect, memo, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, memo, useMemo, useRef, useSyncExternalStore } from "react";
 import { useDropzone } from "react-dropzone";
 import { AlertCircle, Clock, FolderOpen, FileAudio, FileVideoCamera, XCircle, Square } from "lucide-react";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
@@ -32,6 +32,9 @@ import {
 } from "@/lib/file-upload-store";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
+import { fileSign } from "@/signs/catalog";
+import { JobStage } from "@/signs/JobStage";
+import type { SoundSignHandle } from "@/signs/SoundSign";
 import { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 
 const DEFAULT_COMPRESSION_THRESHOLD_BYTES = 50 * 1024 * 1024;
@@ -205,9 +208,20 @@ function LiveFileImports({ refreshHistory, onHistory }: { refreshHistory: () => 
   );
 }
 
-const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory: () => void }) {
+function importShare() {
+  return isPreparingFiles() ? getFileUploadSnapshot().progress / 100 : null;
+}
+
+const FileIntake = memo(function FileIntake({
+  refreshHistory,
+  jobs,
+}: {
+  refreshHistory: () => void;
+  jobs: TranscriptHistoryItem[];
+}) {
   const { formatNumber, t } = useI18n();
   const isUploading = useSyncExternalStore(subscribeFileUpload, isPreparingFiles, isPreparingFiles);
+  const importing = useSyncExternalStore(subscribeFileUpload, importShare, importShare);
   const fileUploadLimits = useRecordingSettings()?.fileUploadLimits;
   const rawAudioLimit = fileUploadLimits?.rawAudioIngestMaxBytes;
   const compressionThresholdBytes =
@@ -276,21 +290,43 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
     },
   });
   const shortcut = useWorkspaceShortcut("O", open);
+  const signRef = useRef<SoundSignHandle>(null);
+  useEffect(() => {
+    if (isDragActive) signRef.current?.burst(9);
+  }, [isDragActive]);
 
   return (
     <>
-      <section
+      <JobStage
         {...getRootProps({ role: "region", "aria-label": t("File import") })}
-        className="file-drop-panel"
+        className="file-drop"
         data-dragging={isDragActive}
+        sign={fileSign}
+        signRef={signRef}
+        jobs={jobs}
+        importing={importing}
       >
         <input {...getInputProps({ accept: PICKER_ACCEPT })} />
-        <img src="/media-stack.svg" className="file-drop-art" alt="" width="176" height="132" draggable={false} />
-        <div className="file-drop-copy">
-          <h2 className="font-heading text-xl font-semibold tracking-tight">
+        <div className="stage-heading">
+          <h2>
             {isDragActive ? t("Release to import") : isUploading ? t("Add more files") : t("Drop audio or video here")}
           </h2>
           <p id="file-upload-formats">{t("MP3, M4A, WAV, FLAC, MP4, MOV and more · multiple files allowed")}</p>
+        </div>
+        <div className="stage-actions">
+          <button
+            type="button"
+            id="file-open"
+            className="file-open ui-cta"
+            aria-label={t("Upload file for transcription")}
+            aria-describedby="file-upload-formats file-upload-limits"
+            aria-keyshortcuts="Control+O Meta+O"
+            title={`${t("Browse files")} (${shortcut})`}
+            onClick={open}
+          >
+            <FolderOpen className="size-4" aria-hidden="true" />
+            {t("Browse files")}
+          </button>
           <div className="file-upload-limits">
             <span id="file-upload-limits">{uploadLimits.summary}</span>
             <InfoTooltip compact label={t("Upload limits")}>
@@ -305,20 +341,7 @@ const FileIntake = memo(function FileIntake({ refreshHistory }: { refreshHistory
             </InfoTooltip>
           </div>
         </div>
-        <button
-          type="button"
-          id="file-open"
-          className="file-open ui-cta"
-          aria-label={t("Upload file for transcription")}
-          aria-describedby="file-upload-formats file-upload-limits"
-          aria-keyshortcuts="Control+O Meta+O"
-          title={`${t("Browse files")} (${shortcut})`}
-          onClick={open}
-        >
-          <FolderOpen className="size-4" aria-hidden="true" />
-          {t("Browse files")}
-        </button>
-      </section>
+      </JobStage>
       {fileRejections.length > 0 && (
         <ErrorShake active trigger={fileRejections}>
           <div
@@ -375,7 +398,7 @@ export default function FileTranscribe() {
       data-page-shell="file"
     >
       <PageIntro title={t("File transcription")} />
-      <FileIntake refreshHistory={refreshHistory} />
+      <FileIntake refreshHistory={refreshHistory} jobs={active} />
       <LiveFileImports refreshHistory={refreshHistory} onHistory={showHistory} />
       <MediaProcessingQueue
         ref={queueRef}

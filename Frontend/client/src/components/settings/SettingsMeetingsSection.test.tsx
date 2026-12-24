@@ -39,6 +39,13 @@ beforeEach(() => {
   localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
   invalidateSettingsBootstrap();
   vi.stubGlobal("scrollTo", vi.fn());
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
   vi.stubGlobal("fetch", requests);
   Element.prototype.scrollIntoView = vi.fn();
 });

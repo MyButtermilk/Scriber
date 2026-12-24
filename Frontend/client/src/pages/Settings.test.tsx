@@ -1,5 +1,5 @@
 import { SettingsConfirmation } from "@/components/SettingsConfirmation";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider, translateNow } from "@/i18n";
@@ -1762,4 +1762,21 @@ it("shows install for an available update with relative check times and full-dat
   const lastCheck = updateTileValue("Last check");
   expect(lastCheck.textContent).toMatch(/^Today, /);
   expect(lastCheck).toHaveAttribute("title", expect.stringContaining(String(lastCheckedAt.getFullYear())));
+});
+
+it("opens every area with its own sign, one heading and the color of the area", async () => {
+  const { container } = await mountLoaded();
+  const signs = new Set<string>();
+  for (const [section, id] of Object.entries(SETTINGS_SECTION_IDS)) {
+    navigate(section as SettingsSectionKey);
+    const area = document.getElementById(id)!;
+    expect(area).toHaveAccessibleName(within(area).getByRole("heading", { level: 2 }).textContent!);
+    const [sign, ...others] = container.querySelectorAll<HTMLElement>("canvas[data-sign]");
+    expect(others).toHaveLength(0);
+    expect(area).toContainElement(sign);
+    signs.add(sign.dataset.sign!);
+    const accent = document.querySelector<HTMLElement>(`[data-settings-nav-section="${section}"]`)!.dataset.pageAccent;
+    expect(area.closest<HTMLElement>("[data-page-accent]")!.dataset.pageAccent).toBe(accent);
+  }
+  expect(signs.size).toBe(Object.keys(SETTINGS_SECTION_IDS).length);
 });

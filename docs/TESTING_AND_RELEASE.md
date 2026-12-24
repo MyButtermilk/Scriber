@@ -612,8 +612,9 @@ profile. The auxiliary run checks the WebView tray, the four style previews,
 keyboard navigation, the Stop target and Blue Wave at three input levels.
 It also measures the recorder height and microphone position before, during
 and after a long dictation, including a wrapped German provider name. The
-interactive smoke for `/` and `/meetings` checks that all Live Mic paths move
-and that either Meeting input moves all five layers while its own meter responds.
+interactive smoke for `/` and `/meetings` checks that the strings on both sides
+of the microphone move with speech and that each ring of the Meeting sign follows
+its own input while the other one rests. It compares checksums of canvas slices.
 It never opens an audio device. Use Windows Quality Gates for the separate
 native pixel renderer and IPC tests.
 

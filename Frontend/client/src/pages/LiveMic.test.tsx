@@ -14,6 +14,7 @@ import { forgetTranscript } from "@/lib/transcript-cache";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
 import LiveMic from "./LiveMic";
+import { stubSignCanvas } from "@/signs/test-canvas";
 
 const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.hoisted(() => ({
   start: vi.fn(),
@@ -634,106 +635,46 @@ describe("Live Mic render isolation", () => {
     expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
   });
 
-  it.each([false, true])("moves the same side curves only with live input (reduced motion %s)", (reduced) => {
-    const pending = new Map<number, FrameRequestCallback>();
-    let id = 0;
-    vi.mocked(window.requestAnimationFrame).mockImplementation((callback) => {
-      pending.set(++id, callback);
-      return id;
-    });
-    vi.mocked(window.cancelAnimationFrame).mockImplementation((key) => {
-      pending.delete(key);
-    });
-    vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: reduced && query.includes("prefers-reduced-motion"),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    }));
-    function step(time: number) {
-      const current = Array.from(pending.values());
-      pending.clear();
-      act(() => current.forEach((callback) => callback(time)));
-    }
-
+  it.each([false, true])("moves the strings only with the sound of this recording (reduced motion %s)", (reduced) => {
+    const canvas = stubSignCanvas({ reduced });
     const { container, unmount } = mount();
-    const ribbon = container.querySelector(".recorder-ribbon")!;
-    const artwork = container.querySelector<HTMLElement>(".recorder-art")!;
-    const contours = artwork.querySelector(".voice-contours")!;
-    const lift = () => artwork.style.getPropertyValue("--voice-lift");
-    const drift = () => artwork.style.getPropertyValue("--voice-drift");
-    expect(contours).toHaveAttribute("aria-hidden", "true");
-    expect(contours).toHaveAttribute("focusable", "false");
-    const curves = () => Array.from(artwork.querySelectorAll("path"), (path) => path.getAttribute("d"));
-    const rest = curves();
-    const crest = contours.querySelector(".voice-crest path");
-    expect(crest).not.toBeNull();
-    const ring = container.querySelector(".recorder-halo") as HTMLElement;
-    expect(ribbon).toHaveAttribute("aria-hidden", "true");
-    expect(container.querySelector(".recorder-console canvas")).toBeNull();
+    const sign = container.querySelector(".sound-sign")!;
+    act(() => canvas.settle());
+    const rest = canvas.strings;
+    expect(rest).not.toBe("");
+    expect(sign).toHaveAttribute("aria-hidden", "true");
     send({ type: "audio_level", rms: 0.02 });
-    step(0);
-    expect(curves()).toEqual(rest);
-    expect(lift()).toBe("");
-    expect(pending.size).toBe(0);
+    expect(canvas.scheduled).toBe(0);
 
     send({ type: "session_started", sessionId: "live", session: {} });
     send({ type: "status", sessionId: "live", listening: true, recordingState: "recording", status: "Listening" });
-    expect(screen.getByRole("img", { name: "Recording audio level" })).toBe(ribbon);
-    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
-    expect(lift()).toBe("");
-    expect(drift()).toBe("");
-    const measure = vi.spyOn(artwork, "getBoundingClientRect");
-    const writes = vi.spyOn(artwork.style, "setProperty");
-    const sample = () => send({ type: "audio_level", sessionId: "live", rms: 0.02 });
-    sample();
-    sample();
-    expect(pending.size).toBe(1);
-    step(34);
-    const onset = drift();
-    const initialLift = lift();
-    for (let frame = 2; frame <= 60; frame++) {
-      sample();
-      step(frame * 34);
-    }
-    expect(measure).not.toHaveBeenCalled();
-    expect(curves()).toEqual(rest);
-    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
-    if (reduced) {
-      expect(writes).not.toHaveBeenCalled();
-      expect(ring.style.transform).toBe("");
-      expect(Number(ring.style.opacity)).toBeGreaterThan(0.9);
-    } else {
-      expect(Number(initialLift)).toBeGreaterThan(0);
-      expect(Number(initialLift)).toBeLessThan(0.5);
-      expect(Number(lift())).toBeGreaterThan(Number(initialLift));
-      expect(writes.mock.calls.filter(([name]) => name === "--voice-lift").length).toBeLessThan(60);
-      expect(Number(onset)).toBeGreaterThan(0);
-      expect(drift()).not.toBe(onset);
-      const scale = Number(ring.style.transform.slice(6, -1));
-      expect(scale).toBeGreaterThan(1);
-      expect(59 * scale).toBeLessThanOrEqual(43 + 24 - 2);
-    }
-    for (let frame = 61; frame <= 110; frame++) step(frame * 40);
-    expect(curves()).toEqual(rest);
-    expect(lift()).toBe("");
-    expect(drift()).toBe("");
-    expect(pending.size).toBe(0);
+    expect(screen.getByRole("img", { name: "Recording audio level" })).toBe(sign);
+    act(() => canvas.settle());
+    const listening = canvas.strings;
+    expect(listening).not.toBe(rest);
+    // Silence costs nothing, even while a recording runs.
+    expect(canvas.scheduled).toBe(0);
     send({ type: "audio_level", sessionId: "other", rms: 0.04 });
     send({ type: "audio_level", sessionId: "live", rms: 0.00001 });
-    expect(pending.size).toBe(0);
-    sample();
-    step(4600);
-    expect(pending.size).toBe(1);
-    expect(lift()).toBe(initialLift);
+    expect(canvas.scheduled).toBe(0);
+
+    vi.mocked(useRecordingSettings).mockClear();
+    for (let frame = 0; frame < 30; frame++) {
+      send({ type: "audio_level", sessionId: "live", rms: 0.02 });
+      expect(canvas.scheduled).toBe(1);
+      canvas.step(34);
+    }
+    expect(canvas.strings).not.toBe(listening);
+    expect(vi.mocked(useRecordingSettings)).not.toHaveBeenCalled();
+    expect(canvas.settle()).toBeLessThan(6_000);
+    expect(canvas.strings).toBe(listening);
+
     send({ type: "transcribing", sessionId: "live" });
-    expect(curves()).toEqual(rest);
-    expect(artwork.querySelector(".voice-crest path")).toBe(crest);
-    expect(lift()).toBe("");
-    expect(drift()).toBe("");
-    expect(ring.style.transform).toBe("");
-    expect(ribbon).toHaveAttribute("aria-hidden", "true");
-    expect(pending.size).toBe(0);
+    act(() => canvas.settle());
+    expect(canvas.strings).toBe(rest);
+    expect(sign).toHaveAttribute("aria-hidden", "true");
     unmount();
+    expect(canvas.scheduled).toBe(0);
   });
 
   it("streams interim text and elapsed time without re-rendering recording history", () => {

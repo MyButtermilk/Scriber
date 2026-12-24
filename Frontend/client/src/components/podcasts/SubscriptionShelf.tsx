@@ -1,15 +1,17 @@
-import { memo, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { CheckCheck, ChevronDown, Headphones, Radio } from "lucide-react";
+import { memo, useLayoutEffect, useRef, type KeyboardEvent } from "react";
+import { ChevronDown } from "lucide-react";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { useI18n } from "@/i18n";
 import type { PodcastLibrary, PodcastSubscription } from "@/lib/podcast-types";
 import { PodcastCover } from "./PodcastCover";
 
 interface ShelfProps {
-  library: PodcastLibrary;
+  subscriptions: PodcastLibrary["subscriptions"];
   currentId: string;
   onSelect: (id: string, focus: boolean) => void;
-  onOverview: (kind: "new" | "unread") => void;
+  /** Only a narrow page collapses the list. */
+  expanded: boolean;
+  onExpandedChange: (expanded: boolean) => void;
 }
 
 const SubscriptionContents = memo(function SubscriptionContents({ item }: { item: PodcastSubscription }) {
@@ -51,14 +53,13 @@ const SubscriptionContents = memo(function SubscriptionContents({ item }: { item
 });
 
 export const SubscriptionShelf = memo(function SubscriptionShelf({
-  library,
+  subscriptions,
   currentId,
   onSelect,
-  onOverview,
+  expanded,
+  onExpandedChange: setExpanded,
 }: ShelfProps) {
   const { t, formatNumber } = useI18n();
-  const { subscriptions, activeCount } = library;
-  const [expanded, setExpanded] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const entry = useRef<HTMLButtonElement | null>(null);
@@ -102,7 +103,7 @@ export const SubscriptionShelf = memo(function SubscriptionShelf({
     });
     observer.observe(button);
     return () => observer.disconnect();
-  }, []);
+  }, [setExpanded]);
 
   useLayoutEffect(() => {
     if (focused.current) entry.current?.scrollIntoView?.({ block: "nearest" });
@@ -146,8 +147,6 @@ export const SubscriptionShelf = memo(function SubscriptionShelf({
     <aside className="podcast-shelf" aria-label={t("Your subscriptions")}>
       <div className="podcast-shelf-header">
         <SectionHeading
-          size="rail"
-          className="px-1"
           title={t("Your subscriptions")}
           count={formatNumber(subscriptions.length)}
           countLabel={
@@ -168,43 +167,6 @@ export const SubscriptionShelf = memo(function SubscriptionShelf({
           <span>{t(expanded ? "Hide subscriptions" : "Show subscriptions")}</span> <ChevronDown aria-hidden="true" />
         </button>
       </div>
-      <section aria-label={t("Episode overview")} className="podcast-overview">
-        {library.newCount || library.unreadCount ? (
-          <>
-            {(["new", "unread"] as const).map((kind) => {
-              const count = kind === "new" ? library.newCount : library.unreadCount;
-              const Icon = kind === "new" ? Radio : Headphones;
-              return (
-                <button
-                  key={kind}
-                  type="button"
-                  disabled={!count}
-                  onClick={() => {
-                    setExpanded(false);
-                    onOverview(kind);
-                  }}
-                  aria-label={t(kind === "new" ? "Show {{count}} new episodes" : "Show {{count}} open episodes", {
-                    count: formatNumber(count),
-                  })}
-                  aria-describedby={kind === "unread" ? "open-episodes-info" : undefined}
-                >
-                  <Icon aria-hidden="true" />
-                  {t(kind === "new" ? "New episodes" : "Still open")}
-                  <strong>{formatNumber(count)}</strong>
-                </button>
-              );
-            })}
-            <p className="sr-only" id="open-episodes-info">
-              {t("Open episodes are ready to read or listen to. Viewing the list does not mark them as read.")}
-            </p>
-          </>
-        ) : (
-          <p className="podcast-overview-quiet">
-            <CheckCheck aria-hidden="true" />
-            {t("All caught up — new episodes appear here automatically.")}
-          </p>
-        )}
-      </section>
       <div id="subscription-list" data-expanded={expanded}>
         <p id="subscription-navigation" className="sr-only">
           {t("Use Up and Down to move, Home and End to jump, and Enter or Space to open a podcast.")}
@@ -242,13 +204,6 @@ export const SubscriptionShelf = memo(function SubscriptionShelf({
             </button>
           ))}
         </div>
-        <p className="mt-3 px-2 text-ui-micro leading-relaxed text-muted-foreground" role="status">
-          {activeCount
-            ? activeCount === 1
-              ? t("1 episode in progress")
-              : t("{{count}} episodes in progress", { count: formatNumber(activeCount) })
-            : library.running && t("Up to date. Checking while Scriber is running.")}
-        </p>
       </div>
     </aside>
   );

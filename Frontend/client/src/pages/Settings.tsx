@@ -6,10 +6,13 @@ import { SettingsTranscriptionSection } from "@/components/settings/SettingsTran
 import { SettingsMeetingsSection } from "@/components/settings/SettingsMeetingsSection";
 import { SettingsApiAndSystemSections } from "@/components/settings/SettingsApiAndSystemSections";
 import { SettingsDialogs } from "@/components/settings/SettingsDialogs";
+import { SETTINGS_SECTION_ACCENTS } from "@/components/settings/settings-section-icons";
+import { PageAccentContext } from "@/contexts/PageAccentContext";
 
 export default function Settings() {
   const ctrl = useSettingsController();
   const { t, settingsLoaded, settingsError, activeSettingsSection, requestSettingsSection } = ctrl;
+  const accent = SETTINGS_SECTION_ACCENTS[activeSettingsSection];
 
   return (
     <div
@@ -34,12 +37,14 @@ export default function Settings() {
       ) : (
         <div className="settings-columns">
           <SettingsNavigation active={activeSettingsSection} onChoose={requestSettingsSection} />
-          <div className="min-w-0">
-            <SettingsTranscriptionSection ctrl={ctrl} />
-            {activeSettingsSection === "meetings" && <SettingsMeetingsSection ctrl={ctrl} />}
-            <SettingsApiAndSystemSections ctrl={ctrl} />
-          </div>
-          <SettingsDialogs ctrl={ctrl} />
+          <PageAccentContext.Provider value={accent}>
+            <div className="settings-content min-w-0" data-page-accent={accent}>
+              <SettingsTranscriptionSection ctrl={ctrl} />
+              {activeSettingsSection === "meetings" && <SettingsMeetingsSection ctrl={ctrl} />}
+              <SettingsApiAndSystemSections ctrl={ctrl} />
+            </div>
+            <SettingsDialogs ctrl={ctrl} />
+          </PageAccentContext.Provider>
         </div>
       )}
     </div>

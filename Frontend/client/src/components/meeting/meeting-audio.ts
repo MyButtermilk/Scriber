@@ -41,26 +41,6 @@ type Level = ReturnType<typeof emptyLevel>;
 type Source = keyof ReturnType<typeof createMeetingLevels>;
 export type MeetingLevelSink = (source: Source, rms: number) => void;
 
-export function paintMeetingSignal(signal: HTMLSpanElement | null, source: Source, percent: number) {
-  if (!signal) return;
-  signal.toggleAttribute(`data-${source}`, percent > 0);
-  if (percent) signal.style.setProperty(`--${source}`, String(percent / 100));
-  else {
-    signal.style.removeProperty(`--${source}`);
-    if (!hasSignal(signal)) signal.style.removeProperty("--meeting-drift");
-  }
-}
-
-function hasSignal(signal: HTMLSpanElement) {
-  return signal.hasAttribute("data-microphone") || signal.hasAttribute("data-system");
-}
-
-// Use the existing meter or presence clock, including when a sustained voice
-// stays at the same dB level. CSS scales this phase by the louder input.
-export function paintMeetingDrift(signal: HTMLSpanElement | null, now: number) {
-  if (signal && hasSignal(signal)) signal.style.setProperty("--meeting-drift", Math.sin(now * 0.0045).toFixed(3));
-}
-
 export function updateMeetingLevel(level: Level, rms: number, now: number) {
   if (!validRms(rms)) return;
   level.sampledAt = now;

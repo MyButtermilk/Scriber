@@ -1,18 +1,16 @@
 import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { Link, useLocation } from "wouter";
+import { Menu, PanelLeftClose, PanelLeftOpen, type LucideIcon } from "lucide-react";
 import {
-  Radio,
-  Mic,
-  Settings,
-  FolderOpen,
-  Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Search,
-  Terminal,
-  type LucideIcon,
-} from "lucide-react";
-import { MeetingsIcon, YouTubeIcon } from "@/components/icons/NavIcons";
+  ConsoleIcon,
+  FileIcon,
+  MeetingsIcon,
+  MicrophoneIcon,
+  PodcastsIcon,
+  SearchIcon,
+  SettingsIcon,
+  YouTubeIcon,
+} from "@/components/icons/NavIcons";
 import { cn } from "@/lib/utils";
 import { SidebarSearch } from "@/components/ui/sidebar-search";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -153,7 +151,7 @@ const Navigation = memo(function Navigation({
             active ? "neu-nav-active font-semibold" : "text-muted-foreground",
           )}
         >
-          <Icon className="size-[18px] shrink-0" strokeWidth={active ? 2 : 1.75} aria-hidden="true" />
+          <Icon className="size-[18px] shrink-0" strokeWidth={active ? 1.85 : 1.65} aria-hidden="true" />
           <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>{label}</span>
           {href === "/podcasts" && <PodcastAttentionBadge collapsed={collapsed} />}
         </Link>
@@ -200,15 +198,15 @@ const Navigation = memo(function Navigation({
       <nav className="flex flex-1 flex-col" aria-label={t("Main navigation")}>
         <ul className="flex flex-1 flex-col gap-0.5">
           {section(t("Recordings"))}
-          {item({ href: "/", icon: Mic, label: t("Live Mic") })}
+          {item({ href: "/", icon: MicrophoneIcon, label: t("Live Mic") })}
           {item({ href: "/meetings", icon: MeetingsIcon, label: t("Meetings") })}
           {section(t("Media"))}
-          {item({ href: "/file", icon: FolderOpen, label: t("File") })}
+          {item({ href: "/file", icon: FileIcon, label: t("File") })}
           {item({ href: "/youtube", icon: YouTubeIcon, label: t("YouTube") })}
-          {item({ href: "/podcasts", icon: Radio, label: t("Podcasts") })}
-          {item({ href: "/settings", icon: Settings, label: t("Settings") }, "mt-auto pt-5")}
+          {item({ href: "/podcasts", icon: PodcastsIcon, label: t("Podcasts") })}
+          {item({ href: "/settings", icon: SettingsIcon, label: t("Settings") }, "mt-auto pt-5")}
         </ul>
-        <ul className="mt-0.5">{item({ href: "/debug", icon: Terminal, label: t("Console") })}</ul>
+        <ul className="mt-0.5">{item({ href: "/debug", icon: ConsoleIcon, label: t("Console") })}</ul>
       </nav>
       <div
         className={cn(
@@ -352,14 +350,14 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
             onClick={handleOpenCommandPalette}
             aria-label={t("Open command palette")}
           >
-            <Search className="h-[18px] w-[18px]" />
+            <SearchIcon className="h-[18px] w-[18px]" />
           </Button>
         </header>
 
         <aside
           data-collapsed={collapsed}
           className={cn(
-            "workspace-sidebar hidden shrink-0 flex-col overflow-y-auto pb-4 md:flex",
+            "workspace-sidebar hidden shrink-0 flex-col overflow-x-hidden overflow-y-auto pb-4 md:flex",
             collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
           )}
         >
