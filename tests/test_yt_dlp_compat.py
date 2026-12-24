@@ -56,6 +56,33 @@ def test_yt_dlp_ssl_context_uses_windows_native_truststore():
     assert unverified.check_hostname is False
 
 
+def test_caption_requests_leave_media_urls_undecoded(monkeypatch):
+    import yt_dlp
+    from yt_dlp.extractor.youtube.jsc._director import JsChallengeRequestDirector
+
+    from src.yt_dlp_client_compat import skip_media_url_challenges
+
+    solved = []
+    monkeypatch.setattr(JsChallengeRequestDirector, "bulk_solve", lambda _self, requests: solved.append(requests) or [])
+    options = {"quiet": True, "allowed_extractors": [r"youtube.*"]}
+    with yt_dlp.YoutubeDL(options) as captions, yt_dlp.YoutubeDL(options) as audio:
+        skip_media_url_challenges(captions)
+        extractor = captions.get_info_extractor("Youtube")
+        director = extractor._jsc_director
+        # yt-dlp initializes the extractor again for every video.
+        extractor.initialize()
+        assert extractor._jsc_director is director
+        assert director.providers
+        assert director.bulk_solve(["n"]) == []
+        assert solved == []
+
+        # A download from the same process still decodes its URLs.
+        other = audio.get_info_extractor("Youtube")
+        other.initialize()
+        other._jsc_director.bulk_solve(["n"])
+        assert solved == [["n"]]
+
+
 def test_app_layer_youtube_client_compat_is_decoupled_from_frozen_runtime():
     from pathlib import Path
 

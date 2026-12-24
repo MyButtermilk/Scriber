@@ -36,6 +36,8 @@ for yt-dlp HTTPS requests, and disables unneeded EJS player-cache output
 without relaxing the hardened wrapper bounds. Caption extraction sets
 `ignore_no_formats_error: True` so available subtitles are never discarded when
 media format selection yields no playable streams.
+Caption lookup keeps the same YouTube clients but leaves the media URLs undecoded
+(`skip_media_url_challenges`). Only an audio download runs QuickJS for them.
 Validate accepted authentication with a real download before reporting sign-in recovery.
 
 ## Provider requests and media processing

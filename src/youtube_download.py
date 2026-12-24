@@ -575,6 +575,8 @@ async def download_youtube_transcript(
         try:
             import yt_dlp
             from yt_dlp.networking import Request
+
+            from src.yt_dlp_client_compat import skip_media_url_challenges
         except ImportError as exc:
             raise YouTubeDownloadError("yt-dlp not installed") from exc
 
@@ -599,7 +601,9 @@ async def download_youtube_transcript(
             options["js_runtimes"] = {"quickjs": {"path": quickjs_path}}
 
         with yt_dlp.YoutubeDL(options) as ydl:
+            # The extractor reads the session cookies while it initializes.
             attach_youtube_session(ydl)
+            skip_media_url_challenges(ydl)
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 return None

@@ -75,6 +75,12 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     monkeypatch.setattr("src.youtube_download._require_ffmpeg", lambda: None)
     monkeypatch.setattr("src.youtube_download.find_media_tool", lambda _: None)
     monkeypatch.setattr("src.youtube_download._ensure_audio_only_file", AsyncMock(side_effect=lambda path: path))
+    # The extractor reads the session cookies while it initializes, so they must be attached by then.
+    initialized_with = []
+    monkeypatch.setattr(
+        "src.yt_dlp_client_compat.skip_media_url_challenges",
+        lambda ydl: initialized_with.append(list(ydl.cookiejar)),
+    )
 
     async def run():
         if audio:
@@ -90,6 +96,8 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     if not audio:
         assert seen_options[-1].get("ignore_no_formats_error") is True
     assert calls[-1][0].value == "private-session"
+    if not audio:
+        assert initialized_with[-1][0].value == "private-session"
     calls[-1][0].value = "extractor-mutated"
     assert session.snapshot()[0].value == "private-session"
 
@@ -316,6 +324,7 @@ async def test_download_youtube_transcript_preserves_metadata_duration(
     monkeypatch.setitem(sys.modules, "yt_dlp", yt_dlp_module)
     monkeypatch.setitem(sys.modules, "yt_dlp.networking", networking_module)
     monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_media_url_challenges", lambda _ydl: None)
 
     transcript = await download_youtube_transcript("https://example.test/video")
 
@@ -374,6 +383,7 @@ async def test_download_youtube_transcript_returns_none_for_untimed_caption_trac
     monkeypatch.setitem(sys.modules, "yt_dlp", yt_dlp_module)
     monkeypatch.setitem(sys.modules, "yt_dlp.networking", networking_module)
     monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_media_url_challenges", lambda _ydl: None)
 
     assert await download_youtube_transcript("https://example.test/video") is None
     assert captured_options["allowed_extractors"] == [r"youtube.*"]

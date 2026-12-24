@@ -9,6 +9,8 @@ recompose the application layer without triggering a PyInstaller runtime freeze.
 
 from __future__ import annotations
 
+from typing import Any
+
 PINNED_YT_DLP_VERSION = "2026.08.19"
 
 
@@ -44,3 +46,17 @@ def apply_youtube_client_compat_overrides() -> None:
     # Upstream yt-dlp/yt-dlp#18051: prioritize the TV client ahead of
     # `web_embedded` for authenticated sessions.
     YoutubeIE._DEFAULT_AUTHED_CLIENTS = ("tv_downgraded", "web_embedded", "web")
+
+
+def skip_media_url_challenges(downloader: Any) -> None:
+    """Leave the media URLs of this downloader undecoded.
+
+    Caption tracks are plain links in the player response. YouTube only protects
+    the URLs of audio and video, and QuickJS needs about five seconds to decode
+    them. The QuickJS runtime stays configured, because yt-dlp also picks its
+    YouTube clients by it.
+    """
+
+    extractor = downloader.get_info_extractor("Youtube")
+    extractor.initialize()
+    extractor._jsc_director.bulk_solve = lambda _requests: []
