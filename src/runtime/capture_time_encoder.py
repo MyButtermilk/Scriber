@@ -41,8 +41,10 @@ class CaptureTimeEncoderError(RuntimeError):
 
 
 _TEMPORARY_DIRECTORY = "scriber-capture"
-# Only names that mkstemp created here. Anything else is not ours to delete.
+# Only names that tempfile created here. Anything else is not ours to delete.
 _TEMPORARY_NAME = re.compile(r"speech-[a-z0-9_]{8}\.(?:mp3|webm)")
+_UPLOAD_DIRECTORY_PREFIX = "upload-"
+_UPLOAD_DIRECTORY_NAME = re.compile(_UPLOAD_DIRECTORY_PREFIX + r"[a-z0-9_]{8}")
 _ABANDONED_AFTER_SECONDS = 3600.0
 
 # After Stop only the tail is left to encode. The user waits for the text, so a
@@ -55,6 +57,15 @@ def _temporary_directory() -> Path:
     return Path(tempfile.gettempdir()) / _TEMPORARY_DIRECTORY
 
 
+def temporary_upload_directory() -> tempfile.TemporaryDirectory[str]:
+    """Create the directory for the files of one upload, where leftovers are found again."""
+    parent = _temporary_directory()
+    parent.mkdir(exist_ok=True)
+    # A scanner can hold a file open for a moment. That must not turn the
+    # provider's finished answer into an error.
+    return tempfile.TemporaryDirectory(prefix=_UPLOAD_DIRECTORY_PREFIX, dir=parent, ignore_cleanup_errors=True)
+
+
 def remove_abandoned_uploads() -> None:
     """Delete encoded speech that a killed backend could not remove itself."""
     oldest = time.time() - _ABANDONED_AFTER_SECONDS
@@ -62,8 +73,14 @@ def remove_abandoned_uploads() -> None:
         for path in _temporary_directory().iterdir():
             # Windows also refuses to delete the file of a running encoder.
             with contextlib.suppress(OSError):
-                if _TEMPORARY_NAME.fullmatch(path.name) and path.is_file() and path.stat().st_mtime < oldest:
+                if path.is_symlink() or path.is_junction() or path.stat().st_mtime >= oldest:
+                    continue
+                if _TEMPORARY_NAME.fullmatch(path.name) and path.is_file():
                     path.unlink()
+                elif _UPLOAD_DIRECTORY_NAME.fullmatch(path.name) and path.is_dir():
+                    for leftover in path.iterdir():
+                        leftover.unlink()
+                    path.rmdir()
 
 
 def _open_then_delete(path: str) -> IO[bytes]:
@@ -299,10 +316,10 @@ class CaptureTimeFfmpegEncoder:
         try:
             os.close(descriptor)
             self._encode((*self._command, path))
-            with self._lock:
-                if not self._stopped:
-                    self._output = _open_then_delete(path)
-                    handed_over = True
+            # A slow disk may hold this for long, so it runs without the lock.
+            # This thread owns the output and closes it if nobody wants it now.
+            self._output = _open_then_delete(path)
+            handed_over = True
         finally:
             if not handed_over:
                 with contextlib.suppress(OSError):
@@ -408,6 +425,10 @@ class CaptureTimeUpload:
         except Exception as exc:
             self._available, problem = False, type(exc).__name__
         if not self._available:
+            # What was encoded so far would look like a complete recording.
+            encoder, self._encoder = self._encoder, None
+            if encoder is not None:
+                encoder.close_nowait()
             logger.warning("{} capture-time upload unavailable ({}); encoding after stop", self._provider, problem)
 
     async def finish(self) -> IO[bytes] | None:
@@ -419,9 +440,8 @@ class CaptureTimeUpload:
             return await encoder.finish()
         except (CaptureTimeEncoderError, OSError) as exc:
             encoder.close_nowait()
-            if self._available:
-                reason = str(exc) if isinstance(exc, CaptureTimeEncoderError) else type(exc).__name__
-                logger.warning("{} capture-time upload failed ({}); encoding after stop", self._provider, reason)
+            reason = str(exc) if isinstance(exc, CaptureTimeEncoderError) else type(exc).__name__
+            logger.warning("{} capture-time upload failed ({}); encoding after stop", self._provider, reason)
             return None
 
     def reset(self) -> None:

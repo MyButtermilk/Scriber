@@ -10,11 +10,11 @@ context manager.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import shutil
 import subprocess
-import tempfile
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -38,6 +38,7 @@ from src.core.provider_audio_formats import (
 )
 from src.core.provider_errors import provider_transport_error
 from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.capture_time_encoder import temporary_upload_directory
 from src.runtime.ffmpeg_commands import (
     classify_ffmpeg_stderr,
     ffprobe_audio_format_args,
@@ -615,9 +616,7 @@ async def prepare_provider_wav_stream(
     ``captured_mp3`` is the same recording, already encoded by ``mp3_capture_args``.
     """
 
-    # A scanner can hold a file open for a moment. That must not turn the
-    # provider's finished answer into an error.
-    with tempfile.TemporaryDirectory(prefix="scriber-provider-stream-", ignore_cleanup_errors=True) as directory:
+    with temporary_upload_directory() as directory:
         if captured_mp3 is not None:
             captured = await to_thread_cancellation_barrier(
                 _captured_provider_audio,
@@ -626,9 +625,19 @@ async def prepare_provider_wav_stream(
                 provider=provider,
                 model=model,
             )
+            captured_source: BinaryIO | None = None
             if captured is not None:
-                with captured.path.open("rb") as audio_source:
-                    yield audio_source, captured
+                try:
+                    captured_source = captured.path.open("rb")
+                except OSError as exc:
+                    logger.warning("Capture-time MP3 cannot be opened ({}); encoding after stop", type(exc).__name__)
+            if captured is not None and captured_source is not None:
+                try:
+                    yield captured_source, captured
+                finally:
+                    # The provider may have answered already.
+                    with contextlib.suppress(OSError):
+                        captured_source.close()
                 return
         source_path = Path(directory) / "capture.wav"
 

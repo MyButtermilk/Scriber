@@ -96,26 +96,37 @@ async def _delete_soniox_resources(
     A shutdown that cancels a slow first deletion still leaves the recording a
     short attempt of its own.
     """
-    cancelled: asyncio.CancelledError | None = None
-    for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
-        if not remote_id:
-            continue
+
+    async def delete(resource: str, remote_id: str, *, timeout_seconds: float) -> None:
         try:
-            async with session.delete(
-                f"{base_url}/{resource}s/{remote_id}",
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=1 if cancelled else 10),
-            ) as response:
+            async with (
+                asyncio.timeout(timeout_seconds),
+                session.delete(
+                    f"{base_url}/{resource}s/{remote_id}",
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                ) as response,
+            ):
                 if response.status in (200, 204, 404):
                     logger.debug("Deleted Soniox {}", resource)
                 else:
                     logger.warning("Failed to delete Soniox {} (status={})", resource, response.status)
-        except asyncio.CancelledError as exc:
-            if cancelled is not None:
-                raise
-            cancelled = exc
         except Exception as exc:
             logger.warning("Soniox {} cleanup failed (error_type={})", resource, type(exc).__name__)
+
+    cancelled: asyncio.CancelledError | None = None
+    for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
+        if not remote_id:
+            continue
+        if cancelled is not None:
+            # The supervisor repeats its cancellation every 50 ms. Only the
+            # second limit may end this last attempt.
+            await await_with_delayed_cancellation(delete(resource, remote_id, timeout_seconds=1))
+            continue
+        try:
+            await delete(resource, remote_id, timeout_seconds=10)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
     if cancelled is not None:
         raise cancelled
 
