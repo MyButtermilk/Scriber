@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from src.api.http_security import origin_allowed
 from src.core.ws_contracts import state_event
 from src.runtime.cancellation import await_with_delayed_cancellation
+
+_CLOSE_TIMEOUT_SECONDS = 1.0
 
 
 class WebSocketControllerPort(Protocol):
@@ -30,6 +33,7 @@ class WebSocketControllerPort(Protocol):
 @dataclass(frozen=True)
 class WebSocketRoutesService:
     controller: WebSocketControllerPort
+    connections: set[web.WebSocketResponse] = field(default_factory=set)
 
 
 APP_WEBSOCKET_SERVICE: web.AppKey[WebSocketRoutesService] = web.AppKey(
@@ -47,10 +51,12 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
     # saves no network time.
     websocket = web.WebSocketResponse(heartbeat=30, compress=False)
     await websocket.prepare(request)
-    controller = request.app[APP_WEBSOCKET_SERVICE].controller
-    await controller.add_client(websocket)
+    service = request.app[APP_WEBSOCKET_SERVICE]
+    controller = service.controller
+    service.connections.add(websocket)
 
     try:
+        await controller.add_client(websocket)
         initial_sent = await controller.send_client_text(
             websocket,
             json.dumps(state_event(controller.get_state())),
@@ -66,10 +72,24 @@ async def websocket_handler(request: web.Request) -> web.StreamResponse:
             elif message.type == WSMsgType.ERROR:
                 break
     finally:
+        service.connections.discard(websocket)
         _, removal_cancel = await await_with_delayed_cancellation(controller.remove_client(websocket))
         if removal_cancel is not None:
             raise removal_cancel
     return websocket
+
+
+async def _close_connections(app: web.Application) -> None:
+    """Say goodbye to open windows. aiohttp otherwise waits for them to leave."""
+    closing = [
+        asyncio.create_task(websocket.close(code=WSCloseCode.GOING_AWAY, message=b"Server shutdown"))
+        for websocket in app[APP_WEBSOCKET_SERVICE].connections
+    ]
+    if closing:
+        _, unanswered = await asyncio.wait(closing, timeout=_CLOSE_TIMEOUT_SECONDS)
+        for task in unanswered:
+            task.cancel()
+        await asyncio.gather(*closing, return_exceptions=True)
 
 
 def register_websocket_routes(
@@ -80,9 +100,4 @@ def register_websocket_routes(
     app[APP_WEBSOCKET_SERVICE] = WebSocketRoutesService(controller=controller)
     app.router.add_get("/ws", websocket_handler)
 
-    async def _close_websockets_on_shutdown(_app: web.Application) -> None:
-        close_clients = getattr(controller, "close_websocket_clients", None)
-        if callable(close_clients):
-            await close_clients()
-
-    app.on_shutdown.append(_close_websockets_on_shutdown)
+    app.on_shutdown.append(_close_connections)

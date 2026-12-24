@@ -7,8 +7,6 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from aiohttp import WSCloseCode
-
 from src.runtime.cancellation import await_with_delayed_cancellation
 
 
@@ -426,25 +424,6 @@ class _WebApiShutdownMixin:
             self._flush_settings_persist_sync()
         except Exception as exc:
             _wa().logger.warning(f"Settings persist flush during shutdown failed: {exc}")
-
-    async def close_websocket_clients(self, *, timeout_seconds: float = 1.0) -> int:
-        """Close active WebSocket connections so aiohttp runner.cleanup() finishes promptly."""
-        clients = list(self._clients)
-        if not clients:
-            return 0
-
-        async def _close_one(ws: Any) -> None:
-            if getattr(ws, "closed", False):
-                return
-            await ws.close(code=WSCloseCode.GOING_AWAY, message=b"Server shutdown")
-
-        close_tasks = [asyncio.create_task(_close_one(ws)) for ws in clients]
-        done, pending = await asyncio.wait(close_tasks, timeout=max(0.05, float(timeout_seconds)))
-        for task in pending:
-            task.cancel()
-        if done or pending:
-            await asyncio.gather(*done, *pending, return_exceptions=True)
-        return len(clients)
 
     def close_persistence_stores(self) -> None:
         """Close controller-owned and shared SQLite connections after draining work."""
