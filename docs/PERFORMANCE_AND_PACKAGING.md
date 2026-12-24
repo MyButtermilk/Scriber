@@ -149,6 +149,27 @@ All values are from one Windows 11 workstation (Ryzen AI 9 HX 370).
   two-hour provider response still holds the event loop for about 0.3 s. It stays there,
   because another wait before the paid result is stored would add a point of cancellation.
 
+**Waiting, files and database.** Old and new versions ran alternately on one core with a local
+fake provider that answers in 60 ms and with synthetic databases.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Soniox async, stop until text after 60 s of speech, median of 3 | 948 ms | 282 ms |
+| Find FFmpeg at the first audio frame, installed layout, median of 80 | 3.8 ms | 0.4 ms |
+| Check the meeting search index at start, 60 two-hour meetings | 422-469 ms | 24-27 ms |
+| Delete one of these meetings | 2.8 s | 0.3 s |
+| Replace the final transcript of one meeting | 1.9 s | 0.8 s |
+
+- Soniox recordings are encoded while the user speaks. If that encoder fails, the recording is
+  encoded after stop as before. The text no longer waits until the remote copies are deleted.
+- A hard kill during a recording can leave a temporary WebM file with speech. A later Soniox
+  dictation removes it once it is an hour old. If the app quits right after a dictation, the two
+  deletes get about two seconds.
+- Deleting a segment read the edits and voice samples of all meetings. Two indexes avoid that.
+- Tested with a fake provider only, not with a real Soniox call or a microphone.
+- Not adopted: a faster transcript parser and memoized speaker turns in the interface, and one
+  file handle per shell log record. Each saved less than a user would notice.
+
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
 scale, best of three:
