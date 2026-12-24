@@ -664,7 +664,8 @@ describe("Live Mic render isolation", () => {
       expect(canvas.scheduled).toBe(1);
       canvas.step(34);
     }
-    expect(canvas.strings).not.toBe(listening);
+    if (reduced) expect(canvas.strings).toBe(listening);
+    else expect(canvas.strings).not.toBe(listening);
     expect(vi.mocked(useRecordingSettings)).not.toHaveBeenCalled();
     expect(canvas.settle()).toBeLessThan(6_000);
     expect(canvas.strings).toBe(listening);

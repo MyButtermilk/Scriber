@@ -174,7 +174,8 @@
   align-self: end;
   place-items: center;
   min-height: 24px;
-  padding: 0 1rem 1rem;
+  /* Room for the label of the button, also when the shortcut wraps. */
+  padding: 3rem 1rem 1rem;
   text-align: center;
   text-wrap: balance;
   font-size: 0.8125rem;
@@ -488,9 +489,21 @@ body:has(.active-dictation) .toast-viewport {
   cursor: wait;
 }
 
+/* The shortcut needs a second line here while recording. Reserve it from the
+   start, so that the button stays where it is. */
+@container dictation (max-width: 54rem) {
+  .recorder.stage {
+    --stage-height: 296px;
+  }
+}
+
 @container dictation (max-width: 40rem) {
   .recorder.stage {
-    --stage-height: 240px;
+    --stage-height: 248px;
+  }
+
+  .recorder-hint {
+    padding-bottom: 0.75rem;
   }
 
   .recorder-document {

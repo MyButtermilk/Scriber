@@ -54,16 +54,76 @@ it("answers the pointer like strings, also through a button on top, and then res
   expect(canvas.strings).toBe(rest);
 });
 
-it("ignores strokes outside the visible drawing and strokes with reduced motion", () => {
+it("ignores strokes with reduced motion", () => {
   const canvas = stubSignCanvas({ reduced: true });
   const { surface } = mount();
   canvas.settle();
   pointer(surface, "pointermove", 95, 60, 1_000);
   pointer(surface, "pointermove", 130, 150, 1_020);
   expect(canvas.scheduled).toBe(0);
-  pointer(surface, "pointermove", 600, 60, 1_040);
-  pointer(surface, "pointermove", 130, 150, 1_060);
+});
+
+it("ignores a stroke that enters from outside the visible drawing", () => {
+  const canvas = stubSignCanvas();
+  const { surface } = mount();
+  canvas.settle();
+  pointer(surface, "pointermove", 600, 60, 1_000);
+  pointer(surface, "pointermove", 130, 150, 1_020);
   expect(canvas.scheduled).toBe(0);
+  // The next stroke stays inside and crosses the same strings.
+  pointer(surface, "pointermove", 95, 60, 1_040);
+  expect(canvas.scheduled).toBe(1);
+});
+
+it("shows sound as light and moves nothing with reduced motion", () => {
+  const canvas = stubSignCanvas({ reduced: true });
+  const [voice, others] = [createSoundSource(), createSoundSource()];
+  mount({ voice, others, listening: true });
+  canvas.settle();
+  const { strings, light } = canvas;
+  const hear = (source: typeof voice) => {
+    for (let k = 0; k < 40; k++) {
+      source.setRms(0.08);
+      canvas.step();
+    }
+  };
+  hear(voice);
+  expect(canvas.strings).toBe(strings);
+  const mine = canvas.light;
+  expect(mine).toBeGreaterThan(light * 1.05);
+  // The light has settled now. A steady level is not drawn again and again.
+  for (let k = 0; k < 6; k++) hear(voice);
+  const { paints } = canvas;
+  hear(voice);
+  expect(canvas.paints).toBe(paints);
+  hear(others);
+  expect(canvas.strings).toBe(strings);
+  canvas.settle();
+  expect(canvas.light).toBeCloseTo(light);
+});
+
+it("keeps an open sign open when its size changes", () => {
+  const canvas = stubSignCanvas();
+  const { container } = mount({ listening: true, voice: createSoundSource() });
+  canvas.settle();
+  vi.spyOn(HTMLCanvasElement.prototype, "clientWidth", "get").mockReturnValue(243);
+  vi.spyOn(HTMLCanvasElement.prototype, "clientHeight", "get").mockReturnValue(162);
+  act(() => canvas.report("(resolution: 1dppx)"));
+  expect(container.querySelector("canvas")!.width).toBe(243);
+  const resized = canvas.strings;
+  document.dispatchEvent(new Event("visibilitychange"));
+  canvas.step(0);
+  expect(canvas.strings).toBe(resized);
+});
+
+it("takes over the colors of a contrast theme", () => {
+  const canvas = stubSignCanvas();
+  const { container } = mount();
+  canvas.settle();
+  const { paints } = canvas;
+  container.querySelector("canvas")!.style.color = "yellow";
+  act(() => canvas.report("(forced-colors: active)"));
+  expect(canvas.paints).toBe(paints + 1);
 });
 
 it("sleeps outside the window and in a hidden page and catches up afterwards", () => {
@@ -144,6 +204,41 @@ it("does not replay old sound after the window was hidden", () => {
   expect(canvas.strings).toBe(silent);
 });
 
+it("does not show a held sample again after a short time outside the window", () => {
+  const canvas = stubSignCanvas();
+  const voice = createSoundSource(1_500);
+  mount({ voice, listening: true });
+  canvas.settle();
+  const silent = canvas.strings;
+  hidden = true;
+  document.dispatchEvent(new Event("visibilitychange"));
+  voice.setRms(0.08);
+  canvas.wait(300);
+  hidden = false;
+  document.dispatchEvent(new Event("visibilitychange"));
+  canvas.settle();
+  expect(canvas.strings).toBe(silent);
+  canvas.wait(10);
+  voice.setRms(0.08);
+  canvas.step();
+  canvas.step();
+  expect(canvas.strings).not.toBe(silent);
+});
+
+it("does not carry a held sample from one recording into the next", () => {
+  const canvas = stubSignCanvas();
+  const voice = createSoundSource(1_500);
+  const { update } = mount({ voice, listening: true });
+  canvas.settle();
+  const silent = canvas.strings;
+  voice.setRms(0.08);
+  update({ listening: false });
+  canvas.settle();
+  update({ listening: true });
+  canvas.settle();
+  expect(canvas.strings).toBe(silent);
+});
+
 it.each([false, true])("stops drawing as soon as the sign has closed (reduced motion %s)", (reduced) => {
   const canvas = stubSignCanvas({ reduced });
   const voice = createSoundSource();
@@ -160,6 +255,7 @@ it.each([false, true])("stops drawing as soon as the sign has closed (reduced mo
     canvas.step();
     if (canvas.paints > before) frames.push(canvas.strings);
   }
+  expect(canvas.scheduled).toBe(0);
   const last = frames.at(-1);
   expect(frames.length - frames.findIndex((frame) => frame === last)).toBeLessThanOrEqual(3);
 });
