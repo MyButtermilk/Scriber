@@ -124,6 +124,30 @@ mod tests {
     }
 
     #[test]
+    fn output_does_not_depend_on_the_thread_count() {
+        let inputs = floats(include_bytes!(concat!(
+            env!("SCRIBER_LOCALVQE_FIXTURES"),
+            "/regression_input.f32"
+        )));
+        let n = inputs.len() / 2;
+        let run = |threads| {
+            let mut model = Model::with_threads(threads).unwrap();
+            let mut samples = Vec::new();
+            for start in (0..n - HOP).step_by(HOP) {
+                let mic: &[f32; HOP] = inputs[start..start + HOP].try_into().unwrap();
+                let render: &[f32; HOP] = inputs[n + start..n + start + HOP].try_into().unwrap();
+                let mut out = [0.0; HOP];
+                model.process(mic, render, &mut out).unwrap();
+                samples.extend(out.map(f32::to_bits));
+            }
+            samples
+        };
+        let single = run(1);
+        assert_eq!(single, run(2));
+        assert_eq!(single, run(4));
+    }
+
+    #[test]
     fn pinned_upstream_inference_parity_and_finite_output() {
         let inputs = floats(include_bytes!(concat!(
             env!("SCRIBER_LOCALVQE_FIXTURES"),

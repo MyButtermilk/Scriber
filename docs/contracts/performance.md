@@ -199,6 +199,8 @@ Already implemented and should not be regressed:
   bytes and retain full validation when the transcript changes. Preserve the digest
   and recovery of all three tracks. Measure logical row changes separately
   from physical writes with `scripts/measure_meeting_recording.py`.
+- Build LocalVQE's GGML with its bundled F32 matrix kernels and the row copy in
+  `im2col`. CMake must stop when the pinned source no longer matches.
 - Reuse the LocalVQE compute pool for a whole session with idle polling
   disabled. Keep frame and hop lengths, the native fallback and pinned
   output comparisons intact. A buffered pipe read can consume a header
