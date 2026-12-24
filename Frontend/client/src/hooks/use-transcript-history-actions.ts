@@ -7,7 +7,7 @@ import { useI18n } from "@/i18n";
 import type { TranscriptDeleteResponse, TranscriptHistoryItem, TranscriptType } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
-import { hideTranscript } from "@/lib/hidden-transcripts";
+import { dropDeletedTranscript, hideTranscript } from "@/lib/hidden-transcripts";
 import { preloadRouteChunk } from "@/lib/route-preload";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
 import { forgetTranscript, invalidateTranscripts } from "@/lib/transcript-cache";
@@ -36,6 +36,9 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
   const { t } = useI18n();
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(new Set());
   const deletingRef = useRef(new Set<string>());
+  // One notification is visible at a time. The success of another deletion that
+  // ran at the same time must not replace a failure.
+  const deletionFailed = useRef(false);
   const { copy, cancelCopy, copiedId, isCopying } = useTranscriptCopy(type);
 
   const refreshHistory = useCallback(
@@ -65,17 +68,22 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
           throw new Error(deleted?.message || (!res.ok && res.statusText) || t("Delete failed"));
         }
         forgetTranscript(client, id);
+        await dropDeletedTranscript(client, type, id);
+        restore?.();
         refreshHistory();
+        if (deletionFailed.current) return;
         toast({ title: t("Deleted"), description: t("Transcript removed successfully."), duration: 2000 });
       } catch (error) {
         restore?.();
+        deletionFailed.current = true;
         toast({ title: t("Delete failed"), description: t(friendlyError(error, "Delete failed")), duration: 4000 });
       } finally {
         deleting.delete(id);
+        if (!deleting.size) deletionFailed.current = false;
         setDeletingIds(new Set(deleting));
       }
     },
-    [cancelCopy, client, refreshHistory, t],
+    [cancelCopy, client, refreshHistory, t, type],
   );
 
   const copyTranscript = useCallback(

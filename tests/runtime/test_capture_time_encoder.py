@@ -28,7 +28,10 @@ async def test_capture_time_encoder_fails_closed_on_pcm_format_change():
 
 
 @pytest.mark.asyncio
-async def test_capture_time_encoder_queue_overload_never_waits_or_loses_fallback():
+async def test_capture_time_encoder_queue_overload_never_waits_or_loses_fallback(monkeypatch):
+    # Without this the missing program could fail first and hide the overload.
+    release = threading.Event()
+    monkeypatch.setattr(capture_time_encoder.subprocess, "Popen", lambda *args, **kwargs: release.wait(20) and None)
     encoder = CaptureTimeFfmpegEncoder(
         ["unused-encoder"],
         sample_rate=16000,
@@ -41,7 +44,9 @@ async def test_capture_time_encoder_queue_overload_never_waits_or_loses_fallback
     assert not encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     assert encoder.error_code == "boundedQueueOverflow"
     with pytest.raises(CaptureTimeEncoderError, match="boundedQueueOverflow"):
-        await encoder.finish()
+        # The launch still hangs. The fallback must not wait for it.
+        await asyncio.wait_for(encoder.finish(), 1)
+    release.set()
 
 
 _ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
@@ -127,7 +132,53 @@ async def test_finish_timeout_stops_the_child():
     assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
         await encoder.finish()
-    assert encoder._process is None or encoder._process.returncode is not None
+    process = encoder._process
+    assert process is None or await asyncio.to_thread(process.wait, 20) is not None
+
+
+@pytest.mark.asyncio
+async def test_finish_timeout_includes_a_launch_that_hangs_and_reaps_the_late_child(monkeypatch):
+    release = threading.Event()
+    children = []
+
+    def slow_launch(*args, **kwargs):
+        assert release.wait(20)
+        children.append(popen(*args, **kwargs))
+        return children[-1]
+
+    popen = subprocess.Popen
+    monkeypatch.setattr(capture_time_encoder.subprocess, "Popen", slow_launch)
+    encoder = _encoder("import time; time.sleep(60)", finish_timeout_seconds=1)
+    assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
+    with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
+        await asyncio.wait_for(encoder.finish(), 5)
+    release.set()
+    await asyncio.to_thread(encoder._runner.result, 20)
+    assert children[0].returncode is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["capture-time-ffmpeg-encoder", "capture-time-ffmpeg-output"])
+async def test_missing_thread_never_blocks_the_fallback(monkeypatch, name):
+    children = []
+
+    def launch(*args, **kwargs):
+        children.append(popen(*args, **kwargs))
+        return children[-1]
+
+    def start(thread):
+        if thread.name == name:
+            raise RuntimeError("can't start new thread")
+        start_thread(thread)
+
+    popen, start_thread = subprocess.Popen, threading.Thread.start
+    monkeypatch.setattr(capture_time_encoder.subprocess, "Popen", launch)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    encoder = _encoder()
+    encoder.offer(b"\0\0", sample_rate=16000, channels=1)
+    with pytest.raises(CaptureTimeEncoderError):
+        await asyncio.wait_for(encoder.finish(), 20)
+    assert all(child.returncode is not None for child in children)
 
 
 @pytest.mark.asyncio
