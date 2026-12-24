@@ -35,7 +35,7 @@
   --tt-bg: hsl(var(--popover));
   --tt-fg: hsl(var(--foreground));
   /* Brass is the sound itself. It is the same in every section. */
-  --ribbon-core: #5a3b0c, #886116, #a98235, #c7aa6a, #ebe1c2;
+  --ribbon-core: #5c3a01, #8b6000, #b38313, #c59d3d, #d1c08d;
   --ribbon-day: 1;
   --brass: #dcab55;
   --brass-ink: #2a1d06;
@@ -63,7 +63,7 @@
   --app-scrollbar-thumb-opacity: 0.28;
   --app-scrollbar-thumb-hover-opacity: 0.43;
   --app-scrollbar-thumb-drag-opacity: 0.56;
-  --ribbon-core: #65461d, #9f7938, #c7a25b, #e0c487, #f8eed1;
+  --ribbon-core: #684514, #ab7d2a, #d8a94b, #e7c372, #f0e2bb;
   --ribbon-day: 0;
   --brass: #dcb871;
   --brass-ink: #181007;
@@ -76,182 +76,182 @@
 [data-page-accent="voice"] {
   --primary: 35.7 65.9% 26.5%;
   --accent: 38.2 24.4% 91.2%;
-  --ribbon-spark: #0f313d, #1e4f5a, #3d6e73, #6b9291, #aec5c3;
-  --stage-glow: #cc9141;
-  --ribbon-near: #632800, #844500, #a16800, #b08930, #ccc091;
-  --ribbon-far: #581205, #882200, #a74500, #b57334, #cfba8d;
+  --ribbon-spark: #06323f, #04515f, #2a747b, #488c8b, #7aaba7;
+  --stage-glow: #ca8403;
+  --ribbon-near: #632800, #844500, #a86800, #b17803, #bc9b57;
+  --ribbon-far: #5c0b00, #882100, #ac4700, #b16401, #bd9740;
 }
 
 [data-page-accent="meetings"] {
   --primary: 208.7 70.1% 32.7%;
   --accent: 205.7 33.3% 91.8%;
-  --stage-glow: #5fa3e8;
-  --ribbon-near: #05264c, #003f7c, #14609a, #4b8aad, #a0c3cc;
-  --ribbon-far: #00363b, #00555c, #007777, #439a92, #a2c7c1;
+  --stage-glow: #2a99fa;
+  --ribbon-near: #002551, #003f7c, #0063a4, #0181b4, #5aaabd;
+  --ribbon-far: #00363b, #02555c, #057a7a, #079289, #5bb0a5;
 }
 
 [data-page-accent="file"] {
   --primary: 151.3 56.8% 24.5%;
   --accent: 150 17.4% 91%;
-  --stage-glow: #4cb67f;
-  --ribbon-near: #07301e, #004f2e, #107145, #43966a, #a4c8b3;
-  --ribbon-far: #023e30, #03614b, #2a8165, #689e86, #b0c8ba;
+  --stage-glow: #00b16e;
+  --ribbon-near: #00311d, #004f2e, #057546, #058f59, #61b288;
+  --ribbon-far: #003e30, #00614b, #008766, #379a75, #7caf93;
 }
 
 [data-page-accent="youtube"] {
   --primary: 358.9 60% 36.3%;
   --accent: 0 33.3% 92.4%;
-  --stage-glow: #e77a73;
-  --ribbon-near: #4c3428, #6e533f, #89735d, #a2937e, #c7c2b7;
-  --ribbon-far: #4f0d17, #7f0f1d, #a7262b, #bb5d56, #d4b4a9;
+  --stage-glow: #f45a56;
+  --ribbon-near: #4e3325, #725139, #917457, #9d8767, #aca28d;
+  --ribbon-far: #540312, #830011, #b70200, #cc3018, #ca8c73;
 }
 
 [data-page-accent="podcasts"] {
   --primary: 39.5 29.3% 29.4%;
   --accent: 36 11.6% 91.6%;
-  --stage-glow: #87a1c1;
-  --ribbon-near: #42301a, #664e2b, #846c45, #a08e6e, #c7c1b0;
-  --ribbon-far: #1a2940, #2a4263, #415e81, #68839f, #b0becb;
+  --stage-glow: #7498c5;
+  --ribbon-near: #442f15, #6a4c1e, #8d6d36, #9e814d, #ada17f;
+  --ribbon-far: #172943, #23426b, #386191, #4d79a6, #84a1bb;
 }
 
 [data-page-accent="debug"],
 [data-page-accent="settings"] {
   --primary: 211.4 12.3% 33.5%;
   --accent: 200 7.3% 92%;
-  --stage-glow: #95a0aa;
-  --ribbon-near: #2d3843, #495764, #667582, #8a959f, #bec3c7;
-  --ribbon-far: #1b222b, #2e3743, #44505d, #667381, #aeb7c0;
+  --stage-glow: #8897a5;
+  --ribbon-near: #2b3845, #465768, #64798a, #7a8b9b, #9aa4ad;
+  --ribbon-far: #1a222c, #2c3746, #435365, #556a80, #8799ab;
 }
 
 [data-page-accent="providers"] {
   --primary: 182.6 55.6% 24.7%;
   --accent: 180 17.4% 91%;
-  --stage-glow: #52afb4;
-  --ribbon-near: #013438, #005258, #07767b, #429a9b, #a2c8c7;
-  --ribbon-far: #002e3b, #034a5b, #04697c, #448e9b, #a5c3c6;
+  --stage-glow: #04aab1;
+  --ribbon-near: #003438, #035258, #05797e, #029294, #59b1b0;
+  --ribbon-far: #002e3b, #014a5b, #056c80, #098697, #67aab1;
 }
 
 [data-page-accent="cleanup"] {
   --primary: 74.8 60% 22.5%;
   --accent: 75 16.7% 90.6%;
-  --stage-glow: #93a958;
-  --ribbon-near: #28340c, #40530a, #5e7314, #869545, #c0c39a;
-  --ribbon-far: #192f14, #2a4b1e, #40692b, #6a8d4d, #b5c2a1;
+  --stage-glow: #86a31b;
+  --ribbon-near: #273503, #3f5300, #607700, #7a8c01, #a3a64a;
+  --ribbon-far: #163010, #224d10, #366f0d, #518803, #8fa861;
 }
 
 [data-page-accent="summarization"] {
   --primary: 238.9 25.9% 40.2%;
   --accent: 240 16.7% 92.9%;
-  --stage-glow: #9699cf;
-  --ribbon-near: #282254, #403a84, #5a5ba1, #7d81b4, #b9bcd3;
-  --ribbon-far: #171f4f, #28337f, #3f4fa1, #6978b2, #b1b8d3;
+  --stage-glow: #8a8dd8;
+  --ribbon-near: #281f5a, #403393, #5b58b9, #6f71c3, #959ac9;
+  --ribbon-far: #161d55, #252c8f, #3b4abd, #5568c5, #8a97cd;
 }
 
 [data-page-accent="apiKeys"] {
   --primary: 331 34.1% 35.7%;
   --accent: 334.3 17.9% 92.4%;
-  --stage-glow: #ca88a5;
-  --ribbon-near: #4e1c32, #7c2b51, #9b4c70, #af788f, #d0b7c2;
-  --ribbon-far: #411635, #682554, #8a3e71, #a76a8e, #cfb1c0;
+  --stage-glow: #cf749e;
+  --ribbon-near: #521732, #861b52, #ac3f75, #b66087, #c18fa6;
+  --ribbon-far: #441137, #701758, #9a2f7a, #af4e8b, #c287a6;
 }
 
 [data-page-accent="language"] {
   --primary: 21.2 51.2% 31.4%;
   --accent: 24 23.8% 91.8%;
-  --stage-glow: #c88f73;
-  --ribbon-near: #4f240f, #793a15, #985a32, #ae8160, #cfbca7;
-  --ribbon-far: #491b13, #722b1c, #92462e, #ac7158, #d1b6a4;
+  --stage-glow: #cd7e56;
+  --ribbon-near: #532106, #7f3501, #a95410, #b56e33, #bf986c;
+  --ribbon-far: #4d170e, #7b1f0b, #a43b15, #b6592d, #c58f69;
 }
 
 .dark,
 .dark [data-page-accent="voice"] {
   --primary: 33.6 74.8% 72%;
   --accent: 180 1.7% 23.5%;
-  --ribbon-spark: #1b3d49, #3c6b77, #699ca2, #a3cecd, #e0f8f5;
-  --stage-glow: #c48c3e;
-  --ribbon-near: #632a05, #9c5303, #d49234, #eac16c, #fcf2cc;
-  --ribbon-far: #470901, #8c2808, #ca6025, #e5a062, #fbe9c5;
+  --ribbon-spark: #113e4c, #307383, #5ca9b2, #91d2d1, #c9f0eb;
+  --stage-glow: #ce8806;
+  --ribbon-near: #652900, #a45804, #e6970f, #f1bf52, #f3e6b6;
+  --ribbon-far: #490600, #982700, #e05f00, #f4993d, #f6dca9;
 }
 
 .dark [data-page-accent="meetings"] {
   --primary: 210.8 70.6% 80%;
   --accent: 210 28.1% 25.1%;
-  --stage-glow: #599de1;
-  --ribbon-near: #001331, #00376f, #2770ad, #75b4d8, #d4f1f9;
-  --ribbon-far: #002a2e, #00585f, #239595, #77ccc4, #d8f6f1;
+  --stage-glow: #2f9cfd;
+  --ribbon-near: #001333, #003c79, #0479c7, #52b7ec, #bae9f6;
+  --ribbon-far: #002a2e, #005e66, #07a0a1, #41d3c8, #beefe7;
 }
 
 .dark [data-page-accent="file"] {
   --primary: 144.9 48.6% 71.8%;
   --accent: 186.4 25% 22%;
-  --stage-glow: #47af7a;
-  --ribbon-near: #001c0e, #004729, #2a8556, #6fc394, #d9f7e6;
-  --ribbon-far: #01372a, #1e6d56, #52a88a, #a1d9c0, #e7fbef;
+  --stage-glow: #08b472;
+  --ribbon-near: #001c0e, #004d2d, #069258, #3ccb87, #c0f0d6;
+  --ribbon-far: #00372a, #02755a, #23b88e, #8adfbb, #d3f3e0;
 }
 
 .dark [data-page-accent="youtube"] {
   --primary: 5 70% 76.5%;
   --accent: 258 8.2% 23.9%;
-  --stage-glow: #d96e67;
-  --ribbon-near: #4a352a, #806652, #b8a088, #e2d1bc, #fcf8ef;
-  --ribbon-far: #39010a, #780f1c, #bd393b, #e38279, #fee5dc;
+  --stage-glow: #f05753;
+  --ribbon-near: #4c3427, #8b6a50, #c8a787, #e7d0b3, #f2ecdf;
+  --ribbon-far: #3b0008, #860013, #e10001, #fb7057, #fcd6c6;
 }
 
 .dark [data-page-accent="podcasts"] {
   --primary: 40 36.2% 77.3%;
   --accent: 204 12% 24.5%;
-  --stage-glow: #7b95b5;
-  --ribbon-near: #3a2b17, #705938, #ab9168, #dac8a7, #faf5e7;
-  --ribbon-far: #0b182c, #253b5a, #506e93, #8fabc9, #e1edf8;
+  --stage-glow: #7195c2;
+  --ribbon-near: #3c2a11, #7b5d30, #bd985d, #e1c797, #f1e9d3;
+  --ribbon-far: #081830, #224069, #4b77ac, #83acd8, #cfe2f4;
 }
 
 .dark [data-page-accent="debug"],
 .dark [data-page-accent="settings"] {
   --primary: 208 13.8% 78.6%;
   --accent: 210 20.6% 24.7%;
-  --stage-glow: #8f9aa4;
-  --ribbon-near: #2b343e, #586572, #8d9eac, #c7d3dd, #f5f9fc;
-  --ribbon-far: #070b13, #1f2732, #45515f, #7d8b99, #d7dfe6;
+  --stage-glow: #8b9ba9;
+  --ribbon-near: #293440, #5a6b7c, #90a8bc, #c2d4e2, #e7eef3;
+  --ribbon-far: #060b15, #212c3b, #485a6e, #778ca0, #c8d4df;
 }
 
 .dark [data-page-accent="providers"] {
   --primary: 182.8 44.4% 71.8%;
   --accent: 200.6 29.4% 23.3%;
-  --stage-glow: #4ba8ae;
-  --ribbon-near: #002529, #005258, #22949a, #79cfcf, #daf9f8;
-  --ribbon-far: #001c25, #004555, #127c91, #6eb8c5, #d8f1f3;
+  --stage-glow: #03acb5;
+  --ribbon-near: #002529, #03585e, #049fa6, #42d6d7, #bff2f0;
+  --ribbon-far: #001c26, #004b5c, #03869d, #40bdd1, #c0e9ec;
 }
 
 .dark [data-page-accent="cleanup"] {
   --primary: 77.9 37.7% 70.4%;
   --accent: 180 13% 22.5%;
-  --stage-glow: #8da352;
-  --ribbon-near: #1e2905, #435514, #7a9136, #bbcb7a, #f2f5d3;
-  --ribbon-far: #0a1e06, #25441a, #4f7939, #91b573, #e5f0d5;
+  --stage-glow: #89a621;
+  --ribbon-near: #1d2a00, #465c01, #809d05, #b9ce4d, #e7ebb4;
+  --ribbon-far: #061f02, #214c10, #498622, #86ba55, #d6e7bc;
 }
 
 .dark [data-page-accent="summarization"] {
   --primary: 235.8 53.1% 84.1%;
   --accent: 216.8 23.7% 25.7%;
-  --stage-glow: #9093c8;
-  --ribbon-near: #1b1440, #3e397f, #7274be, #aaafe5, #ebedff;
-  --ribbon-far: #080b34, #20296f, #495bb0, #8a9bd8, #dee3fb;
+  --stage-glow: #8d90da;
+  --ribbon-near: #1b1047, #433896, #7877e1, #a6acfa, #dee1fd;
+  --ribbon-far: #07073b, #212787, #485cd8, #8198f1, #cfd7fd;
 }
 
 .dark [data-page-accent="apiKeys"] {
   --primary: 335.5 51.6% 81.4%;
   --accent: 232.9 12.8% 26.1%;
-  --stage-glow: #c3829e;
-  --ribbon-near: #401528, #803357, #be6a8f, #e5aac3, #feecf4;
-  --ribbon-far: #2c0722, #60224d, #9e4e83, #d191b6, #f9e0ec;
+  --stage-glow: #d277a0;
+  --ribbon-near: #440f28, #92295e, #da629a, #f5a0c5, #f9ddea;
+  --ribbon-far: #2f0224, #6f1957, #b84394, #e185bc, #f7d0e3;
 }
 
 .dark [data-page-accent="language"] {
   --primary: 19.7 58.2% 78.4%;
   --accent: 222 7.9% 24.7%;
-  --stage-glow: #c1896d;
-  --ribbon-near: #421d0a, #7f4321, #bc7a51, #e5b693, #ffefde;
-  --ribbon-far: #350e08, #6d2a1c, #a8583f, #d89a80, #fde6d7;
+  --stage-glow: #d08259;
+  --ribbon-near: #461901, #904008, #d7793a, #f4b07c, #fbe2c6;
+  --ribbon-far: #390903, #7e2310, #c5512c, #ea916a, #fcd7bf;
 }
 
 :root,
