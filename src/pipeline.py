@@ -10,12 +10,6 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-# Set single-threaded BLAS/OMP defaults before importing pipecat/numpy so
-# non-noblas dev builds do not spawn 16-24 OpenBLAS worker threads.
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-
 import aiohttp
 from loguru import logger
 from pipecat.frames.frames import (
