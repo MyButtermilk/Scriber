@@ -556,6 +556,10 @@ Delivery never changes the clipboard or overlay.
   Preserve its countdown even on an earlier backend reporting `job_done`
   for a single attempt. Retrieving the provider output remains part of
   transcription until the result is available.
+- The versioned `summary_preview` event carries `transcriptId` and the sanitized
+  `html` of a summary that is still being written, at most every 0.4 s and only
+  while its summary runs. Each event replaces the previous one. Never store,
+  copy or export it. `history_updated` announces the stored summary.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.
 - Add or update contract tests when changing payload shape.

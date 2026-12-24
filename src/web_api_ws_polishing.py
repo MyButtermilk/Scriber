@@ -429,6 +429,8 @@ class _WebApiWsPolishingMixin:
         if event_type == "transcript_progress":
             # Concurrent imports must not evict each other's measurements.
             event_type = f"transcript_progress:{payload['transcriptId']}"
+        elif event_type == "summary_preview":
+            event_type = f"summary_preview:{payload['transcriptId']}"
         elif event_type == "meeting_audio_level":
             # Never mistake a busy second track for a missing microphone.
             event_type = f"meeting_audio_level:{payload['meetingId']}:{payload['source']}"
@@ -459,6 +461,8 @@ class _WebApiWsPolishingMixin:
                 current = record._media_progress.sample
                 if current is None or current.sampled_at != payload["progress"]["sampledAt"]:
                     continue
+            elif payload.get("type") == "summary_preview" and not self._summary_running(payload["transcriptId"]):
+                continue
             await self.broadcast(payload)
 
     def _on_control_broadcast_done(self, task: asyncio.Task) -> None:

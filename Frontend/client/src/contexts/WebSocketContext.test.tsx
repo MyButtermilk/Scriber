@@ -94,11 +94,13 @@ describe("shared backend connection", () => {
     const mic = vi.fn();
     const meeting = vi.fn();
     const progress = vi.fn();
+    const summary = vi.fn();
     const all = vi.fn();
     const { result, unmount } = renderHook(
       () => {
         useSharedWebSocket(page);
         useSharedWebSocket(progress, "transcript_progress");
+        useSharedWebSocket(summary, "summary_preview");
         useSharedWebSocket(mic, "audio_level");
         useSharedWebSocket(meeting, "meeting_audio_level");
         return useWebSocketContext();
@@ -116,16 +118,18 @@ describe("shared backend connection", () => {
       ws.emit("audio_level");
       ws.emit("meeting_audio_level");
       ws.emit("transcript_progress");
+      ws.emit("summary_preview");
     }
     ws.emit("state");
     expect(page).toHaveBeenCalledTimes(1);
     expect(progress).toHaveBeenCalledTimes(61);
+    expect(summary).toHaveBeenCalledTimes(61);
     expect(mic).toHaveBeenCalledTimes(61);
     expect(meeting).toHaveBeenCalledTimes(61);
-    expect(all).toHaveBeenCalledTimes(181);
+    expect(all).toHaveBeenCalledTimes(241);
     unsubscribe();
     ws.emit("status");
-    expect(all).toHaveBeenCalledTimes(181);
+    expect(all).toHaveBeenCalledTimes(241);
     result.current.send({ type: "ping" });
     expect(ws.send).toHaveBeenCalledWith('{"type":"ping"}');
     unmount();

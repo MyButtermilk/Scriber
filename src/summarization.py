@@ -12,7 +12,8 @@ import json
 import math
 import os
 import re
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any, Literal
 
 import aiohttp
@@ -242,6 +243,10 @@ _summary_payload_retries_override: contextvars.ContextVar[int | None] = contextv
     "scriber_summary_payload_retries_override",
     default=None,
 )
+_summary_preview: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "scriber_summary_preview",
+    default=None,
+)
 _live_mic_provider_http_transport_override: contextvars.ContextVar[Any | None] = contextvars.ContextVar(
     "scriber_live_mic_provider_http_transport_override",
     default=None,
@@ -260,6 +265,20 @@ def _observe_live_mic_openrouter_model(used_model: str) -> None:
         observer(str(used_model or "").strip())
     except Exception as exc:
         logger.warning("Live Mic model-used observer failed: {}", type(exc).__name__)
+
+
+@contextmanager
+def summary_preview(show: Callable[[str], None]) -> Iterator[None]:
+    """Stream generations in this context and pass on the whole text received so far.
+
+    A retry or fallback model starts again with an empty text. Only the return
+    value of the generation has passed every check and may be stored.
+    """
+    token = _summary_preview.set(show)
+    try:
+        yield
+    finally:
+        _summary_preview.reset(token)
 
 
 class _RequestTimeoutSessionView:

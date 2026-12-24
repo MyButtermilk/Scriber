@@ -353,6 +353,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   in `settings.json`. Once that marker exists, later user prompt edits remain
   authoritative and must never be reset by startup. Persist this migration
   through the JSON-only path so it cannot rewrite `.env`.
+- Transcript summaries through OpenRouter, Cerebras and Gemini are streamed for
+  the open window (`summary_preview` in `src/summarization.py`). It stays one
+  request. `src/runtime/generation_stream.py` rebuilds the unstreamed response,
+  so length limits, abnormal stops, the HTML contract and fallbacks are checked
+  as before. A stream without a finish reason counts as an interrupted body.
+  Dictation and Meeting generations are not streamed.
 - Modulate realtime follows the provider's binary-audio plus empty-text EOS
   protocol and emits finalized `utterance` text only. Do not enable aiohttp's
   client heartbeat: its half-interval PONG deadline can terminate a valid

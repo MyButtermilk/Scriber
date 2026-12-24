@@ -116,6 +116,7 @@ export type ScriberWebSocketMessage =
       transcriptType: "file" | "youtube";
       progress: TranscriptProgress;
     })
+  | (BaseWsMessage & { type: "summary_preview"; transcriptId: string; html: string })
   | (BaseWsMessage & {
       type: "history_updated";
       transcriptId?: string;
@@ -223,7 +224,7 @@ export type ScriberWebSocketMessage =
     });
 
 type MessageHandler = (data: ScriberWebSocketMessage) => void;
-type Stream = "audio_level" | "meeting_audio_level" | "transcript_progress";
+type Stream = "audio_level" | "meeting_audio_level" | "transcript_progress" | "summary_preview";
 type Subscription = Stream | "meeting_audio_presence" | "all" | "events";
 type MeetingLevels = "off" | "presence" | "meter";
 
@@ -391,6 +392,7 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     audio_level: new Set<MessageHandler>(),
     meeting_audio_level: new Set<MessageHandler>(),
     transcript_progress: new Set<MessageHandler>(),
+    summary_preview: new Set<MessageHandler>(),
     // The status pill only needs proof that each source is still arriving.
     meters: new Set<MessageHandler>(),
   }));
@@ -402,7 +404,10 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     onMessage(message) {
       const type = message.type;
       const group =
-        type === "audio_level" || type === "meeting_audio_level" || type === "transcript_progress"
+        type === "audio_level" ||
+        type === "meeting_audio_level" ||
+        type === "transcript_progress" ||
+        type === "summary_preview"
           ? listeners[type]
           : listeners.events;
       for (const handler of group) {

@@ -7,7 +7,8 @@ import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
-from src import database, summarization, web_api
+from src import database, summarization, web_api, web_api_settings_transcripts
+from src.core.ws_contracts import validate_event_payload
 from src.data.job_store import JobStore
 from src.web_api import ScriberWebController, TranscriptRecord
 
@@ -529,3 +530,54 @@ async def test_summary_retry_rejects_retired_meta_model_without_sending_the_tran
     assert record.summary == "## Previous summary"
     assert [call.kwargs["reason"] for call in broadcast.await_args_list] == ["summary_pending", "summary_failed"]
     assert save_state.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_open_window_sees_the_summary_grow(summary_controller, monkeypatch):
+    record = _failed_summary_record()
+    summary_controller._add_to_history(record)
+    database.save_transcript(record)
+    sent: list[dict] = []
+
+    async def broadcast(payload):
+        validate_event_payload(payload)
+        sent.append(payload)
+
+    monkeypatch.setattr(summary_controller, "broadcast", broadcast)
+    monkeypatch.setattr(web_api_settings_transcripts, "_SUMMARY_PREVIEW_INTERVAL_SECONDS", 0.05)
+
+    async def summarize(*_args, **_kwargs):
+        show = summarization._summary_preview.get()
+        show("")
+        show("<h2>Title</h2><p>Fir")  # No window is open yet.
+        summary_controller._client_count = 1
+        show("<h2>Title</h2><p>First")
+        show("<h2>Title</h2><p>First, too soon")
+        await asyncio.sleep(0.1)
+        show("<h2>Title</h2><p>First and second")
+        await asyncio.sleep(0.1)
+        show("<h2>Title</h2><p>Outdated once the summary is stored")
+        return "<section><h2>Title</h2><p>First and second.</p></section>"
+
+    monkeypatch.setattr(summarization, "summarize_text", summarize)
+    # Keep the last preview queued until the summary is complete.
+    drain = summary_controller._drain_control_broadcasts
+
+    async def slow_drain():
+        if len(sent) > 2 and any("second" in event.get("html", "") for event in sent):
+            while summary_controller._summary_running(record.id):
+                await asyncio.sleep(0.01)
+        await drain()
+
+    monkeypatch.setattr(summary_controller, "_drain_control_broadcasts", slow_drain)
+    outcome = await summary_controller.summarize_transcript(record.id)
+    await asyncio.sleep(0.05)
+
+    assert outcome.kind == "completed"
+    previews = [event for event in sent if event["type"] == "summary_preview"]
+    assert [event["html"] for event in previews] == [
+        "<h2>Title</h2><p>First",
+        "<h2>Title</h2><p>First and second",
+    ]
+    assert {event["transcriptId"] for event in previews} == {record.id}
+    assert summarization._summary_preview.get() is None

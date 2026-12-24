@@ -1,7 +1,10 @@
+import pytest
+
 from src import export
 from src.summary_html import (
     normalize_summary_document_html,
     normalize_summary_html,
+    preview_summary_html,
     summary_html_to_markdown,
     summary_visible_text,
 )
@@ -130,3 +133,20 @@ def test_summary_export_preserves_definition_list_fact_boundaries():
 
     assert projected == ("## Overview\n\nShort standfirst.\n\n- **Target:** September\n- **Owner:** Team")
     assert "TargetSeptember" not in export._summary_for_export(html, "html")
+
+
+@pytest.mark.parametrize(
+    ("received", "shown"),
+    [
+        ("", ""),
+        ("Here is the summ", ""),
+        ("```html\n<sec", ""),
+        ("```html\n<section><h2>Titl", "<section><h2>Titl"),
+        ("<h2>A</h2><p>Tom &am", "<h2>A</h2><p>Tom"),
+        ("<h2>A</h2><p>Tom &amp; Ann</p", "<h2>A</h2><p>Tom &amp; Ann"),
+        ("<h2>A</h2><script>alert(1)", "<h2>A</h2>"),
+        ('<h2 onclick="x()">A</h2><p>B</p>\n```', "<h2>A</h2><p>B</p>"),
+    ],
+)
+def test_preview_shows_only_finished_safe_markup(received, shown):
+    assert preview_summary_html(received) == shown

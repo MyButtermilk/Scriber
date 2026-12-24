@@ -43,6 +43,7 @@ import { MediaHelp } from "@/components/media-help";
 import { transcriptRecovery } from "@/lib/media-recovery";
 import { TranscriptSummaryButton } from "@/components/transcript-summary-button";
 import { SummaryTableOfContents, TranscriptSummaryDocument } from "@/components/transcript-summary-document";
+import { TranscriptSummaryPreview } from "@/components/transcript-summary-preview";
 import { TranscriptStopButton } from "@/components/transcript-stop-button";
 import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-button";
 import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
@@ -184,6 +185,7 @@ export default function TranscriptDetail() {
   const { formatDate, formatLegacyDate, formatNumber, localeTag, t } = useI18n();
   const mainScrollRef = useAppScrollContainerRef();
   const summaryScrollRef = useRef<HTMLDivElement | null>(null);
+  const [summaryPreviewStarted, setSummaryPreviewStarted] = useState(false);
   const isMobile = useMediaQuery("(max-width: 767px)");
   const canCompare = useMediaQuery("(min-width: 1040px)");
   const detailActive = useRef(true);
@@ -428,7 +430,7 @@ export default function TranscriptDetail() {
     showMobile,
     revealTranscript,
     toggleCompare,
-  } = useReaderPanels(hasSummary, isMobile, canCompare);
+  } = useReaderPanels(hasSummary, isMobile, canCompare, isSummaryInProgress && summaryPreviewStarted);
   const canFindInTranscript = hasText && !transcriptQuery.isLoading;
   const original = canFindInTranscript && accordionValue.includes("transcript") ? sourceLines : null;
   const transcriptBlocks = useMemo(() => (original ? parseTranscriptContent(original) : []), [original]);
@@ -776,12 +778,15 @@ export default function TranscriptDetail() {
                             <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
                           </div>
                         )
-                      ) : (
+                      ) : isSummaryStepStale ? (
                         <p className="text-base text-muted-foreground italic">
-                          {isSummaryStepStale
-                            ? t("Summary interrupted. Select “Summarize” in the header to retry.")
-                            : t("Summary is currently being generated.")}
+                          {t("Summary interrupted. Select “Summarize” in the header to retry.")}
                         </p>
+                      ) : (
+                        <TranscriptSummaryPreview
+                          transcriptId={id || ""}
+                          onStart={() => setSummaryPreviewStarted(true)}
+                        />
                       )}
                     </AccordionContent>
                   </AccordionItem>
