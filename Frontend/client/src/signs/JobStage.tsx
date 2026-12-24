@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentProps } from "react";
+import { useEffect, useRef, useState, type ComponentProps } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { readMediaEstimate } from "@/lib/media-estimate";
@@ -22,6 +22,12 @@ export function JobStage({ jobs, importing = null, ...props }: JobStageProps) {
   const feed = mediaProgressFor(useQueryClient());
   const [signal] = useState(() => createSoundSource(220));
   const [progress, setProgress] = useState<number | null>(null);
+  const pushed = useRef(-Infinity);
+
+  // Only a new share is a report. A search recreates the list of jobs without one.
+  useEffect(() => {
+    if (importing !== null) signal.pulse(PUSH);
+  }, [importing, signal]);
 
   useEffect(() => {
     const measure = () => {
@@ -35,18 +41,16 @@ export function JobStage({ jobs, importing = null, ...props }: JobStageProps) {
       const mean = shares.reduce((sum, share) => sum + share, 0) / shares.length;
       setProgress(shares.length ? Math.min(0.99, Math.round(100 * mean) / 100) : null);
     };
-    let last = -Infinity;
     const report = (id: string) => {
       // Losing the connection and the end of a job notify as well, but nothing was measured then.
       if (!feed.get(id)) return;
       measure();
       const now = performance.now();
-      if (now - last < PUSH_GAP_MS) return;
-      last = now;
+      if (now - pushed.current < PUSH_GAP_MS) return;
+      pushed.current = now;
       signal.pulse(PUSH);
     };
     measure();
-    if (importing !== null) signal.pulse(PUSH);
     const release = jobs.map((job) => feed.subscribe(job.id, () => report(job.id)));
     return () => release.forEach((stop) => stop());
   }, [feed, importing, jobs, signal]);

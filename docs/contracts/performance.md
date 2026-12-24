@@ -127,8 +127,10 @@ Already implemented and should not be regressed:
   string still moves: levels wake it only while the sign listens, a closed sign
   comes to rest without swinging past it, and hidden or offscreen signs stop
   and forget what they heard. An unchanged level or progress value must not
-  repaint. Cap the drawing at 60 frames per second. Reduced motion keeps the
-  strings still and shows the level through brightness.
+  repaint. Cap the drawing at 60 frames per second. Reduced motion keeps every
+  position and size and shows the level through brightness alone. A sample
+  from before a pause or an offscreen time must not appear afterwards, even
+  while its source still holds it. A contrast theme replaces the colors.
   `signs.test.ts` and `SoundSign.test.tsx` guard these limits.
 - The Meetings page owns each note queue, pagehide flush and autosave delay
   without subscribing to drafts; `MeetingNotesEditor` subscribes through
@@ -199,10 +201,9 @@ Already implemented and should not be regressed:
   preserve all samples or surface a capture error.
 - Subscribe visible Meeting meters to bounded samples and the compact
   recording indicator to activity only. Each Meeting trace starts flat and
-  follows only its own meter. Either input moves all three bands and both
-  fine lines, with the corresponding band leading. Use the existing meter
-  clock for sustained sound. The artwork stays still with reduced motion
-  and returns to rest on pause, missing samples or silence. On returning to
+  follows only its own meter. In the sign, one ring follows the microphone and
+  the other the system audio; neither input moves the ring of the other. The
+  rings return to rest on pause, missing samples or silence. On returning to
   the Meetings library during a recording, reuse the status pill's 1 Hz
   presence samples without requesting a full meter stream. Hidden pages can
   suspend meter events, playback indexing and UI updates. Reconcile transcript
