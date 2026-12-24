@@ -151,7 +151,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                           name="meeting-transcription-mode"
                           value={option.value}
                           checked={selected}
-                          onChange={() => void updateMeetingPreferences({ meetingTranscriptionMode: option.value })}
+                          onChange={() => void ctrl.selectMeetingTranscriptionMode(option.value)}
                           className="mt-px h-4 w-4 shrink-0 cursor-pointer accent-primary outline-none"
                         />
                         <span className="min-w-0 flex-1 text-xs font-semibold leading-[1.125rem] text-foreground">

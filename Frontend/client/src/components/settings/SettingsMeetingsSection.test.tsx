@@ -211,6 +211,32 @@ it("disables an unavailable ONNX option without changing the configured cloud me
   expect(requests.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
 });
 
+it("keeps the last transcription mode when the choice changes faster than it is saved", async () => {
+  openMeetings({ meetingTranscriptionMode: "final_only" });
+  const live = await screen.findByRole("radio", { name: /Live text \+ accurate transcript/ });
+  const final = screen.getByRole("radio", { name: /Transcript after meeting/ });
+  const respond = requests.getMockImplementation()!;
+  const held: (() => void)[] = [];
+  requests.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") await new Promise<void>((resolve) => held.push(resolve));
+    return respond(url, init);
+  });
+  fireEvent.click(live);
+  expect(live).toBeChecked();
+  fireEvent.click(final);
+  expect(final).toBeChecked();
+  await waitFor(() => expect(held).toHaveLength(1));
+  await act(async () => held[0]());
+  expect(final).toBeChecked();
+  await waitFor(() => expect(held).toHaveLength(2));
+  await act(async () => held[1]());
+  expect(settingsWrites()).toEqual([
+    { meetingTranscriptionMode: "live_final" },
+    { meetingTranscriptionMode: "final_only" },
+  ]);
+  expect(final).toBeChecked();
+});
+
 it("checks installation once on completion and deletion, ignoring download progress and unrelated reports", async () => {
   const option = openMeetings({ meetingTranscriptionMode: "final_only", meetingAutoAnalyze: false });
   await screen.findByText(missing);

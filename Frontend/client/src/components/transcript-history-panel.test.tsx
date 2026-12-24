@@ -82,6 +82,14 @@ describe("TranscriptHistoryPanel", () => {
     expect(container.querySelector(".transcription-history-toolbar")).not.toHaveTextContent(/\d/);
     rerender(panel({ total: 12 }));
     expect(container.querySelector(".transcription-history-toolbar")).toHaveTextContent("12");
+    // The former count does not answer a new search.
+    for (const pending of [
+      panel({ total: 12 }, { searchPending: true }),
+      panel({ total: 12, isPlaceholderData: true }),
+    ]) {
+      rerender(pending);
+      expect(container.querySelector(".transcription-history-toolbar")).not.toHaveTextContent("12");
+    }
   });
 
   it("keeps previous rows mounted but inert while filtering", () => {

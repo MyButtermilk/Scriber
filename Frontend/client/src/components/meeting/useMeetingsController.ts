@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIsMutating, useMutation } from "@tanstack/react-query";
 import { useMeetingControl } from "./useMeetingControl";
 import { useMeetingPlayback, type SampleSource } from "./useMeetingPlayback";
@@ -63,6 +63,7 @@ export function useMeetingsController(selectedId: string) {
     setReviewSpeakerId,
     setReviewTimeRange,
     setReviewTarget,
+    followPlayback,
     setFollowPlayback,
     chatQuestionStore,
     setChatAnswer,
@@ -832,7 +833,8 @@ export function useMeetingsController(selectedId: string) {
     if (citationSegmentIds.size) {
       const label = t("Cited evidence");
       for (const [id, atMs] of segmentStarts) {
-        if (citationSegmentIds.has(id)) markers.push({ id: `citation-${id}`, atMs, kind: "citation", label });
+        if (citationSegmentIds.has(id))
+          markers.push({ id: `citation-${id}`, atMs, kind: "citation", label, segmentId: id });
       }
     }
     return markers;
@@ -886,6 +888,34 @@ export function useMeetingsController(selectedId: string) {
     },
     [setSpeakerAssignmentRequest, speakerAssignmentRequestIdRef],
   );
+  // A citation holds the transcript at its passage. Following continues with the
+  // next playback the listener starts, unless they had switched it off.
+  const followAfterCitation = useRef<"" | "held" | "starting">("");
+  const changeFollowPlayback = useCallback(
+    (follow: boolean) => {
+      followAfterCitation.current = "";
+      setFollowPlayback(follow);
+    },
+    [setFollowPlayback],
+  );
+  const playFrom = useCallback(
+    (startMs: number) => {
+      if (followAfterCitation.current) followAfterCitation.current = "starting";
+      playSegment(startMs);
+    },
+    [playSegment],
+  );
+  const handlePlaybackStart = () => {
+    if (followAfterCitation.current && !playback.sample) followAfterCitation.current = "starting";
+    playback.handlePlaybackStart();
+  };
+  const handlePlaybackTimeUpdate = () => {
+    playback.handlePlaybackTimeUpdate();
+    // Wait for the new position. The old one would pull the transcript back first.
+    const audio = playback.audioRef.current;
+    if (followAfterCitation.current === "starting" && audio && !audio.paused && !audio.seeking)
+      changeFollowPlayback(true);
+  };
   const seekCitation = useCallback(
     (segmentId: string) => {
       // Show the passage. Playback stays the listener's own choice, and some
@@ -894,11 +924,13 @@ export function useMeetingsController(selectedId: string) {
       setTranscriptSearch("");
       setReviewSpeakerId("");
       setReviewTimeRange("all");
+      if (followPlayback || followAfterCitation.current) followAfterCitation.current = "held";
       setFollowPlayback(false);
-      setReviewTarget({ id: segmentId });
+      setReviewTarget({ id: segmentId, reveal: true });
       setWorkspaceView("transcript");
     },
     [
+      followPlayback,
       segmentStarts,
       setFollowPlayback,
       setReviewSpeakerId,
@@ -989,7 +1021,7 @@ export function useMeetingsController(selectedId: string) {
     outputsStale,
     generateAnalysis,
     hasPlayableAudio,
-    playNote: hasPlayableAudio && detail?.segments.length ? playSegment : undefined,
+    playNote: hasPlayableAudio && detail?.segments.length ? playFrom : undefined,
     activePlaybackSegmentId,
     playbackMixEndMs,
     savedTimelineMarkers,
@@ -998,6 +1030,10 @@ export function useMeetingsController(selectedId: string) {
     latestCheckpoint,
     expectedCheckpointTrackCount,
     ...playback,
+    playSegment: playFrom,
+    handlePlaybackStart,
+    handlePlaybackTimeUpdate,
+    changeFollowPlayback,
     playSpeakerSnippet,
     focusSpeakerAssignment,
     seekCitation,

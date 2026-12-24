@@ -106,7 +106,7 @@ export function TranscriptHistoryPanel({
     <>
       <TranscriptionHistoryToolbar
         title={t(labels.title)}
-        total={query.isLoading ? undefined : total}
+        total={query.isLoading || updating ? undefined : total}
         itemLabel={t(total === 1 ? labels.singular : labels.plural)}
         searchRef={searchRef}
         showControls={showControls}

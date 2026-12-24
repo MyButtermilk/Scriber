@@ -218,6 +218,12 @@ export const meetingHistoryOptions = infiniteQueryOptions({
   staleTime: 10_000,
 });
 
+/** A passage to scroll to. A citation also brings it into view on the page. */
+export interface ReviewTarget {
+  id: string;
+  reveal?: boolean;
+}
+
 export function waitForRouteCommit(): Promise<void> {
   return new Promise((resolve) => {
     window.requestAnimationFrame(() => {

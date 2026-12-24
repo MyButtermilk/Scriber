@@ -514,7 +514,10 @@
   always stands beside the color. Mark an estimated time with `≈`, name it for
   screen readers and explain the mark once above the transcript.
   A citation opens the full transcript at its passage, clears the review filters
-  and moves the focus there. It never starts playback.
+  and moves the focus there. It never starts playback, and neither does its mark on
+  the timeline. Follow-playback pauses for the jump and continues with the next
+  playback the listener starts. A source that is no longer in the transcript is
+  named as such and offers no button.
 - `Frontend/src-tauri/src/audio_sidecar.rs`: separate Rust audio sidecar with
   `--self-test`, `--stdio` JSON-lines protocol, a test-only
   `SCRIBER_RUST_AUDIO_SYNTHETIC_CAPTURE=1` frame-pipe transport harness, and

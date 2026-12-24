@@ -7,7 +7,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
 import { voiceKey, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
-import { formatOffset } from "./meeting-helpers";
+import { formatOffset, type ReviewTarget } from "./meeting-helpers";
 
 function highlightTranscriptMatch(text: string, query: string) {
   const normalized = query.trim();
@@ -257,7 +257,7 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   voices: ReadonlyMap<string, number>;
   search: string;
   activeSegmentId: string | null;
-  focusTarget: { id: string } | null;
+  focusTarget: ReviewTarget | null;
   onResumeLive: () => void;
   filtering: boolean;
   followPlayback: boolean;
@@ -353,10 +353,24 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     scrollToSegment(focusTarget.id);
     // A citation disappears with its view. Continue at the passage, but never
     // take the focus from a search field or a button that is still there.
-    const frame = window.requestAnimationFrame(() => {
-      if (document.activeElement && document.activeElement !== document.body) return;
-      scrollRef.current?.querySelector<HTMLElement>(".meeting-segment[data-requested]")?.focus({ preventScroll: true });
-    });
+    // The page around the transcript scrolls as well. Rows are measured as they
+    // appear, so repeat the reveal until the passage has settled.
+    let attempts = 0;
+    let settled = 0;
+    let top = NaN;
+    const reveal = () => {
+      attempts += 1;
+      const row = scrollRef.current?.querySelector<HTMLElement>(".meeting-segment[data-requested]");
+      if (row) {
+        if (focusTarget.reveal) row.scrollIntoView?.({ block: "center" });
+        if (!document.activeElement || document.activeElement === document.body) row.focus({ preventScroll: true });
+        const next = row.getBoundingClientRect().top;
+        settled = Math.abs(next - top) < 1 ? settled + 1 : 0;
+        top = next;
+      }
+      if (attempts < 30 && (!row || (focusTarget.reveal && settled < 2))) frame = window.requestAnimationFrame(reveal);
+    };
+    let frame = window.requestAnimationFrame(reveal);
     return () => window.cancelAnimationFrame(frame);
   }, [focusTarget, filtering, isLive, scrollToSegment]);
   useEffect(() => {

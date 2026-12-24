@@ -175,7 +175,7 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
               clearReviewTarget();
             }}
             followPlayback={ctrl.followPlayback}
-            onFollowPlaybackChange={ctrl.setFollowPlayback}
+            onFollowPlaybackChange={ctrl.changeFollowPlayback}
             currentTimeLabel={formatOffset(playbackMeetingTimeMs)}
             canBookmark={hasPlayableAudio && !ctrl.bookmarkMutation.isPending}
             onBookmark={() => ctrl.bookmarkMutation.mutate({ meetingId: detail.id, atMs: playbackMeetingTimeMs })}
@@ -183,6 +183,7 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
             timelineCurrentMs={playbackMeetingTimeMs}
             timelineMarkers={reviewTimelineMarkers}
             onSeek={playSegment}
+            onCitation={ctrl.seekCitation}
           />
         </>
       )}
@@ -230,7 +231,7 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
             onResumeLive={clearReviewTarget}
             filtering={reviewFiltersActive}
             followPlayback={ctrl.followPlayback}
-            onFollowPlaybackChange={ctrl.setFollowPlayback}
+            onFollowPlaybackChange={ctrl.changeFollowPlayback}
             hasPlayableAudio={hasPlayableAudio}
             isLive={capturing}
             onPlay={playSegment}

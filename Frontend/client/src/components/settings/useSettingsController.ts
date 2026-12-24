@@ -13,6 +13,7 @@ import type {
   LocalModelActionResponse,
   LocalPolishingOperationResponse,
   LocalPolishingVariant,
+  MeetingTranscriptionMode,
   PostProcessingEngine,
   SettingsUpdatePayload,
 } from "@/lib/api-types";
@@ -839,13 +840,25 @@ export function useSettingsController() {
     }
   };
 
+  const saveTranscriptionMode = useOptimisticSetting(
+    state,
+    state.meetingTranscriptionMode,
+    setMeetingTranscriptionMode,
+  );
+  const selectMeetingTranscriptionMode = async (mode: MeetingTranscriptionMode) => {
+    const saved = await saveTranscriptionMode(
+      mode,
+      { meetingTranscriptionMode: mode },
+      t("New meetings will use these choices."),
+    );
+    if (saved) await queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+  };
   const updateMeetingPreferences = async (patch: SettingsUpdatePayload) => {
     try {
       const updated = await updateSettings(patch);
       if (patch.meetingAnalysisModel !== undefined && updated.meetingAnalysisModel !== patch.meetingAnalysisModel) {
         throw new Error(t("The requested settings action failed."));
       }
-      setMeetingTranscriptionMode(updated.meetingTranscriptionMode === "final_only" ? "final_only" : "live_final");
       setMeetingFinalProvider(updated.meetingFinalProvider || meetingFinalProvider);
       setMeetingAnalysisModel(updated.meetingAnalysisModel || meetingAnalysisModel);
       setMeetingSmartTurnEnabled(updated.meetingSmartTurnEnabled !== false);
@@ -1175,6 +1188,7 @@ export function useSettingsController() {
     handleMeetingAnalysisModelChange,
     handleCustomMeetingAnalysisModelUse,
     updateMeetingPreferences,
+    selectMeetingTranscriptionMode,
     installDiarizationComponent,
     handleRecordingModeChange,
     handleCustomVocabBlur,

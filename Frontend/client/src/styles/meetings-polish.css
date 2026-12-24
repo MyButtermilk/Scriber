@@ -124,10 +124,15 @@
   padding-block: 0.5rem;
 }
 .meeting-event-time {
-  flex: 0 0 6.75rem;
+  flex: none;
+  min-width: 6.75rem;
+  white-space: nowrap;
   font-size: var(--font-size-ui-caption);
   font-variant-numeric: tabular-nums;
   color: var(--meeting-quiet);
+}
+:lang(en) .meeting-event-time {
+  min-width: 9.25rem;
 }
 .meeting-event-title {
   flex: 1 1 11rem;
@@ -1164,6 +1169,10 @@
 @media (forced-colors: active) {
   .meeting-segment[data-voice]::before {
     background: CanvasText;
+  }
+  .meeting-segment[data-requested] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
   }
 }
 .meeting-estimated {

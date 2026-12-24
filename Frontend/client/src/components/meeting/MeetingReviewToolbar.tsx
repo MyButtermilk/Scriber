@@ -18,6 +18,8 @@ export interface MeetingReviewTimelineMarker {
   atMs: number;
   kind: "match" | "bookmark" | "citation";
   label: string;
+  /** The passage a citation shows. Other markers play from their time. */
+  segmentId?: string;
 }
 
 interface MeetingReviewToolbarProps {
@@ -45,6 +47,7 @@ interface MeetingReviewToolbarProps {
   timelineCurrentMs: number;
   timelineMarkers: readonly MeetingReviewTimelineMarker[];
   onSeek: (atMs: number) => void;
+  onCitation: (segmentId: string) => void;
 }
 
 export function MeetingReviewToolbar({
@@ -72,6 +75,7 @@ export function MeetingReviewToolbar({
   timelineCurrentMs,
   timelineMarkers,
   onSeek,
+  onCitation,
 }: MeetingReviewToolbarProps) {
   const { t, formatNumber } = useI18n();
   const hasMatches = matchCount > 0;
@@ -112,12 +116,12 @@ export function MeetingReviewToolbar({
             type="button"
             className={`absolute top-0 h-3 w-1.5 -translate-x-1/2 rounded-full outline-none transition-transform duration-[var(--duration-quick)] hover:scale-y-125 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${marker.kind === "bookmark" ? "bg-amber-500" : marker.kind === "citation" ? "bg-emerald-500" : "bg-primary"}`}
             style={{ left: `${reviewTimelinePositionPercent(marker.atMs, timelineDurationMs)}%` }}
-            onClick={() => onSeek(marker.atMs)}
+            onClick={() => (marker.segmentId ? onCitation(marker.segmentId) : onSeek(marker.atMs))}
             aria-label={t("Jump to {{label}} at {{time}}", { label: marker.label, time })}
           />
         );
       }),
-    [timelineMarkers, timelineDurationMs, onSeek, t],
+    [timelineMarkers, timelineDurationMs, onCitation, onSeek, t],
   );
 
   return (

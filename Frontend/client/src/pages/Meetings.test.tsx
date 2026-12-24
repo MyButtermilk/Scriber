@@ -10,6 +10,7 @@ import { MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
 import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
+import { CitationBadges } from "@/components/meeting/MeetingWorkspaceWidgets";
 import { createMeetingLevels, readMeetingLevel, updateMeetingLevel } from "@/components/meeting/meeting-audio";
 import Meetings from "./Meetings";
 
@@ -1681,8 +1682,11 @@ it("shows a cited passage in the full transcript without starting playback", asy
       updatedAt: detail.updatedAt,
     },
   ];
-  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-  renderMeeting(detail);
+  const { audio } = renderMeeting(detail);
+  audio.play = vi.fn().mockResolvedValue(undefined);
+  audio.load = vi.fn();
+  const reveal = vi.fn();
+  Element.prototype.scrollIntoView = reveal;
   fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 0" } });
   fireEvent.click(screen.getByTestId("meeting-workspace-tab-decisions"));
   observed.scrollToIndex.mockClear();
@@ -1693,7 +1697,47 @@ it("shows a cited passage in the full transcript without starting playback", asy
   expect(observed.scrollToIndex).toHaveBeenLastCalledWith(2, { align: "center" });
   const row = screen.getByTestId("meeting-transcript-segment-segment-2").querySelector(".meeting-segment");
   expect(row).toHaveAttribute("data-requested", "true");
-  expect(play).not.toHaveBeenCalled();
+  await waitFor(() => expect(row).toHaveFocus());
+  // The page around the transcript scrolls to the passage as well.
+  expect(reveal).toHaveBeenCalledWith({ block: "center" });
+
+  // The mark on the timeline leads to the same passage, not to the audio.
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 0" } });
+  fireEvent.click(screen.getByRole("button", { name: "Jump to Cited evidence at 00:20" }));
+  await waitFor(() => expect(observed.scrollToIndex).toHaveBeenLastCalledWith(2, { align: "center" }));
+  expect(audio.play).not.toHaveBeenCalled();
+  expect(audio.load).not.toHaveBeenCalled();
+
+  // Following resumes with the next playback, once it has reached its position.
+  const follow = screen.getByTestId("meeting-review-follow");
+  expect(follow).not.toBeChecked();
+  Object.defineProperties(audio, {
+    readyState: { value: 4 },
+    paused: { value: false },
+    seeking: { value: true, configurable: true },
+    seekable: { value: { length: 1, start: () => 0, end: () => 30 } },
+  });
+  const stamp = screen.getByTestId("meeting-transcript-segment-segment-1").querySelector(".meeting-stamp")!;
+  fireEvent.click(stamp);
+  fireEvent.timeUpdate(audio);
+  expect(follow).not.toBeChecked();
+  Object.defineProperty(audio, "seeking", { value: false });
+  fireEvent.timeUpdate(audio);
+  expect(follow).toBeChecked();
+});
+
+it("names a source that a new transcription removed instead of offering a dead button", () => {
+  const starts = new Map([
+    ["one", 3_000_000],
+    ["two", 3_000_100],
+  ]);
+  render(
+    <LocaleProvider>
+      <CitationBadges citations={["one", "gone", "two"]} segmentStarts={starts} />
+    </LocaleProvider>,
+  );
+  expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["50:00 · A", "50:00 · C"]);
+  expect(screen.getByText("Source no longer in the transcript")).toBeVisible();
 });
 
 it("reaches the speaker before the time with the keyboard, as both are read", () => {

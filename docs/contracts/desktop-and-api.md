@@ -639,13 +639,14 @@ Delivery never changes the clipboard or overlay.
   completion and retry feedback only against the same visible recording.
 - Meeting segments treat `startMs`, `endMs`, and `durationMs` as one contract.
   `durationMs` must equal `endMs - startMs` in REST and `meeting_segment`
-  events; transcript and citation controls must preserve timestamp seeking.
+  events; transcript timestamps must preserve seeking. A citation shows its passage
+  in the transcript and starts no playback.
 - Meeting finalization/analysis progress is a nullable durable snapshot. Persist
   it before the matching WebSocket event, hydrate the exact Meeting cache/detail
   after navigation, and clear it at retry/terminal boundaries. `null` means an
   indeterminate active operation, never an invented zero percent.
-- User-facing Meeting playback is mix-only. Transcript timestamps, citations,
-  and Meeting speaker-identification samples must use the retained
+- User-facing Meeting playback is mix-only. Transcript timestamps and
+  Meeting speaker-identification samples must use the retained
   `playback_mix`; never expose per-track mute/source switches in these flows.
   Speaker samples are five to eight seconds, adding surrounding mix context for
   short utterances and disabling themselves when the retained recording is
