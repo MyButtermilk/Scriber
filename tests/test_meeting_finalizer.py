@@ -316,7 +316,8 @@ async def test_meeting_mix_and_first_transcription_preserve_real_microphone_inte
         )
 
     async def verify_recording(path, work):
-        decoded = await finalizer._materialize_pcm_wav(path, tmp_path / work)
+        decoded = tmp_path / work
+        await finalizer._extract_pcm_clips([(path, 0, 60_000, decoded)])
         with wave.open(str(decoded), "rb") as wav:
             for index in range(3):
                 wav.setpos(index * 1600 + 500)

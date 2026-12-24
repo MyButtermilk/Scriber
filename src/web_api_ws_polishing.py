@@ -8,6 +8,7 @@ import sys
 from datetime import UTC
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -32,6 +33,7 @@ from src.local_polishing import LocalPolishingError
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion
 from src.runtime.provider_replay import ProviderReplayExecution
+from src.soniox_region import soniox_rest_api_base_url
 from src.web_api_meeting_levels import MeetingLevels
 from src.web_api_models import TranscriptRecord
 
@@ -164,6 +166,11 @@ class _WebApiWsPolishingMixin:
                     "azure_mai",
                 )
             )
+        elif prov == "soniox_async" or (
+            prov == "soniox" and str(getattr(_wa().Config, "SONIOX_MODE", "realtime") or "").strip().lower() == "async"
+        ):
+            soniox_base = soniox_rest_api_base_url(getattr(_wa().Config, "SONIOX_REGION", "us")).rstrip("/")
+            targets.append((f"{soniox_base}/files", "soniox_async"))
         elif prov == "openrouter_stt":
             targets.append(("https://openrouter.ai/api/v1/audio/transcriptions", "openrouter_stt"))
         elif prov == "openai_async":
@@ -171,7 +178,28 @@ class _WebApiWsPolishingMixin:
         elif prov == "deepgram_async":
             targets.append(("https://api.deepgram.com/v1/listen", "deepgram_async"))
         elif prov == "speechmatics_async":
-            targets.append(("https://asr.api.speechmatics.com/v2/jobs", "speechmatics_async"))
+            endpoint = urlsplit(
+                str(
+                    _wa().os.getenv("SCRIBER_SPEECHMATICS_BATCH_BASE_URL") or "https://asr.api.speechmatics.com/v2"
+                ).strip()
+            )
+            # A configured address can hold secrets anywhere behind its host.
+            if endpoint.scheme == "https" and endpoint.netloc and "@" not in endpoint.netloc:
+                targets.append((f"https://{endpoint.netloc}/", "speechmatics_async"))
+        elif prov in {"mistral", "mistral_async"}:
+            targets.append(("https://api.mistral.ai/v1/audio/transcriptions", prov))
+        elif prov == "assemblyai":
+            targets.append(("https://api.assemblyai.com/v2/upload", "assemblyai"))
+        elif prov == "gemini_stt":
+            targets.append(("https://generativelanguage.googleapis.com/", "gemini_stt"))
+        elif prov == "gladia_async":
+            targets.append(("https://api.gladia.io/v2/upload", "gladia_async"))
+        elif prov == "smallest_async":
+            targets.append(("https://api.smallest.ai/waves/v1/pulse/get_text", "smallest_async"))
+        elif prov == "modulate_async":
+            targets.append(("https://modulate-developer-apis.com/api/velma-2-stt-batch", "modulate_async"))
+        elif prov == "meta_stt_async":
+            targets.append(("https://api.meta.ai/v1/asr/transcribe", "meta_stt_async"))
 
         if post_process and str(_wa().Config.POST_PROCESSING_ENGINE or "cloud").strip().lower() == "cloud":
             # The first import also loads the model adapters. Do that work off
@@ -193,12 +221,18 @@ class _WebApiWsPolishingMixin:
                 targets.append((_OPENROUTER_CHAT_URL, "openrouter"))
             elif pp_model.startswith("gpt-"):
 
-                def load_openai_sdk() -> None:
-                    import_module("src.summarization_providers")._load_openai_sdk()
+                async def warm_openai_sdk() -> None:
+                    providers_mod = await asyncio.to_thread(import_module, "src.summarization_providers")
+                    await asyncio.to_thread(providers_mod._load_openai_sdk)
+                    prewarm_openai = getattr(providers_mod, "prewarm_openai_http_origin", None)
+                    if callable(prewarm_openai):
+                        await prewarm_openai()
 
-                spawn(asyncio.to_thread(load_openai_sdk), name="live-mic-openai-sdk-import")
+                spawn(warm_openai_sdk(), name="live-mic-openai-sdk-import")
             elif pp_model.startswith("gemini"):
                 targets.append(("https://generativelanguage.googleapis.com/", "gemini"))
+            elif pp_model.startswith("muse-spark"):
+                targets.append(("https://api.meta.ai/v1/chat/completions", "meta"))
 
         seen: set[str] = set()
         for url, label in targets:

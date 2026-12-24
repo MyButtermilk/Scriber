@@ -1256,22 +1256,44 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             track = tracks.get(track_key)
             if track is None:
                 continue
-            extraction_path = track.path
-            temporary_wav: Path | None = None
             temporary_dir: Path | None = None
             try:
-                if extraction_path.suffix.lower() != ".wav":
-                    temporary_dir = self._new_voice_reprocess_temp_dir()
-                    temporary_wav = temporary_dir / f"{track_key}.wav"
-                    extraction_path = await self._materialize_pcm_wav(
-                        track.path,
-                        temporary_wav,
-                    )
-                for segment in segments:
-                    speaker_id = str(segment.get("speakerId") or "")
-                    try:
+                # Segment, then the audio for the voiceprint and for the preview.
+                segment_windows: list[tuple[dict[str, Any], Path, int, int, Path, int, int]] = []
+                if track.path.suffix.lower() == ".wav":
+                    for segment in segments:
                         start_ms = max(0, int(segment["startMs"]) - track.timeline_origin_ms)
                         end_ms = max(start_ms, int(segment["endMs"]) - track.timeline_origin_ms)
+                        segment_windows.append((segment, track.path, start_ms, end_ms, track.path, start_ms, end_ms))
+                else:
+                    temporary_dir = self._new_voice_reprocess_temp_dir()
+                    clips: list[tuple[Path, int, int, Path]] = []
+                    for segment in segments:
+                        start_ms = max(0, int(segment["startMs"]) - track.timeline_origin_ms)
+                        end_ms = max(start_ms, int(segment["endMs"]) - track.timeline_origin_ms)
+                        duration_ms = min(60_000, max(2_000, end_ms - start_ms))
+                        clip_path = preview_path = temporary_dir / f"{uuid4().hex}.wav"
+                        clips.append((track.path, start_ms, duration_ms, clip_path))
+                        preview_ms = duration_ms
+                        if end_ms - start_ms > duration_ms:
+                            # The preview comes from the middle of the whole segment.
+                            preview_ms = 10_000
+                            preview_path = temporary_dir / f"{uuid4().hex}.wav"
+                            preview_start_ms = start_ms + (end_ms - start_ms - preview_ms) // 2
+                            clips.append((track.path, preview_start_ms, preview_ms, preview_path))
+                        segment_windows.append((segment, clip_path, 0, duration_ms, preview_path, 0, preview_ms))
+                    await self._extract_pcm_clips(clips)
+                for (
+                    segment,
+                    extraction_path,
+                    start_ms,
+                    end_ms,
+                    preview_path,
+                    preview_start_ms,
+                    preview_end_ms,
+                ) in segment_windows:
+                    speaker_id = str(segment.get("speakerId") or "")
+                    try:
                         embedding = await self.speaker_model.extract(extraction_path, start_ms, end_ms)
                         registration = await to_thread_cancellation_barrier(
                             self.store.register_speaker_embedding,
@@ -1286,9 +1308,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         if profile_id and callable(save_preview):
                             preview_audio, preview_duration_ms = await asyncio.to_thread(
                                 voice_reference_wav_from_file,
-                                str(extraction_path),
-                                start_ms,
-                                end_ms,
+                                str(preview_path),
+                                preview_start_ms,
+                                preview_end_ms,
                             )
                             await to_thread_cancellation_barrier(
                                 save_preview,
@@ -1305,8 +1327,6 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 # A track-level decode failure cannot invalidate the transcript.
                 continue
             finally:
-                if temporary_wav is not None:
-                    temporary_wav.unlink(missing_ok=True)
                 if temporary_dir is not None:
                     shutil.rmtree(temporary_dir, ignore_errors=True)
 
@@ -1406,45 +1426,22 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if not candidates:
             raise ValueError("No retained speaker audio is available for local recognition.")
 
-        ffmpeg = require_media_tool("ffmpeg")
         observations: list[dict[str, Any]] = []
         temporary_dir = self._new_voice_reprocess_temp_dir()
         try:
-            for candidate in candidates:
-                temporary = temporary_dir / f"{uuid4().hex}.wav"
-                process = await asyncio.create_subprocess_exec(
-                    ffmpeg,
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-nostdin",
-                    "-ss",
-                    f"{candidate['startMs'] / 1000.0:.3f}",
-                    "-i",
-                    str(candidate["path"]),
-                    "-t",
-                    f"{candidate['durationMs'] / 1000.0:.3f}",
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-c:a",
-                    "pcm_s16le",
-                    "-f",
-                    "wav",
-                    "-y",
-                    str(temporary),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                    **hidden_subprocess_kwargs(),
-                )
-                _, stderr = await communicate_or_kill_on_cancel(process, max_stderr_bytes=64 * 1024)
-                if process.returncode != 0 or not temporary.is_file() or temporary.stat().st_size <= 44:
-                    reason = (stderr or b"").decode("utf-8", errors="replace")[-400:]
-                    raise RuntimeError(
-                        "A retained speaker sample could not be decoded" + (f": {reason}" if reason else ".")
+            clip_targets = [temporary_dir / f"{uuid4().hex}.wav" for _ in candidates]
+            await self._extract_pcm_clips(
+                [
+                    (
+                        candidate["path"],
+                        int(candidate["startMs"]),
+                        int(candidate["durationMs"]),
+                        target,
                     )
+                    for candidate, target in zip(candidates, clip_targets, strict=True)
+                ]
+            )
+            for candidate, temporary in zip(candidates, clip_targets, strict=True):
                 embedding = await self.speaker_model.extract(temporary, 0, int(candidate["durationMs"]))
                 observations.append(
                     {

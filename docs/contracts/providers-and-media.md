@@ -139,6 +139,13 @@ Validate accepted authentication with a real download before reporting sign-in r
 - Direct aiohttp provider calls created by the production controller share one
   `ProviderHttpTransport` on the owning asyncio event loop. Keep its bounded
   Happy-Eyeballs/DNS/connection pool and close it during backend shutdown.
+  Live Mic recording prewarms and renews unauthenticated empty `OPTIONS`
+  sockets for all HTTP STT upload routes (including regional Soniox async,
+  Mistral, AssemblyAI, Gemini STT, Gladia async, Smallest async, Modulate
+  async, Meta async, and configured Speechmatics batch endpoints) and cloud
+  post-processing routes (including Meta and OpenAI's loop-bound shared
+  `DefaultAsyncHttpxClient`, which keeps idle sockets for 120 s instead of
+  the SDK's five and also closes during backend shutdown).
   Diagnostics may retain only a bounded provider label, opaque flow id, hashed
   origin, connection/DNS outcome, chunk counts, and timings; never URL paths,
   queries, headers, filenames, request bodies, or transcripts. Once
@@ -348,6 +355,13 @@ Validate accepted authentication with a real download before reporting sign-in r
   finalization as close code 1006, while the explicit 30-second final-response
   timeout already bounds shutdown. The outer Modulate pipeline stop must remain
   longer than that provider timeout so its ErrorFrame and cleanup complete.
+- Once a streaming Live Mic provider has delivered its final text and stopped
+  its receive loop, hand the trailing WebSocket closing handshake to the
+  app-owned cleanup supervisor (`close_transport_in_background`) so `stop()`
+  does not hold back post-processing, deferred insertion, or the next dictation
+  for a remote close RTT or timeout. Standalone callers without a cleanup
+  supervisor and sealed shutdown paths continue to close inline, and backend
+  shutdown drains these background closes before closing the shared HTTP pool.
 - Live microphone post-processing is opt-in per session through the second
   hotkey. When active, suppress pipeline raw-text injection, wait for final STT
   text after stop, then route it to the explicitly selected cloud provider or

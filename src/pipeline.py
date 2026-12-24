@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import hashlib
+import importlib.util
 import math
 import os
 import re
@@ -245,23 +246,91 @@ def _rust_capture_wav_plan(
     }
 
 
-try:
-    from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+def _module_spec_available(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except Exception:
+        return False
 
-    HAS_SMART_TURN = True
-except ImportError:
-    LocalSmartTurnAnalyzerV3 = None
-    HAS_SMART_TURN = False
-    logger.debug("Optional Pipecat LocalSmartTurnAnalyzerV3 is not available")
 
-try:
-    from pipecat.audio.vad.silero import SileroVADAnalyzer
+_ANALYZER_IMPORT_LOCK = threading.Lock()
+_ONNXRUNTIME_SPEC_AVAILABLE = _module_spec_available("onnxruntime")
+HAS_SMART_TURN = _ONNXRUNTIME_SPEC_AVAILABLE and _module_spec_available(
+    "pipecat.audio.turn.smart_turn.local_smart_turn_v3"
+)
+HAS_SILERO_VAD = _ONNXRUNTIME_SPEC_AVAILABLE and _module_spec_available("pipecat.audio.vad.silero")
 
-    HAS_SILERO_VAD = True
-except Exception:
-    SileroVADAnalyzer = None
-    HAS_SILERO_VAD = False
-    logger.warning("Silero VAD not available; segmented STT may produce no transcripts")
+
+def _load_local_smart_turn_analyzer() -> Any | None:
+    """Import LocalSmartTurnAnalyzerV3 lazily after waking ONNX Runtime off the GIL."""
+
+    global HAS_SMART_TURN
+    if "LocalSmartTurnAnalyzerV3" in globals():
+        return globals()["LocalSmartTurnAnalyzerV3"]
+    with _ANALYZER_IMPORT_LOCK:
+        if "LocalSmartTurnAnalyzerV3" in globals():
+            return globals()["LocalSmartTurnAnalyzerV3"]
+        try:
+            from src.runtime.onnx_import import load_onnxruntime
+
+            load_onnxruntime()
+            from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import (
+                LocalSmartTurnAnalyzerV3 as analyzer_cls,
+            )
+
+            globals()["LocalSmartTurnAnalyzerV3"] = analyzer_cls
+            HAS_SMART_TURN = True
+            return analyzer_cls
+        except ImportError:
+            globals()["LocalSmartTurnAnalyzerV3"] = None
+            HAS_SMART_TURN = False
+            logger.debug("Optional Pipecat LocalSmartTurnAnalyzerV3 is not available")
+            return None
+
+
+def _load_silero_vad_analyzer() -> Any | None:
+    """Import SileroVADAnalyzer lazily after waking ONNX Runtime off the GIL."""
+
+    global HAS_SILERO_VAD
+    if "SileroVADAnalyzer" in globals():
+        return globals()["SileroVADAnalyzer"]
+    with _ANALYZER_IMPORT_LOCK:
+        if "SileroVADAnalyzer" in globals():
+            return globals()["SileroVADAnalyzer"]
+        try:
+            from src.runtime.onnx_import import load_onnxruntime
+
+            load_onnxruntime()
+            from pipecat.audio.vad.silero import SileroVADAnalyzer as analyzer_cls
+
+            globals()["SileroVADAnalyzer"] = analyzer_cls
+            HAS_SILERO_VAD = True
+            return analyzer_cls
+        except Exception:
+            globals()["SileroVADAnalyzer"] = None
+            HAS_SILERO_VAD = False
+            logger.warning("Silero VAD not available; segmented STT may produce no transcripts")
+            return None
+
+
+async def _load_live_analyzers(*, silero: bool, smart_turn: bool) -> None:
+    """Import what the recording needs on a thread. The first import takes most of a second."""
+    for needed, name, load in (
+        (silero, "SileroVADAnalyzer", _load_silero_vad_analyzer),
+        (smart_turn, "LocalSmartTurnAnalyzerV3", _load_local_smart_turn_analyzer),
+    ):
+        if needed and name not in globals():
+            # The construction that follows reports what is unavailable.
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(load)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SileroVADAnalyzer":
+        return _load_silero_vad_analyzer()
+    if name == "LocalSmartTurnAnalyzerV3":
+        return _load_local_smart_turn_analyzer()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ScriberPipeline(
@@ -791,6 +860,10 @@ class ScriberPipeline(
                         provider_replay=self.soniox_replay_url is not None,
                     )
 
+                    await _load_live_analyzers(
+                        silero=needs_vad or (Config.MIC_AUTO_STOP_ENABLED and self.on_silence_timeout is not None),
+                        smart_turn=uses_smart_turn,
+                    )
                     if needs_vad:
                         vad_analyzer = _create_vad_analyzer(
                             quiet_mic=(
@@ -1121,7 +1194,7 @@ class ScriberPipeline(
                                 websocket.state not in (State.OPEN, State.CLOSED)
                                 and (asyncio.get_running_loop().time() - wait_start) < 2.0
                             ):
-                                await asyncio.sleep(0.05)
+                                await asyncio.sleep(0.005)
 
                         if websocket and websocket.state is State.OPEN:
                             # Wait for any pending audio to be sent before requesting finalization
@@ -1138,7 +1211,7 @@ class ScriberPipeline(
                                         not audio_queue.empty()
                                         and (asyncio.get_running_loop().time() - drain_start) < 0.5
                                     ):
-                                        await asyncio.sleep(0.02)
+                                        await asyncio.sleep(0.005)
                                     if audio_queue.empty():
                                         logger.debug("Soniox audio queue drained successfully")
                                     else:

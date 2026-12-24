@@ -68,10 +68,17 @@ impl TrayStatusInner {
         true
     }
 
+    #[cfg(test)]
     fn finish(&mut self, owner: Owner) {
+        let _ = self.try_finish(owner);
+    }
+
+    fn try_finish(&mut self, owner: Owner) -> bool {
         if self.update_owner == Some(owner) {
             self.update_owner = None;
+            return true;
         }
+        false
     }
 
     pub(crate) fn accepts_update_status(&self, source: Owner, installing: bool) -> bool {
@@ -86,8 +93,12 @@ fn begin<R: Runtime>(app: &AppHandle<R>, owner: Owner) -> bool {
     let mut admitted = false;
     update_tray_status_for_app(app, |state| admitted = state.try_begin(owner));
     if admitted {
+        // Release any idle standby audio worker before download/install so the
+        // Windows updater never hits a locked audio sidecar binary.
+        let stopped =
+            crate::audio_sidecar_client::suspend_standby_audio_sidecar("desktopUpdateBegin");
         write_shell_log(&format!(
-            "desktop update installation admitted (mode=quiet, source={owner:?})"
+            "desktop update installation admitted (mode=quiet, source={owner:?}, stopped_standby={stopped})"
         ));
     }
     admitted
@@ -106,7 +117,11 @@ pub(crate) fn finish_desktop_update_install(app: AppHandle, window: WebviewWindo
 pub(crate) fn release_window(app: &AppHandle, label: &str) {
     if let Some(owner) = Owner::for_window(label) {
         if app.try_state::<TrayState>().is_some() {
-            update_tray_status_for_app(app, |state| state.finish(owner));
+            let mut released = false;
+            update_tray_status_for_app(app, |state| released = state.try_finish(owner));
+            if released {
+                crate::audio_sidecar_client::resume_standby_audio_sidecar();
+            }
         }
     }
 }
@@ -343,7 +358,11 @@ pub(crate) fn install_from_tray<R: Runtime>(app: &AppHandle<R>) {
         if let Err(reason) = install(&app).await {
             feedback(Feedback::Failed(reason));
         }
-        update_tray_status_for_app(&app, |state| state.finish(Owner::NativeTray));
+        let mut released = false;
+        update_tray_status_for_app(&app, |state| released = state.try_finish(Owner::NativeTray));
+        if released {
+            crate::audio_sidecar_client::resume_standby_audio_sidecar();
+        }
     });
 }
 

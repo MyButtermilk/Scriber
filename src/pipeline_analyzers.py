@@ -55,7 +55,9 @@ def _install_shared_silero_onnx_session() -> None:
         if _SHARED_SILERO_INSTALLED:
             return
         try:
-            import onnxruntime
+            from src.runtime.onnx_import import load_onnxruntime
+
+            onnxruntime = load_onnxruntime()
             from pipecat.audio.vad.silero import SileroOnnxModel
         except Exception:
             return
@@ -120,9 +122,54 @@ def _pl() -> Any:
     return sys.modules["src.pipeline"]
 
 
+def _silero_vad_available() -> bool:
+    pipeline_mod = _pl()
+    if not pipeline_mod.HAS_SILERO_VAD:
+        return False
+    mod_dict = vars(pipeline_mod)
+    if "SileroVADAnalyzer" in mod_dict:
+        return mod_dict["SileroVADAnalyzer"] is not None
+    return True
+
+
+def _smart_turn_available() -> bool:
+    pipeline_mod = _pl()
+    if not pipeline_mod.HAS_SMART_TURN:
+        return False
+    mod_dict = vars(pipeline_mod)
+    if "LocalSmartTurnAnalyzerV3" in mod_dict:
+        return mod_dict["LocalSmartTurnAnalyzerV3"] is not None
+    return True
+
+
+def _resolve_silero_vad_class() -> Any | None:
+    pipeline_mod = _pl()
+    if not pipeline_mod.HAS_SILERO_VAD:
+        return None
+    mod_dict = vars(pipeline_mod)
+    if "SileroVADAnalyzer" in mod_dict:
+        return mod_dict["SileroVADAnalyzer"]
+    loader = getattr(pipeline_mod, "_load_silero_vad_analyzer", None)
+    return loader() if callable(loader) else getattr(pipeline_mod, "SileroVADAnalyzer", None)
+
+
+def _resolve_local_smart_turn_class() -> Any | None:
+    pipeline_mod = _pl()
+    if not pipeline_mod.HAS_SMART_TURN:
+        return None
+    mod_dict = vars(pipeline_mod)
+    if "LocalSmartTurnAnalyzerV3" in mod_dict:
+        return mod_dict["LocalSmartTurnAnalyzerV3"]
+    loader = getattr(pipeline_mod, "_load_local_smart_turn_analyzer", None)
+    return loader() if callable(loader) else getattr(pipeline_mod, "LocalSmartTurnAnalyzerV3", None)
+
+
 def _create_local_smart_turn_analyzer(**kwargs: Any) -> Any:
     """Create SmartTurn with Scriber's compact-NumPy matrix acceleration."""
 
+    analyzer_cls = _resolve_local_smart_turn_class()
+    if analyzer_cls is None:
+        raise RuntimeError("LocalSmartTurnAnalyzerV3 is unavailable")
     try:
         install_smart_turn_mel_acceleration()
     except Exception as exc:
@@ -132,7 +179,7 @@ def _create_local_smart_turn_analyzer(**kwargs: Any) -> Any:
             "SmartTurn mel acceleration unavailable; using NumPy fallback: {}",
             type(exc).__name__,
         )
-    return _pl().LocalSmartTurnAnalyzerV3(**kwargs)
+    return analyzer_cls(**kwargs)
 
 
 try:
@@ -261,15 +308,8 @@ class _AnalyzerCache:
         with cls._lock:
             vad_generation = cls._vad_generation
             smart_turn_generation = cls._smart_turn_generation
-            needs_vad = bool(
-                include_vad and _pl().HAS_SILERO_VAD and _pl().SileroVADAnalyzer and cls._vad_analyzer is None
-            )
-            needs_smart_turn = bool(
-                include_smart_turn
-                and _pl().HAS_SMART_TURN
-                and _pl().LocalSmartTurnAnalyzerV3
-                and cls._smart_turn_analyzer is None
-            )
+            needs_vad = bool(include_vad and _silero_vad_available() and cls._vad_analyzer is None)
+            needs_smart_turn = bool(include_smart_turn and _smart_turn_available() and cls._smart_turn_analyzer is None)
 
         # Model construction stays outside the lock. A hotkey arriving during
         # background refill creates its own session instance instead of waiting
@@ -277,10 +317,12 @@ class _AnalyzerCache:
         vad_analyzer = None
         smart_turn_analyzer = None
         if needs_vad:
-            logger.info("Prewarming one-shot Silero VAD analyzer")
-            _install_shared_silero_onnx_session()
-            vad_analyzer = _pl().SileroVADAnalyzer()
-        if needs_smart_turn:
+            vad_cls = _resolve_silero_vad_class()
+            if vad_cls is not None:
+                logger.info("Prewarming one-shot Silero VAD analyzer")
+                _install_shared_silero_onnx_session()
+                vad_analyzer = vad_cls()
+        if needs_smart_turn and _resolve_local_smart_turn_class() is not None:
             logger.info("Prewarming one-shot SmartTurn V3 analyzer")
             smart_turn_analyzer = _create_local_smart_turn_analyzer()
 
@@ -318,15 +360,8 @@ class _AnalyzerCache:
     ) -> bool:
         """Refill empty warm slots on a daemon thread after session teardown."""
         with cls._lock:
-            needs_vad = bool(
-                include_vad and _pl().HAS_SILERO_VAD and _pl().SileroVADAnalyzer and cls._vad_analyzer is None
-            )
-            needs_smart_turn = bool(
-                include_smart_turn
-                and _pl().HAS_SMART_TURN
-                and _pl().LocalSmartTurnAnalyzerV3
-                and cls._smart_turn_analyzer is None
-            )
+            needs_vad = bool(include_vad and _silero_vad_available() and cls._vad_analyzer is None)
+            needs_smart_turn = bool(include_smart_turn and _smart_turn_available() and cls._smart_turn_analyzer is None)
             if cls._refill_in_progress or not (needs_vad or needs_smart_turn):
                 return False
             cls._refill_in_progress = True
@@ -359,7 +394,8 @@ class _AnalyzerCache:
     @classmethod
     def acquire_vad_analyzer(cls):
         """Claim a prewarmed Silero analyzer or create a fresh session instance."""
-        if not _pl().HAS_SILERO_VAD or not _pl().SileroVADAnalyzer:
+        vad_cls = _resolve_silero_vad_class()
+        if vad_cls is None:
             return None
         with cls._lock:
             analyzer = cls._vad_analyzer
@@ -371,12 +407,12 @@ class _AnalyzerCache:
             return analyzer
         logger.info("Initializing per-session Silero VAD analyzer")
         _install_shared_silero_onnx_session()
-        return _pl().SileroVADAnalyzer()
+        return vad_cls()
 
     @classmethod
     def acquire_smart_turn_analyzer(cls):
         """Claim a prewarmed SmartTurn analyzer or create a fresh session instance."""
-        if not _pl().HAS_SMART_TURN or not _pl().LocalSmartTurnAnalyzerV3:
+        if _resolve_local_smart_turn_class() is None:
             return None
         with cls._lock:
             analyzer = cls._smart_turn_analyzer
@@ -517,7 +553,7 @@ def _live_analyzer_diagnostics(
     """Return explicit, structured analyzer state for support diagnostics."""
     return {
         "sileroVadSettingEnabled": bool(Config.SEGMENT_SPEECH_WITH_VAD),
-        "sileroVadAvailable": bool(_pl().HAS_SILERO_VAD and _pl().SileroVADAnalyzer is not None),
+        "sileroVadAvailable": _silero_vad_available(),
         "sileroVadAttached": vad_processor is not None,
         "sileroVadEffectiveEnabled": bool(Config.SEGMENT_SPEECH_WITH_VAD and not native_realtime_provider),
         "sileroSuppressedForNativeRealtime": bool(Config.SEGMENT_SPEECH_WITH_VAD and native_realtime_provider),

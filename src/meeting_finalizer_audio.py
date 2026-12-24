@@ -31,12 +31,12 @@ from src.runtime.ffmpeg_commands import (
     lossless_flac_track_args,
     meeting_opus_playback_args,
     mp3_transcode_args,
-    wav_pcm_transcode_args,
     webm_opus_transcode_args,
 )
 
 # A full PCM copy needs 115 MB for an hour. This leaves ample room for a second one.
 _PARALLEL_TRACKS_FREE_BYTES = 4 * 1024**3
+_CLIPS_PER_FFMPEG = 16
 
 if TYPE_CHECKING:
     from src.data.meeting_store import MeetingStore
@@ -532,33 +532,32 @@ class _MeetingFinalizerAudioMixin:
         )
         return {source: track}
 
-    async def _materialize_pcm_wav(self, source_path: Path, destination: Path) -> Path:
-        """Create a task-scoped canonical WAV for a WAV-only optional consumer."""
+    async def _extract_pcm_clips(self, clips: list[tuple[Path, int, int, Path]]) -> None:
+        """Decode ``(source, start_ms, duration_ms, target)`` clips to canonical WAV files.
+
+        A clip that starts behind the end of its source leaves a WAV without samples.
+        """
         ffmpeg = _mf().require_media_tool("ffmpeg")
-        temporary = destination.with_name(f".{destination.stem}.{uuid4().hex}.partial{destination.suffix}")
-        process = await asyncio.create_subprocess_exec(
-            *wav_pcm_transcode_args(ffmpeg, source_path, temporary),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            **_mf().hidden_subprocess_kwargs(),
-        )
-        replaced = False
-        try:
-            _, stderr = await _mf().communicate_or_kill_on_cancel(
-                process,
-                max_stderr_bytes=1024 * 1024,
+        for offset in range(0, len(clips), _CLIPS_PER_FFMPEG):
+            batch = clips[offset : offset + _CLIPS_PER_FFMPEG]
+            args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+            for source, start_ms, duration_ms, _target in batch:
+                args += ["-ss", f"{start_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}", "-i", str(source)]
+            for index, (*_, target) in enumerate(batch):
+                args += ["-map", f"{index}:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"]
+                args += ["-f", "wav", str(target)]
+            process = await asyncio.create_subprocess_exec(
+                *args,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                **_mf().hidden_subprocess_kwargs(),
             )
-            if process.returncode != 0 or not temporary.is_file():
-                reason = (stderr or b"").decode("utf-8", errors="replace")[-800:]
-                raise RuntimeError(f"Meeting PCM working derivative failed: {reason}")
-            await asyncio.to_thread(self._pcm_wav_fingerprint, temporary)
-            temporary.replace(destination)
-            replaced = True
-            return destination
-        except BaseException:
-            if not replaced:
-                temporary.unlink(missing_ok=True)
-            raise
+            _, stderr = await _mf().communicate_or_kill_on_cancel(process, max_stderr_bytes=64 * 1024)
+            if process.returncode != 0 or not all(target.is_file() for *_, target in batch):
+                reason = (stderr or b"").decode("utf-8", errors="replace")[-400:]
+                raise RuntimeError(
+                    "A retained speaker sample could not be decoded" + (f": {reason}" if reason else ".")
+                )
 
     async def _coerce_prepared_track(
         self,

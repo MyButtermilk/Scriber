@@ -3,6 +3,7 @@ import json
 import math
 import struct
 import subprocess
+import tracemalloc
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -448,3 +449,47 @@ async def test_packet_copy_source_clock_pulse_offset_within_declared_tolerance(t
     error_ms = abs(target_onset + window.start_ms - source_onset)
     record_property("packet_copy_source_clock_error_ms", round(error_ms, 4))
     assert error_ms <= audio.AudioPart(target, 1, 1).timestamp_tolerance_ms
+
+
+@pytest.mark.asyncio
+async def test_mp3_frame_index_matches_ffprobe_and_fails_closed_on_corrupt_bytes(monkeypatch, recording, tmp_path):
+    ffprobe_result = probe_audio_input_file(recording)
+    scanned = audio._scan_mp3_frames(recording)
+    assert scanned is not None
+    fast_probe = scanned.to_probe()
+    assert fast_probe.audio_format == ffprobe_result.audio_format
+    assert fast_probe.duration_ms == ffprobe_result.duration_ms
+    assert fast_probe.sample_rate == ffprobe_result.sample_rate
+    assert fast_probe.channels == ffprobe_result.channels
+    assert fast_probe.byte_length == ffprobe_result.byte_length
+
+    # Trailing non-MP3 bytes must fail closed to None so ffprobe stays authoritative.
+    corrupted = tmp_path / "trailing.mp3"
+    corrupted.write_bytes(recording.read_bytes() + b"JUNK")
+    assert audio._scan_mp3_frames(corrupted) is None
+
+    # Manifest planned with the frame index must match the ffmpeg-copy fallback exactly.
+    maximum = recording.stat().st_size // 3
+    fast_manifest = await audio.plan_mp3_audio_parts(recording, max_audio_bytes=maximum)
+    monkeypatch.setattr(audio, "_scan_mp3_frames", lambda _path: None)
+    fallback_manifest = await audio.plan_mp3_audio_parts(recording, max_audio_bytes=maximum)
+    assert fast_manifest == fallback_manifest
+
+
+def test_the_frame_index_of_a_long_recording_stays_small(tmp_path):
+    # MPEG-2 Layer III, 64 kbit/s, 24 kHz: 192 bytes for every 24 ms.
+    frame = b"\xff\xf3\x84\xc4" + bytes(188)
+    long_recording = tmp_path / "long.mp3"
+    long_recording.write_bytes(frame * 100_000)
+    tracemalloc.start()
+    try:
+        scanned = audio._scan_mp3_frames(long_recording)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert scanned is not None and scanned.duration_ms == 2_400_000
+    assert peak < 2_000_000
+    assert scanned.window_estimate(24, 48) == (2 * 192, 48)
+    assert scanned.window_estimate(2_399_990, 9_999_999) == (192, 24)
+    # The recording can be replaced at once, also on Windows.
+    long_recording.unlink()

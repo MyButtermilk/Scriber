@@ -385,3 +385,75 @@ def test_backend_runtime_has_no_nltk_punkt_build_inputs() -> None:
         assert "punkt" not in text.lower()
     assert not (REPO_ROOT / "packaging" / "nltk-punkt-tab-lock-v1.json").exists()
     assert not (REPO_ROOT / "scripts" / "prepare_nltk_punkt_data.py").exists()
+
+
+def test_application_layer_rejects_same_length_tampering_in_parallel_hash_pass(tmp_path: Path) -> None:
+    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+    runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
+    target = runtime_root / "app" / "src" / "web_api.py"
+    original = target.read_bytes()
+    flipped = bytes([original[0] ^ 0x01]) + original[1:]
+    assert len(flipped) == len(original)
+    target.write_bytes(flipped)
+
+    with pytest.raises(LayerValidationError, match="checksum mismatch"):
+        validate_application_layer(runtime_root, runtime_manifest)
+
+
+def test_application_layer_rejects_missing_file_in_scandir_validation(tmp_path: Path) -> None:
+    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+    runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
+    (runtime_root / "app" / "src" / "web_api.py").unlink()
+
+    with pytest.raises(LayerValidationError, match="missing"):
+        validate_application_layer(runtime_root, runtime_manifest)
+
+
+def test_startup_mimetypes_warmup_matches_synchronous_init() -> None:
+    from backend_runtime.startup_warmups import start_startup_warmups, wait_for_mimetypes_warmup
+
+    code = (
+        "import hashlib, json, mimetypes; "
+        "mimetypes.init(); "
+        "print(hashlib.sha256(json.dumps(sorted(mimetypes.types_map.items())).encode()).hexdigest())"
+    )
+    baseline = subprocess.check_output([sys.executable, "-c", code], text=True).strip()
+
+    warm_code = (
+        "import hashlib, json, mimetypes; "
+        "from backend_runtime.startup_warmups import start_startup_warmups, wait_for_mimetypes_warmup; "
+        "start_startup_warmups(); wait_for_mimetypes_warmup(); "
+        "print(hashlib.sha256(json.dumps(sorted(mimetypes.types_map.items())).encode()).hexdigest())"
+    )
+    warmed = subprocess.check_output([sys.executable, "-c", warm_code], cwd=REPO_ROOT, text=True).strip()
+    assert warmed == baseline
+    # In-process idempotent check.
+    start_startup_warmups()
+    wait_for_mimetypes_warmup()
+
+
+def _backend_runtime_imports(path: Path) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module == "backend_runtime":
+            found.update(f"backend_runtime.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+    return {name for name in found if name.startswith("backend_runtime.")}
+
+
+def test_the_application_imports_only_what_the_frozen_runtime_contains() -> None:
+    """PyInstaller freezes the launcher as the entry script. No module can import it by name."""
+    frozen: set[str] = set()
+    pending = {"backend_runtime.launcher"}
+    while pending:
+        module = pending.pop()
+        reached = _backend_runtime_imports(REPO_ROOT / (module.replace(".", "/") + ".py"))
+        pending |= reached - frozen
+        frozen |= reached
+    assert "backend_runtime.launcher" not in frozen
+    used = set().union(*(_backend_runtime_imports(path) for path in (REPO_ROOT / "src").rglob("*.py")))
+    assert "backend_runtime.startup_warmups" in used
+    assert used <= frozen

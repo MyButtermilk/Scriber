@@ -46,6 +46,8 @@ from src.core.provider_errors import ProviderTransportError, provider_transport_
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 MODULATE_BATCH_MODEL = "velma-2-stt-batch"
 MODULATE_STREAMING_MODEL = "velma-2-stt-streaming"
@@ -282,6 +284,10 @@ class ModulateRealtimeSTTService(FrameProcessor):
             minimum=2.0,
             maximum=120.0,
         )
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
 
     @staticmethod
     def _elapsed_ms(started_at: float | None, *, now: float) -> float | None:
@@ -699,24 +705,30 @@ class ModulateRealtimeSTTService(FrameProcessor):
                     if task and task is not asyncio.current_task() and not task.done():
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
-                    if ws and not ws.closed:
+                    owned_session, self._owned_session = self._owned_session, None
+                    api_key = self._api_key
+
+                    async def _close_handles() -> None:
                         try:
-                            await ws.close()
-                        except asyncio.CancelledError:
-                            raise
+                            if ws and not ws.closed:
+                                await ws.close()
                         except Exception as exc:
-                            logger.debug(
-                                f"Modulate websocket cleanup warning: {redact_modulate_error(exc, self._api_key)}"
-                            )
-                    if self._owned_session and not self._owned_session.closed:
-                        try:
-                            await self._owned_session.close()
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            logger.debug(
-                                f"Modulate session cleanup warning: {redact_modulate_error(exc, self._api_key)}"
-                            )
+                            logger.debug(f"Modulate websocket cleanup warning: {redact_modulate_error(exc, api_key)}")
+                        finally:
+                            if owned_session and not owned_session.closed:
+                                try:
+                                    await owned_session.close()
+                                except Exception as exc:
+                                    logger.debug(
+                                        f"Modulate session cleanup warning: {redact_modulate_error(exc, api_key)}"
+                                    )
+
+                    if (ws and not ws.closed) or (owned_session and not owned_session.closed):
+                        await close_transport_in_background(
+                            _close_handles,
+                            self._cleanup_tasks,
+                            name="modulate_realtime_ws_close",
+                        )
                 finally:
                     self._receive_task = None
                     self._ws = None

@@ -32,9 +32,12 @@ from src.core.provider_errors import provider_transport_error, provider_user_err
 from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _SMALLEST_PULSE_HTTP_URL = "https://api.smallest.ai/waves/v1/pulse/get_text"
 _SMALLEST_PULSE_WS_URL = "wss://api.smallest.ai/waves/v1/pulse/get_text"
+_BROKEN_CLOSE_DRAIN_SECONDS = 1.0
 _SMALLEST_DEFAULT_LANGUAGE = "multi-eu"
 _MAX_KEYWORDS = 100
 
@@ -210,6 +213,11 @@ class SmallestRealtimeSTTService(FrameProcessor):
         self._connect_failed = False
         self._unconfirmed_speech = False
         self._lost_speech = False
+        self._audio_since_final = False
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
 
     def _ws_url(self) -> str:
         params = {
@@ -334,7 +342,7 @@ class SmallestRealtimeSTTService(FrameProcessor):
 
         text = str(payload.get("transcript") or payload.get("transcription") or "").strip()
         if payload.get("is_final") or payload.get("is_last"):
-            self._unconfirmed_speech = False
+            self._unconfirmed_speech = self._audio_since_final = False
         elif text:
             self._unconfirmed_speech = True
         if text:
@@ -370,8 +378,10 @@ class SmallestRealtimeSTTService(FrameProcessor):
 
         task = self._receive_task
         if wait_for_last and task and not task.done():
+            # A connection that no longer sends can still hold the last answer.
+            timeout = 15.0 if self._close_sent else _BROKEN_CLOSE_DRAIN_SECONDS
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=15.0)
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
             except TimeoutError:
                 logger.warning("Timed out waiting for Smallest AI final realtime transcript")
             except asyncio.CancelledError:
@@ -381,11 +391,30 @@ class SmallestRealtimeSTTService(FrameProcessor):
                     "Smallest AI receive task warning (error_type={})",
                     type(exc).__name__,
                 )
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._receive_task = None
+        if ws and not self._close_sent and self._audio_since_final:
+            self._lost_speech = True
 
-        if ws and not ws.closed:
-            await ws.close()
-        if self._owned_session and not self._owned_session.closed:
-            await self._owned_session.close()
+        ws, self._ws = self._ws, None
+        owned_session, self._owned_session = self._owned_session, None
+
+        async def _close_handles() -> None:
+            try:
+                if ws and not ws.closed:
+                    await ws.close()
+            finally:
+                if owned_session and not owned_session.closed:
+                    await owned_session.close()
+
+        if (ws and not ws.closed) or (owned_session and not owned_session.closed):
+            await close_transport_in_background(
+                _close_handles,
+                self._cleanup_tasks,
+                name="smallest_realtime_ws_close",
+            )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -400,6 +429,7 @@ class SmallestRealtimeSTTService(FrameProcessor):
                 self._sample_rate = int(frame.sample_rate or self._sample_rate)
             if frame.audio and await self._ensure_connected(direction):
                 try:
+                    self._audio_since_final = True
                     await self._ws.send_bytes(frame.audio)  # type: ignore[union-attr]
                 except Exception as exc:
                     info = provider_user_error("smallest", exc)

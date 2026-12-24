@@ -200,6 +200,54 @@ workstation. Compare the columns, not the absolute values. Dictation used a loca
 - Not adopted: AVX-512 for echo cancellation (no gain), fewer worker threads for it (better mean,
   worse 99th percentile) and permanent `content-visibility` (shifts text and slows the first scroll).
 
+**Third round (2026-12-24).** Dictation, start, quit, long files and disk space. Alternating runs
+on the same Windows 11 workstation, using synthetic capture (no microphone or camera opened).
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Rust audio worker `captureStart`, warm cache median of 7 | 89.1 ms | 1.3 ms |
+| Rust audio worker `prewarmStart`, warm cache median of 7 | 106.0 ms | 29.5 ms |
+| First cold `captureStart` before OS/EDR cache, one run | 1,083.7 ms | 1.0 ms |
+| Streaming stop after final text (120 ms close RTT, median of 7): Modulate / Smallest / Soniox / Gemini | 123.9 / 124.0 / 124.0 / 140.0 ms | 0.3 / 0.2 / 0.3 / 15.0 ms |
+| HTTP upload after stop with 50 ms WAN RTT TLS 1.3 (cold vs prewarmed socket, median of 7) | 155.1 ms | 63.2 ms |
+| Decode 12 speaker clips from a 3-hour meeting FLAC (wall / temp disk) | 1,186 ms / 345.6 MB | 156 ms / 2.56 MB |
+| Reprocess 12 retained speaker clips (12 serial vs 1 batched FFmpeg) | 561 ms | 157 ms |
+| Plan the 31 parts of a 3-hour MP3 (61 vs 30 subprocesses), two runs each | 11.3 / 12.3 s | 4.4 / 4.4 s |
+| Check 214 application files at start, median of 12 | 149 ms | 29 ms |
+| First load of the dictation pipeline without ONNX Runtime, median of 5 (time / memory) | 1,926 ms / 52 MB | 1,121 ms / 35 MB |
+| aiohttp cleanup with one open window and an 8 s limit, one run | 17.1 s | 2 ms |
+| Synthetic database with 250 MB of deleted rows, one run | 625 MB | 375 MB after 5.5 s |
+
+- The Tauri shell keeps one idle `scriber-audio-sidecar --stdio` standby worker ready without
+  sending any audio command (~1.94 MB private bytes, 0% CPU, exits with code 0 on `stdin` EOF).
+  Updates, quit, exit, restart, crashed standby workers, path changes, and lifecycle-epoch races
+  are covered in `audio_sidecar_client_test.rs`. Not tested with physical WASAPI hardware or the
+  installed app.
+- Streaming providers (Soniox, OpenAI, ElevenLabs, Deepgram, AssemblyAI, Gladia, Modulate,
+  Smallest, Gemini, Meta) hand their post-final WebSocket close handshake to the app cleanup
+  supervisor instead of delaying post-processing or deferred insertion for a remote close RTT
+  (or up to 2–30 s on a stalled close). Shutdown drains all pending closes before closing the
+  shared HTTP transport. Measured with local fake WebSockets, not real provider connections.
+- Unauthenticated empty `OPTIONS` prewarming and keep-warm renewal now cover the remaining HTTP
+  STT routes (regional Soniox async, Mistral, AssemblyAI, Gemini STT, Gladia async, Smallest
+  async, Modulate async, Meta async, configured Speechmatics batch) plus Meta and OpenAI
+  post-processing; OpenAI SDK calls reuse one loop-bound `DefaultAsyncHttpxClient` pool across
+  dictations, keep idle sockets for 120 s and close it at shutdown. Measured with a local TLS 1.3 server behind a 50 ms RTT
+  proxy, not real provider endpoints.
+- Speaker recognition after a meeting decodes only the clips it needs, up to 16 per FFmpeg call,
+  instead of a whole track. The decoded samples are identical.
+- Splitting a long MP3 reads its frame headers once and asks FFmpeg only near a limit or when a
+  frame looks unusual. The planned parts are identical.
+- The production limit for open windows at quit was aiohttp's 60 s. The shell ends the backend
+  after 6 s, before its databases were closed. Now each window gets a close message first.
+- The rebuild of the database blocks writers for about 4 of its 5.5 s, readers for at most 1 ms.
+  It therefore waits for five minutes without input or active work. After 80 killed writers and
+  rebuilds the database was intact.
+- Not adopted: streaming meeting tracks straight into FLAC (0.9 s of a background step per
+  30 minutes, for 230 more lines), batched writes for meeting imports (11 percent) and patching
+  single rows into the cached history (copies the sort order of the server into the browser and
+  only helps after scrolling through several pages; not measured).
+
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
 scale, best of three:

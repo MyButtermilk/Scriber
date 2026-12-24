@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 from typing import Any
@@ -34,6 +35,8 @@ from src.pipeline_processors import (
     _provider_commit_results,
 )
 from src.runtime.env_values import env_float
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.soniox_region import soniox_realtime_websocket_url, soniox_rest_api_base_url
 
 _GROQ_OPENAI_V1_BASE_URL = "https://api.groq.com/openai/v1"
@@ -457,12 +460,28 @@ class _ScriberPipelineSttFactoryMixin:
             class ScriberElevenLabsRealtimeSTTService(realtime_cls):
                 # The server answers every commit with one committed_transcript.
                 reports_provider_commit_results = True
+                _cleanup_tasks: AsyncTaskSupervisor | None = None
+
+                def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+                    self._cleanup_tasks = cleanup_tasks
 
                 async def _on_committed_transcript(self, data):
                     try:
                         await super()._on_committed_transcript(data)
                     finally:
                         _provider_commit_results(self).settle()
+
+                async def _disconnect_websocket(self):
+                    websocket, self._websocket = self._websocket, None
+                    try:
+                        if websocket is not None:
+                            await close_transport_in_background(
+                                websocket.close,
+                                self._cleanup_tasks,
+                                name="elevenlabs_realtime_ws_close",
+                            )
+                    finally:
+                        await self._call_event_handler("on_disconnected")
 
             return ScriberElevenLabsRealtimeSTTService(
                 **_filter_supported_kwargs(
@@ -517,8 +536,19 @@ class _ScriberPipelineSttFactoryMixin:
 
             pipeline_ref = self
 
+            close_stream_cls = getattr(module, "ListenV1CloseStream", None)
+
             class ScriberDeepgramSTTService(DeepgramSTTService):
                 reports_provider_commit_results = True
+                _cleanup_tasks: AsyncTaskSupervisor | None = None
+                _scriber_disconnecting: bool = False
+
+                def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+                    self._cleanup_tasks = cleanup_tasks
+
+                async def _connect(self):
+                    self._scriber_disconnecting = False
+                    await super()._connect()
 
                 async def push_error(self, error_msg: str, exception=None, fatal: bool = False, **kwargs):
                     safe_error = _redact_provider_error_text(error_msg)
@@ -532,10 +562,38 @@ class _ScriberPipelineSttFactoryMixin:
                     )
 
                 async def _on_message(self, message):
+                    if self._scriber_disconnecting:
+                        return
                     await super()._on_message(message)
                     # Deepgram answers each Finalize with one from_finalize result.
                     if getattr(message, "is_final", False) and getattr(message, "from_finalize", False):
                         _provider_commit_results(self).settle()
+
+                async def _disconnect(self):
+                    if not self._connection_task:
+                        return
+                    self._scriber_disconnecting = True
+                    if self._cleanup_tasks is None:
+                        await super()._disconnect()
+                        return
+                    connection, self._connection = self._connection, None
+                    connection_task, self._connection_task = self._connection_task, None
+
+                    async def _finish_disconnect() -> None:
+                        try:
+                            if connection is not None and close_stream_cls is not None:
+                                with contextlib.suppress(Exception):
+                                    await connection.send_close_stream(close_stream_cls(type="CloseStream"))
+                        finally:
+                            connection_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await connection_task
+
+                    await close_transport_in_background(
+                        _finish_disconnect,
+                        self._cleanup_tasks,
+                        name="deepgram_realtime_ws_close",
+                    )
 
             return ScriberDeepgramSTTService(
                 api_key=_get_api_key("deepgram"),
@@ -584,6 +642,10 @@ class _ScriberPipelineSttFactoryMixin:
             class ScriberOpenAIRealtimeSTTService(OpenAIRealtimeSTTService):
                 # Every commit ends in exactly one completed or failed event.
                 reports_provider_commit_results = True
+                _cleanup_tasks: AsyncTaskSupervisor | None = None
+
+                def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+                    self._cleanup_tasks = cleanup_tasks
 
                 async def _handle_transcription_completed(self, evt):
                     try:
@@ -596,6 +658,19 @@ class _ScriberPipelineSttFactoryMixin:
                         await super()._handle_transcription_failed(evt)
                     finally:
                         _provider_commit_results(self).settle()
+
+                async def _disconnect_websocket(self):
+                    self._session_ready = False
+                    websocket, self._websocket = self._websocket, None
+                    try:
+                        if websocket is not None:
+                            await close_transport_in_background(
+                                websocket.close,
+                                self._cleanup_tasks,
+                                name="openai_realtime_ws_close",
+                            )
+                    finally:
+                        await self._call_event_handler("on_disconnected")
 
             return ScriberOpenAIRealtimeSTTService(
                 api_key=_get_api_key("openai"),
@@ -705,6 +780,23 @@ class _ScriberPipelineSttFactoryMixin:
                 raise ValueError("Gladia API Key is missing.")
 
             class ScriberGladiaSTTService(GladiaSTTService):
+                _cleanup_tasks: AsyncTaskSupervisor | None = None
+
+                def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+                    self._cleanup_tasks = cleanup_tasks
+
+                async def _disconnect_websocket(self):
+                    websocket, self._websocket = self._websocket, None
+                    try:
+                        if websocket is not None:
+                            await close_transport_in_background(
+                                websocket.close,
+                                self._cleanup_tasks,
+                                name="gladia_realtime_ws_close",
+                            )
+                    finally:
+                        await self._call_event_handler("on_disconnected")
+
                 async def stop(self, frame: EndFrame):
                     await STTService.stop(self, frame)
                     # After stop_recording Gladia finalizes the remaining audio,

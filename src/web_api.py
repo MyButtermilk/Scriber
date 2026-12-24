@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import importlib
 import json as json
 import os
@@ -89,7 +88,6 @@ from src.runtime.audio_admission import AudioAdmissionOwner as AudioAdmissionOwn
 from src.runtime.cancellation import await_with_delayed_cancellation, remove_tree_if_exists as remove_tree_if_exists
 from src.runtime.env_values import env_float, env_int
 from src.runtime.media_tools import find_media_tool as find_media_tool, require_media_tool as require_media_tool
-from src.runtime.onnx_import import load_onnxruntime
 from src.runtime.paths import (
     data_dir,
     downloads_dir,
@@ -323,9 +321,6 @@ def _load_scriber_pipeline_runtime() -> Any:
         return ScriberPipeline
     with _pipeline_runtime_import_lock:
         if ScriberPipeline is None:
-            # Without it the pipeline import below still decides what is missing.
-            with contextlib.suppress(ImportError):
-                load_onnxruntime()
             from src.pipeline import (
                 ScriberPipeline as pipeline_class,
                 _AnalyzerCache,

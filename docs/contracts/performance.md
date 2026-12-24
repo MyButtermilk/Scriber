@@ -35,6 +35,18 @@ Already implemented and should not be regressed:
 - The frozen launcher redirects bytecode of the application layer to
   `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
   `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
+  Application-layer verification scans `backend/app` in one `os.scandir` pass,
+  rejecting symlinks and reparse points, hashes verified files across up to four
+  worker threads, and overlaps `platform.uname()` and `mimetypes.init()` with
+  validation before joining `mimetypes` ahead of `aiohttp.web_fileresponse`.
+  `enforce_runtime_policy_if_configured()` skips re-hashing `python315.dll` only
+  when `validate_packaged_runtime_policy()` already validated the same manifest
+  and supervisor environment in the current process.
+- Return free database pages with SQLite's own `VACUUM`, never by replacing the
+  file. It blocks writers for seconds, so run it only for large gains, without
+  active work and after five minutes without input, and stop when that changes.
+- The WebSocket route closes its connections on shutdown. Otherwise aiohttp waits
+  for the open window until the shell kills the backend before its stores close.
 - `hot_path_metrics` stores one offset per marker. The API still returns every
   pair; do not persist the expanded pairs again.
 - History and search lists must not read transcript bodies. Select the page from
@@ -45,6 +57,10 @@ Already implemented and should not be regressed:
 - Renew prewarmed provider sockets at three quarters of the pool keep-alive, only
   while a dictation records. Use the empty, unauthenticated OPTIONS request, stop
   before provider finalization, and wait a full interval after a failed renewal.
+  A configured endpoint can hold secrets in its address: prewarm only its host,
+  skip it when it carries a user name or password, and send no cookies.
+- Give the close of a streaming socket one total limit. aiohttp starts its own
+  limit again with every frame that arrives.
 - Start child processes that belong to a running dictation outside the event loop.
   The capture-time encoder owns its FFmpeg launch and pipes on one thread per
   recording. The loop only appends PCM to a bounded queue. That thread reaps its
@@ -57,7 +73,10 @@ Already implemented and should not be regressed:
   exact name and age, during startup maintenance and after a recording.
 - Do not write Pipecat's DEBUG records or a third copy of the log during normal
   use. An explicit `SCRIBER_LOG_LEVEL` restores both.
-- Cached VAD/analyzer setup.
+- Cached VAD/analyzer setup. Keep `SileroVADAnalyzer`, `LocalSmartTurnAnalyzerV3`,
+  and `onnxruntime` lazy in `src/pipeline.py` so cloud-only live dictation and
+  Always-On warmup do not load ONNX Runtime or wake the discrete GPU unless VAD,
+  Smart Turn, local ASR, or Voice Library is actually requested.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.
 - Live Mic teardown shuts down session VAD executors and breaks processor links.
@@ -227,7 +246,9 @@ Already implemented and should not be regressed:
 - Long Meeting analysis is chunk-budgeted, concurrency-limited, hierarchically
   reduced, and persistently cached. Meeting finalization renews its durable
   lease, applies duration-scaled provider budgets, and deduplicates cross-track
-  echo with a timeline sweep instead of all mic-by-system pairs.
+  echo with a timeline sweep instead of all mic-by-system pairs. Voice Library
+  clips are decoded in batches; never decode a whole track for them. One clip
+  without samples must not cost the other speakers of its track.
 - Coalesced `history_updated` events.
 - Live Meeting `meeting_segment` merges are linear: one scan plus binary-search
   insertion, with the stable full sort only for unsorted input or comparator
@@ -252,7 +273,10 @@ Already implemented and should not be regressed:
 - Provider-aware file preparation preserves allowed compressed originals,
   prefers MP3 for new batch encodes, and records its exact
   format/capability decision before upload; generated derivatives are cleaned
-  without becoming canonical source evidence.
+  without becoming canonical source evidence. Long-MP3 part planning scans
+  clean MPEG Layer III frames to bound candidate windows and verify copied
+  parts without spawning per-part ffprobe or throwaway copies, failing closed
+  to FFmpeg/ffprobe near limits or on any non-standard frame.
 - CORS origin decision cache.
 - Primary-tab code for Live Mic, Meetings, YouTube, File, Podcasts and Settings loads eagerly
   in the local WebView. Do not restore route-level Suspense blanks for these

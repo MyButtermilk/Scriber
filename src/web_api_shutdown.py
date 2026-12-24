@@ -282,6 +282,16 @@ class _WebApiShutdownMixin:
                 "Provider HTTP transport shutdown warning: {}",
                 type(exc).__name__,
             )
+        summarization_providers = sys.modules.get("src.summarization_providers")
+        close_openai_http = getattr(summarization_providers, "close_shared_openai_http_client", None)
+        if callable(close_openai_http):
+            try:
+                await close_openai_http()
+            except Exception as exc:
+                _wa().logger.warning(
+                    "OpenAI HTTP client shutdown warning: {}",
+                    type(exc).__name__,
+                )
         if audio_admission_error is not None:
             raise RuntimeError("Graceful shutdown could not confirm native-audio cleanup") from audio_admission_error
         return (

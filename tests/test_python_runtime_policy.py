@@ -232,3 +232,65 @@ def test_tauri_supervisor_scrubs_python_runtime_controls_before_spawn() -> None:
         assert name in spawn
     assert "command.env_remove(name);" in spawn
     assert "command.env(PYTHON_JIT_ENV, python_runtime.jit);" in spawn
+
+
+def test_enforce_runtime_policy_skips_duplicate_dll_hash_when_environment_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend_runtime.runtime_policy as rp
+
+    payload = _payload(tmp_path)
+    manifest = tmp_path / "python-runtime-manifest.json"
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("SCRIBER_PYTHON_RUNTIME_MANIFEST", str(manifest))
+    monkeypatch.setenv("SCRIBER_RUNTIME_MODE", "tauri-supervised")
+    monkeypatch.setenv("PYTHON_JIT", "0")
+    monkeypatch.setenv("SCRIBER_PYTHON_RUNTIME_LOCK_SHA256", "a" * 64)
+    monkeypatch.delenv("PYTHON_GIL", raising=False)
+    monkeypatch.delenv("PYTHON_TLBC", raising=False)
+    monkeypatch.setattr(rp, "_VALIDATED_POLICY_SIGNATURE", None)
+
+    calls = 0
+    original_validate = rp.validate_runtime_policy_payload
+
+    def counting_validate(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_validate(
+            *args,
+            python_version="3.15.3",
+            cache_tag="cpython-315",
+            compiler="MSC v.1952 64 bit (AMD64)",
+            jit_available=True,
+            jit_active=False,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(rp, "validate_runtime_policy_payload", counting_validate)
+
+    rp.validate_packaged_runtime_policy(tmp_path, require_supervisor_environment=True)
+    assert calls == 1
+
+    # Same process, same manifest and supervisor environment: skip duplicate DLL hash.
+    rp.enforce_runtime_policy_if_configured()
+    assert calls == 1
+
+    # Changing a supervisor variable must re-validate and fail closed.
+    monkeypatch.setenv("PYTHON_GIL", "1")
+    with pytest.raises(RuntimePolicyError, match="PYTHON_GIL"):
+        rp.enforce_runtime_policy_if_configured()
+    assert calls == 2
+
+    # So must another manifest or another DLL at the same place.
+    monkeypatch.delenv("PYTHON_GIL")
+    rp.enforce_runtime_policy_if_configured()
+    assert calls == 2
+    manifest.write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimePolicyError):
+        rp.enforce_runtime_policy_if_configured()
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    dll = tmp_path / "_internal" / "python315.dll"
+    dll.write_bytes(dll.read_bytes() + b"changed")
+    with pytest.raises(RuntimePolicyError, match="python315.dll"):
+        rp.enforce_runtime_policy_if_configured()

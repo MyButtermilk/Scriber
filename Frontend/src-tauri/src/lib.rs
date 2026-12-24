@@ -304,6 +304,7 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             "cleaned {cleaned_sidecars} stray audio sidecar process(es) during shell startup"
         ));
     }
+    audio_sidecar_client::warm_standby_audio_sidecar_async();
     let shell_ipc_config = shell_ipc::ShellIpcConfig::new();
     let shell_ipc_handle =
         match shell_ipc::start_shell_ipc_server(shell_ipc_config.clone(), |message| {

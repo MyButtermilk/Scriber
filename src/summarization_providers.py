@@ -10,9 +10,13 @@ import math
 import os
 import re
 import sys
+import time
+import weakref
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -123,6 +127,12 @@ def _env_float(*args: Any, **kwargs: Any) -> float:
     return float(_sm()._env_float(*args, **kwargs))
 
 
+_OPENAI_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
+_OPENAI_PREWARM_LAST_AT: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, float] = weakref.WeakKeyDictionary()
+_OPENAI_PREWARM_URL = "https://api.openai.com/v1/responses"
+_OPENAI_KEEPALIVE_SECONDS = 120.0
+
+
 def _load_openai_sdk() -> Any:
     """Import the SDK and its lazily loaded Responses module, which takes seconds."""
     import openai
@@ -130,6 +140,88 @@ def _load_openai_sdk() -> Any:
     with contextlib.suppress(ImportError):
         importlib.import_module("openai.resources.responses")
     return openai
+
+
+def _is_real_openai_sdk(openai_mod: Any) -> bool:
+    async_cls = getattr(openai_mod, "AsyncOpenAI", None)
+    module_name = str(getattr(async_cls, "__module__", ""))
+    return bool(
+        isinstance(async_cls, type)
+        and (module_name == "openai" or module_name.startswith("openai."))
+        and callable(getattr(openai_mod, "DefaultAsyncHttpxClient", None))
+    )
+
+
+def _shared_openai_http_client(openai_mod: Any) -> Any | None:
+    """Return one loop-bound httpx pool for real OpenAI SDK requests."""
+    if not _is_real_openai_sdk(openai_mod):
+        return None
+    loop = asyncio.get_running_loop()
+    client = _OPENAI_HTTP_CLIENTS.get(loop)
+    if client is not None and not getattr(client, "is_closed", False):
+        return client
+    # The SDK drops an idle connection after five seconds, before most dictations end.
+    defaults = openai_mod.DEFAULT_CONNECTION_LIMITS
+    limits = type(defaults)(
+        max_connections=defaults.max_connections,
+        max_keepalive_connections=defaults.max_keepalive_connections,
+        keepalive_expiry=_OPENAI_KEEPALIVE_SECONDS,
+    )
+    client = openai_mod.DefaultAsyncHttpxClient(limits=limits)
+    # The pool is shared, also with the unauthenticated prewarm. Keep no cookies.
+    client.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=()))
+    _OPENAI_HTTP_CLIENTS[loop] = client
+    return client
+
+
+def _openai_prewarm_url() -> str | None:
+    """Return the address that the SDK will use, without anything secret in it."""
+    configured = os.getenv("OPENAI_BASE_URL", "").strip()
+    if not configured:
+        return _OPENAI_PREWARM_URL
+    endpoint = urlsplit(configured)
+    if endpoint.scheme != "https" or not endpoint.netloc or "@" in endpoint.netloc:
+        return None
+    return f"https://{endpoint.netloc}/"
+
+
+async def prewarm_openai_http_origin(*, timeout_seconds: float = 2.0, min_interval_seconds: float = 30.0) -> bool:
+    """Open an unauthenticated keep-alive TLS socket in OpenAI's shared httpx pool."""
+    url = _openai_prewarm_url()
+    if url is None:
+        return False
+    loop = asyncio.get_running_loop()
+    now = time.monotonic()
+    last = _OPENAI_PREWARM_LAST_AT.get(loop)
+    if last is not None and (now - last) < min_interval_seconds:
+        return False
+    _OPENAI_PREWARM_LAST_AT[loop] = now
+    try:
+        openai_mod = await asyncio.to_thread(_load_openai_sdk)
+        http_client = _shared_openai_http_client(openai_mod)
+        if http_client is None:
+            return False
+        await http_client.options(
+            url,
+            follow_redirects=False,
+            timeout=max(0.25, float(timeout_seconds)),
+        )
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _OPENAI_PREWARM_LAST_AT.pop(loop, None)
+        return False
+
+
+async def close_shared_openai_http_client() -> None:
+    """Close the current event loop's shared OpenAI httpx pool on shutdown."""
+    loop = asyncio.get_running_loop()
+    client = _OPENAI_HTTP_CLIENTS.pop(loop, None)
+    _OPENAI_PREWARM_LAST_AT.pop(loop, None)
+    if client is not None and not getattr(client, "is_closed", False):
+        with contextlib.suppress(Exception):
+            await client.aclose()
 
 
 def _stopped_abnormally(choice: dict[str, Any]) -> bool:
@@ -157,10 +249,13 @@ async def _summarize_openai(prompt: str, model: str, max_output_tokens: int | No
     client_options: dict[str, Any] = {}
     if (retries_override := _sm()._summary_payload_retries_override.get()) is not None:
         client_options["max_retries"] = max(0, int(retries_override))
+    shared_http_client = _shared_openai_http_client(openai)
+    if shared_http_client is not None:
+        client_options["http_client"] = shared_http_client
     try:
         client = openai.AsyncOpenAI(api_key=api_key, timeout=timeout_seconds, **client_options)
     except TypeError:
-        # Older SDK versions may not expose timeout in the constructor.
+        # Older SDK versions or test doubles may not expose extra kwargs.
         client = openai.AsyncOpenAI(api_key=api_key)
 
     try:

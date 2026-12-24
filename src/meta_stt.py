@@ -34,6 +34,7 @@ from pipecat.utils.time import time_now_iso8601
 from src.core.provider_errors import provider_transport_error
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, finalize_reserved_wav
 from src.runtime.http_response import read_response_json_limited
+from src.runtime.remote_cleanup import close_transport_in_background
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 META_STT_MODEL = "muse-voice-transcribe-1.0"
@@ -308,6 +309,10 @@ class MetaRealtimeSTTService(FrameProcessor):
         self._completed: dict[int, str] = {}
         self._seen: set[int] = set()
         self._final_timeout = 30.0
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
 
     async def _error(self, message: str, direction: FrameDirection) -> None:
         if not self._failed:
@@ -451,8 +456,11 @@ class MetaRealtimeSTTService(FrameProcessor):
         finally:
             self._closed = True
             await self._tasks.close(timeout_seconds=2, cancel=True)
-            if self._ws is not None:
-                await self._ws.close()
+            ws = self._ws
+            if ws is not None and not ws.closed:
+                if self._cleanup_tasks is not None:
+                    self._ws = None
+                await close_transport_in_background(ws.close, self._cleanup_tasks, name="meta_realtime_ws_close")
 
     async def cleanup(self):
         await self._close(finalize=False, direction=FrameDirection.DOWNSTREAM)
