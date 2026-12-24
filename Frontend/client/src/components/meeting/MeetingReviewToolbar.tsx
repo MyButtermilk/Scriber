@@ -114,7 +114,7 @@ export function MeetingReviewToolbar({
           <button
             key={marker.id}
             type="button"
-            className={`absolute w-1.5 -translate-x-1/2 rounded-full outline-none transition-transform duration-[var(--duration-quick)] hover:scale-y-125 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${marker.kind === "citation" ? "top-4 h-2.5 bg-emerald-500" : marker.kind === "bookmark" ? "top-0 h-3 bg-amber-500" : "top-0 h-3 bg-primary"}`}
+            className={`absolute w-1.5 -translate-x-1/2 rounded-full outline-none transition-transform duration-[var(--duration-quick)] hover:scale-y-125 focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none ${marker.kind === "citation" ? "top-4 h-2.5 bg-primary/55 hover:bg-primary" : marker.kind === "bookmark" ? "top-0 h-3 bg-warning" : "top-0 h-3 bg-primary"}`}
             style={{ left: `${reviewTimelinePositionPercent(marker.atMs, timelineDurationMs)}%` }}
             onClick={() => (marker.segmentId ? onCitation(marker.segmentId) : onSeek(marker.atMs))}
             aria-label={t("Jump to {{label}} at {{time}}", { label: marker.label, time })}
@@ -332,7 +332,7 @@ export function MeetingReviewToolbar({
           <div
             className={timelineMarkers.some((marker) => marker.segmentId) ? "relative h-[1.625rem]" : "relative h-3"}
           >
-            <div className="absolute inset-x-0 top-1 h-1 overflow-hidden rounded-full bg-background/85 shadow-inner">
+            <div className="absolute inset-x-0 top-1 h-1 overflow-hidden rounded-full bg-muted-foreground/25">
               <span
                 className="block h-full origin-left rounded-full bg-primary/55"
                 style={{
