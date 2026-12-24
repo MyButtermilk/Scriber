@@ -557,7 +557,7 @@ export function useMeetingsController(selectedId: string) {
         exact: true,
       });
       setReprocessDialogOpen(false);
-      setWorkspaceView("transcript");
+      setWorkspaceView("overview");
       toast({
         title:
           payload.mode === "speaker_identity"
@@ -927,7 +927,8 @@ export function useMeetingsController(selectedId: string) {
       if (followPlayback || followAfterCitation.current) followAfterCitation.current = "held";
       setFollowPlayback(false);
       setReviewTarget({ id: segmentId, reveal: true, from: document.activeElement });
-      setWorkspaceView("transcript");
+      // The overview shows the transcript beside the brief.
+      setWorkspaceView((view) => (view === "overview" ? view : "transcript"));
     },
     [
       followPlayback,

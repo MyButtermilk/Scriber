@@ -1,6 +1,4 @@
 import {
-  AlertTriangle,
-  Check,
   CheckCircle2,
   ChevronDown,
   CirclePause,
@@ -48,6 +46,7 @@ import {
   MeetingLevelMeters,
   MeetingWorkspaceTabs,
 } from "./MeetingWorkspaceWidgets";
+import { MeetingBrief, MissingBrief } from "./MeetingBrief";
 import { MeetingDetailSidebar } from "./MeetingDetailSidebar";
 import { useMeetingSign } from "./useMeetingSign";
 import { OPEN_STATES, formatMoment, stateLabel, stateTone } from "./meeting-helpers";
@@ -583,9 +582,17 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
         </p>
       )}
 
-      <div className="meetings-detail-content grid min-h-0 flex-1">
+      <div
+        className="meetings-detail-content grid min-h-0 flex-1"
+        data-split={workspaceView === "overview" && (analysis || detail.state === "analyzing") ? true : undefined}
+      >
+        {workspaceView === "overview" && (analysis || detail.state === "analyzing" || detail.state === "ready") && (
+          <section className="meeting-brief">
+            {analysis ? <MeetingBrief ctrl={ctrl} /> : <MissingBrief ctrl={ctrl} />}
+          </section>
+        )}
         <section className="min-w-0 px-5 py-5 sm:px-6">
-          {workspaceView !== "transcript" ? (
+          {workspaceView !== "transcript" && workspaceView !== "overview" ? (
             <div className="max-w-3xl">
               {workspaceView === "chat" ? (
                 <div className="space-y-4">
@@ -625,100 +632,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                   <MeetingNoteList notes={detail.notes} onPlay={ctrl.playNote} />
                 </div>
               ) : !analysis ? (
-                <div className="flex min-h-64 items-center justify-center rounded-2xl border border-dashed border-border text-center text-sm text-muted-foreground">
-                  <div>
-                    {detail.state === "analyzing" ? (
-                      <WavePhysicsLoader className="mx-auto mb-3" size="compact" />
-                    ) : (
-                      <AlertTriangle className="mx-auto mb-3 h-6 w-6" />
-                    )}
-                    <p>
-                      {detail.state === "analyzing" ? t("Creating your meeting brief…") : t("No meeting brief yet.")}
-                    </p>
-                    {detail.state === "ready" && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="mt-4"
-                        disabled={analysisMutation.isPending || !hasCanonicalTranscript}
-                        onClick={generateAnalysis}
-                      >
-                        {analysisMutation.isPending && <WavePhysicsLoader className="mr-2" size="inline" />}
-                        {t("Create meeting brief")}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ) : workspaceView === "overview" ? (
-                <div className="max-w-4xl">
-                  <div className="flex items-center justify-between gap-3">
-                    <h3 className="flex items-center gap-2 font-heading text-lg font-semibold tracking-tight">
-                      <Sparkles className="meetings-accent-text size-4" aria-hidden="true" />
-                      {t("Meeting brief")}
-                    </h3>
-                    {detail.state === "ready" && (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="ghost"
-                        disabled={analysisMutation.isPending || !hasCanonicalTranscript}
-                        onClick={generateAnalysis}
-                      >
-                        {analysisMutation.isPending && <WavePhysicsLoader className="mr-2" size="inline" />}
-                        {t("Regenerate")}
-                      </Button>
-                    )}
-                  </div>
-                  <section className="meetings-summary" aria-label={t("Key outcome")}>
-                    <p>
-                      {analysis.executiveSummary ? String(analysis.executiveSummary) : t("No summary was produced.")}
-                    </p>
-                  </section>
-                  <div className="mt-7 grid gap-7">
-                    <section>
-                      <div className="flex items-center gap-2">
-                        <Check className="h-4 w-4 text-primary" />
-                        <h4 className="text-sm font-semibold">{t("Decisions")}</h4>
-                      </div>
-                      <EvidenceList
-                        items={analysis.decisions}
-                        segmentStarts={segmentStarts}
-                        onCitation={seekCitation}
-                      />
-                    </section>
-                    <section>
-                      <div className="flex items-center gap-2">
-                        <AlertTriangle className="h-4 w-4 text-primary" />
-                        <h4 className="text-sm font-semibold">{t("Risks and open questions")}</h4>
-                      </div>
-                      <EvidenceList
-                        items={[
-                          ...(Array.isArray(analysis.risks) ? analysis.risks : []),
-                          ...(Array.isArray(analysis.openQuestions) ? analysis.openQuestions : []),
-                        ]}
-                        segmentStarts={segmentStarts}
-                        onCitation={seekCitation}
-                      />
-                    </section>
-                  </div>
-                  <section className="mt-7 border-t border-border/60 pt-6">
-                    <div className="flex items-center gap-2">
-                      <FileText className="h-4 w-4 text-primary" />
-                      <h4 className="text-sm font-semibold">{t("Action items")}</h4>
-                    </div>
-                    <ActionItems
-                      items={detail.actionItems ?? []}
-                      saving={actionItemMutation.isPending}
-                      segmentStarts={segmentStarts}
-                      speakerNames={genericSpeakerNames}
-                      onCitation={seekCitation}
-                      onChange={(item, changes) =>
-                        actionItemMutation.mutate({ id: detail.id, itemId: item.id, changes })
-                      }
-                    />
-                  </section>
-                </div>
+                <MissingBrief ctrl={ctrl} />
               ) : workspaceView === "decisions" ? (
                 <EvidenceList items={analysis.decisions} segmentStarts={segmentStarts} onCitation={seekCitation} />
               ) : workspaceView === "actions" ? (

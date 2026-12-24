@@ -342,6 +342,21 @@ scale, best of three:
 - At 60 frames per second the most expensive style falls from about 3.6 to 1.7 percent of one
   core while recording. This saves CPU time and does not shorten a dictation.
 
+**Blue Wave in one pass (2026-12-24).** Each column still painted its layers one after the
+other: 15 behind and 19 in front, 34 in total. The renderer now works out the edges of eight
+columns at once and blends all layers of a row in one go. Microseconds per frame with AVX2:
+
+| Scale | Before | After |
+| --- | ---: | ---: |
+| 100% | 116 | 51 |
+| 150% | 185 | 85 |
+| 200% | 264 | 124 |
+| 300% | 463 | 228 |
+
+- All 120,639,040 compared bytes are identical to the previous renderer.
+- An outside report named 2.1 ms at 200% and 4.3 ms at 300%. The 34 passes were real; the times
+  could not be reproduced on this workstation.
+
 **Rattle.** The renderer was ported and timed on Linux, on one core, relative to the old Rust
 renderer. Values are geometric means over all cases, including those the change does not touch:
 

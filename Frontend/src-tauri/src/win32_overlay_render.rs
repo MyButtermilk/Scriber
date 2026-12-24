@@ -7,7 +7,8 @@
 #![cfg_attr(any(test, not(windows)), allow(dead_code))]
 
 use crate::win32_overlay_lanes::{
-    centers, flatten, over_row, round_up, unit, Column, Lanes, Strand, LANES, MAX_ROWS,
+    centers, flatten, over_row, paint_layers, round_up, unit, Column, Lanes, Layer, Strand, LANES,
+    MAX_ROWS,
 };
 use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
@@ -1278,27 +1279,107 @@ fn blue_wave_points(height: f32, level: f32, seconds: f32) -> [[f32; 4]; BLUE_WA
     })
 }
 
+/// One contour where it crosses eight columns.
 #[derive(Clone, Copy)]
-struct WaveEdge {
-    y: f32,
-    half_weight: f32,
+struct WaveEdge<L> {
+    y: L,
+    half_weight: L,
 }
 
-impl WaveEdge {
-    fn stroke(self, thickness: f32) -> (f32, f32) {
-        let radius = thickness * self.half_weight;
+impl<L: Lanes> WaveEdge<L> {
+    #[inline(always)]
+    fn stroke(self, thickness: f32) -> (L, L) {
+        let radius = L::all(thickness) * self.half_weight;
         (self.y - radius, self.y + radius)
     }
 
-    fn to_y(self, other_y: f32) -> (f32, f32) {
-        (self.y.min(other_y), self.y.max(other_y))
+    #[inline(always)]
+    fn to(self, other: L) -> (L, L) {
+        (self.y.min(other), self.y.max(other))
     }
 
-    fn to(self, other: Self) -> (f32, f32) {
-        self.to_y(other.y)
+    /// Only tips catch the reflection, so the highlight travels with speech.
+    #[inline(always)]
+    fn light(self, g: &PillGeometry) -> L {
+        let rise = (self.y - L::all(g.cy)) / L::all(g.half_h);
+        let rise = rise.max(L::all(0.0) - rise);
+        let low = rise.below(L::all(0.34));
+        (L::all(0.19) * (rise / L::all(0.34))).only(low)
+            + (L::all(0.19) + L::all(0.81) * ((rise - L::all(0.34)) / L::all(0.66)))
+                .only(outside::<L>(low))
     }
 }
 
+/// The lanes that are not in `mask`.
+#[inline(always)]
+fn outside<L: Lanes>(mask: L) -> L {
+    L::all(1.0).only(mask).below(L::all(0.5))
+}
+
+#[inline(always)]
+fn lerp_lanes<L: Lanes>(a: L, b: L, t: L) -> L {
+    a + (b - a) * t
+}
+
+/// The four contours between the samples on both sides of eight columns.
+struct WaveEdges<L> {
+    from: [L; 4],
+    to: [L; 4],
+    fraction: L,
+    top: L,
+    per_pixel: L,
+    half_scale: L,
+}
+
+impl<L: Lanes> WaveEdges<L> {
+    /// The line at `t` between a contour and the next one.
+    #[inline(always)]
+    fn sides(&self, contour: usize, t: f32) -> (L, L) {
+        let t = L::all(t);
+        (
+            lerp_lanes(self.from[contour], self.from[contour + 1], t),
+            lerp_lanes(self.to[contour], self.to[contour + 1], t),
+        )
+    }
+
+    #[inline(always)]
+    fn y(&self, contour: usize, t: f32) -> L {
+        let (from, to) = self.sides(contour, t);
+        self.top + lerp_lanes(from, to, self.fraction)
+    }
+
+    /// The slope correction keeps the apparent weight constant on both a bend
+    /// and a horizontal tip.
+    #[inline(always)]
+    fn edge(&self, contour: usize, t: f32) -> WaveEdge<L> {
+        let (from, to) = self.sides(contour, t);
+        let slope = (to - from) * self.per_pixel;
+        WaveEdge {
+            y: self.top + lerp_lanes(from, to, self.fraction),
+            half_weight: self.half_scale * (L::all(1.0) + slope * slope).sqrt(),
+        }
+    }
+}
+
+/// The colors of `gradient(t, 0.5, start, center, end)` in eight columns.
+#[inline(always)]
+fn ramp_lanes<L: Lanes>(t: L, [start, center, end]: [u32; 3]) -> [L; 3] {
+    let half = L::all(0.5);
+    let first = t.below(half);
+    let second = outside::<L>(first);
+    let along = (t / half).only(first) + ((t - half) / half).only(second);
+    let (start, center, end) = (rgb(start), rgb(center), rgb(end));
+    let mut color = [half; 3];
+    for i in 0..3 {
+        let middle = L::all(center[i]);
+        let from = L::all(start[i]).only(first) + middle.only(second);
+        let to = middle.only(first) + L::all(end[i]).only(second);
+        color[i] = lerp_lanes(from, to, along);
+    }
+    color
+}
+
+/// Rasterize the same strokes as blue-wave-paint.ts, eight columns at a time.
 #[inline(always)]
 fn render_blue_wave_field<L: Lanes>(
     buf: &mut [u8],
@@ -1307,8 +1388,16 @@ fn render_blue_wave_field<L: Lanes>(
     height: i32,
     g: &PillGeometry,
     frame: &RenderFrameParams,
-    scratch: &mut Scratch,
 ) {
+    // Indices into the colors below.
+    const REAR: usize = 0;
+    const DEPTH: usize = 1;
+    const AQUA: usize = 2;
+    const WATER: usize = 3;
+    const BLUE: usize = 4;
+    const CREST: usize = 5;
+    const LIGHT: usize = 6;
+
     let left = g.pill_left;
     let span = g.pill_w;
     let level = if frame.envelope <= OVERLAY_SETTLED_LEVEL {
@@ -1317,115 +1406,120 @@ fn render_blue_wave_field<L: Lanes>(
         frame.envelope
     };
     let samples = blue_wave_points(g.pill_h, level, frame.phase);
-    let per_pixel = (BLUE_WAVE_POINTS - 1) as f32 / span;
-    let start = (left.floor() as i32).max(0);
-    let end = ((left + span).ceil() as i32).min(width);
+    let start = (left.floor() as i32).max(0) as usize;
+    let end = ((left + span).ceil() as i32).clamp(0, width) as usize;
     // The capsule's mask is empty in the other rows.
     let rows = (g.pill_top.max(1.0) as usize - 1)
         ..(round_up(g.pill_top + g.pill_h) + 1)
             .min(height as usize)
             .min(MAX_ROWS);
-    let column = &mut scratch.column;
-    for x in start..end {
-        let px = x as f32 + 0.5;
-        let signal = g.signal_alpha(px, frame.stop_hover_alpha);
-        if signal == 0.0 {
-            continue;
-        }
-        let p = ((px - left) / span).clamp(0.0, 1.0);
-        let position = p * (BLUE_WAVE_POINTS - 1) as f32;
-        let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
-        let a = samples[index];
-        let b = samples[index + 1];
-        // Rasterize the same strokes as blue-wave-paint.ts. The slope correction
-        // keeps the apparent weight constant on both a bend and a horizontal tip.
-        let fraction = position - index as f32;
-        let edge_y = |layer: usize, t: f32| {
-            let from = lerp_f32(a[layer], a[layer + 1], t);
-            let to = lerp_f32(b[layer], b[layer + 1], t);
-            g.pill_top + lerp_f32(from, to, fraction)
-        };
-        let edge = |layer: usize, t: f32| {
-            let from = lerp_f32(a[layer], a[layer + 1], t);
-            let to = lerp_f32(b[layer], b[layer + 1], t);
-            let slope = (to - from) * per_pixel;
-            WaveEdge {
-                y: g.pill_top + lerp_f32(from, to, fraction),
-                half_weight: 0.5 * g.scale * (1.0 + slope * slope).sqrt(),
+    for x in (start..end).step_by(LANES) {
+        let columns = x..(x + LANES).min(end);
+        let mut from = [[0.0; LANES]; 4];
+        let mut to = [[0.0; LANES]; 4];
+        let mut fraction = [0.0; LANES];
+        let mut progress = [0.0; LANES];
+        let mut signal = [0.0; LANES];
+        for i in 0..columns.len() {
+            let px = (x + i) as f32 + 0.5;
+            let p = ((px - left) / span).clamp(0.0, 1.0);
+            let position = p * (BLUE_WAVE_POINTS - 1) as f32;
+            let index = (position as usize).min(BLUE_WAVE_POINTS - 2);
+            for contour in 0..4 {
+                from[contour][i] = samples[index][contour];
+                to[contour][i] = samples[index + 1][contour];
             }
-        };
-        let fade = signal * (p.min(1.0 - p) / 0.13).min(1.0);
-        let ramp = |left, center, right| {
-            let t = ((p - 0.13) / 0.74).clamp(0.0, 1.0);
-            gradient(t, 0.5, rgb(left), rgb(center), rgb(right))
-        };
-        let x = x as usize;
-        column.load::<L>(buf, mask, width as usize, x, rows.clone());
-        macro_rules! paint {
-            ($span:expr, $color:expr, $alpha:expr $(,)?) => {
-                column.fill::<L>($span, $color, $alpha * fade, rows.clone())
-            };
+            fraction[i] = position - index as f32;
+            progress[i] = p;
+            signal[i] = g.signal_alpha(px, frame.stop_hover_alpha);
         }
-        let front = edge(0, 0.0);
-        let crest = ramp(0x61caff, 0xc4faff, 0xa4ffff);
+        let edges = WaveEdges {
+            from: [
+                L::load(&from[0]),
+                L::load(&from[1]),
+                L::load(&from[2]),
+                L::load(&from[3]),
+            ],
+            to: [
+                L::load(&to[0]),
+                L::load(&to[1]),
+                L::load(&to[2]),
+                L::load(&to[3]),
+            ],
+            fraction: L::load(&fraction),
+            top: L::all(g.pill_top),
+            per_pixel: L::all((BLUE_WAVE_POINTS - 1) as f32 / span),
+            half_scale: L::all(0.5 * g.scale),
+        };
+        let p = L::load(&progress);
+        let ends = (p.min(L::all(1.0) - p) / L::all(0.13)).min(L::all(1.0));
+        let fade = L::load(&signal) * ends;
+        let t = unit((p - L::all(0.13)) / L::all(0.74));
+        macro_rules! layer {
+            ($span:expr, $color:expr, $alpha:expr $(,)?) => {{
+                let (top, bottom) = $span;
+                Layer {
+                    top,
+                    bottom,
+                    color: $color,
+                    alpha: L::all($alpha) * fade,
+                }
+            }};
+        }
+        let mut colors = [[p; 3]; 7];
+        colors[CREST] = ramp_lanes(t, [0x61caff, 0xc4faff, 0xa4ffff]);
+        let front = edges.edge(0, 0.0);
+        let buf = &mut *buf;
+        let rows = rows.clone();
+        let width = width as usize;
         if level == 0.0 {
-            paint!(front.stroke(1.21), crest, 0.59);
-            column.save::<L>(buf, width as usize, x, rows.clone());
+            let line = layer!(front.stroke(1.21), CREST, 0.59);
+            paint_layers(buf, mask, width, columns, rows, &[line], &colors);
             continue;
         }
-        let light = |line: WaveEdge| {
-            let rise = ((line.y - g.cy) / g.half_h).abs();
-            if rise < 0.34 {
-                0.19 * (rise / 0.34)
-            } else {
-                0.19 + 0.81 * ((rise - 0.34) / 0.66)
-            }
-        };
-        let thread = |i: f32| i * (0.6 + 0.05 * i) / 8.0;
-        let rear = ramp(0x2383de, 0x2d80f2, 0x389ce8);
-        let depth = ramp(0x07386b, 0x0d4da3, 0x073d75);
-        let back = edge(2, 0.0);
-        paint!(back.stroke(8.0), depth, 0.09 * level);
-        paint!(back.stroke(4.2), depth, 0.28 * level);
-        paint!(back.stroke(2.5), rear, 0.18 * level);
-        paint!(back.to_y(edge_y(2, 1.0)), depth, 0.44 * level);
-        paint!(back.to_y(edge_y(2, 0.23)), rear, 0.21 * level);
-        for i in 1..=8 {
-            let t = i as f32;
-            paint!(
-                edge(2, thread(t)).stroke(0.5),
-                rear,
-                (0.72 - 0.04 * t) * level,
-            );
-        }
-        paint!(back.stroke(1.01), rear, 0.81 * level);
-        paint!(back.stroke(0.91), rgb(0xdffeff), 0.66 * light(back) * level);
+        colors[REAR] = ramp_lanes(t, [0x2383de, 0x2d80f2, 0x389ce8]);
+        colors[DEPTH] = ramp_lanes(t, [0x07386b, 0x0d4da3, 0x073d75]);
+        colors[AQUA] = ramp_lanes(t, [0x2484ef, 0x03d1f6, 0x20d1e4]);
+        colors[WATER] = ramp_lanes(t, [0x063c7a, 0x004473, 0x054a6a]);
+        colors[BLUE] = ramp_lanes(t, [0x0f5abc, 0x009aec, 0x1186c9]);
+        let [r, g_, b] = rgb(0xdffeff);
+        colors[LIGHT] = [L::all(r), L::all(g_), L::all(b)];
 
-        let aqua = ramp(0x2484ef, 0x03d1f6, 0x20d1e4);
-        let water = ramp(0x063c7a, 0x004473, 0x054a6a);
-        let blue = ramp(0x0f5abc, 0x009aec, 0x1186c9);
-        let seam = edge(0, 1.0);
-        paint!(seam.stroke(0.85), aqua, 0.88 * level);
-        paint!(front.to(seam), water, 0.59 * level);
-        paint!(seam.to_y(edge_y(0, 0.84)), blue, 0.29 * level);
-        paint!(front.to_y(edge_y(0, 0.38)), blue, 0.26 * level);
-        paint!(front.to_y(edge_y(0, 0.17)), aqua, 0.33 * level);
-        for i in 1..8 {
-            let t = i as f32;
-            paint!(
-                edge(0, thread(t)).stroke(0.52),
-                crest,
-                (0.8 - 0.045 * t) * level,
-            );
+        let thread = |i: usize| i as f32 * (0.6 + 0.05 * i as f32) / 8.0;
+        let back = edges.edge(2, 0.0);
+        let seam = edges.edge(0, 1.0);
+        let mut layers = [layer!(back.stroke(8.0), DEPTH, 0.09 * level); 34];
+        layers[1] = layer!(back.stroke(4.2), DEPTH, 0.28 * level);
+        layers[2] = layer!(back.stroke(2.5), REAR, 0.18 * level);
+        layers[3] = layer!(back.to(edges.y(2, 1.0)), DEPTH, 0.44 * level);
+        layers[4] = layer!(back.to(edges.y(2, 0.23)), REAR, 0.21 * level);
+        for i in 1..=8 {
+            let line = edges.edge(2, thread(i)).stroke(0.5);
+            layers[4 + i] = layer!(line, REAR, (0.72 - 0.04 * i as f32) * level);
         }
-        paint!(front.stroke(10.0), blue, 0.065 * level);
-        paint!(front.stroke(7.0), blue, 0.105 * level);
-        paint!(front.stroke(4.2), aqua, 0.14 * level);
-        paint!(front.stroke(3.0), aqua, 0.21 * level);
-        paint!(front.stroke(1.9), aqua, 0.38 * level);
-        paint!(front.stroke(1.21), crest, 0.59 + 0.41 * level);
-        paint!(front.stroke(1.01), rgb(0xdffeff), light(front) * level);
-        column.save::<L>(buf, width as usize, x, rows.clone());
+        layers[13] = layer!(back.stroke(1.01), REAR, 0.81 * level);
+        let lit = L::all(0.66) * back.light(g) * L::all(level);
+        layers[14] = layer!(back.stroke(0.91), LIGHT, 1.0);
+        layers[14].alpha = lit * fade;
+        layers[15] = layer!(seam.stroke(0.85), AQUA, 0.88 * level);
+        layers[16] = layer!(front.to(seam.y), WATER, 0.59 * level);
+        layers[17] = layer!(seam.to(edges.y(0, 0.84)), BLUE, 0.29 * level);
+        layers[18] = layer!(front.to(edges.y(0, 0.38)), BLUE, 0.26 * level);
+        layers[19] = layer!(front.to(edges.y(0, 0.17)), AQUA, 0.33 * level);
+        for i in 1..8 {
+            let line = edges.edge(0, thread(i)).stroke(0.52);
+            layers[19 + i] = layer!(line, CREST, (0.8 - 0.045 * i as f32) * level);
+        }
+        layers[27] = layer!(front.stroke(10.0), BLUE, 0.065 * level);
+        layers[28] = layer!(front.stroke(7.0), BLUE, 0.105 * level);
+        layers[29] = layer!(front.stroke(4.2), AQUA, 0.14 * level);
+        layers[30] = layer!(front.stroke(3.0), AQUA, 0.21 * level);
+        layers[31] = layer!(front.stroke(1.9), AQUA, 0.38 * level);
+        layers[32] = layer!(front.stroke(1.21), CREST, 0.59 + 0.41 * level);
+        let lit = front.light(g) * L::all(level);
+        layers[33] = layer!(front.stroke(1.01), LIGHT, 1.0);
+        layers[33].alpha = lit * fade;
+        paint_layers(buf, mask, width, columns, rows, &layers, &colors);
     }
 }
 
@@ -1657,7 +1751,7 @@ fn draw_signal_with<L: Lanes>(
     match frame.style {
         VisualizerStyle::Bars => render_bars_visualizer::<L>(buf, width, height, g, frame),
         VisualizerStyle::BlueWave => {
-            render_blue_wave_field::<L>(buf, mask, width, height, g, frame, scratch);
+            render_blue_wave_field::<L>(buf, mask, width, height, g, frame);
         }
         VisualizerStyle::EnergyWave => {
             render_energy_wave_field::<L>(buf, mask, width, height, g, frame, scratch);

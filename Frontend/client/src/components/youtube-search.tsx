@@ -7,7 +7,7 @@ import { useI18n } from "@/i18n";
 import { youtubeSign } from "@/signs/catalog";
 import { JobStage } from "@/signs/JobStage";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
-import { youtubeChannelQuery, youtubeChannelSource } from "@/lib/youtube-channel";
+import { youtubeChannelName, youtubeChannelQuery, youtubeChannelSource } from "@/lib/youtube-channel";
 import { normalizeYoutubeSourceUrl } from "@/lib/youtube-source";
 
 interface YoutubeSearchProps {
@@ -32,8 +32,9 @@ export function YoutubeSearch({
   const { t } = useI18n();
   const channelLookup = channels || !!youtubeChannelQuery(query);
   const inputId = channels ? "youtube-channel-search" : "youtube-source-search";
-  const submitLabel = channelLookup ? t("Preview channel") : t("Find video");
-  const busyLabel = channelLookup ? t("Loading channel") : t("Searching YouTube");
+  const byName = channels && (!query.trim() || !!youtubeChannelName(query));
+  const submitLabel = byName ? t("Find channel") : channelLookup ? t("Preview channel") : t("Find video");
+  const busyLabel = byName ? t("Searching channels") : channelLookup ? t("Loading channel") : t("Searching YouTube");
   const localRef = useRef<HTMLInputElement>(null);
   const inputRef = fieldRef ?? localRef;
   const [pasteMessage, setPasteMessage] = useState("");
@@ -88,7 +89,7 @@ export function YoutubeSearch({
             ref={inputRef}
             value={query}
             onChange={(event) => updateQuery(event.target.value)}
-            placeholder={channels ? t("@handle or channel link") : t("Link, video title or channel")}
+            placeholder={channels ? t("Channel name, @handle or link") : t("Link, video title or channel")}
             aria-describedby={pasteMessage ? "youtube-paste-message" : undefined}
             autoComplete="off"
             spellCheck={false}

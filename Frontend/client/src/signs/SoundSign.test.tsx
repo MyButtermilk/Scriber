@@ -50,7 +50,39 @@ it("answers the pointer like strings, also through a button on top, and then res
   canvas.step();
   canvas.step();
   expect(canvas.strings).not.toBe(rest);
-  expect(canvas.settle()).toBeLessThan(1_500);
+  expect(canvas.settle()).toBeLessThan(2_600);
+  expect(canvas.strings).toBe(rest);
+});
+
+it("holds a string still without drawing and lets it ring when the pointer leaves", () => {
+  const canvas = stubSignCanvas();
+  const { surface } = mount();
+  canvas.settle();
+  const rest = canvas.strings;
+  let x = 20;
+  while (!canvas.scheduled && x < 200) pointer(surface, "pointermove", x++, 146, 1_000 + x);
+  pointer(surface, "pointermove", x + 3, 146, 1_300);
+  canvas.settle();
+  expect(canvas.scheduled).toBe(0);
+  expect(canvas.strings).not.toBe(rest);
+  fireEvent.pointerLeave(surface);
+  expect(canvas.scheduled).toBe(1);
+  canvas.settle();
+  expect(canvas.strings).toBe(rest);
+});
+
+it("strikes every string where it is pressed, but not beside the drawing", () => {
+  const canvas = stubSignCanvas();
+  const { surface, getByRole } = mount();
+  canvas.settle();
+  const rest = canvas.strings;
+  pointer(surface, "pointerdown", 600, 60, 1_000);
+  expect(canvas.scheduled).toBe(0);
+  pointer(getByRole("button"), "pointerdown", 130, 150, 1_020);
+  canvas.step();
+  canvas.step();
+  expect(canvas.strings).not.toBe(rest);
+  expect(canvas.settle()).toBeLessThan(2_600);
   expect(canvas.strings).toBe(rest);
 });
 

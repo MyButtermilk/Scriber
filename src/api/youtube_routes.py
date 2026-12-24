@@ -4,7 +4,7 @@ Third domain lifted out of ``web_api.create_app``, following the shape of
 :mod:`src.api.runtime_routes`.
 
 The thumbnail proxy carries the interesting constraints: it only ever fetches
-from the two YouTube CDN hosts over HTTPS, re-validates every redirect target
+from YouTube's image hosts over HTTPS, re-validates every redirect target
 against that same allowlist rather than letting aiohttp follow them, and caps
 the body it will buffer. Those rules and the helpers enforcing them moved here
 with the handler, since nothing else used them.
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 from urllib.parse import urljoin, urlparse
@@ -40,6 +41,7 @@ from src.youtube_api import (
     get_youtube_channel,
     is_youtube_url_like,
     parse_youtube_channel_source,
+    search_youtube_channels,
     search_youtube_videos,
 )
 from src.youtube_login import YouTubeLogin
@@ -47,11 +49,13 @@ from src.youtube_session import MAX_COOKIE_BYTES, youtube_session
 
 APP_YOUTUBE_LOGIN = web.AppKey("youtube_login", YouTubeLogin)
 
-THUMBNAIL_ALLOWED_HOSTS = {"i.ytimg.com", "img.youtube.com"}
+# Video stills, then channel avatars.
+THUMBNAIL_ALLOWED_HOSTS = {"i.ytimg.com", "img.youtube.com", "yt3.ggpht.com", "yt3.googleusercontent.com"}
 THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024
 _MISSING_API_KEY_MESSAGE = "Missing YouTube API key. Set YOUTUBE_API_KEY or save it in Settings."
 _CHANNEL_BODY_BYTES = 8192
 _CHANNEL_LOOKUP_SECONDS = 12
+_CHANNEL_QUERY_CHARACTERS = 100
 
 
 class PublicRecordPort(Protocol):
@@ -136,26 +140,50 @@ def _api_error(error: YouTubeApiError) -> web.Response:
     )
 
 
-async def channel(request: web.Request) -> web.Response:
-    """Resolve a channel on demand without retaining a subscription or using login cookies."""
+async def _channel_field(request: web.Request, field: str) -> object:
+    """Read the only accepted field of a small JSON body, or None when the body is unusable."""
     try:
         if request.content_type != "application/json" or (request.content_length or 0) > _CHANNEL_BODY_BYTES:
-            raise ValueError
+            return None
         payload = json.loads(await read_limited_response_body(request.content, _CHANNEL_BODY_BYTES))
-        if not isinstance(payload, dict) or payload.keys() != {"source"}:
-            raise ValueError
-        selector = parse_youtube_channel_source(payload["source"])
-        if selector is None:
-            raise ValueError
     except ValueError, RecursionError:
-        return _api_error(
-            YouTubeApiError(
-                "Enter a YouTube @handle, channel ID or HTTPS channel link.",
-                status=400,
-                code="youtube_channel_invalid",
-            )
-        )
+        return None
+    return payload[field] if isinstance(payload, dict) and payload.keys() == {field} else None
 
+
+def _channel_input_error(message: str) -> web.Response:
+    return _api_error(YouTubeApiError(message, status=400, code="youtube_channel_invalid"))
+
+
+async def channel(request: web.Request) -> web.Response:
+    """Resolve a channel on demand without retaining a subscription or using login cookies."""
+    selector = parse_youtube_channel_source(await _channel_field(request, "source"))
+    if selector is None:
+        return _channel_input_error("Enter a YouTube @handle, channel ID or HTTPS channel link.")
+    return await _channel_lookup(
+        request,
+        lambda api_key, session: get_youtube_channel(
+            api_key, selector, session=session, timeout=ClientTimeout(total=6)
+        ),
+    )
+
+
+async def channel_search(request: web.Request) -> web.Response:
+    """Find channels by name. The text stays out of the URL, like every other channel identity."""
+    raw = await _channel_field(request, "query")
+    query = " ".join(raw.split()) if isinstance(raw, str) else ""
+    if not 0 < len(query) <= _CHANNEL_QUERY_CHARACTERS:
+        return _channel_input_error("Enter the name of a YouTube channel.")
+
+    async def find(api_key: str, session: ClientSession) -> dict[str, Any]:
+        return {"items": await search_youtube_channels(api_key, query, session=session, timeout=ClientTimeout(total=6))}
+
+    return await _channel_lookup(request, find)
+
+
+async def _channel_lookup(
+    request: web.Request, read: Callable[[str, ClientSession], Awaitable[dict[str, Any]]]
+) -> web.Response:
     api_key = _configured_api_key()
     if not api_key:
         return _api_error(YouTubeApiError(_MISSING_API_KEY_MESSAGE, status=400, code="youtube_api_key_missing"))
@@ -165,7 +193,7 @@ async def channel(request: web.Request) -> web.Response:
 
     try:
         async with asyncio.timeout(_CHANNEL_LOOKUP_SECONDS):
-            result = await get_youtube_channel(api_key, selector, session=session, timeout=ClientTimeout(total=6))
+            result = await read(api_key, session)
     except YouTubeApiError as exc:
         if exc.code == "youtube_offline":
             return _api_error(
@@ -466,6 +494,7 @@ def register_youtube_routes(app: web.Application, *, controller: YoutubeControll
 
     app.router.add_get("/api/youtube/search", search)
     app.router.add_post("/api/youtube/channel", channel)
+    app.router.add_post("/api/youtube/channel/search", channel_search)
     app.router.add_get("/api/youtube/video", video)
     app.router.add_get("/api/youtube/thumbnail", thumbnail)
     app.router.add_post("/api/youtube/transcribe", transcribe)

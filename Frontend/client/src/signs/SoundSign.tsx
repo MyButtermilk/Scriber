@@ -25,7 +25,8 @@ interface Props {
 }
 
 /** The sign of a section. Its lines follow the real sound or the real progress
- * of a job, and answer the pointer like the strings of a guitar. The strings
+ * of a job, and answer the pointer like the strings of a guitar: it takes them
+ * along until they slip off and ring, and a press strikes them all. The strings
  * react on the closest `[data-strings]` ancestor, so that a panel stays one
  * surface even where text or a button lies on top of the drawing. */
 export const SoundSign = memo(function SoundSign({
@@ -75,31 +76,44 @@ export const SoundSign = memo(function SoundSign({
 
     const surface = canvas.closest<HTMLElement>("[data-strings]") ?? canvas;
     const frame = canvas.parentElement ?? canvas;
-    let last: { x: number; y: number; at: number } | null = null;
-    const move = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
-      // Only strings that can be seen are plucked. The drawing may be cropped.
+    let last: { x: number; y: number } | null = null;
+    /** Where the pointer is on the canvas, or null beside the visible drawing,
+     * which may be cropped. Only strings that can be seen answer. */
+    const locate = (event: PointerEvent) => {
       const seen = frame.getBoundingClientRect();
       if (
         event.clientX < seen.left ||
         event.clientX > seen.right ||
         event.clientY < seen.top ||
         event.clientY > seen.bottom
-      ) {
-        last = null;
-        return;
-      }
+      )
+        return null;
       const box = canvas.getBoundingClientRect();
-      const x = event.clientX - box.left;
-      const y = event.clientY - box.top;
-      if (last && event.timeStamp - last.at < 120) current.strum(last.x, last.y, x, y, event.timeStamp - last.at);
-      last = { x, y, at: event.timeStamp };
+      return { x: event.clientX - box.left, y: event.clientY - box.top };
     };
-    const leave = () => (last = null);
+    const move = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      const next = locate(event);
+      if (!next) return leave();
+      if (last) current.strum(last.x, last.y, next.x, next.y);
+      last = next;
+    };
+    const leave = () => {
+      last = null;
+      current.letGo();
+    };
+    const press = (event: PointerEvent) => {
+      const at = locate(event);
+      if (!at) return;
+      current.letGo();
+      current.burst(13, at);
+    };
     surface.addEventListener("pointermove", move, { passive: true });
+    surface.addEventListener("pointerdown", press, { passive: true });
     surface.addEventListener("pointerleave", leave, { passive: true });
     return () => {
       surface.removeEventListener("pointermove", move);
+      surface.removeEventListener("pointerdown", press);
       surface.removeEventListener("pointerleave", leave);
       observer?.disconnect();
       density?.removeEventListener?.("change", watchDensity);

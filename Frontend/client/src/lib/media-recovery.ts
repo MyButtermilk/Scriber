@@ -166,7 +166,7 @@ const help = {
   channelInvalid: {
     title: "Check the channel link",
     reason: "Scriber could not identify a YouTube channel.",
-    guidance: "Enter an @handle, a channel ID or an HTTPS link to a channel.",
+    guidance: "Type the name of the channel, or paste its @handle or link.",
   },
   channelMissing: {
     title: "Channel not found",

@@ -12,6 +12,7 @@ from src.youtube_api import (
     YouTubeApiError,
     get_youtube_channel,
     parse_youtube_channel_source,
+    search_youtube_channels,
     search_youtube_videos,
 )
 
@@ -361,3 +362,69 @@ async def test_transport_and_decode_failures_do_not_retain_search_text_or_keys(f
     assert caught.value.status == (504 if failure is TimeoutError else 502)
     assert KEY not in str(caught.value) and "private-query" not in str(caught.value)
     assert caught.value.__cause__ is caught.value.__context__ is None
+
+
+def _hit(channel_id):
+    return {"id": {"kind": "youtube#channel", "channelId": channel_id}, "snippet": {"title": "Stale name"}}
+
+
+def _details(channel_id, title, *, handle="@example", **statistics):
+    return {
+        "id": channel_id,
+        "snippet": {
+            "title": title,
+            "customUrl": handle,
+            "description": "One\n\n two " + "x" * 500,
+            "thumbnails": {
+                "high": {"url": "https://yt3.ggpht.com/a=s800"},
+                "default": {"url": "https://yt3.ggpht.com/a=s88"},
+            },
+        },
+        "statistics": statistics,
+    }
+
+
+@pytest.mark.asyncio
+async def test_channel_search_keeps_the_order_of_relevance_and_adds_what_tells_channels_apart():
+    third = "UC" + "z" * 22
+    session = _session(
+        _reply({"items": [_hit(OTHER_ID), _hit(CHANNEL_ID), _hit(OTHER_ID), _hit("invalid"), _hit(third), {}]}),
+        _reply(
+            {
+                "items": [
+                    _details(
+                        CHANNEL_ID, "Example", handle="legacyName", subscriberCount="0", hiddenSubscriberCount=True
+                    ),
+                    _details("UC" + "n" * 22, "Not requested"),
+                    _details(OTHER_ID, " Example ", subscriberCount="1250000", videoCount="42"),
+                    _details(third, " "),
+                ]
+            }
+        ),
+    )
+    found = await search_youtube_channels(KEY, "Example", session=session, timeout=TIMEOUT)
+    assert [row["channelId"] for row in found] == [OTHER_ID, CHANNEL_ID]
+    assert found[0] == {
+        "channelId": OTHER_ID,
+        "title": "Example",
+        "handle": "@example",
+        "description": ("One two " + "x" * 500)[:240],
+        "thumbnailUrl": "https://yt3.ggpht.com/a=s88",
+        "subscriberCount": 1_250_000,
+        "videoCount": 42,
+    }
+    assert found[1]["handle"] == "" and found[1]["subscriberCount"] is None
+    search, details = (request.kwargs["params"] for request in session.get.call_args_list)
+    assert (search["type"], search["q"], search["maxResults"]) == ("channel", "Example", "10")
+    assert details["id"] == ",".join([OTHER_ID, CHANNEL_ID, third])
+
+
+@pytest.mark.asyncio
+async def test_channel_search_without_a_hit_needs_one_request_and_rejects_unusable_rows():
+    session = _session(_reply({"items": []}))
+    assert await search_youtube_channels(KEY, "Nobody", session=session, timeout=TIMEOUT) == []
+    session.get.assert_called_once()
+
+    for payload in ({"items": [_hit("invalid")]}, {}):
+        with pytest.raises(YouTubeApiError, match="Unexpected YouTube API response"):
+            await search_youtube_channels(KEY, "Broken", session=_session(_reply(payload)), timeout=TIMEOUT)

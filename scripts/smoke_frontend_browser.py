@@ -51,6 +51,7 @@ HELD_DICTATION_TEXT = "Bitte den Termin bestätigen.\n\nNachtrag zur Wohnung."
 # Use the production allowlist. The local proxy fixture returns its own SVG without a network request.
 YOUTUBE_THUMBNAIL = "https://i.ytimg.com/vi/video-smoke/hqdefault.jpg"
 CHANNEL_SEARCH = "Werkstatt am See"
+CHANNEL_NAME = "Werkstatt Bodensee"
 CHANNEL_ID = "UC" + "A" * 22
 SECOND_CHANNEL_ID = "UC" + "B" * 22
 SECOND_CHANNEL_HANDLE = "@Kulturküche"
@@ -220,6 +221,7 @@ class FrontendSmokeBackend:
         self.youtube_search_requests: list[str] = []
         self.youtube_transcribe_requests: list[dict[str, Any]] = []
         self.youtube_channel_requests: list[str] = []
+        self.youtube_name_searches: list[str] = []
         self.youtube_channel_publication = ""
         self.youtube_channel_offline = False
         self.youtube_channel_gate: asyncio.Event | None = None
@@ -383,6 +385,7 @@ class FrontendSmokeBackend:
         app.router.add_delete("/api/calendar/outlook", self.outlook_disconnect)
         app.router.add_get("/api/youtube/search", self.youtube_search)
         app.router.add_post("/api/youtube/channel", self.youtube_channel)
+        app.router.add_post("/api/youtube/channel/search", self.youtube_channel_search)
         app.router.add_get("/api/youtube/video", self.youtube_video)
         app.router.add_get("/api/youtube/thumbnail", self.youtube_thumbnail)
         app.router.add_get("/api/youtube/session", self.ok_response)
@@ -591,6 +594,7 @@ class FrontendSmokeBackend:
 
     def reset_channel_sample(self) -> None:
         self.youtube_channel_requests.clear()
+        self.youtube_name_searches.clear()
         self.youtube_search_requests.clear()
         self.youtube_transcribe_requests.clear()
         self.youtube_channel_publication = ""
@@ -621,6 +625,29 @@ class FrontendSmokeBackend:
                     }
                 ]
             }
+        )
+
+    async def youtube_channel_search(self, request: web.Request) -> web.Response:
+        payload = await request.json()
+        self.youtube_name_searches.append(payload["query"])
+
+        def hit(channel_id: str, handle: str, subscribers: int | None, description: str) -> dict[str, Any]:
+            return {
+                "channelId": channel_id,
+                "title": youtube_channel_sample(channel_id)["title"],
+                "handle": handle,
+                "description": description,
+                "thumbnailUrl": "https://yt3.ggpht.com/channel-smoke",
+                "subscriberCount": subscribers,
+                "videoCount": 128,
+            }
+
+        items = [
+            hit(CHANNEL_ID, "@werkstattbodensee", 48_200, "Gespräche über Stadt, Verkehr und das Leben am See."),
+            hit(SECOND_CHANNEL_ID, SECOND_CHANNEL_HANDLE, None, "Rezepte und Märkte aus München."),
+        ]
+        return web.json_response(
+            {"items": items if payload["query"] == CHANNEL_NAME else []}, headers={"Cache-Control": "no-store"}
         )
 
     async def youtube_channel(self, request: web.Request) -> web.Response:
@@ -1046,6 +1073,87 @@ class FrontendSmokeBackend:
         meeting["transcriptionMode"] = "live_final"
         meeting["segments"][0]["text"] = "Wir können die fertigen Entwürfe am Freitag vorstellen."
         meeting["segments"][1]["text"] = "Das passt. Ich reserviere den Raum für 10 Uhr und schicke die Einladung."
+        if meeting_id == "example-brief":
+            base = meeting["segments"]
+            sentences = [
+                "Der Vermieter hat den Einzug für den 1. März zugesagt, wenn wir bis Ende Januar unterschreiben.",
+                "Dann sollten wir die Ausstellung auf den 14. März legen. Vorher sind die Räume nicht fertig.",
+                "Die Elektriker brauchen noch eine Woche länger, das macht den Zeitplan eng.",
+                "Ich frage morgen nach, ob sie am Samstag arbeiten können.",
+                "Beim Budget liegen wir bei 18.400 Euro. Die Beleuchtung ist darin noch nicht enthalten.",
+                "Das klären wir mit der Buchhaltung, bevor wir bestellen.",
+            ]
+            meeting["segments"] = [
+                {
+                    **base[i % 2],
+                    "id": f"brief-{i}",
+                    "sequence": i + 1,
+                    "startMs": i * 700,
+                    "endMs": i * 700 + 600,
+                    "text": sentences[i % len(sentences)],
+                }
+                for i in range(14)
+            ]
+            now = datetime.now(UTC).isoformat()
+            meeting["outputs"] = [
+                {
+                    "id": "output-brief",
+                    "kind": "analysis",
+                    "schemaVersion": "MeetingAnalysisV1",
+                    "version": 1,
+                    "supersedesId": None,
+                    "transcriptRevision": "canonical",
+                    "transcriptEditVersion": meeting["transcriptEditVersion"],
+                    "provider": "synthetic",
+                    "status": "completed",
+                    "payload": {
+                        "executiveSummary": (
+                            "Der Umzug ins neue Büro findet am 1. März statt. Die Ausstellung eröffnet zwei Wochen "
+                            "später, damit die Elektriker ihre Arbeit abschließen können. Das Budget von 18.400 Euro "
+                            "reicht für den Umzug, die Beleuchtung muss noch freigegeben werden."
+                        ),
+                        "decisions": [
+                            {"text": "Der Mietvertrag wird bis Ende Januar unterschrieben.", "segmentIds": ["brief-0"]},
+                            {
+                                "text": "Die Ausstellung eröffnet am 14. März.",
+                                "segmentIds": ["brief-1", "brief-7"],
+                            },
+                        ],
+                        "risks": [
+                            {"text": "Die Elektriker brauchen eine Woche länger.", "segmentIds": ["brief-2"]},
+                        ],
+                        "openQuestions": [
+                            {"text": "Wer gibt die Kosten für die Beleuchtung frei?", "segmentIds": ["brief-4"]},
+                        ],
+                    },
+                    "errorMessage": "",
+                    "updatedAt": now,
+                }
+            ]
+            meeting["actionItems"] = [
+                {
+                    "id": f"action-brief-{i}",
+                    "meetingId": meeting_id,
+                    "text": text,
+                    "owner": owner,
+                    "dueDate": None,
+                    "status": status,
+                    "segmentIds": [f"brief-{i + 3}"],
+                    "userModified": False,
+                    "createdAt": now,
+                    "updatedAt": now,
+                }
+                for i, (text, owner, status) in enumerate(
+                    [
+                        (
+                            "Bei den Elektrikern nachfragen, ob sie auch am Samstag arbeiten können",
+                            "Jana Weber",
+                            "open",
+                        ),
+                        ("Angebot für die Beleuchtung einholen", None, "done"),
+                    ]
+                )
+            ]
         if meeting_id in {"example-speakers", "example-people"}:
             meeting["captureMetadata"]["calendarEvent"] = None
             speakers = meeting["speakers"]
@@ -10331,6 +10439,7 @@ LAYOUT_PAGES = {
     "/podcasts#shelf": "main .podcast-subscription",
     "/podcasts#resume": "main .podcast-episode .episode-play",
     "/meetings/example-0": "main [data-testid='meeting-detail-title']",
+    "/meetings/example-brief": "main .meeting-brief",
     "/meetings/example-live": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-long": "main [data-testid='meeting-detail-stop']",
     "/meetings/example-speakers": "main [data-testid='meeting-speaker-assignments']",
@@ -11770,6 +11879,7 @@ class YoutubeChannelSample:
                 subscriptions: all('.youtube-channel-list li').length,
                 saved: saved.length,
                 videos: cards.map(video),
+                hits: all('.youtube-channel-hit h3').map(node => node.textContent),
                 fresh: cards.filter(card => card.querySelector('.youtube-new')).map(video),
                 badges: all('.youtube-channel-list .youtube-new').length,
                 filtered: !!one('.youtube-channel-actions button[aria-pressed=true]'),
@@ -11856,6 +11966,14 @@ class YoutubeChannelSample:
         await self.expect("video-search-retained", search=True, videos=["lake-smoke1"])
         await self.click(".youtube-views button:last-child")
         await self.click("#youtube-channel-search")
+        await self.cdp.call("Input.insertText", {"text": CHANNEL_NAME})
+        await self.click(".youtube-lookup button[type=submit]")
+        titles = [youtube_channel_sample(channel_id)["title"] for channel_id in (CHANNEL_ID, SECOND_CHANNEL_ID)]
+        await self.expect("name-search", hits=titles, saved=1, videos=[])
+        await self.capture("results", ".youtube-channel-hits")
+        await self.click(".youtube-field button")
+        await self.expect("name-search-cleared", hits=[], saved=1)
+        await self.click("#youtube-channel-search")
         await self.cdp.call(
             "Input.insertText", {"text": f"https://www.youtube.com/{SECOND_CHANNEL_HANDLE}/videos?si=PRIVATE_PAYLOAD"}
         )
@@ -11926,6 +12044,7 @@ class YoutubeChannelSample:
             "ok": idle_reads == 4
             and backend.youtube_channel_requests == expected
             and backend.youtube_search_requests == [CHANNEL_SEARCH]
+            and backend.youtube_name_searches == [CHANNEL_NAME]
             and not backend.youtube_transcribe_requests
             and not any(view["clipped"] or view["hidden"] for view in self.placement.values()),
             "steps": self.steps,

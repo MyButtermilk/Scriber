@@ -907,9 +907,98 @@
 .meeting-note-list button:is(:hover, :focus-visible) {
   background: hsl(var(--accent));
 }
+.meeting-brief-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 2.25rem;
+}
+.meeting-brief-heading h3 {
+  font-size: 1.1875rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.meeting-brief > section {
+  margin-top: 1.75rem;
+}
+.meeting-brief h4 {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+.meeting-brief h4 svg {
+  width: 1rem;
+  height: 1rem;
+  color: hsl(var(--primary));
+}
+.meeting-brief-missing {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem 1rem;
+  font-size: 0.875rem;
+  color: var(--meeting-quiet);
+}
+.meeting-task-text {
+  display: block;
+  width: 100%;
+  field-sizing: content;
+  resize: none;
+  background: transparent;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  border-radius: 0.375rem;
+}
+.meeting-task-text:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 3px;
+}
+.meeting-task-text[data-done] {
+  color: hsl(var(--muted-foreground));
+  text-decoration: line-through;
+}
+/* Owner and date read as facts about the task. They turn into fields under the
+   pointer or the keyboard. */
+.meeting-task-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  margin-left: -0.5rem;
+}
+.meetings-page .meeting-task-facts input {
+  width: auto;
+  min-width: 7rem;
+  max-width: 100%;
+  height: 2rem;
+  min-height: 2rem;
+  field-sizing: content;
+  padding: 0.25rem 0.5rem;
+  font-size: var(--font-size-ui-caption);
+  color: var(--meeting-quiet);
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.meeting-task-facts input::-webkit-calendar-picker-indicator {
+  opacity: 0.55;
+}
+.meetings-page .meeting-task-facts input:hover {
+  color: hsl(var(--foreground));
+  border-color: hsl(var(--border));
+}
+.meetings-page .meeting-task-facts input:focus-visible {
+  color: hsl(var(--foreground));
+  background: hsl(var(--card));
+  border-color: hsl(var(--ring));
+}
 /* The outcome leads by its size, not by another box. */
 .meetings-summary {
-  margin-top: 0.75rem;
+  margin-top: 0.5rem;
   max-width: 62ch;
   font-size: 1.0625rem;
   line-height: 1.65;
@@ -1467,6 +1556,36 @@
     border-left: 1px solid hsl(var(--border) / 0.6);
     border-top: none;
   }
+}
+/* The brief matters more than the words it came from. It gets at least half of
+   the width and stays beside the transcript, with the notes below it. */
+@container meeting-workspace (min-width: 48rem) {
+  .meetings-page .meetings-detail-content[data-split] {
+    grid-template: auto 1fr / minmax(0, 1.08fr) minmax(0, 1fr);
+  }
+  .meetings-page .meetings-detail-content[data-split] > :is(.meeting-brief, aside) {
+    grid-column: 1;
+    border-left: none;
+  }
+  .meetings-page .meetings-detail-content[data-split] > section:not(.meeting-brief) {
+    grid-area: 1 / 2 / -1 / 3;
+    border-left: 1px solid hsl(var(--border) / 0.6);
+  }
+  .meetings-page .meetings-detail-content[data-split] > aside {
+    border-top: 1px solid hsl(var(--border) / 0.6);
+  }
+  .meetings-detail-content[data-split] .meeting-transcript-scroll {
+    max-height: clamp(20rem, 68dvh, 52rem);
+  }
+}
+@container meeting-workspace (min-width: 930px) {
+  /* Without a brief there is nothing to put beside the transcript. */
+  .meetings-page .meetings-detail-content:not([data-split]) > .meeting-brief {
+    grid-column: 1 / -1;
+  }
+}
+.meetings-detail-content:not([data-split]) > .meeting-brief {
+  padding-bottom: 0;
 }
 @container meeting-workspace (width < 40rem) {
   .meeting-detail-header[data-live] {

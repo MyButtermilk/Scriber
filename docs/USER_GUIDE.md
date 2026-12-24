@@ -66,6 +66,9 @@ summary, decisions, action items, cited chat answers, and reusable exports.
 - Optional offline Sherpa-ONNX speaker separation for STT models without native
   diarization; the signed app supplies an isolated static worker while only the
   models are downloaded, shared by File, YouTube, Meetings, and Meeting imports
+- A finished meeting opens with its whole brief beside the transcript: summary,
+  decisions, action items, risks and open questions. A click on a time shows the
+  cited passage next to it
 - Import an existing audio or video recording directly into the Meeting workspace
 - **Ctrl+Shift+M** opens, restores, and focuses the Meeting workspace on a fresh
   install; an existing custom shortcut remains unchanged
@@ -120,8 +123,11 @@ continues automatically.
 - Durable progress, retry, cancel, and recovery state
 - Transcript and summary saved beside every other source
 
-Open **Subscriptions** to preview a public channel by `@handle`,
-channel link or ID. You can also select the channel name on a video result.
+Open **Subscriptions** and type the name of a channel to find it. The results
+show the picture, handle and number of subscribers, so channels with similar
+names are easy to tell apart. Subscribe directly from the list, or open a
+channel to look at its videos first. A `@handle`, channel link or ID opens the
+channel at once. You can also select the channel name on a video result.
 Scriber needs a YouTube Data API key for this lookup. Subscriptions are local
 to Scriber. They do not change your YouTube account. You choose when to
 refresh, mark uploads as seen or transcribe a video. A matching completed or

@@ -291,7 +291,16 @@ export const transcriptionTranslations = {
   "Preview {{channel}} to subscribe": "Kanal „{{channel}}“ ansehen und abonnieren",
   "YouTube channel": "YouTube-Kanal",
   "Find a YouTube channel": "YouTube-Kanal finden",
-  "@handle or channel link": "@Name oder Kanallink",
+  "Channel name, @handle or link": "Kanalname, @Name oder Link",
+  "Find channel": "Kanal finden",
+  "Searching channels": "Kanäle werden gesucht",
+  "Channels for “{{name}}”": "Kanäle zu „{{name}}“",
+  "Back to results": "Zurück zu den Treffern",
+  "{{count}} subscriber": "{{count}} Abonnent",
+  "{{count}} subscribers": "{{count}} Abonnenten",
+  "Subscribe to {{channel}}": "{{channel}} abonnieren",
+  "YouTube found no channel with this name. Check the spelling, or paste the link of the channel.":
+    "YouTube hat keinen Kanal mit diesem Namen gefunden. Prüfe die Schreibweise oder füge den Link des Kanals ein.",
   "Clear channel search": "Kanalsuche löschen",
   "Copy a YouTube channel link or @handle first.": "Kopiere zuerst einen YouTube-Kanallink oder einen @Namen.",
   "Preview channel": "Kanal ansehen",
@@ -317,8 +326,8 @@ export const transcriptionTranslations = {
   "Mark all as seen": "Alle als gesehen markieren",
   "Show more videos": "Weitere Videos anzeigen",
   "No channel subscriptions yet": "Noch keine Kanalabos",
-  "Enter an @handle above or choose a channel name in video results to preview it.":
-    "Gib oben einen @Namen ein oder wähle in den Suchergebnissen einen Kanalnamen, um den Kanal anzusehen.",
+  "Type the name of a channel above. You can look at its videos before you subscribe.":
+    "Gib oben den Namen eines Kanals ein. Du kannst dir die Videos ansehen, bevor du ihn abonnierst.",
   "Open a channel or refresh to load videos. Scriber only checks when you ask.":
     "Öffne einen Kanal oder aktualisiere die Übersicht, um Videos zu laden. Scriber ruft sie nur auf Wunsch ab.",
   "No new videos in the loaded channels.": "Keine neuen Videos in den geladenen Kanälen.",

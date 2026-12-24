@@ -26,6 +26,11 @@ export interface Ribbon {
   /** Normal of the ribbon, the direction in which a plucked string swings. */
   nx: Float32Array;
   ny: Float32Array;
+  /** How far a string can give way there, from 0 at both ends to 1. The faces of
+   * a folded ribbon meet at their ends, so these stay together. */
+  give: Float32Array;
+  /** The widest bend that the ribbon bears before it falls apart into single lines. */
+  room: number;
   shade: Float32Array;
   /** Column indices between which one straight gradient is enough. */
   spans: number[];
@@ -109,6 +114,8 @@ function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ri
     gy: lane(),
     nx: lane(),
     ny: lane(),
+    give: lane(),
+    room: 0,
     shade: lane(),
     spans: [0],
     moving: false,
@@ -126,7 +133,7 @@ function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ri
     turnSin: new Float32Array(rows * columns),
     turnCos: new Float32Array(rows * columns),
   };
-  const { x, y, hx, hy, gx, gy, nx, ny, shade, spans, turnSin, turnCos } = ribbon;
+  const { x, y, hx, hy, gx, gy, nx, ny, give, shade, spans, turnSin, turnCos } = ribbon;
   // The last point of a closed line repeats its first one.
   const closed = Math.hypot(first[0] - first[total * 2 - 2], first[1] - first[total * 2 - 1]) < 1;
   const wrap = (k: number) => (closed ? (k + total - 1) % (total - 1) : Math.min(total - 1, Math.max(0, k)));
@@ -151,7 +158,10 @@ function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ri
     full: 0,
     delay: 0,
   };
+  const ends = Math.min(11, columns / 2.5);
   for (let i = 0; i < columns; i++) {
+    const inwards = Math.min(1, Math.min(i, columns - 1 - i) / ends);
+    give[i] = inwards * inwards * (3 - 2 * inwards);
     const k = wrap(begin + i);
     const before = wrap(begin + i - 1);
     const after = wrap(begin + i + 1);
@@ -179,6 +189,7 @@ function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ri
     const share = (bottom - top) / (rows - 1);
     gx[i] = second ? (-2 * hx[i]) / (rows - 1) : -nx[i] * width * share;
     gy[i] = second ? (-2 * hy[i]) / (rows - 1) : -ny[i] * width * share;
+    ribbon.room += (0.65 * width * (bottom - top)) / columns;
     // The strings of a narrow stretch move as one.
     const lead = spread * Math.min(1, width / 80);
     for (let row = 0; row < rows; row++) {
@@ -214,6 +225,7 @@ function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ri
     ribbon.cosB[i] = field.ripple2 * Math.cos(field.phase2);
     ribbon.slot[i] = delaySlot(field.delay);
   }
+  ribbon.room = Math.max(12, Math.min(ribbon.room, columns * STEP * 0.11));
   return ribbon;
 }
 

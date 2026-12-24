@@ -8,32 +8,41 @@
       transform 300ms var(--ease-bounce),
       opacity var(--duration-quick) var(--ease-smooth-out);
   }
+  .neu-nav-item svg [opacity] {
+    transition:
+      transform 300ms var(--ease-bounce),
+      opacity var(--duration-quick) var(--ease-smooth-out);
+  }
 
   .neu-nav-item:is(:hover, :focus-visible) {
+    /* The fine strings light up, as in the large signs. */
+    svg [opacity] {
+      opacity: 1;
+    }
     .icon-lift {
-      transform: translateY(-1px);
+      transform: translateY(-1.5px);
     }
     .icon-shift {
-      transform: translateX(1.25px);
+      transform: translateX(1.75px);
     }
     .icon-from-left {
-      transform: translateX(0.9px);
+      transform: translateX(1.4px);
     }
     .icon-from-right {
-      transform: translateX(-0.9px);
+      transform: translateX(-1.4px);
     }
     /* An eighth of a turn puts every tooth in the place of the next one. */
     .icon-turn {
       transform: rotate(45deg);
     }
     .icon-swell {
-      transform: scale(1.1);
+      transform: scale(1.16);
     }
     .icon-wave-near {
-      transform: scale(1.08);
+      transform: scale(1.13);
     }
     .icon-wave-far {
-      transform: scale(1.04);
+      transform: scale(1.07);
     }
     .icon-bars {
       transform: scaleY(0.8);

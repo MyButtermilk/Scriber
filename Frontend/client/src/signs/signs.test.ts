@@ -74,9 +74,10 @@ for (const sign of signs)
 test("a plucked string swings, bounces back and falls still", () => {
   const strings = new SignStrings(signGeometry(catalog.meetingsSign));
   const rest = shape(strings);
-  assert.equal(strings.strum(100, 100, 120, 100, 8), 0, "nothing to touch there");
+  assert.equal(strings.strum(100, 100, 120, 100), 0, "nothing to touch there");
   assert.equal(strings.ringing, false);
-  assert.ok(strings.strum(330, 200, 420, 520, 8) > 3);
+  assert.ok(strings.strum(330, 200, 420, 520) > 3);
+  strings.release();
   let seconds = 0;
   let widest = 0;
   while (strings.ringing && seconds < 5) {
@@ -84,16 +85,48 @@ test("a plucked string swings, bounces back and falls still", () => {
     seconds += 1 / 60;
     widest = Math.max(widest, farthest(rest, shape(strings)));
   }
-  assert.ok(widest > 3 && widest <= 15.01, `swing of ${widest}`);
-  assert.ok(seconds > 0.3 && seconds < 1.5, `rings for ${seconds} s`);
+  assert.ok(widest > 25 && widest <= strings.limit * 1.16, `swing of ${widest}`);
+  assert.ok(seconds > 0.6 && seconds < 2.6, `rings for ${seconds} s`);
+  strings.update(0, 0, silence, silence, 0, false);
+  assert.deepEqual(shape(strings), rest);
+});
+
+test("a slow pointer takes a string along until it slips off", () => {
+  const strings = new SignStrings(signGeometry(catalog.meetingsSign));
+  const rest = shape(strings);
+  const settle = () => {
+    let frames = 0;
+    for (; strings.ringing && frames < 300; frames++) strings.update(0, 0, silence, silence, 1 / 60, false);
+    return frames;
+  };
+  const bend = () => farthest(rest, shape(strings));
+  // Find the outer edge of the left ring on the way in from the left.
+  let x = 60;
+  while (!strings.strum(x, 512, x + 1, 512)) assert.ok(++x < 700, "a string is on the way");
+  strings.strum(x + 1, 512, x + 16, 512);
+  assert.ok(settle() < 300, "a string that is held still needs no frames");
+  assert.ok(Math.abs(bend() - 16) < 4, `bent by ${bend()}`);
+  strings.strum(x + 16, 512, x + 32, 512);
+  settle();
+  assert.ok(Math.abs(bend() - 32) < 5, `follows to ${bend()}`);
+  // Going back leaves the string where it belongs.
+  strings.strum(x + 32, 512, x - 20, 512);
+  settle();
+  strings.update(0, 0, silence, silence, 0, false);
+  assert.deepEqual(shape(strings), rest);
+  // Letting go makes it ring, too.
+  strings.strum(x - 20, 512, x + 20, 512);
+  settle();
+  assert.equal(strings.release(), true);
+  assert.ok(settle() > 30);
   strings.update(0, 0, silence, silence, 0, false);
   assert.deepEqual(shape(strings), rest);
 });
 
 test("a stroke across the microphone button touches no string", () => {
   const strings = new SignStrings(signGeometry(catalog.liveSign));
-  assert.equal(strings.strum(640, 400, 640, 620, 8), 0);
-  assert.ok(strings.strum(300, 300, 300, 700, 8) > 10);
+  assert.equal(strings.strum(640, 400, 640, 620), 0);
+  assert.ok(strings.strum(300, 300, 300, 700) > 10);
 });
 
 test("a small sign keeps its shape with fewer strings", () => {
