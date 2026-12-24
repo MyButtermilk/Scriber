@@ -71,6 +71,7 @@
     "tests/perf/test_upload_export_baseline_script.py",
     "tests/test_sidecar_metadata_privacy.py",
     "backend_runtime/launcher.py",
+    "backend_runtime/startup_warmups.py",
     "backend_runtime/installer_youtube_holdout_probe.py",
     "tests/test_installer_upgrade_gate_completion.py",
     "tests/test_installer_research_inventory.py",

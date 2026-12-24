@@ -57,6 +57,9 @@ struct StandbyAudioSidecar {
 
 struct StandbyAudioSidecarSlot {
     entry: Mutex<Option<StandbyAudioSidecar>>,
+    /// Held from the last admission check until a spawned worker is stored or
+    /// stopped. Taken before `entry`, never after it.
+    spawning: Mutex<()>,
     suspended: AtomicBool,
     refill_in_flight: AtomicBool,
 }
@@ -75,6 +78,7 @@ impl StandbyAudioSidecarSlot {
     fn new() -> Self {
         Self {
             entry: Mutex::new(None),
+            spawning: Mutex::new(()),
             suspended: AtomicBool::new(false),
             refill_in_flight: AtomicBool::new(false),
         }
@@ -82,6 +86,12 @@ impl StandbyAudioSidecarSlot {
 
     fn lock_entry(&self) -> MutexGuard<'_, Option<StandbyAudioSidecar>> {
         self.entry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_spawning(&self) -> MutexGuard<'_, ()> {
+        self.spawning
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -97,9 +107,12 @@ impl StandbyAudioSidecarSlot {
         program: &Path,
         mut sidecar: ActiveAudioSidecar,
         spawn_epoch: u64,
-        current_epoch: u64,
+        current_epoch: impl FnOnce() -> u64,
     ) -> bool {
         let mut slot = self.lock_entry();
+        // A drain advances the epoch before it empties the slot under this
+        // lock. Read here, the epoch cannot be older than the slot.
+        let current_epoch = current_epoch();
         let still_valid =
             current_epoch == spawn_epoch && self.refill_allowed(current_epoch) && slot.is_none();
         if still_valid {
@@ -140,6 +153,9 @@ impl StandbyAudioSidecarSlot {
 
     fn suspend(&self, reason: &str) -> usize {
         self.suspended.store(true, Ordering::Release);
+        // The updater replaces the program file. Also wait for a worker that is
+        // just being launched: its thread sees the flag and stops it.
+        let _spawning = self.lock_spawning();
         let standby = self.lock_entry().take();
         if let Some(mut standby) = standby {
             stop_standby_sidecar_process(&mut standby.sidecar, reason);
@@ -422,6 +438,7 @@ fn warm_standby_audio_sidecar_for(program: &Path) -> bool {
     if let Some(mut stale) = stale {
         stop_standby_sidecar_process(&mut stale.sidecar, "standbyReplaced");
     }
+    let _spawning = slot_state.lock_spawning();
     let spawn_epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
     if !slot_state.refill_allowed(spawn_epoch) {
         return false;
@@ -430,8 +447,9 @@ fn warm_standby_audio_sidecar_for(program: &Path) -> bool {
     let Ok(sidecar) = spawn_audio_sidecar_process(program, path_hash) else {
         return false;
     };
-    let current_epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
-    slot_state.store_if_current(program, sidecar, spawn_epoch, current_epoch)
+    slot_state.store_if_current(program, sidecar, spawn_epoch, || {
+        AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire)
+    })
 }
 
 fn schedule_standby_audio_sidecar_refill(delay: Duration) {

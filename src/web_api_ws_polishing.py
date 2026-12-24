@@ -8,6 +8,7 @@ import sys
 from datetime import UTC
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from aiohttp import web
 
@@ -177,19 +178,14 @@ class _WebApiWsPolishingMixin:
         elif prov == "deepgram_async":
             targets.append(("https://api.deepgram.com/v1/listen", "deepgram_async"))
         elif prov == "speechmatics_async":
-            speechmatics_base = (
+            endpoint = urlsplit(
                 str(
-                    _wa().os.getenv(
-                        "SCRIBER_SPEECHMATICS_BATCH_BASE_URL",
-                        "https://asr.api.speechmatics.com/v2",
-                    )
-                    or "https://asr.api.speechmatics.com/v2"
-                )
-                .strip()
-                .rstrip("/")
+                    _wa().os.getenv("SCRIBER_SPEECHMATICS_BATCH_BASE_URL") or "https://asr.api.speechmatics.com/v2"
+                ).strip()
             )
-            if speechmatics_base.startswith("https://"):
-                targets.append((f"{speechmatics_base}/jobs", "speechmatics_async"))
+            # A configured address can hold secrets anywhere behind its host.
+            if endpoint.scheme == "https" and endpoint.netloc and "@" not in endpoint.netloc:
+                targets.append((f"https://{endpoint.netloc}/", "speechmatics_async"))
         elif prov in {"mistral", "mistral_async"}:
             targets.append(("https://api.mistral.ai/v1/audio/transcriptions", prov))
         elif prov == "assemblyai":

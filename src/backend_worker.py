@@ -43,8 +43,8 @@ def block_before_backend_start() -> None:
 
 
 def main() -> int:
-    from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup
     from backend_runtime.runtime_policy import enforce_runtime_policy_if_configured
+    from backend_runtime.startup_warmups import start_startup_warmups, wait_for_mimetypes_warmup
 
     # Overlap Windows WMI (platform.uname) and registry MIME scan (mimetypes.init)
     # with runtime policy checks and asyncio/core imports.

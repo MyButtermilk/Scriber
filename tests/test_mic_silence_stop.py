@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -203,3 +204,26 @@ async def test_actual_silero_classifies_loud_non_speech_noise_as_silence():
         )
     callback.assert_called_once_with()
     await observer.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_the_first_recording_imports_its_analyzers_beside_the_event_loop(monkeypatch):
+    loaded = []
+    for name, loader in (
+        ("SileroVADAnalyzer", "_load_silero_vad_analyzer"),
+        ("LocalSmartTurnAnalyzerV3", "_load_local_smart_turn_analyzer"),
+    ):
+        monkeypatch.delitem(vars(pipeline_module), name, raising=False)
+        monkeypatch.setattr(
+            pipeline_module, loader, lambda name=name: loaded.append((name, threading.current_thread().name))
+        )
+    await pipeline_module._load_live_analyzers(silero=False, smart_turn=False)
+    assert loaded == []
+    await pipeline_module._load_live_analyzers(silero=True, smart_turn=True)
+    assert [name for name, _thread in loaded] == ["SileroVADAnalyzer", "LocalSmartTurnAnalyzerV3"]
+    assert threading.current_thread().name not in {thread for _name, thread in loaded}
+    # Later recordings do not even take the detour over a thread.
+    monkeypatch.setitem(vars(pipeline_module), "SileroVADAnalyzer", object)
+    loaded.clear()
+    await pipeline_module._load_live_analyzers(silero=True, smart_turn=False)
+    assert loaded == []

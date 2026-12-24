@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from src import summarization_providers
@@ -109,5 +110,48 @@ async def test_openai_shared_http_client_reuses_pool_warms_without_auth_and_clos
     assert kwargs["follow_redirects"] is False
     assert "headers" not in kwargs
 
+    # The shared pool keeps no cookies that a later unauthenticated request would send.
+    answer = httpx.Response(204, headers={"Set-Cookie": "sample=test"}, request=httpx.Request("OPTIONS", url))
+    client_a.cookies.extract_cookies(answer)
+    assert "cookie" not in client_a.build_request("OPTIONS", url).headers
+
     await summarization_providers.close_shared_openai_http_client()
     assert getattr(client_a, "is_closed", False) is True
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("", "https://api.openai.com/v1/responses"),
+        ("https://gateway.test/openai/secret?key=secret", "https://gateway.test/"),
+        ("https://user:secret@gateway.test/v1", None),
+        ("http://127.0.0.1:8080/v1", None),
+    ],
+)
+def test_openai_prewarm_follows_the_configured_address_without_its_secrets(monkeypatch, configured, expected):
+    monkeypatch.setenv("OPENAI_BASE_URL", configured)
+    assert summarization_providers._openai_prewarm_url() == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("", ["https://asr.api.speechmatics.com/"]),
+        ("https://speech.test/secret?key=secret", ["https://speech.test/"]),
+        ("https://user:secret@speech.test/v2", []),
+    ],
+)
+async def test_speechmatics_prewarm_uses_only_the_host(monkeypatch, configured, expected):
+    monkeypatch.setenv("SCRIBER_SPEECHMATICS_BATCH_BASE_URL", configured)
+    pending = []
+    prewarm = AsyncMock()
+    controller = SimpleNamespace(
+        _shutting_down=False,
+        _loop=asyncio.get_running_loop(),
+        _provider_http_transport=SimpleNamespace(prewarm_origin=prewarm),
+        _spawn_detached=lambda coro, **_kwargs: pending.append(coro),
+    )
+    ScriberWebController._schedule_live_provider_tls_prewarm(controller, "speechmatics_async", post_process=False)
+    await asyncio.gather(*pending)
+    assert [call.args[0] for call in prewarm.await_args_list] == expected

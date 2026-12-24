@@ -6,9 +6,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
-import mimetypes
 import os
-import platform
 import shutil
 import stat
 import sys
@@ -34,47 +32,13 @@ from backend_runtime.runtime_policy import (
     RuntimePolicyError,
     validate_packaged_runtime_policy,
 )
+from backend_runtime.startup_warmups import start_startup_warmups
 
 BYTECODE_CACHE_DIRECTORY_NAME = "bytecode-cache"
 BYTECODE_CACHE_KEY_LENGTH = 24
 _APP_HASH_MAX_WORKERS = 4
 _APP_HASH_PARALLEL_THRESHOLD = 8
 _REPARSE_POINT_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-
-_WARMUP_LOCK = threading.Lock()
-_PLATFORM_WARMUP_STARTED = False
-_MIMETYPES_WARMUP_THREAD: threading.Thread | None = None
-
-
-def start_startup_warmups() -> threading.Thread | None:
-    """Overlap slow Windows WMI and registry MIME scans with startup work."""
-
-    global _PLATFORM_WARMUP_STARTED, _MIMETYPES_WARMUP_THREAD
-    with _WARMUP_LOCK:
-        if not _PLATFORM_WARMUP_STARTED:
-            _PLATFORM_WARMUP_STARTED = True
-            threading.Thread(
-                target=platform.uname,
-                name="platform-query",
-                daemon=True,
-            ).start()
-        if _MIMETYPES_WARMUP_THREAD is None and not mimetypes.inited:
-            thread = threading.Thread(
-                target=mimetypes.init,
-                name="mimetypes-init",
-                daemon=True,
-            )
-            thread.start()
-            _MIMETYPES_WARMUP_THREAD = thread
-        return _MIMETYPES_WARMUP_THREAD
-
-
-def wait_for_mimetypes_warmup() -> None:
-    """Ensure mimetypes.init() finished before aiohttp.web_fileresponse reads it."""
-
-    thread = _MIMETYPES_WARMUP_THREAD
-    if thread is not None and thread.is_alive():
-        thread.join()
 
 
 def run_frozen_probe(root: Path) -> int:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import bisect
 import math
+import mmap
+import os
 import tempfile
+from array import array
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
@@ -52,8 +54,10 @@ _MPEG_SAMPLE_RATES = {
 class _Mp3FrameIndex:
     """Exact MPEG Layer III frame table for fast planning and part verification."""
 
-    cum_samples: list[int]
-    byte_offsets: list[int]
+    samples_per_frame: int
+    # Start of every frame, then the end of the last one. A long recording has
+    # millions of frames, so four bytes each instead of a Python object.
+    byte_offsets: array[int]
     sample_rate: int
     channels: int
     byte_length: int
@@ -61,7 +65,7 @@ class _Mp3FrameIndex:
 
     @property
     def duration_ms(self) -> int:
-        return max(1, round(self.cum_samples[-1] * 1000 / self.sample_rate))
+        return max(1, round((len(self.byte_offsets) - 1) * self.samples_per_frame * 1000 / self.sample_rate))
 
     def to_probe(self) -> ProbedAudioInput:
         return ProbedAudioInput(
@@ -78,13 +82,11 @@ class _Mp3FrameIndex:
     def window_estimate(self, start_ms: int, end_ms: int) -> tuple[int, int]:
         start_sample = max(0, start_ms * self.sample_rate // 1000)
         end_sample = max(start_sample, end_ms * self.sample_rate // 1000)
-        last = len(self.cum_samples) - 1
-        left = min(last, bisect.bisect_left(self.cum_samples, start_sample))
-        if left > 0 and self.cum_samples[left] > start_sample:
-            left -= 1
-        right = min(last, bisect.bisect_right(self.cum_samples, end_sample))
+        last = len(self.byte_offsets) - 1
+        left = min(last, start_sample // self.samples_per_frame)
+        right = min(last, end_sample // self.samples_per_frame + 1)
         est_bytes = max(0, self.byte_offsets[right] - self.byte_offsets[left])
-        est_samples = max(0, self.cum_samples[right] - self.cum_samples[left])
+        est_samples = max(0, right - left) * self.samples_per_frame
         est_duration_ms = max(1, round(est_samples * 1000 / self.sample_rate)) if est_samples else 0
         return est_bytes, est_duration_ms
 
@@ -93,10 +95,16 @@ def _scan_mp3_frames(path: Path) -> _Mp3FrameIndex | None:
     """Parse a clean MPEG Layer III file strictly; return ``None`` on any anomaly."""
     if path.suffix.lower() != ".mp3" or not path.is_file():
         return None
-    data = path.read_bytes()
+    with path.open("rb") as source:
+        # The offsets have four bytes. FFprobe handles anything larger.
+        if not 4 <= os.fstat(source.fileno()).st_size <= 0xFFFFFFFF:
+            return None
+        with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _parse_mp3_frames(data)
+
+
+def _parse_mp3_frames(data: mmap.mmap) -> _Mp3FrameIndex | None:
     total_bytes = len(data)
-    if total_bytes < 4:
-        return None
     pos = 0
     has_id3 = False
     if data[:3] == b"ID3" and total_bytes >= 10:
@@ -113,8 +121,8 @@ def _scan_mp3_frames(path: Path) -> _Mp3FrameIndex | None:
     )
     if pos >= end:
         return None
-    cum_samples = [0]
-    byte_offsets = [pos]
+    byte_offsets = array("I", (pos,))
+    samples_per_frame = 0
     first_sr = 0
     first_ch = 0
     frames = 0
@@ -157,14 +165,13 @@ def _scan_mp3_frames(path: Path) -> _Mp3FrameIndex | None:
                 continue
         elif sample_rate != first_sr:
             return None
-        cum_samples.append(cum_samples[-1] + samples_per_frame)
         pos += frame_size
         byte_offsets.append(pos)
         frames += 1
-    if pos != end or cum_samples[-1] <= 0 or first_sr <= 0:
+    if pos != end or len(byte_offsets) < 2 or first_sr <= 0:
         return None
     return _Mp3FrameIndex(
-        cum_samples=cum_samples,
+        samples_per_frame=samples_per_frame,
         byte_offsets=byte_offsets,
         sample_rate=first_sr,
         channels=first_ch,

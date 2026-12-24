@@ -410,7 +410,7 @@ def test_application_layer_rejects_missing_file_in_scandir_validation(tmp_path: 
 
 
 def test_startup_mimetypes_warmup_matches_synchronous_init() -> None:
-    from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup
+    from backend_runtime.startup_warmups import start_startup_warmups, wait_for_mimetypes_warmup
 
     code = (
         "import hashlib, json, mimetypes; "
@@ -421,7 +421,7 @@ def test_startup_mimetypes_warmup_matches_synchronous_init() -> None:
 
     warm_code = (
         "import hashlib, json, mimetypes; "
-        "from backend_runtime.launcher import start_startup_warmups, wait_for_mimetypes_warmup; "
+        "from backend_runtime.startup_warmups import start_startup_warmups, wait_for_mimetypes_warmup; "
         "start_startup_warmups(); wait_for_mimetypes_warmup(); "
         "print(hashlib.sha256(json.dumps(sorted(mimetypes.types_map.items())).encode()).hexdigest())"
     )
@@ -430,3 +430,30 @@ def test_startup_mimetypes_warmup_matches_synchronous_init() -> None:
     # In-process idempotent check.
     start_startup_warmups()
     wait_for_mimetypes_warmup()
+
+
+def _backend_runtime_imports(path: Path) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module == "backend_runtime":
+            found.update(f"backend_runtime.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+    return {name for name in found if name.startswith("backend_runtime.")}
+
+
+def test_the_application_imports_only_what_the_frozen_runtime_contains() -> None:
+    """PyInstaller freezes the launcher as the entry script. No module can import it by name."""
+    frozen: set[str] = set()
+    pending = {"backend_runtime.launcher"}
+    while pending:
+        module = pending.pop()
+        reached = _backend_runtime_imports(REPO_ROOT / (module.replace(".", "/") + ".py"))
+        pending |= reached - frozen
+        frozen |= reached
+    assert "backend_runtime.launcher" not in frozen
+    used = set().union(*(_backend_runtime_imports(path) for path in (REPO_ROOT / "src").rglob("*.py")))
+    assert "backend_runtime.startup_warmups" in used
+    assert used <= frozen

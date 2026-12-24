@@ -351,3 +351,28 @@ async def test_prewarm_sends_a_key_only_when_the_caller_passes_one(monkeypatch, 
         await transport.close()
     assert sent == [expected]
     assert "secret" not in str(transport.diagnostics())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "sent_url"),
+    [
+        ("https://user:secret@provider.test/v2/jobs", None),
+        ("https://provider.test/v2/jobs?token=secret#secret", "https://provider.test/v2/jobs"),
+    ],
+)
+async def test_prewarm_never_sends_what_a_configured_address_contains(monkeypatch, url, sent_url) -> None:
+    transport = ProviderHttpTransport()
+    session = await transport.session()
+    sent = []
+
+    def request(_method, target, **_kwargs):
+        sent.append(target)
+        raise OSError("offline")
+
+    monkeypatch.setattr(session, "request", request)
+    try:
+        assert await transport.prewarm_origin(url, provider="p") is False
+    finally:
+        await transport.close()
+    assert sent == ([sent_url] if sent_url else [])

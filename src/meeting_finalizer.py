@@ -1258,12 +1258,13 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 continue
             temporary_dir: Path | None = None
             try:
-                segment_windows: list[tuple[dict[str, Any], Path, int, int]] = []
+                # Segment, then the audio for the voiceprint and for the preview.
+                segment_windows: list[tuple[dict[str, Any], Path, int, int, Path, int, int]] = []
                 if track.path.suffix.lower() == ".wav":
                     for segment in segments:
                         start_ms = max(0, int(segment["startMs"]) - track.timeline_origin_ms)
                         end_ms = max(start_ms, int(segment["endMs"]) - track.timeline_origin_ms)
-                        segment_windows.append((segment, track.path, start_ms, end_ms))
+                        segment_windows.append((segment, track.path, start_ms, end_ms, track.path, start_ms, end_ms))
                 else:
                     temporary_dir = self._new_voice_reprocess_temp_dir()
                     clips: list[tuple[Path, int, int, Path]] = []
@@ -1271,11 +1272,26 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         start_ms = max(0, int(segment["startMs"]) - track.timeline_origin_ms)
                         end_ms = max(start_ms, int(segment["endMs"]) - track.timeline_origin_ms)
                         duration_ms = min(60_000, max(2_000, end_ms - start_ms))
-                        clip_path = temporary_dir / f"{uuid4().hex}.wav"
+                        clip_path = preview_path = temporary_dir / f"{uuid4().hex}.wav"
                         clips.append((track.path, start_ms, duration_ms, clip_path))
-                        segment_windows.append((segment, clip_path, 0, duration_ms))
+                        preview_ms = duration_ms
+                        if end_ms - start_ms > duration_ms:
+                            # The preview comes from the middle of the whole segment.
+                            preview_ms = 10_000
+                            preview_path = temporary_dir / f"{uuid4().hex}.wav"
+                            preview_start_ms = start_ms + (end_ms - start_ms - preview_ms) // 2
+                            clips.append((track.path, preview_start_ms, preview_ms, preview_path))
+                        segment_windows.append((segment, clip_path, 0, duration_ms, preview_path, 0, preview_ms))
                     await self._extract_pcm_clips(clips)
-                for segment, extraction_path, start_ms, end_ms in segment_windows:
+                for (
+                    segment,
+                    extraction_path,
+                    start_ms,
+                    end_ms,
+                    preview_path,
+                    preview_start_ms,
+                    preview_end_ms,
+                ) in segment_windows:
                     speaker_id = str(segment.get("speakerId") or "")
                     try:
                         embedding = await self.speaker_model.extract(extraction_path, start_ms, end_ms)
@@ -1292,9 +1308,9 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                         if profile_id and callable(save_preview):
                             preview_audio, preview_duration_ms = await asyncio.to_thread(
                                 voice_reference_wav_from_file,
-                                str(extraction_path),
-                                start_ms,
-                                end_ms,
+                                str(preview_path),
+                                preview_start_ms,
+                                preview_end_ms,
                             )
                             await to_thread_cancellation_barrier(
                                 save_preview,

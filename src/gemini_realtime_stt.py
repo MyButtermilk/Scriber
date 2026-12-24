@@ -617,12 +617,14 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
             self._owned_session = None
 
         async def _close_handles() -> None:
-            if ws and not ws.closed:
-                with suppress(Exception):
-                    await ws.close()
-            if owned_session and not owned_session.closed:
-                with suppress(Exception):
-                    await owned_session.close()
+            try:
+                if ws and not ws.closed:
+                    with suppress(Exception):
+                        await ws.close()
+            finally:
+                if owned_session and not owned_session.closed:
+                    with suppress(Exception):
+                        await owned_session.close()
 
         if (ws and not ws.closed) or (owned_session and not owned_session.closed):
             await close_transport_in_background(

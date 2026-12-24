@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sqlite3
 import subprocess
@@ -62,6 +63,21 @@ def test_the_file_shrinks_and_keeps_its_content(connection):
     assert path.stat().st_size == size - gained
     assert _content(connection) == before
     assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_an_open_reader_never_makes_the_rebuild_wait(connection):
+    path = Path(database._DB_PATH)
+    before = _content(connection)
+    with contextlib.closing(sqlite3.connect(path)) as reader:
+        rows = reader.execute("SELECT id FROM ballast")
+        rows.fetchone()
+        started = time.monotonic()
+        assert free_space.reclaim_free_space(connection, path, lambda: True)
+        assert time.monotonic() - started < 5
+        rows.close()
+    # Only this one operation gives up at once.
+    assert connection.execute("PRAGMA busy_timeout").fetchone()[0] == 30_000
+    assert _content(connection) == before
 
 
 def test_new_work_interrupts_the_rebuild_without_a_trace(connection, monkeypatch):

@@ -853,6 +853,11 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   flags. This context is local to the Podcast client, with no process-wide SSL
   monkey patch. Dependency changes must remain identical in the release and
   test constraint files so an older cached runtime cannot omit the package.
+- Runtime contract revision 14 adds `backend_runtime.startup_warmups`, which the
+  application worker shares with the launcher. PyInstaller freezes the launcher
+  as the entry script, so the application must never import
+  `backend_runtime.launcher`. A source run cannot show that mistake;
+  `tests/test_backend_layered_runtime.py` checks it.
 - Runtime contract revision 13 checks the direct import of
   `pipecat.services.stt_latency` used by Azure MAI and local ONNX in both
   the development environment and the frozen Windows runtime.

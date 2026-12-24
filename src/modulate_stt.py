@@ -709,22 +709,19 @@ class ModulateRealtimeSTTService(FrameProcessor):
                     api_key = self._api_key
 
                     async def _close_handles() -> None:
-                        if ws and not ws.closed:
-                            try:
+                        try:
+                            if ws and not ws.closed:
                                 await ws.close()
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as exc:
-                                logger.debug(
-                                    f"Modulate websocket cleanup warning: {redact_modulate_error(exc, api_key)}"
-                                )
-                        if owned_session and not owned_session.closed:
-                            try:
-                                await owned_session.close()
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as exc:
-                                logger.debug(f"Modulate session cleanup warning: {redact_modulate_error(exc, api_key)}")
+                        except Exception as exc:
+                            logger.debug(f"Modulate websocket cleanup warning: {redact_modulate_error(exc, api_key)}")
+                        finally:
+                            if owned_session and not owned_session.closed:
+                                try:
+                                    await owned_session.close()
+                                except Exception as exc:
+                                    logger.debug(
+                                        f"Modulate session cleanup warning: {redact_modulate_error(exc, api_key)}"
+                                    )
 
                     if (ws and not ws.closed) or (owned_session and not owned_session.closed):
                         await close_transport_in_background(

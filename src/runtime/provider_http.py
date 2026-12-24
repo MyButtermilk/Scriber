@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import aiohttp
@@ -299,10 +300,18 @@ class ProviderHttpTransport:
         Sends an unauthenticated zero-body OPTIONS request so no credentials,
         audio, or billable API work cross the wire before user stop. After stop,
         ``api_key`` turns it into a GET of a free, authenticated ``url``. The
-        response is discarded.
+        response is discarded. A configured endpoint can carry credentials in its
+        address. Without ``api_key`` such an address is left alone, and a query
+        never leaves the process.
         """
         if self._close_requested or not url.startswith("https://"):
             return False
+        target = url
+        if not api_key:
+            parts = urlsplit(url)
+            if "@" in parts.netloc:
+                return False
+            target = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
         now = time.monotonic()
         last = self._prewarmed_origins.get(url)
         if last is not None and (now - last) < min_interval_seconds:
@@ -313,7 +322,7 @@ class ProviderHttpTransport:
                 session = await self._session_for_borrow(borrow)
                 async with session.request(
                     "GET" if api_key else "OPTIONS",
-                    url,
+                    target,
                     headers={"Authorization": f"Bearer {api_key}"} if api_key else None,
                     allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=max(0.25, float(timeout_seconds))),

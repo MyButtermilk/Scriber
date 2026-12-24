@@ -281,3 +281,16 @@ def test_enforce_runtime_policy_skips_duplicate_dll_hash_when_environment_unchan
     with pytest.raises(RuntimePolicyError, match="PYTHON_GIL"):
         rp.enforce_runtime_policy_if_configured()
     assert calls == 2
+
+    # So must another manifest or another DLL at the same place.
+    monkeypatch.delenv("PYTHON_GIL")
+    rp.enforce_runtime_policy_if_configured()
+    assert calls == 2
+    manifest.write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimePolicyError):
+        rp.enforce_runtime_policy_if_configured()
+    manifest.write_text(json.dumps(payload), encoding="utf-8")
+    dll = tmp_path / "_internal" / "python315.dll"
+    dll.write_bytes(dll.read_bytes() + b"changed")
+    with pytest.raises(RuntimePolicyError, match="python315.dll"):
+        rp.enforce_runtime_policy_if_configured()
