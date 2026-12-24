@@ -200,6 +200,43 @@ workstation. Compare the columns, not the absolute values. Dictation used a loca
 - Not adopted: AVX-512 for echo cancellation (no gain), fewer worker threads for it (better mean,
   worse 99th percentile) and permanent `content-visibility` (shifts text and slows the first scroll).
 
+**Fourth round (2026-12-24).** Chosen from the logs of an installed app: 2.5 days, 263
+dictations, 960 podcast refreshes, and few media jobs. Same Windows 11 workstation.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Captions of three public videos, signed out, one run each | 6.6 / 1.4 / 6.9 s | 1.5 / 1.7 / 2.1 s |
+| Captions with the clients of a signed-in session, one run each | 7.3 / 6.6 / 7.0 s | 2.2 / 2.0 / 1.9 s |
+| Audio of a video with protected duplicates, two runs each | 8.6 / 8.7 s | 2.4 / 2.3 s |
+| Unchanged podcast feed of 1.19 MB, one run | 429 ms | 43 ms |
+| Microphone ready after a missed prewarm | about 60 s | from 3 s, by design |
+| Last key until history search results are drawn, 7,000 synthetic transcripts, median of 5 | 330 ms | 238 ms |
+| First text of a summary that takes 10.3 s to write (local fake provider) | 10.3 s | 1.6 s |
+
+- YouTube protects media URLs with JavaScript challenges. Captions never need them, and an
+  audio download needs them only if no client lists that audio track openly. Text, cues and
+  audio files were identical. One video answered HTTP 403 with the old and the new code. The
+  installed app needed 19 s for each of two real captions. It was not measured again.
+- Feeds are requested with their last `ETag` or `Last-Modified`. A publisher that ignores
+  both, such as NPR, still sends the whole feed.
+- Six of the logged prewarms missed the 2 s limit of the shell. Three left the microphone
+  cold until the next minute check. Retries now follow after 3, 6, 12, 24 and 48 s.
+- Summaries took 4 to 23 s in the log. OpenRouter, Cerebras and Gemini now stream them to the
+  open transcript. The stream was tested only against local servers. When real models
+  send their first word is not measured.
+- The history now searches 200 ms after the last key instead of 300 ms. The backend answers in
+  about 15 ms.
+- Already fast enough in headless Edge with the same amount of data: every page, the largest
+  transcript (268,000 characters), a meeting, a podcast with 200 episodes and the settings
+  show their content within 72 ms of the input, or 96 ms on the first visit. The installed
+  WebView2 app was not measured.
+- Already fast enough: own steps of a dictation (single milliseconds, the rest is the provider
+  and the target program), history and search with 7,024 transcripts (below 10 ms, 31 ms for
+  punctuation), idle CPU of the backend (0.16 percent) and a repeated backend start (0.78 s).
+- Not adopted: caching the prepared YouTube player (exceeds the 4 MB output limit of the
+  QuickJS wrapper, which is a security bound) and skipping media manifests for captions
+  (no difference beyond the noise of the network).
+
 **Third round (2026-12-24).** Dictation, start, quit, long files and disk space. Alternating runs
 on the same Windows 11 workstation, using synthetic capture (no microphone or camera opened).
 
