@@ -84,8 +84,8 @@ def test_preview_and_new_episode_admission_use_the_same_feed_evidence(store, tit
     store.set_rules(sub, RULES)
     store.set_subscription(sub, auto_process=True)
     new = replace(item, guid="second", media_url="https://example.com/next.mp3")
-    assert store.refresh(sub, _feed(new, item)) == (int(reason == "match"), 1)
-    assert store.refresh(sub, _feed(new, item)) == (0, 0)
+    assert store.refresh(sub, _feed(new, item))[:2] == (int(reason == "match"), 1)
+    assert store.refresh(sub, _feed(new, item))[:2] == (0, 0)
     rows = {row["guid"]: row for row in store.episodes(sub)["items"]}
     assert rows["first"]["status"] == "available"
     if reason != "match":
@@ -102,7 +102,7 @@ def test_no_guid_prevents_first_or_later_automatic_work_and_cannot_promote_the_a
     assert store.claim() is None
     store.set_rules(sub, RULES)
     future = _rss("Immobilien 2", "30", guid="", address="https://audio.example/new.mp3")
-    assert store.refresh(sub, _feed(future, item, older)) == (0, 1)
+    assert store.refresh(sub, _feed(future, item, older))[:2] == (0, 1)
     preview = {row["title"]: row for row in store.preview_rules(sub, RULES)}
     assert preview["Immobilien 2"]["reason"] == preview["Immobilien"]["reason"] == "uncertain_identity"
     assert store.queue(preview["Immobilien 2"]["id"])
@@ -129,16 +129,16 @@ def test_unsigned_fallback_renews_only_unprocessed_media_and_keeps_real_selector
     sub = store.add(URL, _feed(item(0)), auto_process=True)
     first = store.episodes(sub)["items"][0]
     for signature in (1, 2, 0, 3):
-        assert store.refresh(sub, _feed(item(signature))) == (0, 0)
+        assert store.refresh(sub, _feed(item(signature)))[:2] == (0, 0)
         assert store.episode(first["id"])["media_url"] == item(signature).media_url
     assert store.episodes(sub)["total"] == 1
     store.update(first["id"], status="completed", transcript_id="a" * 32)
-    assert store.refresh(sub, _feed(item(4), item(4, 2))) == (0, 1)
+    assert store.refresh(sub, _feed(item(4), item(4, 2)))[:2] == (0, 1)
     assert store.episodes(sub)["total"] == 3
     completed = store.episode(first["id"])
     assert completed["transcript_id"] == "a" * 32 and completed["media_url"] == item(3).media_url
     for signature in (5, 6):
-        assert store.refresh(sub, _feed(item(signature), item(signature, 2))) == (0, 0)
+        assert store.refresh(sub, _feed(item(signature), item(signature, 2)))[:2] == (0, 0)
         assert store.episodes(sub)["total"] == 3
     assert store.episode(first["id"]) == completed
     assert store.claim() is None
@@ -151,10 +151,10 @@ def test_changed_guid_and_rotating_signature_do_not_replay_a_previous_result(sto
     store.update(previous["id"], status="completed", transcript_id="a" * 32)
     store.set_subscription(sub, auto_process=True)
     next_item = replace(item, media_url="https://example.com/a.mp3?sig=two")
-    assert store.refresh(sub, _feed(next_item)) == (0, 0)
+    assert store.refresh(sub, _feed(next_item))[:2] == (0, 0)
     assert store.episode(previous["id"])["media_url"] == next_item.media_url
     changed = replace(item, guid="changed", media_url="https://example.com/a.mp3?sig=three")
-    assert store.refresh(sub, _feed(changed)) == (0, 0)
+    assert store.refresh(sub, _feed(changed))[:2] == (0, 0)
     assert store.claim() is None
     rows = {row["guid"]: row for row in store.episodes(sub)["items"]}
     assert rows["first"]["transcript_id"] == "a" * 32
@@ -174,22 +174,22 @@ def test_distinct_episode_parameters_are_not_signatures_even_on_one_shared_media
             for i in range(24)
         )
     )
-    assert store.refresh(sub, feed) == (24, 24)
-    assert store.refresh(sub, feed) == (0, 0)
+    assert store.refresh(sub, feed)[:2] == (24, 24)
+    assert store.refresh(sub, feed)[:2] == (0, 0)
     assert store.episodes(sub)["total"] == store.active_count() == 24
 
 
 def test_repeated_undated_catalogue_cannot_charge_for_old_episodes(store):
     first, shifted = _catalogue(0), _catalogue(1)
     sub = store.add(URL, first, auto_process=False)
-    assert store.refresh(sub, shifted) == (0, 1)
+    assert store.refresh(sub, shifted)[:2] == (0, 1)
     store.set_rules(sub, RULES)
     store.set_subscription(sub, auto_process=True)
     for feed in (shifted, shifted, first, shifted):
-        assert store.refresh(sub, feed) == (0, 0)
+        assert store.refresh(sub, feed)[:2] == (0, 0)
         assert store.claim() is None
         assert store.episodes(sub)["total"] == MAX_FEED_EPISODES
-    assert store.refresh(sub, _catalogue(2)) == (1, 1)
+    assert store.refresh(sub, _catalogue(2))[:2] == (1, 1)
     assert store.claim()["guid"] == str(MAX_FEED_EPISODES + 1)
 
 
@@ -204,11 +204,11 @@ def test_limited_retired_identity_history_falls_back_to_manual_without_losing_pa
         assert len(rows) == 4
         assert all(len(row["id"]) == 32 and "example" not in str(dict(row)) for row in rows)
     store.set_subscription(sub, auto_process=True)
-    assert store.refresh(sub, _catalogue(0)) == (0, 0)
+    assert store.refresh(sub, _catalogue(0))[:2] == (0, 0)
     assert store.claim() is None
     assert store.episode(kept["id"])["transcript_id"] == "b" * 32
     later = replace(_rss("Immobilien", "110"), published_at="2099-01-01T00:00:00+00:00")
-    assert store.refresh(sub, _feed(later)) == (1, 1)
+    assert store.refresh(sub, _feed(later))[:2] == (1, 1)
     assert store.claim()["guid"] == "first"
     assert store.remove(sub)
     with store._connect() as con:
@@ -234,11 +234,11 @@ def test_old_library_preview_is_read_only_and_upgrade_does_not_authorize_unprove
     assert store.refresh_targets() == before and before[0]["generation"]
     assert store.preview_rules(sub, RULES)[0]["reason"] == "unknown_title"
     store.set_subscription(sub, auto_process=True)
-    assert store.refresh(sub, _catalogue(1)) == (0, 0)
+    assert store.refresh(sub, _catalogue(1))[:2] == (0, 0)
     assert store.claim() is None
     latest = _rss("Immobilien", "10")
     confirmed = replace(latest, published_at="2099-01-01T00:00:00+00:00")
-    assert store.refresh(sub, _feed(confirmed)) == (1, 1)
+    assert store.refresh(sub, _feed(confirmed))[:2] == (1, 1)
 
 
 def test_unchanged_full_catalogue_does_not_rewrite_episodes(store, monkeypatch):
@@ -260,8 +260,8 @@ def test_unchanged_full_catalogue_does_not_rewrite_episodes(store, monkeypatch):
         return connection
 
     monkeypatch.setattr(sqlite3, "connect", measured_connect)
-    assert store.refresh(sub, feed) == (0, 0)
+    assert store.refresh(sub, feed)[:2] == (0, 0)
     assert changes == []
     updated = replace(feed.episodes[0], title="Immobilien updated")
-    assert store.refresh(sub, _feed(updated, *feed.episodes[1:])) == (0, 0)
+    assert store.refresh(sub, _feed(updated, *feed.episodes[1:]))[:2] == (0, 0)
     assert changes.count("UPDATE") == 1

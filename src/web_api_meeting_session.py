@@ -704,10 +704,11 @@ class _WebApiMeetingSessionMixin:
                 on_fallback=fallback_notice,
             )
 
+        _wa()._preload_scriber_pipeline_runtime()
         finalizer = _wa()._lazy_export("MeetingFinalizer")(
             self._meeting_store,
             _wa().data_dir() / "meetings",
-            _wa()._create_scriber_pipeline,
+            _wa()._create_scriber_pipeline_off_loop,
             generate_analysis_text,
             self._speaker_model,
             self._speaker_diarizer,

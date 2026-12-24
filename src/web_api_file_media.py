@@ -828,6 +828,7 @@ class _WebApiFileMediaMixin:
             provider=provider,
             language=_wa().Config.LANGUAGE or "auto",
         )
+        _wa()._preload_scriber_pipeline_runtime()
         return FileUploadPlan(
             route=route,
             limits=file_upload_limits(provider, source_is_video=source_is_video),
@@ -1177,6 +1178,8 @@ class _WebApiFileMediaMixin:
         recovered_content = await self._recover_bound_provider_result(rec, route)
         if recovered_content is not None:
             return recovered_content
+        # A resumed job has no upload that already started this.
+        _wa()._preload_scriber_pipeline_runtime()
         if frozen_route is not None and _wa().supports_direct_file_upload(provider):
             if not route.provider_audio_capability_id:
                 raise ValueError("The frozen provider/model route has no verified batch audio capability.")
@@ -1471,7 +1474,7 @@ class _WebApiFileMediaMixin:
     ) -> None:
         """A summary failure or cancellation must leave the completed transcript usable."""
         try:
-            from src.summarization import summarize_text
+            from src.summarization import summarize_text, summary_preview
 
             await self._begin_record_summary(rec)
             started = _wa().time.monotonic()
@@ -1487,7 +1490,8 @@ class _WebApiFileMediaMixin:
                 milestone=True,
                 outcome="started",
             )
-            summary = await summarize_text(content, model, duration=rec.duration)
+            with summary_preview(self._summary_preview_publisher(rec.id)):
+                summary = await summarize_text(content, model, duration=rec.duration)
             await self._complete_record_summary(rec, summary)
             _wa().logger.info("{} auto-summarization completed: {} chars", workflow, len(rec.summary))
             self._emit_workflow_event(

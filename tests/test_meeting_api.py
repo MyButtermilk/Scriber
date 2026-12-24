@@ -13,6 +13,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -23,6 +24,7 @@ from src.api.voice_component_routes import APP_VOICE_COMPONENT_STATE
 from src.data.meeting_import_store import MeetingImportStatus, MeetingImportStore
 from src.data.meeting_store import MeetingCreate, MeetingStore
 from src.data.transcript_artifact_store import SourceAssetState, TranscriptArtifactStore
+from src.meeting_finalizer import PreparedMeetingTrack
 from src.runtime import shell_ipc
 from src.speaker_enrollment import voice_reference_wav
 
@@ -5289,6 +5291,41 @@ async def test_analysis_output_limit_failure_persists_safe_public_guidance(monke
     assert "minimax" not in failed["errorMessage"]
     assert "max_tokens" not in failed["errorMessage"]
 
+    import_store.close()
+    database._close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_finalization_preloads_and_builds_its_pipeline_off_the_event_loop(monkeypatch, tmp_path):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "pipeline-off-loop.db")
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    database.init_database()
+    meeting_store = MeetingStore()
+    meeting_store.initialize()
+    meeting = meeting_store.create(MeetingCreate(title="Off loop", final_provider="gladia_async", auto_analyze=False))
+    meeting_store.transition(meeting["id"], "finalizing")
+    import_store = MeetingImportStore(tmp_path / "pipeline-off-loop.db")
+    controller = _durable_import_controller(meeting_store, import_store)
+    events = []
+
+    def build(**_kwargs):
+        events.append(("build", threading.get_ident()))
+        raise RuntimeError("fixture stops before the provider")
+
+    async def one_track(_self, _meeting_id):
+        events.append(("prepare", threading.get_ident()))
+        return {"microphone": PreparedMeetingTrack(tmp_path / "mic.flac", 1_000, 0, 16_000, "0" * 64)}
+
+    monkeypatch.setattr(web_api, "_preload_scriber_pipeline_runtime", lambda: events.append(("preload", 0)))
+    monkeypatch.setattr(web_api, "_create_scriber_pipeline", build)
+    monkeypatch.setattr(web_api.MeetingFinalizer, "_prepare_captured_tracks", one_track)
+    monkeypatch.setattr(web_api.MeetingFinalizer, "_consolidate_audio_assets", AsyncMock())
+    await controller._run_meeting_finalization(meeting["id"])
+
+    assert [name for name, _thread in events] == ["preload", "prepare", "build"]
+    assert events[2][1] != threading.get_ident()
+    assert meeting_store.get(meeting["id"])["state"] == "finalization_failed"
     import_store.close()
     database._close_all_connections()
 

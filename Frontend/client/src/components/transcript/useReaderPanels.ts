@@ -3,13 +3,13 @@ import { useLayoutEffect, useRef, useState } from "react";
 type Section = "summary" | "transcript";
 
 /** The keyed route owns its reading positions. Nothing is written to history or storage. */
-export function useReaderPanels(hasSummary: boolean, mobile: boolean, canCompare: boolean) {
+export function useReaderPanels(hasSummary: boolean, mobile: boolean, canCompare: boolean, writingSummary: boolean) {
   // A saved summary can arrive in the first query result or in the background.
-  // Prefer it until the reader makes a choice, including starting a search.
+  // Prefer it, or the one being written, until the reader makes a choice, including starting a search.
   const [chosen, setChosen] = useState<string[] | null>(null);
   const [comparing, setComparing] = useState(false);
   const compareActive = comparing && hasSummary && canCompare;
-  const panels = chosen ?? [hasSummary ? "summary" : "transcript"];
+  const panels = chosen ?? [hasSummary || (writingSummary && !mobile) ? "summary" : "transcript"];
   const visible = compareActive ? ["summary", "transcript"] : panels;
 
   // Smaller windows use document scrolling. Restore after React has swapped

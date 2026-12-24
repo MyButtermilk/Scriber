@@ -209,7 +209,8 @@
 - `src/database.py`: SQLite WAL persistence, metadata loading, FTS5 search.
 - `src/podcasts/`: public-only RSS/directory transport, durable subscription and
   episode state, temporary processing downloads, independent feed refresh, and three concurrent
-  processing workers. Its own `truststore` TLS client context uses native system
+  processing workers. A refresh sends the stored ETag or modification date and
+  downloads an unchanged feed again only after 24 hours. Its own `truststore` TLS client context uses native system
   certificate-chain and hostname verification, including managed Windows trust.
   Never inject this context globally or disable TLS verification; retain the
   public-address resolver and redirect checks. Downloads serialize their capacity

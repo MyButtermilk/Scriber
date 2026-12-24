@@ -110,11 +110,11 @@ async def test_preview_reasons_match_future_queue_and_never_reschedule_existing_
         assert "rules_json" not in subscription
         assert store.refresh(identifier, _feed(_episode(9, "Fußball"))).queued == 0
         assert (await client.patch(path, json={"autoProcess": True})).status == 200
-        assert store.refresh(identifier, old) == (0, 0)
+        assert store.refresh(identifier, old)[:2] == (0, 0)
         assert store.active_count() == 0
         future = _feed(*(_episode(i + 10, item.title, item.duration_seconds) for i, (item, _) in enumerate(examples)))
-        assert store.refresh(identifier, future) == (3, 8)
-        assert store.refresh(identifier, future) == (0, 0)
+        assert store.refresh(identifier, future)[:2] == (3, 8)
+        assert store.refresh(identifier, future)[:2] == (0, 0)
         rows = {row["guid"]: row for row in store.episodes(identifier)["items"]}
         for i, (_, reason) in enumerate(examples):
             assert rows[str(i + 1)]["status"] == "available"
@@ -127,8 +127,8 @@ async def test_preview_reasons_match_future_queue_and_never_reschedule_existing_
         before = store.episodes(identifier)
         assert (await client.patch(path, json={"rules": EMPTY})).status == 200
         assert store.episodes(identifier) == before
-        assert store.refresh(identifier, future) == (0, 0)
-        assert store.refresh(identifier, _feed(_episode(19, "Trailer", None))) == (1, 1)
+        assert store.refresh(identifier, future)[:2] == (0, 0)
+        assert store.refresh(identifier, _feed(_episode(19, "Trailer", None)))[:2] == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -167,10 +167,10 @@ async def test_invalid_or_missing_rules_never_broaden_automatic_processing(tmp_p
         assert not service._started
         with closing(sqlite3.connect(store.path)) as con, con:
             con.execute("UPDATE subscriptions SET rules_json='invalid'")
-        assert store.refresh(identifier, _feed(_episode(1, "Köln"))) == (0, 1)
+        assert store.refresh(identifier, _feed(_episode(1, "Köln")))[:2] == (0, 1)
         assert (await (await client.get("/api/podcasts")).json())["subscriptions"][0]["rules"] is None
         assert (await client.patch(path, json={"rules": EMPTY})).status == 200
-        assert store.refresh(identifier, _feed(_episode(1, "Köln"), _episode(2, "Neu"))) == (1, 1)
+        assert store.refresh(identifier, _feed(_episode(1, "Köln"), _episode(2, "Neu")))[:2] == (1, 1)
         assert store.remove(identifier)
         assert (await client.post(f"{path}/rules/preview", json={"rules": EMPTY})).status == 404
         assert (await client.patch(path, json={"rules": EMPTY})).status == 404

@@ -310,8 +310,8 @@ def _load_scriber_pipeline_runtime() -> Any:
     """Import Pipecat exactly once without constructing session state.
 
     The import is intentionally separated from construction so the live-mic
-    controller can run it on a worker thread while Rust buffers audio. File and
-    Meeting callers may continue using the synchronous factory.
+    controller can run it on a worker thread while Rust buffers audio. File,
+    YouTube and Meeting jobs preload it beside their local preparation.
     """
 
     global ScriberPipeline, _invalidate_mic_device_resolution_cache_impl
@@ -343,6 +343,24 @@ def _load_scriber_pipeline_runtime() -> Any:
                 except Exception:
                     logger.exception("Deferred Silero VAD cache cleanup failed after pipeline import")
     return ScriberPipeline
+
+
+def _preload_scriber_pipeline_runtime() -> None:
+    """Start the cold import beside earlier local work of a File, YouTube or Meeting job.
+
+    This only warms the cache. The factory joins a running import and repeats a
+    failed one, so the job reports the error at its usual place.
+    """
+    if ScriberPipeline is not None or _pipeline_runtime_import_lock.locked():
+        return
+
+    def load() -> None:
+        try:
+            _load_scriber_pipeline_runtime()
+        except Exception as exc:
+            logger.debug("Pipeline preload failed ({})", type(exc).__name__)
+
+    asyncio.get_running_loop().run_in_executor(None, load)
 
 
 def _create_scriber_pipeline(*args: Any, **kwargs: Any) -> Any:
@@ -906,6 +924,7 @@ class ScriberWebController(
         self._mic_post_recording_prewarm_stop_task: asyncio.Task | None = None
         self._mic_watchdog_task: asyncio.Task | None = None
         self._mic_watchdog_wake = asyncio.Event()
+        self._mic_prewarm_retries = 0
         self._last_mic_watchdog_warning_at = 0.0
         self._last_mic_watchdog_warning_snapshot: dict[str, Any] | None = None
         try:

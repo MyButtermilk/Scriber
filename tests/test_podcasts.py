@@ -457,8 +457,8 @@ def test_store_initial_subscription_queues_only_latest_and_refresh_deduplicates(
         _feed(3, 2, 1),
         episodes=tuple(_episode(index, published=future) for index in (8, 7, 6, 5, 4)) + _feed(3, 2, 1).episodes,
     )
-    assert store.refresh(identifier, updated) == (5, 5)
-    assert store.refresh(identifier, updated) == (0, 0)
+    assert store.refresh(identifier, updated)[:2] == (5, 5)
+    assert store.refresh(identifier, updated)[:2] == (0, 0)
     assert store.active_count() == 6
     store.set_subscription(identifier, auto_process=False)
     assert store.active_count() == 0
@@ -479,7 +479,7 @@ def test_new_unread_and_listening_state_follows_the_user(tmp_path: Path) -> None
     updated = replace(
         _feed(3, 2, 1), episodes=tuple(_episode(index, published=future) for index in (5, 4)) + _feed(3, 2, 1).episodes
     )
-    assert store.refresh(identifier, updated) == (0, 2)
+    assert store.refresh(identifier, updated)[:2] == (0, 2)
     rows = {row["title"]: row for row in store.episodes(identifier)["items"]}
     assert [title for title, row in rows.items() if not row["seen_at"]] == ["Episode 5", "Episode 4"]
     assert _counts(store) == (2, 0, 2)

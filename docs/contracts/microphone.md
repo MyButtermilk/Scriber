@@ -287,7 +287,10 @@
 - Explicit Live Mic capture and cold-start prebuffer requests each have a
   six-second shell IPC budget. This covers the five-second sidecar response
   deadline plus dispatch and acknowledgement. Idle prewarm keeps its two-second
-  budget. The shell waits up to ten seconds for Live Mic start/toggle HTTP
+  budget.
+  A start that misses it is closed by the shell. The watchdog then retries
+  after 3, 6, 12, 24 and 48 seconds, and otherwise checks an idle stream once a
+  minute. The shell waits up to ten seconds for Live Mic start/toggle HTTP
   responses to allow for cold runtime loading. Never retry a sent toggle or
   start command on timeout. On cancellation, settle native ownership and close
   a late stream before releasing its lease. The three-second first-live-frame

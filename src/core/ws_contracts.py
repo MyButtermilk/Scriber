@@ -228,6 +228,11 @@ def transcript_progress_event(
     )
 
 
+def summary_preview_event(transcript_id: str, html: str) -> dict[str, Any]:
+    """The sanitized beginning of a summary that is still being written."""
+    return version_event_payload({"type": "summary_preview", "transcriptId": transcript_id, "html": html})
+
+
 def history_updated_event(
     *,
     transcript_id: str | None = None,
@@ -709,6 +714,11 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
             raise WSContractError("error event requires bool 'retryable' when present")
     elif event_type == "transcript_progress":
         _validate_transcript_progress(payload)
+    elif event_type == "summary_preview":
+        _require_string(payload, "transcriptId", event_type)
+        _require_string(payload, "html", event_type)
+        if payload.keys() - {"type", "apiVersion", "transcriptId", "html"} or not payload["transcriptId"].strip():
+            raise WSContractError("Invalid summary preview")
     elif event_type == "dictation_insertion_skipped":
         _require_string(payload, "transcriptId", event_type)
         _require_string(payload, "reason", event_type)

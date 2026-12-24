@@ -25,6 +25,7 @@ from src.core.provider_errors import (
     provider_public_code,
     provider_transport_error,
 )
+from src.runtime.generation_stream import is_event_stream, read_chat_completion_stream, read_gemini_stream
 from src.summary_html import normalize_summary_document_html
 
 
@@ -554,6 +555,9 @@ def _openrouter_should_retry_with_more_tokens(data: dict[str, Any]) -> bool:
     return finish_reason == "length" or native_finish_reason == "length"
 
 
+_STREAMED_CHAT_PROVIDERS = frozenset({"openrouter", "cerebras"})
+
+
 async def _post_chat_completion_json(
     *,
     provider: str,
@@ -571,9 +575,16 @@ async def _post_chat_completion_json(
         else _env_int("SCRIBER_SUMMARY_PAYLOAD_RETRIES", 1, min_value=0, max_value=3)
     )
     retryable_errors = (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError)
+    show = _sm()._summary_preview.get() if provider in _STREAMED_CHAT_PROVIDERS else None
+    if show is not None:
+        payload = {**payload, "stream": True}
     for attempt in range(retries + 1):
+        if show is not None:
+            show("")  # Nothing of a rejected answer stays visible.
         try:
             async with session.post(url, json=payload, headers=headers) as resp:
+                if show is not None and resp.status < 400 and is_event_stream(resp):
+                    return await read_chat_completion_stream(resp, max_bytes=8 * 1024 * 1024, on_text=show)
                 raw = await _sm().read_response_text_limited(resp, 8 * 1024 * 1024)
                 if resp.status >= 400:
                     raise provider_transport_error(
@@ -1121,9 +1132,16 @@ async def _post_gemini_generate_content(
 ) -> dict[str, Any]:
     data: dict[str, Any] = {}
     last_error: ProviderTransportError | None = None
+    show = _sm()._summary_preview.get()
+    if show is not None:
+        url = url.replace(":generateContent?", ":streamGenerateContent?alt=sse&", 1)
 
     for attempt in range(retries + 1):
+        if show is not None:
+            show("")  # Nothing of a rejected answer stays visible.
         async with session.post(url, json=payload) as resp:
+            if show is not None and resp.status < 400 and is_event_stream(resp):
+                return await read_gemini_stream(resp, max_bytes=8 * 1024 * 1024, on_text=show)
             raw = await _sm().read_response_text_limited(resp, 8 * 1024 * 1024)
             if resp.status >= 400:
                 gemini_code = _gemini_error_code(raw)

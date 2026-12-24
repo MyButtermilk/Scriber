@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -13,14 +14,18 @@ from src.audio_devices import normalize_device_name
 from src.core.media_progress import MediaProgressSample
 from src.core.provider_capabilities import get_capabilities
 from src.core.provider_errors import provider_user_error
-from src.core.ws_contracts import local_polishing_model_progress_event
+from src.core.ws_contracts import local_polishing_model_progress_event, summary_preview_event
 from src.device_monitor import get_device_guard_lock
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.summary_html import preview_summary_html
 from src.web_api_helpers import release_idle_cohere
 from src.web_api_models import TranscriptRecord, _BackgroundCleanupOutcome
 
 if TYPE_CHECKING:
     from src.web_api import TranscriptDeleteStatus
+
+
+_SUMMARY_PREVIEW_INTERVAL_SECONDS = 0.4
 
 
 def _wa() -> Any:
@@ -545,6 +550,39 @@ class _WebApiSettingsTranscriptsMixin:
         self._schedule_settings_persist()
         return settings
 
+    def _summary_preview_publisher(self, transcript_id: str) -> Callable[[str], None]:
+        """Show a growing summary in open windows a few times per second.
+
+        An empty text takes a rejected answer back at once.
+        """
+        next_at = 0.0
+        shown = False
+        # Whatever an earlier generation of this transcript still has in the queue is obsolete.
+        self._discard_summary_preview(transcript_id)
+
+        def publish(text: str) -> None:
+            nonlocal next_at, shown
+            if not text:
+                next_at = 0.0
+                if shown:
+                    shown = False
+                    self._enqueue_control_broadcast(summary_preview_event(transcript_id, ""))
+                return
+            now = _wa().time.monotonic()
+            if now < next_at or not getattr(self, "_client_count", 0):
+                return
+            next_at = now + _SUMMARY_PREVIEW_INTERVAL_SECONDS
+            try:
+                html = preview_summary_html(text)
+                if html:
+                    shown = True
+                    self._enqueue_control_broadcast(summary_preview_event(transcript_id, html))
+            except Exception as exc:
+                # The generation goes on and is checked when it is complete.
+                _wa().logger.debug("Skipping summary preview: {}", type(exc).__name__)
+
+        return publish
+
     async def _begin_record_summary(self, record: TranscriptRecord) -> None:
         record.mark_summary_pending()
         await self._save_transcript_summary_state_async(record, require_success=True)
@@ -577,7 +615,7 @@ class _WebApiSettingsTranscriptsMixin:
         row whose in-memory record has already been evicted.
         """
 
-        from src.summarization import summarize_text
+        from src.summarization import summarize_text, summary_preview
 
         # A concurrent request can finish a paid generation while this one
         # is still loading an evicted transcript. Reserve the read first.
@@ -643,7 +681,8 @@ class _WebApiSettingsTranscriptsMixin:
                 await self._broadcast_history_updated(reason="summary_pending")
 
             model = getattr(_wa().Config, "SUMMARIZATION_MODEL", "") or _wa().Config.DEFAULT_SUMMARIZATION_MODEL
-            summary = await summarize_text(view.content, model, duration=view.duration)
+            with summary_preview(self._summary_preview_publisher(transcript_id)):
+                summary = await summarize_text(view.content, model, duration=view.duration)
             if self.transcript_was_deleted(transcript_id):
                 return SummaryOutcome(
                     kind="not_found",

@@ -64,6 +64,9 @@ class _MeetingFinalizerAudioMixin:
     audio_root: Path
     store: MeetingStore
     artifact_store: TranscriptArtifactStore
+    _provider_derivative_tasks: dict[str, asyncio.Task[Path]]
+    # Set while a first finalization prepares tracks that all need an encoded upload.
+    _upload_transport: str | None = None
 
     if TYPE_CHECKING:
 
@@ -243,9 +246,19 @@ class _MeetingFinalizerAudioMixin:
         except OSError:
             return False
 
+    def _start_provider_derivative(self, source_path: Path, *, source: str, transport: str) -> asyncio.Task[Path]:
+        """Encode one upload beside other work. ``_settle_local_media`` owns an unused result."""
+        task = asyncio.create_task(
+            self._create_provider_derivative(source_path, source=source, transport=transport),
+            name=f"meeting-provider-derivative-{source}",
+        )
+        self._provider_derivative_tasks[source] = task
+        return task
+
     async def _prepare_captured_tracks(self, meeting_id: str) -> dict[str, PreparedMeetingTrack]:
         """Prepare microphone and system audio side by side, or in turn on a full disk."""
         if not await asyncio.to_thread(self._has_room_for_two_pcm_tracks):
+            self._upload_transport = None  # An early upload would keep its PCM longer.
             return {**await self._prepare_microphone_track(meeting_id), **await self._prepare_system_track(meeting_id)}
         # Collect both outcomes, so that no encoder still writes when this run fails.
         results = await asyncio.gather(
@@ -271,13 +284,29 @@ class _MeetingFinalizerAudioMixin:
             source,
             chunks,
         )
+        upload = None
+        if self._upload_transport:
+            # The encoder gets the same samples from this PCM as from the FLAC,
+            # and no request starts before that FLAC is verified against it.
+            upload = self._start_provider_derivative(
+                wav_path, source="system" if source == "system" else "microphone", transport=self._upload_transport
+            )
         expected = await to_thread_cancellation_barrier(self._pcm_wav_fingerprint, wav_path)
         track = await self._verified_working_flac(
             wav_path, wav_path.with_name(f"{source}.work.flac"), duration_ms, timeline_origin_ms, expected
         )
         # Checkpoint WAVs remain available until canonical readiness.
-        await to_thread_cancellation_barrier(wav_path.unlink)
+        if upload is None or upload.done():
+            await to_thread_cancellation_barrier(wav_path.unlink)
+        else:
+            upload.add_done_callback(lambda _task: self._drop_pcm_copy(wav_path))
         return track
+
+    @staticmethod
+    def _drop_pcm_copy(path: Path) -> None:
+        # Compaction removes a copy that another process still holds open.
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
 
     async def _verified_working_flac(
         self,

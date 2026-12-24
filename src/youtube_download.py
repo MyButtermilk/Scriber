@@ -214,6 +214,10 @@ def _is_format_unavailable_error(message: str) -> bool:
     return "requested format is not available" in text
 
 
+def _has_no_usable_format(message: str) -> bool:
+    return _is_format_unavailable_error(message) or "no video formats found" in (message or "").lower()
+
+
 def _normalize_caption_language(value: str | None) -> str:
     return str(value or "").strip().lower().replace("_", "-")
 
@@ -575,6 +579,8 @@ async def download_youtube_transcript(
         try:
             import yt_dlp
             from yt_dlp.networking import Request
+
+            from src.yt_dlp_client_compat import skip_media_url_challenges
         except ImportError as exc:
             raise YouTubeDownloadError("yt-dlp not installed") from exc
 
@@ -599,7 +605,9 @@ async def download_youtube_transcript(
             options["js_runtimes"] = {"quickjs": {"path": quickjs_path}}
 
         with yt_dlp.YoutubeDL(options) as ydl:
+            # The extractor reads the session cookies while it initializes.
             attach_youtube_session(ydl)
+            skip_media_url_challenges(ydl)
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 return None
@@ -802,6 +810,8 @@ async def download_youtube_audio(
 
         import yt_dlp
 
+        from src.yt_dlp_client_compat import skip_challenges_beside_open_audio
+
         _apply_youtube_only_runtime_policy()
 
         final_path: Path | None = None
@@ -891,6 +901,7 @@ async def download_youtube_audio(
             nonlocal final_path
             max_retries = 3
             last_error = None
+            decode_everything = False
             try:
                 for format_selector in _FORMAT_SELECTORS:
                     ydl_opts["format"] = format_selector
@@ -898,6 +909,8 @@ async def download_youtube_audio(
                         try:
                             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                                 attach_youtube_session(ydl)
+                                if not decode_everything:
+                                    skip_challenges_beside_open_audio(ydl)
                                 info = ydl.extract_info(url, download=True)
                                 if info:
                                     # Get the final filename (no post-processing, so ext comes from format)
@@ -907,6 +920,8 @@ async def download_youtube_audio(
                                 return  # Success
                         except Exception as e:
                             last_error = e
+                            # An open URL that fails must not be tried alone again.
+                            decoded_everything, decode_everything = decode_everything, True
                             error_str = str(e)
 
                             auth_error = _youtube_auth_error(error_str)
@@ -926,6 +941,12 @@ async def download_youtube_audio(
                                     delay_seconds=delay,
                                 )
                                 time.sleep(delay)
+                                continue
+
+                            # YouTube may refuse the only open track. The protected
+                            # ones, which were left alone so far, can still work.
+                            if not decoded_everything and _has_no_usable_format(error_str):
+                                logger.info("YouTube listed no usable open audio; decoding the protected tracks")
                                 continue
 
                             # Try broader selectors when format is not available.

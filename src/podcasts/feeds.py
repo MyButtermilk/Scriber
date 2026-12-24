@@ -126,6 +126,14 @@ class FeedEpisode:
 
 
 @dataclass(frozen=True, slots=True)
+class FeedVersion:
+    """What a publisher needs to answer that a feed has not changed."""
+
+    url: str
+    headers: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PodcastFeed:
     title: str
     author: str
@@ -134,6 +142,8 @@ class PodcastFeed:
     episodes: tuple[FeedEpisode, ...]
     # Optional public HTTPS cover image; empty when the feed declares none.
     artwork_url: str = ""
+    # Absent when the publisher sends neither an ETag nor a modification date.
+    version: FeedVersion | None = None
 
 
 def artwork_url(value: object) -> str:
@@ -368,6 +378,8 @@ class PodcastHttp:
         streaming: bool = False,
         range_header: str | None = None,
         artwork: bool = False,
+        known: FeedVersion | None = None,
+        requested: list[str] | None = None,
     ) -> aiohttp.ClientResponse:
         current = public_url(url)
         if artwork and urlsplit(current).scheme != "https":
@@ -379,12 +391,17 @@ class PodcastHttp:
             else aiohttp.ClientTimeout(total=None if streaming else (900 if media else 45), connect=15, sock_read=30)
         )
         for _ in range(6):
-            response = await client.get(
-                current,
-                allow_redirects=False,
-                headers={"Range": range_header} if range_header else {},
-                timeout=timeout,
-            )
+            headers = {"Range": range_header} if range_header else {}
+            # A redirect may lead to another file since then, so the version
+            # counts only for the address that sent it.
+            conditional = known is not None and known.url == current
+            if known is not None and conditional:
+                headers.update(known.headers)
+            if requested is not None:
+                requested.append(current)
+            response = await client.get(current, allow_redirects=False, headers=headers, timeout=timeout)
+            if conditional and response.status == 304:
+                return response
             if response.status in {301, 302, 303, 307, 308}:
                 target = response.headers.get("Location", "")
                 response.release()
@@ -413,14 +430,27 @@ class PodcastHttp:
         return await self._response(url, streaming=True, range_header=range_header)
 
     async def _bytes(self, url: str) -> bytes:
-        response = await self._response(url)
+        answer = await self._versioned_bytes(url, None)
+        assert answer is not None  # Only a known version can be unchanged.
+        return answer[0]
+
+    async def _versioned_bytes(self, url: str, known: FeedVersion | None) -> tuple[bytes, FeedVersion | None] | None:
+        requested: list[str] = []
+        response = await self._response(url, known=known, requested=requested)
         try:
+            if response.status == 304:
+                return None
+            headers = tuple(
+                (request, value)
+                for request, answer in (("If-None-Match", "ETag"), ("If-Modified-Since", "Last-Modified"))
+                if (value := response.headers.get(answer, "")) and len(value) <= 500
+            )
             content = bytearray()
             async for chunk in response.content.iter_chunked(64 * 1024):
                 content.extend(chunk)
                 if len(content) > MAX_FEED_BYTES:
                     raise PodcastError("The podcast feed is too large.")
-            return bytes(content)
+            return bytes(content), FeedVersion(requested[-1], headers) if headers else None
         finally:
             response.release()
 
@@ -453,7 +483,17 @@ class PodcastHttp:
             response.release()
 
     async def feed(self, url: str) -> PodcastFeed:
-        return await asyncio.to_thread(parse_feed, await self._bytes(url))
+        feed = await self.changed_feed(url, None)
+        assert feed is not None  # Only a known version can be unchanged.
+        return feed
+
+    async def changed_feed(self, url: str, known: FeedVersion | None) -> PodcastFeed | None:
+        """Return the feed, or None if the publisher confirms the known version."""
+        answer = await self._versioned_bytes(url, known)
+        if answer is None:
+            return None
+        payload, version = answer
+        return replace(await asyncio.to_thread(parse_feed, payload), version=version)
 
     async def search(self, query: str) -> list[dict[str, str]]:
         query = " ".join(query.split())

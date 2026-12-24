@@ -15,6 +15,24 @@ def test_office_unicode_variant_preserves_text_after_surrogate_pair():
     assert office._unicode_variant(text).value == text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows BSTR allocation")
+def test_word_call_hands_over_its_own_copy_of_the_text():
+    text = "Grüße 👋 und weiter"
+    owned = office._unicode_variant(text)
+    seen = []
+
+    class Pointer:
+        def _IDispatch__com_Invoke(self, _member, _iid, _lcid, _kind, parameters, *_rest):
+            handed_over = parameters.rgvarg[0]
+            seen.append((parameters.cArgs, handed_over.value, handed_over._.c_void_p))
+
+    office._WordObject("Selection", Pointer())._call(1, 1, owned)
+    # Both sides release their text. The same address would be released twice.
+    assert seen[0][:2] == (1, text)
+    assert seen[0][2] != owned._.c_void_p
+    assert owned.value == text
+
+
 @pytest.mark.parametrize("focused", [None, 42, 71])
 def test_office_preparation_loads_only_bindings_for_the_original_editor(monkeypatch, focused):
     load = Mock()
@@ -294,3 +312,28 @@ def test_auto_success_notifies_once_without_clipboard(monkeypatch):
     completed.assert_called_once_with("dictation")
     paste.assert_not_called()
     send.assert_not_called()
+
+
+def test_word_members_are_looked_up_once_and_checks_see_plain_values(monkeypatch):
+    lookups = []
+
+    class Pointer:
+        def GetIDsOfNames(self, name):
+            lookups.append(name)
+            return [len(lookups)]
+
+    monkeypatch.setattr(office._WordObject, "_member_ids", {})
+    calls = []
+
+    def call(self, member, kind, *args, returns=None):
+        calls.append((self._interface, member, kind, args))
+        return office._WordObject(returns, Pointer()) if returns else True
+
+    monkeypatch.setattr(office._WordObject, "_call", call)
+    for _ in range(2):
+        selection = office._WordObject("Window", Pointer()).Selection
+        assert selection.Application.Options.ReplaceSelection is True
+        selection.TypeText("text")
+    assert lookups == ["Selection", "Application", "Options", "ReplaceSelection", "TypeText"]
+    # Only a call may write, and a property read never carries arguments.
+    assert [call for call in calls if call[2] != 2] == [("Selection", 5, 1, ("text",))] * 2

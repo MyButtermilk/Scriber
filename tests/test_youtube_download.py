@@ -28,6 +28,15 @@ from src.youtube_download import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _challenge_policy(monkeypatch: pytest.MonkeyPatch) -> list:
+    """The fake downloaders have no extractor whose challenge solver could be adjusted."""
+
+    adjusted: list = []
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_challenges_beside_open_audio", adjusted.append)
+    return adjusted
+
+
 def test_auth_error_classification_does_not_turn_transient_failures_into_sign_in():
     assert "requires sign-in" in _youtube_auth_error("Sign in to confirm you’re not a bot.")
     assert "Connect a fresh YouTube sign-in" in _youtube_auth_error("The page needs to be reloaded.")
@@ -75,6 +84,13 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     monkeypatch.setattr("src.youtube_download._require_ffmpeg", lambda: None)
     monkeypatch.setattr("src.youtube_download.find_media_tool", lambda _: None)
     monkeypatch.setattr("src.youtube_download._ensure_audio_only_file", AsyncMock(side_effect=lambda path: path))
+    # The extractor reads the session cookies while it initializes, so they must be attached by then.
+    initialized_with = []
+    for policy in ("skip_media_url_challenges", "skip_challenges_beside_open_audio"):
+        monkeypatch.setattr(
+            f"src.yt_dlp_client_compat.{policy}",
+            lambda ydl: initialized_with.append(list(ydl.cookiejar)),
+        )
 
     async def run():
         if audio:
@@ -90,6 +106,7 @@ async def test_sign_in_recovery_uses_imported_private_jar_in_both_extractors(mon
     if not audio:
         assert seen_options[-1].get("ignore_no_formats_error") is True
     assert calls[-1][0].value == "private-session"
+    assert initialized_with[-1][0].value == "private-session"
     calls[-1][0].value = "extractor-mutated"
     assert session.snapshot()[0].value == "private-session"
 
@@ -316,6 +333,7 @@ async def test_download_youtube_transcript_preserves_metadata_duration(
     monkeypatch.setitem(sys.modules, "yt_dlp", yt_dlp_module)
     monkeypatch.setitem(sys.modules, "yt_dlp.networking", networking_module)
     monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_media_url_challenges", lambda _ydl: None)
 
     transcript = await download_youtube_transcript("https://example.test/video")
 
@@ -374,6 +392,7 @@ async def test_download_youtube_transcript_returns_none_for_untimed_caption_trac
     monkeypatch.setitem(sys.modules, "yt_dlp", yt_dlp_module)
     monkeypatch.setitem(sys.modules, "yt_dlp.networking", networking_module)
     monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    monkeypatch.setattr("src.yt_dlp_client_compat.skip_media_url_challenges", lambda _ydl: None)
 
     assert await download_youtube_transcript("https://example.test/video") is None
     assert captured_options["allowed_extractors"] == [r"youtube.*"]
@@ -556,6 +575,7 @@ async def test_download_youtube_audio_uses_quickjs_and_current_default_clients(
 async def test_download_youtube_audio_reports_default_client_http_403_retries(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    _challenge_policy: list,
 ):
     """The UI must see retry state while yt-dlp recovers from transient 403s."""
 
@@ -604,11 +624,52 @@ async def test_download_youtube_audio_reports_default_client_http_403_retries(
         )
 
     assert len(attempts) == 3
+    # A refused open URL must not be chosen alone again, so retries decode everything.
+    assert len(_challenge_policy) == 1
     assert "extractor_args" not in attempts[0]
     assert [event.status for event in progress_events] == ["retrying", "retrying"]
     assert [event.retry_attempt for event in progress_events] == [1, 2]
     assert all(event.retry_max_attempts == 3 for event in progress_events)
     assert [event.retry_delay_seconds for event in progress_events] == [2.0, 4.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Requested format is not available", "No video formats found!"])
+async def test_download_decodes_the_protected_tracks_if_no_open_audio_is_usable(
+    monkeypatch, tmp_path: Path, _challenge_policy: list, message
+):
+    selectors: list[str] = []
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self._options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, _url, *, download):
+            selectors.append(self._options["format"])
+            if len(selectors) == 1:
+                raise RuntimeError(f"ERROR: [youtube] video-id: {message}")
+            Path(self._options["outtmpl"].replace("%(id)s", "video-id").replace("%(ext)s", "webm")).write_bytes(b"a")
+            return {"id": "video-id", "ext": "webm"}
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYoutubeDL))
+    monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    with (
+        patch("src.youtube_download._require_ffmpeg"),
+        patch("src.youtube_download.find_media_tool", return_value=None),
+        patch("src.youtube_download._ensure_audio_only_file", new=AsyncMock(side_effect=lambda path: path)),
+    ):
+        result = await download_youtube_audio("https://www.youtube.com/watch?v=video-id", output_dir=tmp_path / "d")
+
+    assert result.name == "video-id.webm"
+    assert len(_challenge_policy) == 1  # Only the first attempt left the protected tracks alone.
+    assert len(selectors) == 2
+    assert selectors[0] == selectors[1]
 
 
 @pytest.mark.asyncio

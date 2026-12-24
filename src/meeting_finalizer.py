@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import re
 import shutil
 from collections.abc import Awaitable, Callable, Mapping
@@ -237,6 +238,26 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         evidence = getattr(track_result, "evidence", {})
         actual = evidence.get("sourceAudio") if isinstance(evidence, dict) else None
         return actual == cls._track_audio_evidence(track)
+
+    def _first_upload_transport(self, meeting: dict[str, Any]) -> str | None:
+        """Return the upload encoding every track needs, unless earlier results may replace a request."""
+        meeting_id = str(meeting["id"])
+        try:
+            if not supports_direct_file_upload(str(meeting["finalProvider"])):
+                return None
+            transport = self._frozen_meeting_route(meeting).transport
+            if (
+                transport not in _DERIVATIVE_TRANSPORTS
+                or self.artifact_store.get_head(meeting_id) is not None
+                or self.artifact_store.latest_recoverable_for_transcript(meeting_id) is not None
+                or self.artifact_store.latest_resumable_track_attempt(meeting_id) is not None
+            ):
+                return None
+        except Exception as exc:
+            # The attempt claim reports this error, after the recording is playable.
+            logger.debug("Early Meeting upload encoding skipped ({})", type(exc).__name__)
+            return None
+        return transport
 
     def _begin_artifact_attempt(
         self, meeting: dict[str, Any]
@@ -633,19 +654,29 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
             direct_file_expected_duration_seconds=duration_ms / 1_000.0,
             provider_http_transport=self.provider_http_transport,
         )
+        if inspect.isawaitable(pipeline):
+            pipeline = await pipeline
         direct_upload = supports_direct_file_upload(provider)
         provider_input = path
         provider_derivative: Path | None = None
         try:
             if direct_upload and execution_route.get("transport") in _DERIVATIVE_TRANSPORTS:
-                provider_derivative = await (
+                early = self._provider_derivative_tasks.get(source)
+                if early is not None:
+                    # A cancellation can arrive between the end of the encoder
+                    # and this assignment. Until then the file has its old owner.
+                    try:
+                        provider_derivative = await early
+                    except Exception:
+                        self._provider_derivative_tasks.pop(source, None)
+                        raise
                     self._provider_derivative_tasks.pop(source, None)
-                    or self._create_provider_derivative(
+                else:
+                    provider_derivative = await self._create_provider_derivative(
                         path,
                         source=source,
                         transport=str(execution_route["transport"]),
                     )
-                )
                 provider_input = provider_derivative
             if direct_upload:
                 await pipeline.transcribe_file_direct(str(provider_input))
@@ -796,6 +827,7 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         if full_reprocess:
             tracks = await self._prepare_tracks_from_retained_archive(meeting_id)
         if not tracks:
+            self._upload_transport = await asyncio.to_thread(self._first_upload_transport, meeting)
             tracks = await self._prepare_captured_tracks(meeting_id)
             if tracks:
                 # Transcription reads the verified tracks, never this mix.
@@ -888,12 +920,10 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
                 # Provider calls stay sequential; only the local encoding of
                 # the following uploads overlaps the current one.
                 for source in [item for item in transcription_tracks if item in pending][1:]:
-                    self._provider_derivative_tasks[source] = asyncio.create_task(
-                        self._create_provider_derivative(
+                    if source not in self._provider_derivative_tasks:
+                        self._start_provider_derivative(
                             transcription_tracks[source].path, source=source, transport=transport
-                        ),
-                        name=f"meeting-provider-derivative-{source}",
-                    )
+                        )
             if pending and provider == "onnx_local" and execution_route.get("model") == cohere.MODEL_ID:
                 from src.onnx_stt import model_session
 

@@ -26,8 +26,13 @@ vi.mock("react-markdown", async (importOriginal) => {
   return { ...actual, default: vi.fn(actual.default) };
 });
 
+const { socket } = vi.hoisted(() => ({ socket: { receive: (_message: unknown) => {} } }));
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSocketConnected: () => true,
+  useSharedWebSocket: (receive: (message: unknown) => void) => {
+    socket.receive = receive;
+    return { isConnected: true, send: () => {} };
+  },
   useWebSocketContext: () => ({ isConnected: true }),
 }));
 const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
@@ -104,6 +109,42 @@ function completed(id: string, content: string, overrides: Partial<TranscriptDet
     ...overrides,
   } satisfies TranscriptDetailResponse;
 }
+
+it("shows a summary while it is written and replaces it with the stored one", async () => {
+  const running = completed("t1", "Transcript text", { summaryStatus: "pending", summaryRunning: true });
+  const { client } = mountRoute({ t1: running }, "/transcript/t1");
+  // The transcript stays open until there is something to read.
+  const waiting = await screen.findByText("Summary is currently being generated.");
+  expect(waiting.closest("[inert]")).not.toBeNull();
+
+  const preview = (transcriptId: string, html: string) =>
+    act(() => socket.receive({ type: "summary_preview", transcriptId, html }));
+  preview("another", "<h2>Other transcript</h2>");
+  expect(screen.queryByText("Other transcript")).toBeNull();
+  preview("t1", "<h2>First heading</h2><p>Beg");
+  expect(screen.getByRole("heading", { name: "First heading" }).closest("[aria-busy]")).not.toBeNull();
+  preview("t1", '<h2>First heading</h2><p onclick="x()">Beginning</p><script>1</script>');
+  expect(screen.getByText("Beginning").getAttribute("onclick")).toBeNull();
+  // An unfinished summary cannot be copied or exported.
+  expect(screen.queryByRole("button", { name: "Copy summary" })).toBeNull();
+  // A rejected answer disappears before the next attempt has written anything.
+  preview("t1", "");
+  expect(screen.queryByText("Beginning")).toBeNull();
+  expect(screen.getByText("Summary is currently being generated.")).toBeInTheDocument();
+
+  act(() => {
+    client.setQueryData(["/api/transcripts", "t1"], {
+      ...running,
+      summaryStatus: "completed",
+      summaryRunning: false,
+      summaryFormat: "html",
+      summary: "<section><h2>First heading</h2><p>Complete</p></section>",
+    });
+  });
+  expect(await screen.findByText("Complete")).toBeVisible();
+  expect(screen.queryByText("Beginning")).toBeNull();
+  expect(document.querySelector("[aria-busy='true']")).toBeNull();
+});
 
 /** Mount the keyed transcript route exactly as App.tsx declares it. */
 function mountRoute(records: Record<string, TranscriptDetailResponse>, path: string) {

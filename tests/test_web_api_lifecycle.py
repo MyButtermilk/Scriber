@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import contextlib
 import hashlib
 import json
 import os
@@ -2561,6 +2562,57 @@ async def test_mic_watchdog_leaves_its_idle_sleep_when_a_recording_starts(monkey
         await asyncio.wait_for(checked.wait(), 3)
     finally:
         ctl._is_listening = False
+        ctl.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("offline_audio_inventory")
+async def test_mic_watchdog_retries_a_failed_prewarm_before_its_idle_sleep(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setenv("SCRIBER_MIC_WATCHDOG_INTERVAL_SEC", "0")
+    monkeypatch.setattr(web_api.Config, "MIC_ALWAYS_ON", True, raising=False)
+    monkeypatch.setattr(web_api, "RustAudioPrewarmManager", _FakeRustMicPrewarmManager)
+    monkeypatch.setattr("src.web_api_device_prewarm._PREWARM_RETRY_SECONDS", 0.01)
+    _FakeRustMicPrewarmManager.instances.clear()
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    await _wait_for_prewarm_task(ctl)
+    manager = _FakeRustMicPrewarmManager.instances[-1]
+    ctl._mic_watchdog_interval_seconds = 1.0  # Idle, this becomes 60 seconds.
+    checks = []
+    recovered = asyncio.Event()
+
+    async def check():
+        checks.append(ctl._mic_prewarm_retries)
+        if len(checks) == 3:
+            manager.active = True
+            recovered.set()
+
+    monkeypatch.setattr(ctl, "_run_mic_watchdog_check", check)
+    try:
+        # A healthy stream is left alone for the whole idle sleep.
+        manager.active = True
+        ctl._start_mic_watchdog()
+        await asyncio.sleep(0.1)
+        assert checks == []
+
+        manager.active = False
+        ctl._start_mic_watchdog()
+        await asyncio.wait_for(recovered.wait(), 3)
+        assert checks == [1, 2, 3]  # Each failure doubles the wait.
+        await asyncio.sleep(0.2)
+        assert len(checks) == 3
+        assert ctl._mic_prewarm_retries == 0
+
+        # A watchdog that was stopped in the middle of its retries starts afresh.
+        ctl._mic_prewarm_retries = 5
+        ctl._mic_watchdog_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ctl._mic_watchdog_task
+        ctl._mic_watchdog_task = None
+        ctl._start_mic_watchdog()
+        assert ctl._mic_prewarm_retries == 0
+    finally:
         ctl.shutdown()
 
 
