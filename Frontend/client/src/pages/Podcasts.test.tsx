@@ -1239,6 +1239,13 @@ describe("Podcasts", () => {
     expect(request.mock.calls.some(([method]) => method !== "GET")).toBe(false);
   });
 
+  it("does not claim to be up to date while a podcast cannot be checked", async () => {
+    mount([subscription({ error: "The podcast feed could not be refreshed." })]);
+    const overview = await screen.findByRole("region", { name: "Episode overview" });
+    expect(within(overview).getByText("1 podcast could not be checked. New episodes may be missing.")).toBeVisible();
+    expect(within(overview).queryByText(/All caught up/)).toBeNull();
+  });
+
   it("shows no overview at all without subscriptions", async () => {
     mount();
     await screen.findByText("Listen to podcasts and read along");

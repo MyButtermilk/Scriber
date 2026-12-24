@@ -168,7 +168,6 @@ function TrayRow({
   loading?: boolean;
   opensRecent?: boolean;
 }) {
-  const { resolvedTheme } = useTheme();
   return (
     <button
       type="button"
@@ -180,7 +179,7 @@ function TrayRow({
       title={[label, shortcut, detail].filter(Boolean).join(" · ")}
     >
       {loading ? (
-        <WavePhysicsLoader size="inline" theme={resolvedTheme === "dark" ? "dark" : "light"} />
+        <WavePhysicsLoader size="inline" />
       ) : (
         <Icon size={18} aria-hidden="true" fill={Icon === Square ? "currentColor" : "none"} />
       )}
@@ -735,11 +734,7 @@ export default function TrayPanel() {
                   disabled={recentLoading || !backendReady}
                   aria-label={t("Refresh recent transcripts")}
                 >
-                  {recentLoading ? (
-                    <WavePhysicsLoader size="inline" theme={resolvedTheme === "dark" ? "dark" : "light"} />
-                  ) : (
-                    <RefreshCw size={17} aria-hidden="true" />
-                  )}
+                  {recentLoading ? <WavePhysicsLoader size="inline" /> : <RefreshCw size={17} aria-hidden="true" />}
                 </button>
               </div>
 

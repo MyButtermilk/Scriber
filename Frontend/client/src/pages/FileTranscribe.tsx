@@ -2,7 +2,7 @@ import { transcriptHistoryStatus, type TranscriptHistoryStatus } from "@/lib/tra
 import { TranscriptProgressDisplay } from "@/components/media-progress";
 import { useCallback, useEffect, memo, useMemo, useRef, useSyncExternalStore } from "react";
 import { useDropzone } from "react-dropzone";
-import { AlertCircle, Clock, FolderOpen, FileAudio, FileVideoCamera, XCircle, Square } from "lucide-react";
+import { AlertCircle, FolderOpen, FileAudio, FileVideoCamera, XCircle, Square } from "lucide-react";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { FileImportQueue } from "@/components/file-import-queue";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
@@ -143,15 +143,10 @@ const FileCard = memo(function FileCard(props: TranscriptHistoryCardProps) {
         </button>
       </h3>
       <div className="history-meta">
-        {item.duration && (
-          <span className="inline-flex items-center gap-1.5 tabular-nums">
-            <Clock className="size-3.5" aria-hidden="true" />
-            {item.duration}
-          </span>
-        )}
+        <TranscriptHistoryDate item={item} className="tabular-nums" />
+        {item.duration && item.duration !== "--" && <span className="tabular-nums">{item.duration}</span>}
         {item.channel && <span className="truncate">{formatFileSizeLabel(t(item.channel), formatNumber)}</span>}
       </div>
-      <TranscriptHistoryDate item={item} className="history-date tabular-nums" />
       {status !== "ready" && (
         <div className="file-history-state">
           {status === "processing" && <TranscriptProgressDisplay item={item} />}

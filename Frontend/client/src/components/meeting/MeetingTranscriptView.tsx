@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
-import type { DisplayMeetingSegment } from "@/lib/meeting-segment-display";
+import { voiceKey, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
 import { formatOffset } from "./meeting-helpers";
 
 function highlightTranscriptMatch(text: string, query: string) {
@@ -24,9 +24,14 @@ function highlightTranscriptMatch(text: string, query: string) {
   );
 }
 
+/** The speakers share this many string colors. The name always stands beside. */
+const VOICE_COLORS = 6;
+
 export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   segment,
+  voice,
   active,
+  requested,
   search,
   hasPlayableAudio,
   onPlay,
@@ -43,7 +48,11 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   onUndo,
 }: {
   segment: DisplayMeetingSegment;
+  /** Position of the speaker in the order of first appearance. */
+  voice?: number;
   active: boolean;
+  /** The passage that a citation or a search jump asked for. */
+  requested: boolean;
   search: string;
   hasPlayableAudio: boolean;
   onPlay: (startMs: number) => void;
@@ -62,6 +71,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   const { t, formatNumber } = useI18n();
   const start = formatOffset(segment.startMs);
   const end = formatOffset(segment.endMs);
+  const estimated = segment.alignmentQuality === "estimated";
   const duration = formatNumber(segment.durationMs / 1000, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const save = () => {
     if (draft.trim() && !saving) onSave(segment, draft.trim(), cancelEdit);
@@ -70,6 +80,8 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
     <div
       aria-current={active ? "true" : undefined}
       className="meeting-segment"
+      data-requested={requested || undefined}
+      data-voice={voice === undefined ? undefined : voice % VOICE_COLORS}
       tabIndex={canEdit ? 0 : -1}
       onKeyDown={(event) => {
         if (
@@ -89,29 +101,6 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
       }}
     >
       <div className="meeting-segment-header">
-        <button
-          type="button"
-          className="meeting-stamp"
-          onClick={() => onPlay(segment.startMs)}
-          disabled={!hasPlayableAudio}
-          title={
-            (hasPlayableAudio ? t("Play {{start}} to {{end}}", { start, end }) : `${start} – ${end}`) +
-            " · " +
-            duration +
-            " s"
-          }
-          aria-label={
-            hasPlayableAudio
-              ? t("Play transcript segment from {{start}} to {{end}}", { start, end })
-              : `${start} – ${end} · ${duration} s`
-          }
-        >
-          {hasPlayableAudio && <Play fill="currentColor" aria-hidden="true" />}
-          <span>{start}</span>
-          <span className="meeting-stamp-end">
-            – {end} · {duration} s
-          </span>
-        </button>
         <div className="meeting-speaker">
           {canAssignSpeakers && segment.speakerId ? (
             <button
@@ -135,6 +124,28 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
             </Badge>
           )}
         </div>
+        <button
+          type="button"
+          className="meeting-stamp"
+          onClick={() => onPlay(segment.startMs)}
+          disabled={!hasPlayableAudio}
+          title={
+            (hasPlayableAudio ? t("Play {{start}} to {{end}}", { start, end }) : `${start} – ${end}`) +
+            " · " +
+            duration +
+            " s" +
+            (estimated ? ` · ${t("Exact word timing was not available, so this time was estimated.")}` : "")
+          }
+          aria-label={
+            hasPlayableAudio
+              ? t("Play transcript segment from {{start}} to {{end}}", { start, end })
+              : `${start} – ${end} · ${duration} s`
+          }
+        >
+          {hasPlayableAudio && <Play fill="currentColor" aria-hidden="true" />}
+          <span>{estimated ? `≈ ${start}` : start}</span>
+        </button>
+        {estimated && <span className="sr-only">{t("Estimated timing")}</span>}
         {canEdit && !editing && (
           <div className="meeting-edit-buttons">
             <Button
@@ -166,14 +177,6 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
           </div>
         )}
       </div>
-      {segment.alignmentQuality === "estimated" && (
-        <span
-          className="mt-1 block font-sans text-ui-micro font-medium text-warning"
-          title={t("Exact word timing was not available, so this time was estimated.")}
-        >
-          {t("Estimated timing")}
-        </span>
-      )}
       {editing ? (
         <div className="mt-2 space-y-2">
           <Textarea
@@ -232,6 +235,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
 
 export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   segments,
+  voices,
   search,
   activeSegmentId,
   focusTarget,
@@ -250,6 +254,7 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   onUndo,
 }: {
   segments: DisplayMeetingSegment[];
+  voices: ReadonlyMap<string, number>;
   search: string;
   activeSegmentId: string | null;
   focusTarget: { id: string } | null;
@@ -346,6 +351,13 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
     lastJump.current = focusTarget;
     if (isLive && !filtering) setFollowLatest(false);
     scrollToSegment(focusTarget.id);
+    // A citation disappears with its view. Continue at the passage, but never
+    // take the focus from a search field or a button that is still there.
+    const frame = window.requestAnimationFrame(() => {
+      if (document.activeElement && document.activeElement !== document.body) return;
+      scrollRef.current?.querySelector<HTMLElement>(".meeting-segment[data-requested]")?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [focusTarget, filtering, isLive, scrollToSegment]);
   useEffect(() => {
     if (!editingId && !isLive && followPlayback && activeSegmentId) scrollToSegment(activeSegmentId);
@@ -389,7 +401,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
               >
                 <MeetingTranscriptRow
                   segment={segment}
+                  voice={voices.get(voiceKey(segment))}
                   active={active}
+                  requested={focusTarget?.id === segment.id}
                   search={search}
                   hasPlayableAudio={hasPlayableAudio}
                   onPlay={onPlay}

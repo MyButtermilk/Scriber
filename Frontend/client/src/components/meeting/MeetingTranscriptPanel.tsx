@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { Search, Waves } from "lucide-react";
 import type { MeetingDetail, MeetingSegment } from "@/lib/api-types";
-import { createMeetingSegmentProjector } from "@/lib/meeting-segment-display";
+import { createMeetingSegmentProjector, voiceKey } from "@/lib/meeting-segment-display";
 import { createReviewFilter, nextReviewMatchId, reviewTimeRangeBounds } from "@/lib/meeting-review-timeline";
 import { MeetingReviewToolbar, type MeetingReviewTimelineMarker } from "./MeetingReviewToolbar";
 import { MeetingSpeakerNames } from "./MeetingSpeakerNames";
@@ -95,12 +95,17 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
     () => detail.state === "ready" && visibleTranscriptSegments.every((segment) => segment.revision === "canonical"),
     [detail.state, visibleTranscriptSegments],
   );
-  const reviewSpeakers = useMemo(() => {
+  const { reviewSpeakers, voices, estimated } = useMemo(() => {
     const speakers = new Map<string, string>();
-    groupedSegments.forEach((segment) => {
+    const voices = new Map<string, number>();
+    let estimated = false;
+    for (const segment of groupedSegments) {
       if (segment.speakerId && !speakers.has(segment.speakerId)) speakers.set(segment.speakerId, segment.label);
-    });
-    return Array.from(speakers, ([id, label]) => ({ id, label }));
+      const key = voiceKey(segment);
+      if (!voices.has(key)) voices.set(key, voices.size);
+      estimated ||= segment.alignmentQuality === "estimated";
+    }
+    return { reviewSpeakers: Array.from(speakers, ([id, label]) => ({ id, label })), voices, estimated };
   }, [groupedSegments]);
   const clearReviewTarget = useCallback(() => setReviewTarget(null), [setReviewTarget]);
   const moveReviewMatch = useCallback(
@@ -182,6 +187,9 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
         </>
       )}
       {groupedSegments.length === 0 && detail.speakers.length > 0 && <MeetingSpeakerNames ctrl={ctrl} />}
+      {estimated && (
+        <p className="meeting-estimated">{t("≈ marks estimated times. Exact word timing was not available.")}</p>
+      )}
       <div className="meeting-transcript-body">
         {groupedSegments.length === 0 ? (
           <div className="flex min-h-44 items-center justify-center text-center text-sm text-muted-foreground">
@@ -215,6 +223,7 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
           <VirtualMeetingTranscript
             key={detail.id}
             segments={visibleTranscriptSegments}
+            voices={voices}
             search={transcriptSearch}
             activeSegmentId={ctrl.activePlaybackSegmentId}
             focusTarget={ctrl.reviewTarget}

@@ -3,6 +3,7 @@
 @import "./components/ui/info-tooltip.css";
 @import "./styles/palette.css";
 @import "./styles/workspace-state.css";
+@import "./styles/sound-loader.css";
 @import "./styles/controls.css";
 @import "./styles/transitions.css";
 @import "./styles/accessibility.css";
@@ -361,6 +362,14 @@ html[data-theme-reveal-active="true"] *::after {
     font-weight: 600;
     letter-spacing: -0.02em;
     line-height: 1.28;
+  }
+
+  /* Tight spacing belongs to large type only. Small headings close up otherwise. */
+  h3,
+  h4,
+  h5,
+  h6 {
+    letter-spacing: -0.005em;
   }
 
   :where(button, select, [role="button"], summary):not(:disabled, [aria-disabled="true"]) {

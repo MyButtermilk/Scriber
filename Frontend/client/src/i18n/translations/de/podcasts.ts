@@ -37,6 +37,11 @@ export const podcastTranslations: TranslationCatalog = {
   Summarizing: "Wird zusammengefasst",
   "1 episode": "1 Folge",
   "1 episode in progress": "1 Folge in Verarbeitung",
+  "Nothing new so far": "Bisher nichts Neues",
+  "1 podcast could not be checked. New episodes may be missing.":
+    "1 Podcast konnte nicht geprüft werden. Neue Folgen können fehlen.",
+  "{{count}} podcasts could not be checked. New episodes may be missing.":
+    "{{count}} Podcasts konnten nicht geprüft werden. Neue Folgen können fehlen.",
   "The podcast download could not be removed safely.": "Der Podcast-Download konnte nicht sicher entfernt werden.",
   "How podcast subscriptions work": "So funktionieren Podcast-Abos",
   "Scriber checks for new episodes every {{minutes}} minutes while running. Up to three episodes can be processed at once.":

@@ -208,7 +208,7 @@ export function MeetingReviewToolbar({
           </Button>
           <span
             data-testid="meeting-review-match-count"
-            className="min-w-[58px] px-1 text-center font-mono text-ui-micro font-medium tabular-nums text-muted-foreground"
+            className="min-w-[58px] px-1 text-center text-ui-micro font-medium tabular-nums text-muted-foreground"
           >
             {matchLabel}
           </span>
@@ -310,7 +310,7 @@ export function MeetingReviewToolbar({
                 aria-label={t("Bookmark {{time}}", { time: currentTimeLabel })}
               >
                 <BookmarkPlus className="h-4 w-4" aria-hidden="true" />
-                <span className="font-mono tabular-nums">{currentTimeLabel}</span>
+                <span className="tabular-nums">{currentTimeLabel}</span>
               </Button>
             </div>
           )}

@@ -77,6 +77,13 @@ describe("TranscriptHistoryPanel", () => {
     expect(container.querySelector(".transcript-history-reveal")).toHaveAttribute("aria-busy", "false");
   });
 
+  it("shows no count while the number of entries is still unknown", () => {
+    const { container, rerender } = render(panel({ isLoading: true, items: [], total: 0 }));
+    expect(container.querySelector(".transcription-history-toolbar")).not.toHaveTextContent(/\d/);
+    rerender(panel({ total: 12 }));
+    expect(container.querySelector(".transcription-history-toolbar")).toHaveTextContent("12");
+  });
+
   it("keeps previous rows mounted but inert while filtering", () => {
     const { rerender } = render(panel({}, { searchPending: true }));
     const action = screen.getByText("Transcript row");

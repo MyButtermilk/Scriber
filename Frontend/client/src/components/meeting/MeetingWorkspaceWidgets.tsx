@@ -41,12 +41,18 @@ export function CitationBadges({
       {citations.map((citation, index) => {
         const startMs = segmentStarts.get(citation);
         const label = alphabeticalLabel(index);
+        const time = startMs == null ? "" : formatMeetingOffset(startMs);
+        const name = time ? t("Segment {{label}} · from {{time}}", { label, time }) : t("Segment {{label}}", { label });
         return (
-          <button type="button" key={citation} onClick={() => onCitation?.(citation)}>
-            <Badge variant="outline" className="meetings-citation text-ui-micro">
-              {startMs == null
-                ? t("Segment {{label}}", { label })
-                : t("Segment {{label}} · from {{time}}", { label, time: formatMeetingOffset(startMs) })}
+          <button
+            type="button"
+            key={citation}
+            aria-label={name}
+            title={t("Show this passage in the transcript")}
+            onClick={() => onCitation?.(citation)}
+          >
+            <Badge variant="outline" className="meetings-citation text-ui-micro tabular-nums">
+              {time || name}
             </Badge>
           </button>
         );

@@ -490,7 +490,7 @@ body:has(.active-dictation) .toast-viewport {
 
 @container dictation (max-width: 40rem) {
   .recorder.stage {
-    --stage-height: 240px;
+    --stage-height: 256px;
   }
 
   .recorder-document {

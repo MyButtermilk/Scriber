@@ -1,14 +1,4 @@
-import {
-  AlertTriangle,
-  CalendarClock,
-  Check,
-  Clock3,
-  ExternalLink,
-  Mail,
-  MapPin,
-  RefreshCw,
-  Users,
-} from "lucide-react";
+import { AlertTriangle, CalendarClock, Check, Clock3, ExternalLink, Mail, MapPin, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
@@ -167,7 +157,7 @@ export function OutlookMeetingPicker({
   if (
     !statusLoading &&
     !statusError &&
-    status?.configured &&
+    status &&
     !status.connected &&
     !status.authorizationPending &&
     !status.reauthRequired &&
@@ -177,12 +167,14 @@ export function OutlookMeetingPicker({
     return (
       <div className="meetings-option-line meeting-card">
         <CalendarClock aria-hidden="true" />
-        <details className="min-w-0 flex-1 basis-40">
-          <summary className="cursor-pointer text-sm font-medium">{t("Today in Outlook")}</summary>
-          <p className="mt-1 text-xs leading-5 text-muted-foreground">
-            {t("Scriber requests read-only calendar access and never receives your Microsoft password.")}
+        <div className="min-w-0 flex-1 basis-40">
+          <h3 className="text-sm font-semibold">{t("Today in Outlook")}</h3>
+          <p className="mt-0.5 text-xs leading-5 text-muted-foreground">
+            {status.configured
+              ? t("Scriber requests read-only calendar access and never receives your Microsoft password.")
+              : t("Outlook is not available in this release.")}
           </p>
-        </details>
+        </div>
         <Button
           type="button"
           size="sm"
@@ -190,7 +182,7 @@ export function OutlookMeetingPicker({
           className="ml-auto text-xs text-muted-foreground"
           onClick={onOpenSettings}
         >
-          {t("Connect in Settings")}
+          {status.configured ? t("Connect in Settings") : t("Open settings")}
         </Button>
       </div>
     );
@@ -356,9 +348,9 @@ export function OutlookMeetingPicker({
           </p>
         </div>
       ) : (
-        <div className="p-3">
+        <div className="p-2.5">
           <div
-            className="max-h-72 space-y-2 overflow-y-auto pr-1"
+            className="max-h-72 space-y-0.5 overflow-y-auto pr-1"
             role="list"
             aria-label={t("Today's Outlook meetings")}
           >
@@ -375,40 +367,32 @@ export function OutlookMeetingPicker({
                 >
                   <button
                     type="button"
-                    className="flex w-full items-start gap-3 px-3 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
+                    className="meeting-event flex w-full items-center gap-3 px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2"
                     aria-pressed={selected}
                     onClick={() => onSelect(event)}
                   >
                     <span
                       className={cn(
-                        "mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border",
+                        "grid h-5 w-5 shrink-0 place-items-center rounded-full border",
                         selected ? "border-primary bg-primary text-primary-foreground" : "border-border bg-background",
                       )}
                     >
                       {selected && <Check className="h-3 w-3" aria-hidden="true" />}
                     </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-semibold">
-                        {event.subject || t("Untitled Outlook meeting")}
+                    <span className="meeting-event-text">
+                      <span className="meeting-event-time">
+                        {event.isAllDay ? t("All day") : formatEventTime(event.start_at, event.end_at, formatDate, t)}
                       </span>
-                      <span className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                        <span className="inline-flex items-center gap-1">
-                          <Clock3 className="h-3.5 w-3.5" />
-                          {event.isAllDay ? t("All day") : formatEventTime(event.start_at, event.end_at, formatDate, t)}
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <Users className="h-3.5 w-3.5" />
-                          {t("{{count}} people", { count: formatNumber(eventContactCount(event)) })}
-                        </span>
+                      <span className="meeting-event-title">{event.subject || t("Untitled Outlook meeting")}</span>
+                      <span className="meeting-event-people">
+                        {t("{{count}} people", { count: formatNumber(eventContactCount(event)) })}
                       </span>
                     </span>
                   </button>
                   {selected && (
                     <div className="border-t border-border/60 px-3 pb-3 pt-2.5">
                       <div className="flex items-center justify-between gap-3">
-                        <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                          {t("Participants")}
-                        </p>
+                        <p className="text-xs font-semibold text-foreground">{t("Participants")}</p>
                         <button
                           type="button"
                           className="text-[11px] font-medium text-muted-foreground hover:text-foreground"

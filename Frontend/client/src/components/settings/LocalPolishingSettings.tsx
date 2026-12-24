@@ -256,7 +256,7 @@ export function LocalPolishingSettings({
                             ? t("Verifying model files...")
                             : t("Downloading model files...")}
                       </span>
-                      <span className="ml-auto shrink-0 font-mono">{formatNumber(Math.round(progress))}%</span>
+                      <span className="ml-auto shrink-0 tabular-nums">{formatNumber(Math.round(progress))}%</span>
                     </div>
                     {model.status === "downloading" && model.etaSeconds !== undefined && model.etaSeconds > 0 ? (
                       <p className="text-right text-ui-micro text-muted-foreground">

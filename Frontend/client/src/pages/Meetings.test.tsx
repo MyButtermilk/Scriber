@@ -247,6 +247,20 @@ it("uses the Windows console default even when the call device is listed first",
   expect(screen.queryByLabelText("Play test sound")).toBeNull();
 });
 
+it("asks which appointment is meant before it asks about devices", () => {
+  const { microphone } = renderSetup();
+  const today = screen.getByText("Today in Outlook");
+  expect(today.compareDocumentPosition(microphone) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("reduces an unavailable calendar to one row with its settings link", () => {
+  client.setQueryData(["/api/calendar/outlook/status"], { configured: false, connected: false });
+  renderSetup();
+  expect(screen.getByText("Outlook is not available in this release.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open settings" })).toBeVisible();
+  expect(screen.queryByText("Pick the calendar event that belongs to this recording.")).toBeNull();
+});
+
 it("tests the chosen routes without playing a tone on a different device and rejects silent PCM", async () => {
   const { microphone, output, test, start } = renderSetup();
   fireEvent.change(microphone, { target: { value: "camera" } });
@@ -1616,6 +1630,80 @@ it("keeps unfiltered match navigation and restores all rows after clearing a fil
   fireEvent.change(search, { target: { value: "" } });
   expect(screen.getByText("Review passage 0")).toBeInTheDocument();
   expect(screen.getByText("Review passage 2")).toBeInTheDocument();
+});
+
+it("gives each voice a fixed color that filtering does not change", () => {
+  const detail = meeting();
+  detail.segments[1].speakerLabel = "Speaker B";
+  renderMeeting(detail);
+  const voice = (id: string) =>
+    screen
+      .getByTestId(`meeting-transcript-segment-${id}`)
+      .querySelector(".meeting-segment")
+      ?.getAttribute("data-voice");
+  expect([voice("segment-0"), voice("segment-1"), voice("segment-2")]).toEqual(["0", "1", "0"]);
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 1" } });
+  expect(voice("segment-1")).toBe("1");
+});
+
+it("explains estimated times once and marks each of them for the eye and the screen reader", () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  expect(screen.queryByText(/marks estimated times/)).toBeNull();
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], {
+      ...detail,
+      segments: detail.segments.map((segment) => ({ ...segment, alignmentQuality: "estimated" as const })),
+    });
+  });
+  return waitFor(() => {
+    expect(screen.getAllByText(/marks estimated times/)).toHaveLength(1);
+    expect(screen.getByText("≈ 0:10")).toBeInTheDocument();
+    expect(screen.getAllByText("Estimated timing")).toHaveLength(3);
+  });
+});
+
+it("shows a cited passage in the full transcript without starting playback", async () => {
+  const detail = meeting();
+  detail.outputs = [
+    {
+      id: "analysis-1",
+      kind: "analysis",
+      schemaVersion: "1",
+      version: 1,
+      supersedesId: null,
+      transcriptRevision: "canonical",
+      transcriptEditVersion: 0,
+      provider: "test",
+      status: "completed",
+      payload: { decisions: [{ text: "Move the launch", segmentIds: ["segment-2"] }] },
+      errorMessage: "",
+      updatedAt: detail.updatedAt,
+    },
+  ];
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  renderMeeting(detail);
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 0" } });
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-decisions"));
+  observed.scrollToIndex.mockClear();
+  const citation = screen.getByRole("button", { name: "Segment A · from 0:20" });
+  citation.focus();
+  fireEvent.click(citation);
+  expect(await screen.findByTestId("meeting-review-search")).toHaveValue("");
+  expect(observed.scrollToIndex).toHaveBeenLastCalledWith(2, { align: "center" });
+  const row = screen.getByTestId("meeting-transcript-segment-segment-2").querySelector(".meeting-segment");
+  expect(row).toHaveAttribute("data-requested", "true");
+  expect(play).not.toHaveBeenCalled();
+});
+
+it("reaches the speaker before the time with the keyboard, as both are read", () => {
+  const detail = meeting();
+  detail.segments[0].speakerId = "speaker-1";
+  renderMeeting(detail);
+  const row = screen.getByTestId("meeting-transcript-segment-segment-0");
+  const [speaker, stamp] = Array.from(row.querySelectorAll("button"));
+  expect(speaker).toHaveClass("meeting-speaker-name");
+  expect(stamp).toHaveClass("meeting-stamp");
 });
 
 it("treats a match jump as a single action when live speech arrives, including a repeated Enter", async () => {

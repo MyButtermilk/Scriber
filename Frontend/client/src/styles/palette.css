@@ -270,3 +270,8 @@
   --action: var(--brass);
   --action-ink: var(--brass-ink);
 }
+
+/* Smoke blue is a shade of the window itself. Sand marks this section. */
+[data-page-accent="podcasts"] {
+  --section-mark: light-dark(#a98a58, #c4aa7c);
+}

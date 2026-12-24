@@ -11,7 +11,8 @@ const badgeVariants = cva(
         default: "border-transparent bg-primary text-primary-foreground shadow-xs",
         secondary: "border-transparent bg-secondary text-secondary-foreground",
         destructive: "border-transparent bg-destructive text-destructive-foreground shadow-xs",
-        outline: "border text-foreground [border-color:var(--badge-outline)]",
+        // A label beside a title. It must never look like a button.
+        outline: "border-transparent bg-foreground/[0.07] text-foreground/80",
       },
     },
     defaultVariants: {

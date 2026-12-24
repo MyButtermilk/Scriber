@@ -40,6 +40,7 @@ import { MeetingTranscriptPanel } from "./MeetingTranscriptPanel";
 import { SpeakerAttendeeAssignments } from "./SpeakerAttendeeAssignments";
 import {
   ActionItems,
+  CitationBadges,
   EvidenceList,
   MeetingChatComposer,
   MeetingCheckpointStatus,
@@ -102,28 +103,28 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
   };
   return (
     <div className="meeting-detail flex min-h-0 flex-col" data-capture-view={capturing ? workspaceView : undefined}>
-      <header
-        className="meeting-detail-header"
-        data-live={capturing || undefined}
-        data-strings={capturing || undefined}
-      >
-        {capturing && (
-          <div className="stage-art">
-            <SoundSign
-              ref={signRef}
-              sign={meetingsSign}
-              voice={sources.microphone}
-              others={sources.system}
-              listening={listening}
-            />
-          </div>
-        )}
+      <header className="meeting-detail-header" data-live={capturing || undefined} data-strings>
+        {/* The rings stay after the recording. Only the size changes. */}
+        <div className="stage-art">
+          <SoundSign
+            ref={signRef}
+            sign={meetingsSign}
+            voice={sources.microphone}
+            others={sources.system}
+            listening={listening}
+          />
+        </div>
         <div className="meeting-heading min-w-0">
           <MeetingTitle key={detail.id} id={detail.id} title={detail.title} />
           <div className="meeting-metadata">
-            <Badge variant="outline" className={stateTone(detail.state)}>
-              {stateLabel(detail.state, t)}
-            </Badge>
+            {detail.state === "ready" ? (
+              // Ready is the normal resting state, as in the list of meetings.
+              <span className="sr-only">{stateLabel(detail.state, t)}</span>
+            ) : (
+              <Badge variant="outline" className={stateTone(detail.state)}>
+                {stateLabel(detail.state, t)}
+              </Badge>
+            )}
             <time
               dateTime={detail.startedAt || detail.createdAt}
               title={t("Started {{moment}}", {
@@ -567,10 +568,10 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       )}
       {detail.segments.length > 0 && !hasPlayableAudio && !OPEN_STATES.has(detail.state) && (
         <div
-          className="mx-5 mt-3 flex items-center gap-2 rounded-xl border border-border/60 bg-muted/35 px-3 py-2 text-xs text-muted-foreground sm:mx-6"
+          className="mx-[var(--meeting-pad)] mt-4 flex items-center gap-2 text-ui-caption text-muted-foreground"
           role="status"
         >
-          <Headphones className="h-3.5 w-3.5" />
+          <Headphones className="h-3.5 w-3.5 shrink-0" />
           {detail.captureMetadata.audioPurgedAt
             ? t("Audio is no longer retained. The transcript and meeting outputs remain available.")
             : t("No playable audio asset is available for this meeting.")}
@@ -600,15 +601,11 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="rounded-2xl bg-muted/55 p-4">
                       <p className="whitespace-pre-wrap text-sm leading-7">{chatAnswer.content}</p>
                       {chatAnswer.citations.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-1.5">
-                          {chatAnswer.citations.map((citation) => (
-                            <button type="button" key={citation} onClick={() => seekCitation(citation)}>
-                              <Badge variant="outline" className="font-mono text-ui-micro hover:border-primary">
-                                {citation.slice(0, 8)}
-                              </Badge>
-                            </button>
-                          ))}
-                        </div>
+                        <CitationBadges
+                          citations={chatAnswer.citations}
+                          segmentStarts={segmentStarts}
+                          onCitation={seekCitation}
+                        />
                       )}
                     </div>
                   )}
@@ -673,8 +670,8 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
                       </Button>
                     )}
                   </div>
-                  <section className="meetings-summary mt-3 rounded-xl px-4 py-3" aria-label={t("Key outcome")}>
-                    <p className="whitespace-pre-wrap text-[15px] leading-7 text-foreground">
+                  <section className="meetings-summary" aria-label={t("Key outcome")}>
+                    <p>
                       {analysis.executiveSummary ? String(analysis.executiveSummary) : t("No summary was produced.")}
                     </p>
                   </section>

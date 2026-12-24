@@ -213,7 +213,7 @@ export const transcriptionTranslations = {
   "Transcription failed": "Transkription fehlgeschlagen",
   "Transcription in progress": "Transkription läuft",
   Unknown: "Unbekannt",
-  "Unknown language": "Unbekannte Sprache",
+  Dictation: "Diktat",
   "Unsupported settings URI scheme": "Nicht unterstütztes Einstellungsschema",
   "Voice capture": "Sprachaufnahme",
   "No speech captured yet.": "Noch kein Text erfasst.",

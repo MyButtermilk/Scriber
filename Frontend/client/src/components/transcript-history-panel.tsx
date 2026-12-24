@@ -23,7 +23,7 @@ const historySources = {
     empty: "No recordings yet",
     hint: "After you dictate, you can find, copy and export your text here.",
     listHeight: 88,
-    gridHeight: 192,
+    gridHeight: 158,
   },
   file: {
     title: "Recent files",
@@ -37,7 +37,7 @@ const historySources = {
     empty: "No file transcripts yet",
     hint: "Transcripts appear here as soon as your files are processed.",
     listHeight: 92,
-    gridHeight: 188,
+    gridHeight: 112,
   },
   youtube: {
     title: "Recent videos",
@@ -106,7 +106,7 @@ export function TranscriptHistoryPanel({
     <>
       <TranscriptionHistoryToolbar
         title={t(labels.title)}
-        total={total}
+        total={query.isLoading ? undefined : total}
         itemLabel={t(total === 1 ? labels.singular : labels.plural)}
         searchRef={searchRef}
         showControls={showControls}
@@ -120,6 +120,7 @@ export function TranscriptHistoryPanel({
       {query.isLoading ? (
         <div
           className={cn("transcript-history-skeleton", viewMode === "grid" && "is-grid")}
+          data-source={source}
           role="status"
           aria-label={t("Loading transcripts")}
           aria-busy="true"

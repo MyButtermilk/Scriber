@@ -503,6 +503,18 @@
   keyboard navigation immediate, use faster closes than opens for transient
   surfaces, never add `transition: all`, gate hover-only transforms to fine
   pointers, and preserve the existing reduced-motion fallbacks.
+  History cards show what the user looks for: dictated text or the title first,
+  then one line with failure, date, length and a language that differs from the
+  interface. Keep the count empty until it is known. Set dictated text and prose in the
+  text face, and reserve the heading face for headings.
+  Loading marks and the start screen use the strings of the section signs
+  (`WavePhysicsLoader`, `WorkspaceMessage`), not bars or bouncing shapes.
+  The meeting reader gives each voice one of six string colors by order of first
+  appearance in the whole transcript, so filters never recolor it. The name
+  always stands beside the color. Mark an estimated time with `≈`, name it for
+  screen readers and explain the mark once above the transcript.
+  A citation opens the full transcript at its passage, clears the review filters
+  and moves the focus there. It never starts playback.
 - `Frontend/src-tauri/src/audio_sidecar.rs`: separate Rust audio sidecar with
   `--self-test`, `--stdio` JSON-lines protocol, a test-only
   `SCRIBER_RUST_AUDIO_SYNTHETIC_CAPTURE=1` frame-pipe transport harness, and

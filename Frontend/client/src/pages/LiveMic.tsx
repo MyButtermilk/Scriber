@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useIsRouteActive } from "@/contexts/RouteActiveContext";
 import { Link } from "wouter";
-import { AudioLines, CalendarClock, Clock, Globe, Mic, Square } from "lucide-react";
+import { CalendarClock, Mic, Square } from "lucide-react";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -84,17 +84,20 @@ function liveStatus(value: unknown): string {
   }
 }
 
-function localizedTranscriptLanguage(value: string | null | undefined, t: ReturnType<typeof useI18n>["t"]): string {
+/** A recording names its language only where it differs from the interface. */
+function foreignLanguage(value: string | null | undefined, { t, locale }: ReturnType<typeof useI18n>): string {
   const source = String(value || "").trim();
-  if (!source) return t("Unknown language");
-  return t(spokenLanguageOption(source)?.label || source);
+  const option = spokenLanguageOption(source);
+  if (!source || option?.value === "auto" || option?.value === locale) return "";
+  return t(option?.label || source);
 }
 
 // Memoized TranscriptCard to prevent unnecessary re-renders
 const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCardProps) {
   const { item } = props;
-  const { t } = useI18n();
-  const languageLabel = localizedTranscriptLanguage(item.language, t);
+  const i18n = useI18n();
+  const { t } = i18n;
+  const language = foreignLanguage(item.language, i18n);
   const failed = item.status === "failed";
   const issue = failed ? dictationTranscriptHelp(item) : null;
   const preview = item.preview?.trim();
@@ -111,25 +114,20 @@ const TranscriptCard = memo(function TranscriptCard(props: TranscriptHistoryCard
 
   return (
     <TranscriptHistoryCard {...props} className="live-recording-card">
-      <div className="history-date">
-        <AudioLines className="size-4 shrink-0 text-primary" aria-hidden="true" />
-        <TranscriptHistoryDate item={item} className="live-recording-date tabular-nums" />
-        {failed && <span className="history-failed">{t("Failed")}</span>}
-      </div>
       <h3 className="history-title">
         <button type="button" title={description || undefined} aria-description={description || undefined}>
           {hasPreview ? preview : fallback}
         </button>
       </h3>
       <div className="history-meta">
-        <span className="inline-flex items-center gap-1.5 tabular-nums">
-          <Clock className="size-3.5" aria-hidden="true" />
-          {formatDurationLikeYoutube(item.duration)}
-        </span>
-        <span className="inline-flex min-w-0 items-center gap-1.5" title={languageLabel}>
-          <Globe className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{languageLabel}</span>
-        </span>
+        {failed && <span className="history-failed">{t("Failed")}</span>}
+        <TranscriptHistoryDate item={item} className="live-recording-date tabular-nums" />
+        <span className="tabular-nums">{formatDurationLikeYoutube(item.duration)}</span>
+        {language && (
+          <span className="truncate" title={language}>
+            {language}
+          </span>
+        )}
       </div>
       <TranscriptHistoryActions {...props} item={actionItem} />
     </TranscriptHistoryCard>

@@ -59,6 +59,11 @@ export function useMeetingsController(selectedId: string) {
     calendarSelectionInitializedRef,
     selectedCalendarSubjectRef,
     setWorkspaceView,
+    setTranscriptSearch,
+    setReviewSpeakerId,
+    setReviewTimeRange,
+    setReviewTarget,
+    setFollowPlayback,
     chatQuestionStore,
     setChatAnswer,
     meetingImportIdRef,
@@ -883,10 +888,25 @@ export function useMeetingsController(selectedId: string) {
   );
   const seekCitation = useCallback(
     (segmentId: string) => {
-      const start = segmentStarts.get(segmentId);
-      if (start != null) playSegment(start);
+      // Show the passage. Playback stays the listener's own choice, and some
+      // meetings have no saved audio.
+      if (!segmentStarts.has(segmentId)) return;
+      setTranscriptSearch("");
+      setReviewSpeakerId("");
+      setReviewTimeRange("all");
+      setFollowPlayback(false);
+      setReviewTarget({ id: segmentId });
+      setWorkspaceView("transcript");
     },
-    [segmentStarts, playSegment],
+    [
+      segmentStarts,
+      setFollowPlayback,
+      setReviewSpeakerId,
+      setReviewTarget,
+      setReviewTimeRange,
+      setTranscriptSearch,
+      setWorkspaceView,
+    ],
   );
   const openMeetingSettings = useCallback(() => openSettingsSection("meetings", setLocation), [setLocation]);
   const openReprocessDialog = useCallback(() => {
