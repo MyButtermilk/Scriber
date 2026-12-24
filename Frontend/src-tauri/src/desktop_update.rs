@@ -333,13 +333,6 @@ async fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), Problem> {
         download(update),
         |(update, bytes)| async move {
             feedback(Feedback::Installing);
-            let stopped =
-                crate::audio_sidecar_client::shutdown_all_audio_sidecars("desktopUpdateInstall");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) before desktop update install"
-                ));
-            }
             // The configured plugin verifies again, starts the quiet NSIS
             // installer and exits on Windows only after a successful launch.
             async_runtime::spawn_blocking(move || update.install(bytes))
