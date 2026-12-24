@@ -1,3 +1,22 @@
+import { useLayoutEffect } from "react";
+
+let openModals = 0;
+
+/**
+ * Radix turns pointer events off on the body behind every modal. That value is
+ * inherited, so opening and closing restyled the entire page. Our backdrop
+ * already covers the page and takes the clicks: let the body keep its value.
+ * Menus have no backdrop and still rely on Radix.
+ */
+export function useBackdrop() {
+  useLayoutEffect(() => {
+    if (openModals++ === 0) document.body.dataset.modalOpen = "true";
+    return () => {
+      if (--openModals === 0) delete document.body.dataset.modalOpen;
+    };
+  }, []);
+}
+
 // Shared by the Radix dialog, alert dialog and navigation drawer.
 export const modalBackdrop =
   "fixed inset-0 z-50 bg-slate-950/45 dark:bg-black/60 ease-[var(--ease-smooth-out)] data-[state=open]:animate-in data-[state=open]:duration-[var(--duration-fast)] data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:duration-[var(--duration-quick)] data-[state=closed]:fade-out-0";

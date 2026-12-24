@@ -43,6 +43,12 @@ Already implemented and should not be regressed:
 - Renew prewarmed provider sockets at three quarters of the pool keep-alive, only
   while a dictation records. Use the empty, unauthenticated OPTIONS request, stop
   before provider finalization, and wait a full interval after a failed renewal.
+- Start child processes that belong to a running dictation outside the event loop.
+  The capture-time encoder owns its FFmpeg launch and pipes on one thread per
+  recording. The loop only appends PCM to a bounded queue. Stop and abort must
+  also reap a child whose launch has not returned yet.
+- Do not write Pipecat's DEBUG records or a third copy of the log during normal
+  use. An explicit `SCRIBER_LOG_LEVEL` restores both.
 - Cached VAD/analyzer setup.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.
@@ -240,8 +246,21 @@ Already implemented and should not be regressed:
 - Render an already loaded module directly instead of through `React.lazy`, which
   suspends once more and then keeps its fallback for 300 ms. This applies to the
   main app in `main.tsx` and to the transcript reader and Debug Console, whose
-  code is preloaded after the primary tabs. Keep `lazy` for a page that has not
-  loaded yet and for a failed import, which must reach the error boundary.
+  code is preloaded after the primary tabs. The command palette follows the same
+  rule and loads first, because Ctrl+K gives no hint in advance. Keep `lazy` for a
+  page that has not loaded yet and for a failed import, which must reach the error
+  boundary.
+- Opening a modal must not restyle the page behind it. `useBackdrop()` keeps
+  Radix from switching inherited `pointer-events` on the body while our own
+  backdrop covers the page, and `index.css` registers the scroll lock's custom
+  property as not inherited. Menus and selects have no backdrop and keep
+  the Radix behavior.
+- Hide the row of a finished transcript as soon as its deletion is confirmed,
+  through `lib/hidden-transcripts.ts`. Leave the query cache unchanged, so a late
+  read cannot bring the row back and a refused deletion restores it. A running
+  job stays visible as busy until it has stopped.
+- Read a transcript ahead after the pointer or focus rests on its row for 150 ms,
+  or at once on press. Crossing a history must not request every row.
 - End `:has()` rules on the scroll viewport in a class, not a bare `div`, `span`,
   `p` or `*`. Chromium otherwise restyles every such element in a long transcript
   after each change. `stylesheet-invalidation.test.ts` checks all stylesheets.

@@ -1,3 +1,4 @@
+import asyncio
 import types
 from dataclasses import dataclass
 from unittest.mock import AsyncMock
@@ -7,6 +8,8 @@ import pytest
 from pipecat.frames.frames import (
     CancelFrame,
     DataFrame,
+    EndFrame,
+    ErrorFrame,
     InputAudioRawFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
@@ -67,6 +70,7 @@ def _live_service(max_buffer_secs: int = 300):
         language="de",
         sample_rate=_RATE,
         max_buffer_secs=max_buffer_secs,
+        one_result=True,
     )
 
 
@@ -179,11 +183,7 @@ async def test_long_live_dictation_keeps_every_word_in_completed_chunks(recogniz
     second_cut = first_cut + len(chunks[1]) / 2 / _RATE
     assert 293.0 <= first_cut <= 293.3
     assert 588.0 <= second_cut <= 588.3
-    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == [
-        "chunk 1",
-        "chunk 2",
-        "chunk 3",
-    ]
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == ["chunk 1 chunk 2 chunk 3"]
     # The model is loaded while the user speaks, not after stop.
     assert preloads == [("nemo-canary-1b-v2", "int8")]
 
@@ -246,9 +246,12 @@ def test_frozen_local_file_model_keeps_a_compatible_format(monkeypatch, selected
     pipeline = ScriberPipeline(service_name="onnx_local", execution_route={"model": frozen, "language": "de"})
     service = pipeline._create_stt_service(object(), for_file=True)
     assert service._local_settings == {"model": frozen, "language": "de", "quantization": expected}
+    assert not service._one_result
     assert service._max_buffer_secs == 30
     live = ScriberPipeline(service_name="onnx_local")._create_stt_service(object())
     assert live._model_name == selected and live._quantization == format_name
+    assert live._max_buffer_secs == (30 if selected == "cohere-transcribe-2" else 300)
+    assert live._one_result
 
 
 @dataclass
@@ -284,3 +287,72 @@ async def test_aborted_live_dictation_skips_terminal_inference(recognized):
 
     assert chunks == []
     assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+
+
+@pytest.mark.asyncio
+async def test_repeated_words_in_two_chunks_stay_in_the_dictation(recognized, monkeypatch):
+    spoken = iter(["Noch einmal.", "Noch einmal.", "Weiter."])
+
+    async def transcribe(_audio, **_kwargs):
+        return next(spoken)
+
+    monkeypatch.setattr(onnx_local_service, "transcribe_audio_bytes", transcribe)
+    down, _up = await run_test(_live_service(max_buffer_secs=5), frames_to_send=_audio_frames(_speech(12)))
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == [
+        "Noch einmal. Noch einmal. Weiter."
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing", [1, 2, 3])
+async def test_failed_chunk_never_leaves_a_partial_dictation(recognized, monkeypatch, failing):
+    calls = []
+
+    async def transcribe(_audio, **_kwargs):
+        calls.append(1)
+        if len(calls) == failing:
+            raise RuntimeError("recognition failed")
+        return f"chunk {len(calls)}"
+
+    monkeypatch.setattr(onnx_local_service, "transcribe_audio_bytes", transcribe)
+    down, up = await run_test(_live_service(max_buffer_secs=5), frames_to_send=_audio_frames(_speech(12)))
+    assert not any(isinstance(frame, TranscriptionFrame) for frame in down)
+    assert sum(isinstance(frame, ErrorFrame) for frame in up) == 1
+    # Recognition of the remaining speech would only delay the error.
+    assert len(calls) == failing
+
+
+@pytest.mark.asyncio
+async def test_stop_during_a_completed_chunk_keeps_the_rest_in_order(recognized, monkeypatch):
+    chunks, _preloads = recognized
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_first_chunk(audio_bytes, **_kwargs):
+        index = len(chunks) + 1
+        chunks.append(audio_bytes)
+        if index == 1:
+            started.set()
+            await asyncio.wait_for(release.wait(), 10)
+        return f"chunk {index}"
+
+    monkeypatch.setattr(onnx_local_service, "transcribe_audio_bytes", slow_first_chunk)
+
+    class _ReleaseAfterEnd(FrameProcessor):
+        """Stop arrives while the first chunk is still being recognized."""
+
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, EndFrame):
+                await asyncio.wait_for(started.wait(), 10)
+                asyncio.get_running_loop().call_later(0.2, release.set)
+            await self.push_frame(frame, direction)
+
+    source = _speech(8.05)
+    down, _up = await run_test(
+        Pipeline([_ReleaseAfterEnd(), _live_service(max_buffer_secs=5)]),
+        frames_to_send=_audio_frames(source),
+    )
+
+    assert b"".join(chunks) == source
+    assert [frame.text for frame in down if isinstance(frame, TranscriptionFrame)] == ["chunk 1 chunk 2"]

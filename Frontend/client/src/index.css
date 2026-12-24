@@ -315,11 +315,23 @@ html[data-theme-reveal-active="true"] *::after {
   }
 }
 
+/* The scroll lock behind dialogs, menus and selects writes this property on the
+   body. Nothing here reads it. Without inheritance the write no longer
+   restyles every element on the page. */
+@property --removed-body-scroll-bar-size {
+  syntax: "*";
+  inherits: false;
+}
+
 @layer base {
   * {
     @apply border-border;
   }
 
+  /* See useBackdrop(). */
+  body[data-modal-open] {
+    pointer-events: auto !important;
+  }
   body {
     @apply font-sans antialiased text-foreground;
     background: hsl(var(--background));

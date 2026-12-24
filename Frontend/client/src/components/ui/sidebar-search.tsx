@@ -4,7 +4,8 @@ import { cn } from "@/lib/utils";
 
 interface SidebarSearchProps {
   compact?: boolean;
-  onOpenCommandPalette: () => void;
+  /** Leave out while there is nothing to search yet. */
+  onOpenCommandPalette?: () => void;
 }
 
 export function SidebarSearch({ compact = false, onOpenCommandPalette }: SidebarSearchProps) {
@@ -18,10 +19,12 @@ export function SidebarSearch({ compact = false, onOpenCommandPalette }: Sidebar
       className={cn(
         "neu-search-inset ui-hit-target flex w-full items-center justify-center gap-2 text-muted-foreground hover:text-foreground",
         !compact && "px-2.5 text-left",
+        !onOpenCommandPalette && "pointer-events-none opacity-60",
       )}
       aria-label={label}
       title={`${label} (${shortcut})`}
       aria-keyshortcuts="Control+K Meta+K"
+      disabled={!onOpenCommandPalette}
       onClick={onOpenCommandPalette}
     >
       <SearchIcon className="size-[17px] shrink-0" aria-hidden="true" />

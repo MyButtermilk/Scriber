@@ -7,6 +7,7 @@ preprocessor, two local graphs and the snapshot's JSON data are used here.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import wave
 from collections.abc import Iterator
@@ -26,6 +27,15 @@ _KEYS = [f"{kind}_{layer}" for layer in range(8) for kind in ("k", "v")]
 _CROSS = [f"cross_{key}" for key in _KEYS]
 _PAST = [f"past_{key}" for key in _KEYS]
 _DECODER_OUTPUTS = ["logits", *(f"present_{key}" for key in _KEYS)]
+
+
+def _speech_threads() -> int:
+    """Use half of the logical processors, from 2 up to the measured 12.
+
+    Dictation waits for this result. The other half stays free for the app the
+    user is typing in, and idle workers sleep because spinning is off.
+    """
+    return min(12, max(2, (os.process_cpu_count() or 2) // 2))
 
 
 class _CpuOptions(PreprocessorRuntimeConfig):
@@ -55,7 +65,7 @@ def create_preprocessor() -> Preprocessor:
 
 
 def _load_graph(path: Path) -> ort.InferenceSession:
-    return ort.InferenceSession(str(path), **_cpu_options(2))
+    return ort.InferenceSession(str(path), **_cpu_options(_speech_threads()))
 
 
 class _Tokenizer:

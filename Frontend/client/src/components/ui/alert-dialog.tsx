@@ -3,7 +3,7 @@ import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
 
 import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { cn } from "@/lib/utils";
-import { modalBackdrop, modalPanel } from "./modal-styles";
+import { useBackdrop, modalBackdrop, modalPanel } from "./modal-styles";
 import { buttonVariants } from "@/components/ui/button";
 
 const AlertDialog = AlertDialogPrimitive.Root;
@@ -14,9 +14,10 @@ const AlertDialogPortal = AlertDialogPrimitive.Portal;
 const AlertDialogOverlay = React.forwardRef<
   React.ElementRef<typeof AlertDialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <AlertDialogPrimitive.Overlay className={cn(modalBackdrop, className)} {...props} ref={ref} />
-));
+>(({ className, ...props }, ref) => {
+  useBackdrop();
+  return <AlertDialogPrimitive.Overlay className={cn(modalBackdrop, className)} {...props} ref={ref} />;
+});
 AlertDialogOverlay.displayName = AlertDialogPrimitive.Overlay.displayName;
 
 const AlertDialogContent = React.forwardRef<

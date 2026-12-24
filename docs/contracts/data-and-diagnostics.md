@@ -397,6 +397,10 @@
   the current file's identity and size before appending. Allow readers and
   external rotation on Windows, release the handle on rotation, write failure
   or opt-out, and preserve the existing bounds and recovery notices.
+- `latest.log` and `latest.structured.jsonl` hold every Scriber record. Records
+  below INFO from Pipecat are left out, and under the desktop shell stderr, and
+  with it `tauri-backend.log`, carries only warnings, errors and native crash
+  output. Setting `SCRIBER_LOG_LEVEL` turns both exceptions off.
 - The optional `dictationTarget` on an authenticated native Live Mic start,
   toggle or scoped stop request carries `processId`, `processCreationTime100ns`,
   `windowHandle` and `focusHandle` as positive integers. Older clients may omit

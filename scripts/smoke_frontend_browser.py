@@ -11068,7 +11068,13 @@ async def inspect_connection_states(
     backend.health_ready = False
     await size(args.widths[0])
     await cdp.call("Page.navigate", {"url": base_url + "/transcript/file-00001"})
-    await check("starting", "phase === 'starting' && !document.querySelector('main')")
+    # The frame with its navigation is up, but no page is mounted in it yet.
+    await check(
+        "starting",
+        "phase === 'starting' && document.querySelector('aside a[href]') "
+        "&& document.querySelector('main > .connection-screen:only-child') "
+        "&& !document.querySelector('[data-app-scroll-container]')",
+    )
     await capture("starting", args.widths[0])
     await check("startup-recovery", "phase === 'unavailable' && document.querySelector('.connection-screen button')")
     if backend.websockets or backend.request_log or backend.transcript_detail_counts:

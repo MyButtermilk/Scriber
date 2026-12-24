@@ -177,13 +177,14 @@ async def test_repeated_cancellation_waits_for_registered_client_removal(monkeyp
     monkeypatch.setattr(
         websocket_routes.web,
         "WebSocketResponse",
-        lambda *, heartbeat: fake_websocket,
+        lambda *, heartbeat, compress: fake_websocket,
     )
 
     handler_task = asyncio.create_task(websocket_routes.websocket_handler(request))
-    await receive_started.wait()
+    # A handler that fails before these points must fail this test, not hang it.
+    await asyncio.wait_for(receive_started.wait(), timeout=10)
     handler_task.cancel()
-    await remove_started.wait()
+    await asyncio.wait_for(remove_started.wait(), timeout=10)
     handler_task.cancel()
     await asyncio.sleep(0)
     assert not handler_task.done()

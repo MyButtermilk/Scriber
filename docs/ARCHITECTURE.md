@@ -1680,10 +1680,9 @@ configuration.
   second launch performs no backend/audio initialization, signals the primary
   process, and exits; the primary then shows, unminimizes, and focuses its main
   window through the same tray-safe path.
-- Intercept the main window's close request and hide that WebView to the tray
-  instead of destroying it. A tray action or second-instance signal can then
-  reveal the same window; explicit Quit still drains backend/audio work before
-  process exit.
+- Closing the main window destroys its WebView while the shell and backend keep
+  running. A tray action or second-instance signal recreates the window;
+  explicit Quit still drains backend/audio work before process exit.
 - Register the three global shortcuts through Tauri after authenticated backend
   readiness. Fresh defaults are `Ctrl+Shift+D` (Live Mic), `Ctrl+Shift+F`
   (post-processing), and `Ctrl+Shift+M` (Meetings); existing `.env` and saved
@@ -2369,8 +2368,9 @@ is the only local STT provider exposed in Settings; full NeMo/Torch remains
 excluded from the standard sidecar because it would dominate installer size.
 ONNX file jobs decode media to mono PCM and feed the buffered service in
 bounded 30-second chunks; Live Mic uses five-minute chunks. Each completed
-chunk ends in the quietest 100 ms of its last 10 seconds and emits a final
-transcript frame, and the terminal frame flushes the remainder. This path does
+chunk ends in the quietest 100 ms of its last 10 seconds, and the terminal
+frame flushes the remainder. File jobs emit one final transcript frame per
+chunk, a dictation joins them into one after stop. This path does
 not rely on the removed Pipecat transport-level VAD hook and does not discard
 earlier audio from long files or dictations when the buffer limit is reached.
 

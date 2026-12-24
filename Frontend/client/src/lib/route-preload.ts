@@ -1,4 +1,26 @@
 import type { ComponentType } from "react";
+import type { CommandPalette } from "@/components/CommandPalette";
+
+let palettePromise: Promise<{ default: typeof CommandPalette }> | undefined;
+let loadedPalette: typeof CommandPalette | undefined;
+
+/** The search dialog once its chunk has loaded. See `loadedRoute`. */
+export function loadedCommandPalette() {
+  return loadedPalette;
+}
+
+export function preloadCommandPalette() {
+  return (palettePromise ??= import("@/components/CommandPalette").then(
+    ({ CommandPalette }) => {
+      loadedPalette = CommandPalette;
+      return { default: CommandPalette };
+    },
+    (error) => {
+      palettePromise = undefined;
+      throw error;
+    },
+  ));
+}
 
 type RoutePreloadPath = "/debug" | "/transcript";
 type RouteModule = { default: ComponentType };

@@ -325,8 +325,8 @@ async def transcribe_azure_mai_file_parts(
 
 
 def _capture_time_mp3_enabled() -> bool:
-    # The matched installed 5/15/30/60-second no-regression matrix did not
-    # promote this path, so it remains an explicit opt-in.
+    # Live Mic passes its own default (on). Services created elsewhere encode
+    # after stop unless this is set.
     return os.getenv("SCRIBER_AZURE_MAI_CAPTURE_TIME_MP3", "0").strip().lower() not in {
         "0",
         "false",
@@ -910,7 +910,7 @@ class AzureMaiTranscribeSTTService(STTService):
         self._capture_encoder = None
         if encoder is None or self._capture_encoder_disabled:
             if encoder is not None:
-                await encoder.abort()
+                encoder.close_nowait()
             return None
         try:
             return await encoder.finish()

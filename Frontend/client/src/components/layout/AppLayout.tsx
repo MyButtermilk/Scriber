@@ -14,16 +14,26 @@ import {
 import { cn } from "@/lib/utils";
 import { SidebarSearch } from "@/components/ui/sidebar-search";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { BackendOfflineBanner } from "@/components/BackendOfflineBanner";
+import { BackendOfflineBanner, StartingScriber } from "@/components/BackendOfflineBanner";
 import { AppWindowFrame } from "./AppWindowFrame";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { pageAccent } from "@/lib/route-titles";
 import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { ReaderOriginContext } from "@/contexts/ReaderOriginContext";
-import { preloadRouteChunk } from "@/lib/route-preload";
+import { loadedCommandPalette, preloadCommandPalette, preloadRouteChunk } from "@/lib/route-preload";
 import { preloadRouteData } from "@/lib/tab-data-preload";
 import { PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
 import { BrandMark } from "@/components/BrandMark";
@@ -39,10 +49,13 @@ import { AppOverlayScrollbar } from "@/components/layout/AppOverlayScrollbar";
 import { useHistoryNavigation } from "@/hooks/use-history-navigation";
 import { useSidebar } from "@/hooks/use-sidebar";
 
-const CommandPalette = lazy(async () => {
-  const module = await import("@/components/CommandPalette");
-  return { default: module.CommandPalette };
-});
+// A lazy component suspends on its first render even with its code already
+// loaded, and React then keeps the empty fallback for up to 300 ms.
+const LazyCommandPalette = lazy(preloadCommandPalette);
+function CommandPalette(props: ComponentProps<typeof LazyCommandPalette>) {
+  const [Palette] = useState(() => loadedCommandPalette() ?? LazyCommandPalette);
+  return <Palette {...props} />;
+}
 
 interface AppLayoutProps {
   children: React.ReactNode;
@@ -111,7 +124,16 @@ interface NavigationProps {
   collapsed?: boolean;
   onToggle?: () => void;
   onNavigate?: () => void;
-  onSearch: () => void;
+  /** Both need the local service. Without them only the pages can be chosen. */
+  onSearch?: () => void;
+  onPreload?: (href: string) => void;
+}
+
+function sidebarClass(collapsed: boolean) {
+  return cn(
+    "workspace-sidebar hidden shrink-0 flex-col overflow-x-hidden overflow-y-auto pb-4 md:flex",
+    collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
+  );
 }
 
 const Navigation = memo(function Navigation({
@@ -121,18 +143,15 @@ const Navigation = memo(function Navigation({
   onToggle,
   onNavigate,
   onSearch,
+  onPreload,
 }: NavigationProps) {
   const { t } = useI18n();
-  const queryClient = useQueryClient();
   const toggleLabel = collapsed ? t("Expand sidebar") : t("Collapse sidebar");
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
     const active = currentPath === href || currentPath.startsWith(`${href}/`);
-    const preload = () => {
-      void preloadRouteChunk(href)?.catch(() => undefined);
-      preloadRouteData(queryClient, href);
-    };
+    const preload = onPreload && (() => onPreload(href));
     return (
       <li className={className}>
         <Link
@@ -153,7 +172,7 @@ const Navigation = memo(function Navigation({
         >
           <Icon className="size-[18px] shrink-0" strokeWidth={active ? 1.85 : 1.65} aria-hidden="true" />
           <span className={collapsed ? "sr-only" : "min-w-0 truncate"}>{label}</span>
-          {href === "/podcasts" && <PodcastAttentionBadge collapsed={collapsed} />}
+          {href === "/podcasts" && onPreload && <PodcastAttentionBadge collapsed={collapsed} />}
         </Link>
       </li>
     );
@@ -227,10 +246,30 @@ export function AppLayout({ children, path }: AppLayoutProps) {
   // Only the narrow reader uses document scrolling. All histories stay bounded.
   return (
     <AppWindowFrame documentScroll={currentKey.startsWith("/transcript/")}>
-      <BackendOfflineBanner>
+      <BackendOfflineBanner starting={<StartingWorkspace />}>
         <Workspace currentKey={currentKey}>{children}</Workspace>
       </BackendOfflineBanner>
     </AppWindowFrame>
+  );
+}
+
+/**
+ * The real frame while the local service starts. Choosing a page works at
+ * once and that page opens as soon as the service is ready. Nothing here may
+ * request data, open the socket or mount a page.
+ */
+export function StartingWorkspace() {
+  const [path] = useLocation();
+  const { collapsed, toggle } = useSidebar();
+  return (
+    <div className="flex min-h-0 flex-1">
+      <aside data-collapsed={collapsed} className={sidebarClass(collapsed)}>
+        <Navigation currentPath={path} reading={false} collapsed={collapsed} onToggle={toggle} />
+      </aside>
+      <main data-page-accent={pageAccent(path)} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <StartingScriber />
+      </main>
+    </div>
   );
 }
 
@@ -246,6 +285,14 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const { collapsed, toggle } = useSidebar();
+  const queryClient = useQueryClient();
+  const preload = useCallback(
+    (href: string) => {
+      void preloadRouteChunk(href)?.catch(() => undefined);
+      preloadRouteData(queryClient, href);
+    },
+    [queryClient],
+  );
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
@@ -253,7 +300,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
       if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         setMobileNavOpen(false);
-        void import("@/components/CommandPalette");
         setCommandOpen((open) => !open);
       }
     };
@@ -263,7 +309,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
 
   const handleOpenCommandPalette = useCallback(() => {
     setMobileNavOpen(false);
-    void import("@/components/CommandPalette");
     setCommandOpen(true);
   }, []);
 
@@ -334,6 +379,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
                   reading={reader}
                   onNavigate={() => setMobileNavOpen(false)}
                   onSearch={handleOpenCommandPalette}
+                  onPreload={preload}
                 />
               </SheetContent>
             </Sheet>
@@ -354,19 +400,14 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
           </Button>
         </header>
 
-        <aside
-          data-collapsed={collapsed}
-          className={cn(
-            "workspace-sidebar hidden shrink-0 flex-col overflow-x-hidden overflow-y-auto pb-4 md:flex",
-            collapsed ? "w-[72px] px-3" : "w-[222px] px-3.5",
-          )}
-        >
+        <aside data-collapsed={collapsed} className={sidebarClass(collapsed)}>
           <Navigation
             currentPath={currentPath}
             reading={reader}
             collapsed={collapsed}
             onToggle={toggle}
             onSearch={handleOpenCommandPalette}
+            onPreload={preload}
           />
         </aside>
 

@@ -8,7 +8,11 @@ import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import { WebSocketProvider } from "@/contexts/WebSocketContext";
 import { AppLayout } from "./AppLayout";
 
-vi.mock("@/hooks/use-backend-status", () => ({ useBackendStatus: () => ({ isOnline: true }) }));
+const backend = vi.hoisted(() => ({ isOnline: true, backendStarting: false }));
+vi.mock("@/hooks/use-backend-status", () => ({
+  DESKTOP_SESSION_REQUIRED: "session required",
+  useBackendStatus: () => backend,
+}));
 vi.mock("@/components/DesktopTitleBar", () => ({
   DesktopTitleBar: () => null,
 }));
@@ -75,8 +79,24 @@ describe("AppLayout navigation", () => {
   });
 
   afterEach(() => {
+    Object.assign(backend, { isOnline: true, backendStarting: false });
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("lets the user choose a page while the service starts, without requesting anything", () => {
+    Object.assign(backend, { isOnline: false, backendStarting: true });
+    const view = renderLayout("/", 3);
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    expect(view.getByRole("status")).toHaveTextContent("Starting Scriber");
+    expect(view.queryByText("Page")).toBeNull();
+    const meetings = view.getByRole("link", { name: "Meetings" });
+    fireEvent.pointerEnter(meetings);
+    fireEvent.click(meetings);
+    expect(meetings).toHaveAttribute("aria-current", "page");
+    expect(view.client.getQueryCache().getAll()).toEqual([]);
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("moves focus to the workspace without following the skip link's hash", () => {

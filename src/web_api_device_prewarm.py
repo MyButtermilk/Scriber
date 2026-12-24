@@ -232,7 +232,9 @@ class _WebApiDevicePrewarmMixin:
                 # Only consult SQLite for other controllers or processing
                 # states when no local capture already rules out detection.
                 response = None
-                if not self._local_capture_blocks_meeting_detection() and self._meeting_store.active() is None:
+                if not self._local_capture_blocks_meeting_detection() and (
+                    await asyncio.to_thread(self._meeting_store.active) is None
+                ):
                     response = await asyncio.to_thread(
                         _wa().call_shell_ipc, "meetingDetectionStatus", {}, timeout_seconds=1.5
                     )

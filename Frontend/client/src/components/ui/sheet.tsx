@@ -6,7 +6,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { X } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { modalBackdrop, modalClose } from "./modal-styles";
+import { useBackdrop, modalBackdrop, modalClose } from "./modal-styles";
 import { useI18n } from "@/i18n";
 
 const Sheet = SheetPrimitive.Root;
@@ -18,9 +18,10 @@ const SheetPortal = SheetPrimitive.Portal;
 const SheetOverlay = React.forwardRef<
   React.ElementRef<typeof SheetPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof SheetPrimitive.Overlay>
->(({ className, ...props }, ref) => (
-  <SheetPrimitive.Overlay className={cn(modalBackdrop, className)} {...props} ref={ref} />
-));
+>(({ className, ...props }, ref) => {
+  useBackdrop();
+  return <SheetPrimitive.Overlay className={cn(modalBackdrop, className)} {...props} ref={ref} />;
+});
 SheetOverlay.displayName = SheetPrimitive.Overlay.displayName;
 
 const sheetVariants = cva(

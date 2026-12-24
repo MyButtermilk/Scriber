@@ -304,7 +304,7 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     source = (frontend / "hooks" / "use-transcript-history-actions.ts").read_text(encoding="utf-8")
     # A delete can abort just one card. A late response for that card must
     # never release the lock held by a newer copy on another card.
-    assert_source_contains_tokens(source, "if (deletingRef.current !== id) void copy(id);")
+    assert_source_contains_tokens(source, "if (!deletingRef.current.has(id)) void copy(id);")
     assert "cancelCopy(id);" in source
     copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
     assert_source_contains_tokens(copy, "if (copyRequestRef.current) return false;")
@@ -321,9 +321,9 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
         copy, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return false; setCopiedId(id);"
     )
     assert "window.clearTimeout(timer)" in copy
-    assert "const deletingRef = useRef<string | null>(null);" in source
-    assert "if (deletingRef.current) return;" in source
-    assert "deletingRef.current = id;" in source
+    assert "const deletingRef = useRef(new Set<string>());" in source
+    assert "if (deleting.has(id)) return;" in source
+    assert "deleting.add(id);" in source
     assert "deleted?.success === false" in source
 
     commands = (frontend / "contexts" / "LiveMicContext.tsx").read_text(encoding="utf-8")

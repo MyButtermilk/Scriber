@@ -1,7 +1,8 @@
-import { useMemo } from "react";
-import { infiniteQueryOptions, keepPreviousData, useInfiniteQuery, type InfiniteData } from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
+import { infiniteQueryOptions, useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { useHiddenTranscripts } from "@/lib/hidden-transcripts";
 import { ApiRequestError } from "@/lib/request-errors";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 
@@ -130,7 +131,7 @@ export function transcriptHistoryOptions<TItem>({ type, q, pageSize }: Transcrip
   });
 }
 
-export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptions) {
+export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options: TranscriptHistoryOptions) {
   // Read only the fields used by the tabs so background status changes don't
   // subscribe the whole page to every property of the query observer.
   const {
@@ -146,15 +147,32 @@ export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptio
     isFetchingNextPage,
   } = useInfiniteQuery({
     ...transcriptHistoryOptions<TItem>(options),
-    placeholderData: keepPreviousData,
+    // Read the previous list from its query, not from this component's last
+    // result, which would still contain a transcript deleted since then.
+    placeholderData: (previous, query) => query?.state.data ?? previous,
   });
-  const items = useMemo(() => {
+  const client = useQueryClient();
+  const { type, q } = options;
+  const loadNextPage = useCallback(async () => {
+    // A running refresh can move rows to another page. Starting the next page
+    // would cancel it and leave the loaded pages outdated for good.
+    if (client.getQueryState(transcriptHistoryQueryKey(type, q))?.fetchStatus === "fetching")
+      await refetch({ cancelRefetch: false });
+    await fetchNextPage();
+  }, [client, type, q, refetch, fetchNextPage]);
+  const hidden = useHiddenTranscripts(client);
+  const loaded = useMemo(() => {
     const pages = data?.pages ?? [];
     return pages.length === 1 ? pages[0].items : pages.flatMap((page) => page.items);
   }, [data]);
+  // Keep the cached array itself unless a deletion affects this very list.
+  const items = useMemo(
+    () => (loaded.some(({ id }) => id && hidden.has(id)) ? loaded.filter(({ id }) => !id || !hidden.has(id)) : loaded),
+    [loaded, hidden],
+  );
   return {
     items,
-    total: data?.pages[0]?.total ?? 0,
+    total: Math.max(0, (data?.pages[0]?.total ?? 0) - (loaded.length - items.length)),
     isLoading,
     isPlaceholderData,
     isError,
@@ -162,7 +180,7 @@ export function useTranscriptHistoryQuery<TItem>(options: TranscriptHistoryOptio
     isFetchNextPageError,
     refetch,
     hasNextPage,
-    fetchNextPage,
+    fetchNextPage: loadNextPage,
     isFetchingNextPage,
   };
 }

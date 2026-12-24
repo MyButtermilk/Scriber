@@ -557,6 +557,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   `vad_analyzer` parameter, so file transcription must not depend on transport
   VAD frames to trigger ONNX recognition. Long files and Live Mic dictations
   beyond five minutes flush each completed chunk and preserve every sample.
+  Cohere splits audio into clips of up to 30 seconds anyway, so its dictations
+  recognize each full clip while the user still speaks. A stop during such a
+  clip keeps the remaining audio and its order. A dictation delivers one joined
+  final after stop, because consumers drop a repeated final and equal words in
+  two clips are real speech. If one clip fails, it delivers only the error:
+  a part of the text must never be inserted.
   The service looks for a quiet 100 ms interval in the last ten seconds to
   reduce cuts inside words. Cancellation and the skip flag discard the buffer
   without inference. StartFrame preloads only an installed model. The stop
@@ -583,6 +589,8 @@ Validate accepted authentication with a real download before reporting sign-in r
   Audio is mono at 16 kHz. Resample streams with `soxr`, split at quiet points
   within 30 seconds, and pass each sample once. Automatic detection and
   explicit language prompts return plain text without word timestamps.
+  Both graphs use half of the logical processors, from 2 to 12, without
+  spinning. The feature extractor uses one thread.
   The two CPU sessions are shared across live and file paths under one
   inference lock. The alignment output and a second Silero model are unused.
   The local provider session reserves its model for the entire buffered

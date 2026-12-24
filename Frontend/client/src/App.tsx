@@ -29,13 +29,12 @@ import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
 import { RouteActiveContext } from "@/contexts/RouteActiveContext";
-import { AppLayout } from "@/components/layout/AppLayout";
+import { AppLayout, StartingWorkspace } from "@/components/layout/AppLayout";
 import { AppErrorBoundary } from "@/components/AppErrorBoundary";
 import { RouteDocumentTitle } from "@/components/RouteDocumentTitle";
 import { ThemeProvider } from "@/components/theme-provider";
 import { BackendStatusProvider, useBackendOnline } from "@/hooks/use-backend-status";
 import { useDeviceChangeRefresh } from "@/hooks/use-device-change-refresh";
-import { StartingScriber } from "@/components/BackendOfflineBanner";
 import { AppWindowFrame } from "@/components/layout/AppWindowFrame";
 import { PodcastNotificationBridge } from "@/components/PodcastNotificationBridge";
 import { useSharedWebSocket, WebSocketProvider, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
@@ -494,7 +493,7 @@ function App() {
     return (
       <ThemeProvider defaultTheme="system" storageKey="scriber-theme">
         <AppWindowFrame>
-          <StartingScriber />
+          <StartingWorkspace />
         </AppWindowFrame>
       </ThemeProvider>
     );
