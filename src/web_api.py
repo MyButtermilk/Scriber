@@ -310,8 +310,8 @@ def _load_scriber_pipeline_runtime() -> Any:
     """Import Pipecat exactly once without constructing session state.
 
     The import is intentionally separated from construction so the live-mic
-    controller can run it on a worker thread while Rust buffers audio. File and
-    Meeting callers may continue using the synchronous factory.
+    controller can run it on a worker thread while Rust buffers audio. File,
+    YouTube and Meeting jobs preload it beside their local preparation.
     """
 
     global ScriberPipeline, _invalidate_mic_device_resolution_cache_impl

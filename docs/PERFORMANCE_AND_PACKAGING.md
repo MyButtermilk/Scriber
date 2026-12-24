@@ -289,6 +289,32 @@ on the same Windows 11 workstation, using synthetic capture (no microphone or ca
   single rows into the cached history (copies the sort order of the server into the browser and
   only helps after scrolling through several pages; not measured).
 
+**After a meeting and before a file upload.** Synthetic audio, fake providers and a source
+checkout with a warm file cache. The versions ran in alternating or mirrored order on a
+workstation that other jobs also used. Medians, the last two rows are ranges:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| File job until provider request, 47 MB MP3, Azure MAI, 5 runs each | 1.05 s | 0.67 s |
+| Same with Soniox, 5 runs each | 0.67 s | 0.51 s |
+| Meeting until first Soniox request, 30 min, 2 runs each | 10.1 s | 6.3 s |
+| Same for 90 min, 2 runs each | 22.0 s | 17.8 s |
+| Longest event-loop hold of a cold finalization, 30 min, 3 runs each | 483-647 ms | 0-85 ms |
+| Same for 90 min with a 5 s provider delay, 3 runs each | 586-812 ms | 70-86 ms |
+
+- The first file job after a start imported the pipeline only after its audio checks. It now loads
+  while an upload is received, a YouTube track is downloaded or meeting audio is prepared.
+- A meeting built its pipeline on the event loop, so a cold import stopped hotkeys and the interface.
+- Soniox and Modulate uploads of a first finalization are encoded while the FLAC of the same samples
+  is verified. All packets and timestamps equal those encoded from the FLAC. The two Soniox rows
+  compare only this change with the commit before it. Four earlier runs each, which also checked
+  both microphone tracks at once, gave 11.3 to 8.2 s and 22.2 to 18.4 s. That check alone gained
+  nothing and was dropped. Up to four FFmpeg processes now run at once.
+- The meeting is not ready sooner if the provider answers at once, because the playback mix ends last.
+- Not measured: the installed app, a small laptop and real providers.
+- Not adopted: moving the cleanup of recovery audio behind the ready state (0.2 to 0.8 s). The
+  meeting would look ready while its task still blocks a new action.
+
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
 scale, best of three:
