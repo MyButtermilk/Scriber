@@ -452,6 +452,9 @@
   Windows window preserves editor focus. A failed Stop replaces the signal
   with a full-width explicit retry.
 - `win32_overlay_render.rs` draws Windows frames using a cached background.
+  `win32_overlay_lanes.rs` supplies the eight-lane operations. Every instruction
+  set must draw the same bytes. Mark each function in the drawing loop
+  `#[inline(always)]`, or it loses AVX2 and becomes several times slower.
   WebView windows and settings samples share `RecordingVisualizer.tsx` and
   `OverlayCanvas.tsx`. Keep normal alpha composition, the rounded clip and
   a static, isolated, capsule-shaped shadow. A desynchronized canvas can

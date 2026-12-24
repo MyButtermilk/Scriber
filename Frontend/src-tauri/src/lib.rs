@@ -13,6 +13,7 @@ mod redaction;
 mod remote_hotkey;
 mod shell_ipc;
 mod win32_overlay;
+mod win32_overlay_lanes;
 mod win32_overlay_render;
 #[cfg(all(not(test), windows))]
 mod win32_text;

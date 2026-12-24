@@ -54,6 +54,11 @@ serde_json = "1"
 minisign-verify = "=0.2.5"
 base64 = "=0.22.1"
 
+[profile.dev.package.scriber-shell-core]
+# The overlay blends pixels through small vector functions. Without any
+# optimization a frame takes longer than the display's refresh interval.
+opt-level = 1
+
 [profile.release.package.scriber-desktop]
 # Optimize the desktop UI/IPC shell at level 2 while preserving Cargo's default
 # release settings (dependencies at -O3, build scripts / proc-macros at -O0);
