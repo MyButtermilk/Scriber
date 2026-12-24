@@ -906,6 +906,7 @@ class ScriberWebController(
         self._mic_post_recording_prewarm_stop_task: asyncio.Task | None = None
         self._mic_watchdog_task: asyncio.Task | None = None
         self._mic_watchdog_wake = asyncio.Event()
+        self._mic_prewarm_retries = 0
         self._last_mic_watchdog_warning_at = 0.0
         self._last_mic_watchdog_warning_snapshot: dict[str, Any] | None = None
         try:

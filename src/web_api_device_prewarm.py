@@ -32,6 +32,9 @@ from src.web_api_meeting_helpers import (
     _update_meeting_capture_metadata,
 )
 
+# First retry of a failed idle prewarm. It doubles up to the normal idle check.
+_PREWARM_RETRY_SECONDS = 3.0
+
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
@@ -410,8 +413,7 @@ class _WebApiDevicePrewarmMixin:
             return
         except Exception as exc:
             _wa().logger.debug(f"Mic prewarm task warning: {exc}")
-        if self._mic_prewarm.is_active:
-            self._start_mic_watchdog()
+        self._start_mic_watchdog()
 
     def _cancel_post_recording_mic_prewarm_timer(self) -> None:
         if self._mic_post_recording_prewarm_handle is not None:
@@ -503,7 +505,9 @@ class _WebApiDevicePrewarmMixin:
         if self._loop.is_closed() or not self._loop.is_running():
             return
         if self._mic_watchdog_task is not None and not self._mic_watchdog_task.done():
-            # It may be in its long idle sleep. A recording needs the short one.
+            # It may be in its long idle sleep. A recording needs the short one,
+            # and so does a prewarm that has just failed.
+            self._mic_prewarm_retries = 0
             self._mic_watchdog_wake.set()
             return
         self._mic_watchdog_task = self._loop.create_task(
@@ -525,6 +529,14 @@ class _WebApiDevicePrewarmMixin:
                 interval = self._mic_watchdog_interval_seconds
                 if not self._is_listening and not self._is_stopping and interval >= 1.0:
                     interval = max(60.0, interval)
+                    if self._idle_prewarm_missing():
+                        # A device that has just appeared or woken up can need
+                        # longer than one start may take. It is usually ready
+                        # seconds later, and the next dictation should not wait.
+                        interval = min(interval, _PREWARM_RETRY_SECONDS * 2**self._mic_prewarm_retries)
+                        self._mic_prewarm_retries = min(5, self._mic_prewarm_retries + 1)
+                    else:
+                        self._mic_prewarm_retries = 0
                 self._mic_watchdog_wake.clear()
                 try:
                     await asyncio.wait_for(self._mic_watchdog_wake.wait(), timeout=interval)
@@ -890,6 +902,13 @@ class _WebApiDevicePrewarmMixin:
         if not isinstance(self._last_mic_watchdog_warning_snapshot, dict):
             return None
         return copy.deepcopy(self._last_mic_watchdog_warning_snapshot)
+
+    def _idle_prewarm_missing(self) -> bool:
+        return (
+            bool(_wa().Config.MIC_ALWAYS_ON)
+            and not self._mic_prewarm.is_active
+            and not self._idle_prewarm_paused_for_meeting()
+        )
 
     def _idle_prewarm_paused_for_meeting(self) -> bool:
         # A pause flag can outlive a cancelled resume.
