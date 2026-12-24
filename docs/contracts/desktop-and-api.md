@@ -391,6 +391,10 @@
   `/api/runtime/shutdown` path and allow the backend's bounded cleanup window
   before escalating to process termination. Do not regress this to an
   immediate kill that can lose debounced settings or pending transcript writes.
+  The aiohttp app closes active WebSocket clients (`WSCloseCode.GOING_AWAY`) on
+  shutdown and bounds `AppRunner(shutdown_timeout=2.0)` so an open WebView
+  socket does not stall `runner.cleanup()` until Tauri kills the backend before
+  SQLite stores close.
 - Python owns recording state and provider work.
 - Local `npm run tauri:dev` must build the current `scriber-audio-sidecar`
   before Vite starts. The Cargo package keeps

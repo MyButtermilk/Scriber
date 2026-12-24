@@ -196,7 +196,9 @@ async def run_server(host: str, port: int) -> None:
     stop_event = asyncio.Event()
     app = _wa().create_app(controller)
     app[_wa().APP_SHUTDOWN_EVENT] = stop_event
-    runner = web.AppRunner(app)
+    # Bound HTTP/WebSocket drain during shutdown instead of aiohttp's 60s default
+    # so Quit and updater handoff reach persistence cleanup well within Tauri's 6s window.
+    runner = web.AppRunner(app, shutdown_timeout=2.0)
     site: web.TCPSite | None = None
     runner_ready = False
     site_started = False

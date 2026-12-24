@@ -205,3 +205,55 @@ def test_websocket_port_matches_the_production_controller(assert_protocol_contra
         methods={"add_client", "remove_client", "set_meeting_level_mode", "send_client_text", "get_state"},
         returns={"send_client_text": bool, "get_state": dict[str, Any]},
     )
+
+
+@pytest.mark.asyncio
+async def test_shutdown_closes_open_websocket_clients_promptly(tmp_path, monkeypatch) -> None:
+    import socket
+
+    import aiohttp
+
+    from src import database as db
+    from src.web_api import ScriberWebController
+    from src.web_api_app import create_app
+
+    db._close_all_connections()
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "ws_shutdown.db")
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "ws-shutdown-token")
+
+    loop = asyncio.get_running_loop()
+    controller = ScriberWebController(loop)
+    app = create_app(controller)
+    runner = web.AppRunner(app, shutdown_timeout=2.0)
+    await runner.setup()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    site = web.TCPSite(runner, host="127.0.0.1", port=port)
+    await site.start()
+
+    session = aiohttp.ClientSession()
+    try:
+        ws = await session.ws_connect(f"http://127.0.0.1:{port}/ws?scriberToken=ws-shutdown-token")
+        initial = await asyncio.wait_for(ws.receive_json(), timeout=5.0)
+        assert initial["type"] == "state"
+
+        # Keep reading on the client side like the real WebView does.
+        reader = asyncio.create_task(ws.receive())
+        await asyncio.sleep(0)
+
+        controller.begin_shutdown()
+        await site.stop()
+        await controller.drain_background_tasks_for_shutdown()
+        controller.shutdown()
+        await asyncio.wait_for(runner.cleanup(), timeout=1.5)
+        controller.close_persistence_stores()
+
+        close_msg = await asyncio.wait_for(reader, timeout=1.5)
+        assert close_msg.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        assert len(controller._clients) == 0
+    finally:
+        await session.close()
+        db._close_all_connections()

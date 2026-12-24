@@ -79,3 +79,10 @@ def register_websocket_routes(
 ) -> None:
     app[APP_WEBSOCKET_SERVICE] = WebSocketRoutesService(controller=controller)
     app.router.add_get("/ws", websocket_handler)
+
+    async def _close_websockets_on_shutdown(_app: web.Application) -> None:
+        close_clients = getattr(controller, "close_websocket_clients", None)
+        if callable(close_clients):
+            await close_clients()
+
+    app.on_shutdown.append(_close_websockets_on_shutdown)
