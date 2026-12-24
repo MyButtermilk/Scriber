@@ -47,8 +47,12 @@ Already implemented and should not be regressed:
   before provider finalization, and wait a full interval after a failed renewal.
 - Start child processes that belong to a running dictation outside the event loop.
   The capture-time encoder owns its FFmpeg launch and pipes on one thread per
-  recording. The loop only appends PCM to a bounded queue. Stop and abort must
-  also reap a child whose launch has not returned yet.
+  recording. The loop only appends PCM to a bounded queue. That thread reaps its
+  child, also when the launch returns only after stop. After stop, wait at most
+  three seconds for the encoder: the shortest stop budget is twelve seconds and
+  must still hold the PCM fallback and the provider. Encoded speech lives in
+  `scriber-capture` below the temporary directory. Remove leftovers by their
+  exact file name and age, during startup maintenance and after a recording.
 - Do not write Pipecat's DEBUG records or a third copy of the log during normal
   use. An explicit `SCRIBER_LOG_LEVEL` restores both.
 - Cached VAD/analyzer setup.

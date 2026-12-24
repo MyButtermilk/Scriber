@@ -268,6 +268,8 @@
   audio frame-pipe protocol.
 - `src/runtime/provider_http.py`: event-loop-owned reusable aiohttp provider
   transport, bounded DNS/connection pooling, and privacy-safe request timing.
+- `src/runtime/com_apartment.py`: the only place that imports comtypes first, so
+  that no pool thread inherits its COM apartment.
 - `src/runtime/cancellation.py`: the boundary discipline for work a thread
   cannot abandon. `to_thread_cancellation_barrier` holds a durable commit
   point until its worker really finishes; `await_with_delayed_cancellation`

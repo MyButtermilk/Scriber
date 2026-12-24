@@ -135,8 +135,8 @@ class BufferedWavProcessor(FrameProcessor):
                 text = (await self._transcribe_wav(wav)).strip()
         finally:
             self._captured_mp3 = None
-            if encoded is not None:
-                encoded.close()
+            # The text is here or a paid request has failed. Nothing local may change that.
+            close_pcm_spool(encoded)
         if text:
             await self.push_frame(
                 TranscriptionFrame(text=text, user_id="user", timestamp=time_now_iso8601(), finalized=self.marks_final),

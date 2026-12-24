@@ -91,20 +91,33 @@ def _soniox_transcription_request(
 async def _delete_soniox_resources(
     session: Any, base_url: str, headers: dict[str, str], file_id: str | None, transcription_id: str | None
 ) -> None:
-    """Delete the transcription before its file. Either cleanup can fail independently."""
+    """Delete the transcription before its file. Either cleanup can fail independently.
+
+    A shutdown that cancels a slow first deletion still leaves the recording a
+    short attempt of its own.
+    """
+    cancelled: asyncio.CancelledError | None = None
     for resource, remote_id in (("transcription", transcription_id), ("file", file_id)):
         if not remote_id:
             continue
         try:
             async with session.delete(
-                f"{base_url}/{resource}s/{remote_id}", headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+                f"{base_url}/{resource}s/{remote_id}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=1 if cancelled else 10),
             ) as response:
                 if response.status in (200, 204, 404):
                     logger.debug("Deleted Soniox {}", resource)
                 else:
                     logger.warning("Failed to delete Soniox {} (status={})", resource, response.status)
+        except asyncio.CancelledError as exc:
+            if cancelled is not None:
+                raise
+            cancelled = exc
         except Exception as exc:
             logger.warning("Soniox {} cleanup failed (error_type={})", resource, type(exc).__name__)
+    if cancelled is not None:
+        raise cancelled
 
 
 _SPEECHMATICS_FLUSH_MARKER = "ScriberSpeechmaticsFlushComplete"
@@ -699,8 +712,10 @@ class SonioxAsyncProcessor(FrameProcessor):
         if prefer_webm and audio_stream is self._buffer and self._capture_upload is not None:
             encoded = await self._capture_upload.finish()
             if encoded is not None:
-                with encoded:
+                try:
                     yield encoded, "audio/webm", "audio.webm"
+                finally:
+                    close_pcm_spool(encoded)
                 return
         ffmpeg = _pl().find_media_tool("ffmpeg") if prefer_webm else None
         if ffmpeg:

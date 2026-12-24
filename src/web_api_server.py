@@ -19,6 +19,7 @@ from src.api.live_mic_routes import LiveMicOutcome, PushToTalkCommand
 from src.core.logging_setup import setup_logging
 from src.core.ws_contracts import error_event
 from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.capture_time_encoder import remove_abandoned_uploads
 from src.runtime.env_values import env_int
 from src.runtime.provider_replay import ProviderReplayExecution
 
@@ -412,13 +413,17 @@ async def _maintain_database(controller: ScriberWebController) -> None:
     await asyncio.sleep(_DATABASE_MAINTENANCE_DELAY_SECONDS)
     # Shutdown cancels this task and then closes the stores. The barrier lets a
     # step already running in its thread finish before that.
-    for verify in (_wa().db.verify_search_index, controller._transcript_artifacts.verify_search_index):
+    for verify in (
+        remove_abandoned_uploads,
+        _wa().db.verify_search_index,
+        controller._transcript_artifacts.verify_search_index,
+    ):
         if controller._shutting_down:
             return
         try:
             await to_thread_cancellation_barrier(verify)
         except Exception as e:
-            _wa().logger.warning("Search index check failed ({})", type(e).__name__)
+            _wa().logger.warning("Startup maintenance step failed ({})", type(e).__name__)
     try:
         compact = controller._latency_metrics_store.compact_expanded_reports
         while not controller._shutting_down:

@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import IO, Any, BinaryIO
 from uuid import uuid4
 
+from loguru import logger
+
 from src.core.provider_audio_formats import (
     AZURE_MAI_STRUCTURED_MODELS,
     AudioInputFormat,
@@ -544,6 +546,10 @@ async def prepare_provider_audio_file(
             generated_path.unlink(missing_ok=True)
 
 
+# ``mp3_capture_args`` encodes at a constant 64 kbit/s, which is 8 bytes per ms.
+_CAPTURED_MP3_MIN_BYTES_PER_MS = 7
+
+
 def _starts_like_mp3(header: bytes) -> bool:
     """Recognize FFmpeg's ID3v2 tag followed by an MPEG Layer III frame."""
     if len(header) < 10 or header[:3] != b"ID3":
@@ -565,13 +571,19 @@ def _captured_provider_audio(
     )
     if selected.mode != AudioSelectionMode.GENERATED or selected.audio_format != AudioInputFormat.MP3:
         return None
-    captured.stream.seek(0)
-    if not _starts_like_mp3(captured.stream.read(4096)):
+    try:
+        captured.stream.seek(0)
+        if not _starts_like_mp3(captured.stream.read(4096)):
+            return None
+        captured.stream.seek(0)
+        with target.open("wb") as copy:
+            shutil.copyfileobj(captured.stream, copy, length=1024 * 1024)
+        stored = target.stat()
+    except OSError as exc:
+        logger.warning("Capture-time MP3 is unreadable ({}); encoding after stop", type(exc).__name__)
         return None
-    captured.stream.seek(0)
-    with target.open("wb") as copy:
-        shutil.copyfileobj(captured.stream, copy, length=1024 * 1024)
-    stored = target.stat()
+    if stored.st_size < captured.duration_ms * _CAPTURED_MP3_MIN_BYTES_PER_MS:
+        return None
     if capability.max_upload_bytes and stored.st_size > capability.max_upload_bytes:
         return None
     return PreparedProviderAudio(
@@ -603,7 +615,9 @@ async def prepare_provider_wav_stream(
     ``captured_mp3`` is the same recording, already encoded by ``mp3_capture_args``.
     """
 
-    with tempfile.TemporaryDirectory(prefix="scriber-provider-stream-") as directory:
+    # A scanner can hold a file open for a moment. That must not turn the
+    # provider's finished answer into an error.
+    with tempfile.TemporaryDirectory(prefix="scriber-provider-stream-", ignore_cleanup_errors=True) as directory:
         if captured_mp3 is not None:
             captured = await to_thread_cancellation_barrier(
                 _captured_provider_audio,

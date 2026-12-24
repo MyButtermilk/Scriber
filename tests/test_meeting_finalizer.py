@@ -1443,6 +1443,35 @@ def _counting_finalizer(store, audio_root, calls, *, silent=(), diarizer=None):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_preparation_ends_only_after_both_tracks_stopped_writing(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)
+    finalizer = _counting_finalizer(store, audio_root, [])
+    writing, finished, release = set(), set(), threading.Event()
+    both = threading.Event()
+
+    def concatenate(_meeting_id, source, _chunks):
+        writing.add(source)
+        if len(writing) == 2:
+            both.set()
+        assert release.wait(20)
+        finished.add(source)
+        raise RuntimeError("no working file")
+
+    monkeypatch.setattr(finalizer, "_has_room_for_two_pcm_tracks", lambda: True)
+    monkeypatch.setattr(finalizer, "_concatenate_wav", concatenate)
+    preparation = asyncio.create_task(finalizer._prepare_captured_tracks(meeting_id))
+    assert await asyncio.to_thread(both.wait, 20)
+    preparation.cancel()
+    await asyncio.sleep(0.05)
+    # A retry could already write the same files now.
+    assert not preparation.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await preparation
+    assert finished == {"microphone", "system"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_failing_or_disabled_local_speakers_never_cost_the_meeting_transcript(monkeypatch, tmp_path, enabled):
     store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path)

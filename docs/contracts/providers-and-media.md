@@ -431,6 +431,9 @@ Validate accepted authentication with a real download before reporting sign-in r
   Frozen OpenRouter work on version 2 or 1.5 retains its exact capability and request model.
   All new file/YouTube and buffered live uploads use MP3 regardless of duration.
   Non-MP3 imports and live WAV spools use mono 64-kbit/s MP3 before upload.
+  A capture-time file is optional. An error while Scriber reads it selects the
+  PCM fallback, and an error while Scriber closes it never discards a finished
+  text or repeats a paid request.
   A dictation that fits one request reuses the evidence of its capture-time MP3;
   every other MP3 is probed before it is planned or sent.
   The 2.5 route reserves 4,096 bytes for JSON fields before budgeting for base64.
