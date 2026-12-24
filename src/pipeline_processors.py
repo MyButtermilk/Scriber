@@ -44,7 +44,7 @@ from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pc
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.capture_time_encoder import CaptureTimeUpload
 from src.runtime.provider_progress import report_progress
-from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.remote_cleanup import close_transport_in_background, delete_remote_copies
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.soniox_region import soniox_rest_api_base_url
@@ -832,6 +832,24 @@ def _assemblyai_37_compatible_service_class(base: type) -> type:
     from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
     class ScriberAssemblyAISTTService(base):
+        _cleanup_tasks: AsyncTaskSupervisor | None = None
+
+        def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+            self._cleanup_tasks = cleanup_tasks
+
+        async def _disconnect_websocket(self):
+            websocket, self._websocket = self._websocket, None
+            self._connected = False
+            try:
+                if websocket is not None:
+                    await close_transport_in_background(
+                        websocket.close,
+                        self._cleanup_tasks,
+                        name="assemblyai_realtime_ws_close",
+                    )
+            finally:
+                await self._call_event_handler("on_disconnected")
+
         def _configure_pipecat_turn_mode(self, settings, is_u3_pro: bool):
             effective_u3_pro = bool(is_u3_pro or _is_assemblyai_37_streaming_model(getattr(settings, "model", None)))
             return super()._configure_pipecat_turn_mode(settings, effective_u3_pro)

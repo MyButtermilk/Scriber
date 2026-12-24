@@ -348,6 +348,13 @@ Validate accepted authentication with a real download before reporting sign-in r
   finalization as close code 1006, while the explicit 30-second final-response
   timeout already bounds shutdown. The outer Modulate pipeline stop must remain
   longer than that provider timeout so its ErrorFrame and cleanup complete.
+- Once a streaming Live Mic provider has delivered its final text and stopped
+  its receive loop, hand the trailing WebSocket closing handshake to the
+  app-owned cleanup supervisor (`close_transport_in_background`) so `stop()`
+  does not hold back post-processing, deferred insertion, or the next dictation
+  for a remote close RTT or timeout. Standalone callers without a cleanup
+  supervisor and sealed shutdown paths continue to close inline, and backend
+  shutdown drains these background closes before closing the shared HTTP pool.
 - Live microphone post-processing is opt-in per session through the second
   hotkey. When active, suppress pipeline raw-text injection, wait for final STT
   text after stop, then route it to the explicitly selected cloud provider or

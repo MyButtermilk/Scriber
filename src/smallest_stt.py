@@ -32,6 +32,8 @@ from src.core.provider_errors import provider_transport_error, provider_user_err
 from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _SMALLEST_PULSE_HTTP_URL = "https://api.smallest.ai/waves/v1/pulse/get_text"
 _SMALLEST_PULSE_WS_URL = "wss://api.smallest.ai/waves/v1/pulse/get_text"
@@ -210,6 +212,10 @@ class SmallestRealtimeSTTService(FrameProcessor):
         self._connect_failed = False
         self._unconfirmed_speech = False
         self._lost_speech = False
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
 
     def _ws_url(self) -> str:
         params = {
@@ -369,7 +375,7 @@ class SmallestRealtimeSTTService(FrameProcessor):
                 )
 
         task = self._receive_task
-        if wait_for_last and task and not task.done():
+        if wait_for_last and self._close_sent and task and not task.done():
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=15.0)
             except TimeoutError:
@@ -381,11 +387,26 @@ class SmallestRealtimeSTTService(FrameProcessor):
                     "Smallest AI receive task warning (error_type={})",
                     type(exc).__name__,
                 )
+        if task and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._receive_task = None
 
-        if ws and not ws.closed:
-            await ws.close()
-        if self._owned_session and not self._owned_session.closed:
-            await self._owned_session.close()
+        ws, self._ws = self._ws, None
+        owned_session, self._owned_session = self._owned_session, None
+
+        async def _close_handles() -> None:
+            if ws and not ws.closed:
+                await ws.close()
+            if owned_session and not owned_session.closed:
+                await owned_session.close()
+
+        if (ws and not ws.closed) or (owned_session and not owned_session.closed):
+            await close_transport_in_background(
+                _close_handles,
+                self._cleanup_tasks,
+                name="smallest_realtime_ws_close",
+            )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)

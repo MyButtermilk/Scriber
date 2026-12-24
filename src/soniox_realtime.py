@@ -29,6 +29,8 @@ from pipecat.utils.types import assert_given
 from websockets.protocol import State
 
 from src.pipeline_processors import _ProviderCommitResults
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.soniox_websocket import connect_soniox_websocket
 
 _END_FRAME_ANSWER_SECONDS = 3.0
@@ -43,6 +45,24 @@ class SonioxSTTService(PipecatSonioxSTTService):
         # Lets a stop wait until every final has reached the transcript.
         self.finals_pushed = 0
         self.manual_stop_requested = False
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
+
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
+
+    async def _disconnect_websocket(self):
+        """Close the websocket without holding back already-finalized text."""
+        websocket, self._websocket = self._websocket, None
+        try:
+            if websocket is not None:
+                logger.debug("Disconnecting from Soniox STT")
+                await close_transport_in_background(
+                    websocket.close,
+                    self._cleanup_tasks,
+                    name="soniox_realtime_ws_close",
+                )
+        finally:
+            await self._call_event_handler("on_disconnected")
 
     async def stop(self, frame: EndFrame):
         """Wait briefly for the last words when no manual finalize has done so.

@@ -36,6 +36,8 @@ from pipecat.utils.time import time_now_iso8601
 from src.cloud_async_stt import gemini_language_codes
 from src.core.provider_text import vocabulary_terms
 from src.runtime.env_values import env_float
+from src.runtime.remote_cleanup import close_transport_in_background
+from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 GEMINI_TRANSCRIBE_LIVE_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -148,6 +150,7 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
         self._terminal_failure = False
         self._setup_failed = False
         self._error_emitted = False
+        self._cleanup_tasks: AsyncTaskSupervisor | None = None
         self._soft_rotate_seconds = float(
             soft_rotate_seconds
             if soft_rotate_seconds is not None
@@ -597,18 +600,36 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
                 observe_late_transcription = False
         return True
 
-    async def _close_connection(self) -> None:
+    def prepare_for_dictation(self, *, cleanup_tasks: AsyncTaskSupervisor | None = None) -> None:
+        self._cleanup_tasks = cleanup_tasks
+
+    async def _close_connection(self, *, close_owned_session: bool = False) -> None:
         self._closing = True
         ws, task = self._ws, self._receive_task
         self._ws = None
         self._receive_task = None
-        if ws and not ws.closed:
-            with suppress(Exception):
-                await ws.close()
         if task and task is not asyncio.current_task() and not task.done():
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        owned_session = self._owned_session if close_owned_session else None
+        if close_owned_session:
+            self._owned_session = None
+
+        async def _close_handles() -> None:
+            if ws and not ws.closed:
+                with suppress(Exception):
+                    await ws.close()
+            if owned_session and not owned_session.closed:
+                with suppress(Exception):
+                    await owned_session.close()
+
+        if (ws and not ws.closed) or (owned_session and not owned_session.closed):
+            await close_transport_in_background(
+                _close_handles,
+                self._cleanup_tasks,
+                name="gemini_realtime_ws_close",
+            )
         self._connected_at = 0.0
         self._has_audio_in_session = False
         self._clear_final_drain()
@@ -628,9 +649,7 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
             await self._finish_current_stream(wait_for_final=True)
         else:
             self._pcm_buffer.clear()
-        await self._close_connection()
-        if self._owned_session and not self._owned_session.closed:
-            await self._owned_session.close()
+        await self._close_connection(close_owned_session=True)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)

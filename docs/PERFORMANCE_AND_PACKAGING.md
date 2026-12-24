@@ -208,12 +208,18 @@ Windows 11 workstation, using synthetic capture (no microphone or camera opened)
 | Rust audio worker `captureStart`, warm cache median of 7 | 89.1 ms | 1.3 ms |
 | Rust audio worker `prewarmStart`, warm cache median of 7 | 106.0 ms | 29.5 ms |
 | First cold `captureStart` before OS/EDR cache, one run | 1,083.7 ms | 1.0 ms |
+| Streaming stop after final text (120 ms close RTT, median of 7): Modulate / Smallest / Soniox / Gemini | 123.9 / 124.0 / 124.0 / 140.0 ms | 0.3 / 0.2 / 0.3 / 15.0 ms |
 
 - The Tauri shell keeps one idle `scriber-audio-sidecar --stdio` standby worker ready without
   sending any audio command (~1.94 MB private bytes, 0% CPU, exits with code 0 on `stdin` EOF).
   Updates, quit, exit, restart, crashed standby workers, path changes, and lifecycle-epoch races
   are covered in `audio_sidecar_client_test.rs`. Not tested with physical WASAPI hardware or the
   installed app.
+- Streaming providers (Soniox, OpenAI, ElevenLabs, Deepgram, AssemblyAI, Gladia, Modulate,
+  Smallest, Gemini, Meta) hand their post-final WebSocket close handshake to the app cleanup
+  supervisor instead of delaying post-processing or deferred insertion for a remote close RTT
+  (or up to 2–30 s on a stalled close). Shutdown drains all pending closes before closing the
+  shared HTTP transport. Measured with local fake WebSockets, not real provider connections.
 
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%

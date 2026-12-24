@@ -1121,7 +1121,7 @@ class ScriberPipeline(
                                 websocket.state not in (State.OPEN, State.CLOSED)
                                 and (asyncio.get_running_loop().time() - wait_start) < 2.0
                             ):
-                                await asyncio.sleep(0.05)
+                                await asyncio.sleep(0.005)
 
                         if websocket and websocket.state is State.OPEN:
                             # Wait for any pending audio to be sent before requesting finalization
@@ -1138,7 +1138,7 @@ class ScriberPipeline(
                                         not audio_queue.empty()
                                         and (asyncio.get_running_loop().time() - drain_start) < 0.5
                                     ):
-                                        await asyncio.sleep(0.02)
+                                        await asyncio.sleep(0.005)
                                     if audio_queue.empty():
                                         logger.debug("Soniox audio queue drained successfully")
                                     else:
