@@ -115,6 +115,71 @@ and ffprobe remain about `5.11 MiB` and Gyan Essentials remains fallback-only.
 
 ## Implemented Performance Work
 
+### Compute kernels and the Rattle trial (2026-12-24)
+
+This work asked which of Scriber's own loops still cost time and whether
+[Rattle](https://github.com/anthropics/rattle), a new language from Anthropic, computes
+them faster than Rust. Speech recognition and local polishing already run in ONNX Runtime
+and llama.cpp, which carry AVX2 and AVX-512 code and choose it at run time.
+All values are from one Windows 11 workstation (Ryzen AI 9 HX 370).
+
+**Text checks in Python.** Two steps grew faster than the text they read.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Check a locally polished dictation, 16 words | 2.8 ms | 0.5 ms |
+| 52 words | 11.3 ms | 2.0 ms |
+| 114 words | 46 ms | 5.0 ms |
+| 228 words | 212 ms | 12 ms |
+| Assign speakers in a 30-minute recording, 4,516 words and 203 turns | 240 ms | 7 ms |
+| In a one-hour recording, 9,031 words and 407 turns | 985 ms | 13 ms |
+
+- Medians on one reserved core with synthetic German text. Without the reserved core the
+  old code took two to nine times as long: 1.2 s for 228 words and 5.1 s for one hour.
+- The user waits for the polishing check before the text is inserted. It searched the whole
+  text for legal references again for every clause boundary. One check now scans each text once.
+- Speaker assignment compared every word with every turn on the event loop, so hotkeys and
+  the interface stopped meanwhile. It now looks up nearby turns and runs in a worker thread.
+  It applies when the provider returns word times but no speakers.
+- 5,174 random pairs of altered texts gave the same decision and error code in both versions
+  of the check. 320,000 random lookups returned the same turn, including unsorted turns.
+- Comparing two people who talk at the same time for echoes fell from 0.21 to 0.014 ms per
+  pair. Real echoes take as long as before.
+- Other steps that read a whole transcript grow linearly up to 18,000 words. Normalizing a
+  two-hour provider response still holds the event loop for about 0.3 s. It stays there,
+  because another wait before the paid result is stored would add a point of cancellation.
+
+**Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
+It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
+scale, best of three:
+
+| Style | Before | After |
+| --- | ---: | ---: |
+| Bars | 73 | 44 |
+| Blue Wave | 496 | 223 |
+| Energy Wave | 278 | 136 |
+| Blue Flame | 607 | 287 |
+
+- 4,000 frames in eleven scales and all styles are identical to the old renderer in all
+  965,829,120 bytes.
+- At 60 frames per second the most expensive style falls from about 3.6 to 1.7 percent of one
+  core while recording. This saves CPU time and does not shorten a dictation.
+
+**Rattle.** The renderer was ported and timed on Linux, on one core, relative to the old Rust
+renderer. Values are geometric means over all cases, including those the change does not touch:
+
+| Version | Time |
+| --- | ---: |
+| Old Rust | 1.00 |
+| Same source compiled by Rattle | 0.91 |
+| New renderer in Rust | 0.52 |
+| New renderer in Rattle | 0.60 |
+
+- Not adopted. The gain comes from the new algorithm, and Rust runs it faster in all four styles.
+- Rattle is a research preview that its authors do not recommend for production. The official
+  compiler targets Linux only and cannot produce a library for the Windows app.
+- Its sine differs slightly, so two styles would not keep their exact pixels.
+
 ### Lessons from T3 Code (2026-12-24)
 
 [T3 Code](https://github.com/pingdotgg/t3code) stays responsive because it reacts before

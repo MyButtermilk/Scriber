@@ -68,6 +68,11 @@ Already implemented and should not be regressed:
   without joining the entire transcript. Build the transcript search index
   only for a nonempty search and reuse it while the blocks stay unchanged.
   An omitted offset map must still produce exact UTF-16 highlights.
+- A local-polishing check runs between the model and the insertion. Wrap each
+  public check in `remember_scans` so it scans a text once, and drop the results
+  when the check ends. Dictated text must not stay in a module-level cache.
+- Work on a whole transcript must grow linearly with it. Assign speakers through
+  `_TurnLookup`, off the event loop, with the same result as a scan of all turns.
 - Timed file stitching retires only the sorted prefix ending strictly before
   the next part. Preserve conservative overlap evidence, speakers and warnings;
   compare changes with the frozen reference in the merge diagnostic benchmark.
