@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import contextlib
 import hashlib
 import json
 import os
@@ -2601,6 +2602,15 @@ async def test_mic_watchdog_retries_a_failed_prewarm_before_its_idle_sleep(monke
         assert checks == [1, 2, 3]  # Each failure doubles the wait.
         await asyncio.sleep(0.2)
         assert len(checks) == 3
+        assert ctl._mic_prewarm_retries == 0
+
+        # A watchdog that was stopped in the middle of its retries starts afresh.
+        ctl._mic_prewarm_retries = 5
+        ctl._mic_watchdog_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ctl._mic_watchdog_task
+        ctl._mic_watchdog_task = None
+        ctl._start_mic_watchdog()
         assert ctl._mic_prewarm_retries == 0
     finally:
         ctl.shutdown()

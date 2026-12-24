@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import json
 
 import aiohttp
@@ -59,7 +61,7 @@ async def test_chat_stream_matches_the_unstreamed_response_shape():
             }
         ],
     }
-    assert shown == ["", "<h2>Übersicht", "<h2>Übersicht</h2>"]
+    assert shown == ["<h2>Übersicht", "<h2>Übersicht</h2>"]
 
 
 @pytest.mark.asyncio
@@ -75,6 +77,84 @@ async def test_chat_stream_failures_never_look_complete():
         read_chat_completion_stream, _sse(_delta("<h2>Half"), {"error": {"code": 502, "message": "upstream"}})
     )
     assert summarization_providers._extract_openrouter_response_text(data) == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        [_delta("<h2>Half")],  # [DONE] ends the stream, but proves nothing about the text.
+        [_delta("<h2>Half"), {"error": {"code": 502}}, _delta("", finish_reason="stop")],
+        [_delta("<h2>Half"), {}],
+    ],
+    ids=["done-without-reason", "stop-after-error", "empty-event"],
+)
+async def test_chat_stream_never_stores_an_unconfirmed_text(events):
+    data, _ = await _collect(read_chat_completion_stream, _sse(*events))
+    assert summarization_providers._extract_openrouter_response_text(data) == ""
+
+
+@pytest.mark.asyncio
+async def test_an_empty_event_does_not_end_a_chat_stream():
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await _collect(read_chat_completion_stream, _sse(_delta("<h2>Half"), {}, end=""))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["held open", "reset", "reset before done"])
+async def test_a_finished_chat_answer_is_not_requested_again(monkeypatch, ending):
+    requests = []
+    released = asyncio.Event()
+
+    async def handler(request):
+        requests.append(await request.json())
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        end = "" if ending == "reset before done" else "data: [DONE]\n\n"
+        await response.write(_sse(_delta(SUMMARY, finish_reason="stop"), end=end))
+        if ending == "held open":
+            await released.wait()
+        else:
+            await asyncio.sleep(0.05)
+            request.transport.abort()
+        return response
+
+    app = web.Application()
+    app.router.add_post("/", handler)
+    monkeypatch.setattr(
+        summarization, "_summary_preview", contextvars.ContextVar("preview", default=lambda _text: None)
+    )
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        try:
+            data = await asyncio.wait_for(
+                summarization_providers._post_chat_completion_json(
+                    provider="openrouter", url=str(server.make_url("/")), payload={}, headers={}, session=session
+                ),
+                5,
+            )
+        finally:
+            released.set()
+    assert summarization_providers._extract_openrouter_response_text(data) == SUMMARY
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_request_takes_the_rejected_text_back(monkeypatch):
+    shown: list[str] = []
+
+    async def handler(request):
+        first = shown == [""]
+        body = _sse(_delta("<h2>Half"), end="") if first else _sse(_delta(SUMMARY, finish_reason="stop"))
+        return web.Response(body=body, content_type="text/event-stream")
+
+    app = web.Application()
+    app.router.add_post("/", handler)
+    monkeypatch.setattr(summarization, "_summary_preview", contextvars.ContextVar("preview", default=shown.append))
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        await summarization_providers._post_chat_completion_json(
+            provider="openrouter", url=str(server.make_url("/")), payload={}, headers={}, session=session
+        )
+    assert shown == ["", "<h2>Half", "", SUMMARY]
 
 
 @pytest.mark.asyncio
@@ -97,6 +177,9 @@ async def test_gemini_stream_matches_the_unstreamed_response_shape():
     assert blocked["promptFeedback"] == {"blockReason": "SAFETY"}
     with pytest.raises(aiohttp.ClientPayloadError):
         await _collect(read_gemini_stream, _sse(chunk("<h2>Half"), end=""))
+    # Feedback about the request says nothing about the end of the answer.
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await _collect(read_gemini_stream, _sse(chunk("<h2>Half"), {"promptFeedback": {"safetyRatings": []}}, end=""))
 
 
 SUMMARY = "<section><h2>Title</h2><p>Standfirst</p></section>"
@@ -147,7 +230,7 @@ async def test_a_previewed_summary_equals_the_unstreamed_one(monkeypatch, model,
         await summarization.summarize_text("Some words.", model)
 
     assert previewed == plain == SUMMARY
-    assert shown == (["", SUMMARY[:20], SUMMARY] if answer == "stream" else [])
+    assert shown == (["", SUMMARY[:20], SUMMARY] if answer == "stream" else [""])
     assert len(requests) == 3
     streamed = [stream or "streamGenerateContent" in path for path, stream in requests]
     assert streamed == [False, True, False]

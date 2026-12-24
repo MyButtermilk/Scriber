@@ -553,8 +553,11 @@ class PodcastService:
                     result = await to_thread_cancellation_barrier(
                         self._store.refresh, subscription["id"], feed, generation=subscription["generation"]
                     )
-                if feed.version is not None:
+                # Ask for "changed since" only what the library really contains.
+                if feed.version is not None and result.complete:
                     self._feed_versions[subscription["generation"]] = (feed.version, started)
+                else:
+                    self._feed_versions.pop(subscription["generation"], None)
                 self._wake.set()
                 if result.discovered:
                     discovered.append(

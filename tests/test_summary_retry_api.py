@@ -533,6 +533,27 @@ async def test_summary_retry_rejects_retired_meta_model_without_sending_the_tran
 
 
 @pytest.mark.asyncio
+async def test_rejected_answer_leaves_no_preview(summary_controller, monkeypatch):
+    queued: list[dict] = []
+    monkeypatch.setattr(summary_controller, "_enqueue_control_broadcast", queued.append)
+    summary_controller._client_count = 1
+
+    show = summary_controller._summary_preview_publisher("t1")
+    show("")
+    assert queued == []  # Nothing was shown yet.
+    show("<h2>Rejected")
+    show("")
+    show("<h2>Second")  # The new attempt does not wait for the interval of the old one.
+    assert [event["html"] for event in queued] == ["<h2>Rejected", "", "<h2>Second"]
+
+    summary_controller._pending_control_payloads["summary_preview:t1"] = queued[-1]
+    summary_controller._pending_control_payloads["summary_preview:t2"] = {}
+    summary_controller._summary_preview_publisher("t1")
+    assert "summary_preview:t1" not in summary_controller._pending_control_payloads
+    assert "summary_preview:t2" in summary_controller._pending_control_payloads
+
+
+@pytest.mark.asyncio
 async def test_open_window_sees_the_summary_grow(summary_controller, monkeypatch):
     record = _failed_summary_record()
     summary_controller._add_to_history(record)
@@ -574,6 +595,7 @@ async def test_open_window_sees_the_summary_grow(summary_controller, monkeypatch
     await asyncio.sleep(0.05)
 
     assert outcome.kind == "completed"
+    # A stored summary ends the preview, whatever is still queued.
     previews = [event for event in sent if event["type"] == "summary_preview"]
     assert [event["html"] for event in previews] == [
         "<h2>Title</h2><p>First",

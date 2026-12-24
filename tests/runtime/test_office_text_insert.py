@@ -15,6 +15,24 @@ def test_office_unicode_variant_preserves_text_after_surrogate_pair():
     assert office._unicode_variant(text).value == text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows BSTR allocation")
+def test_word_call_hands_over_its_own_copy_of_the_text():
+    text = "Grüße 👋 und weiter"
+    owned = office._unicode_variant(text)
+    seen = []
+
+    class Pointer:
+        def _IDispatch__com_Invoke(self, _member, _iid, _lcid, _kind, parameters, *_rest):
+            handed_over = parameters.rgvarg[0]
+            seen.append((parameters.cArgs, handed_over.value, handed_over._.c_void_p))
+
+    office._WordObject("Selection", Pointer())._call(1, 1, owned)
+    # Both sides release their text. The same address would be released twice.
+    assert seen[0][:2] == (1, text)
+    assert seen[0][2] != owned._.c_void_p
+    assert owned.value == text
+
+
 @pytest.mark.parametrize("focused", [None, 42, 71])
 def test_office_preparation_loads_only_bindings_for_the_original_editor(monkeypatch, focused):
     load = Mock()

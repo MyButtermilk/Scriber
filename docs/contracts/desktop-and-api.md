@@ -558,7 +558,8 @@ Delivery never changes the clipboard or overlay.
   transcription until the result is available.
 - The versioned `summary_preview` event carries `transcriptId` and the sanitized
   `html` of a summary that is still being written, at most every 0.4 s and only
-  while its summary runs. Each event replaces the previous one. Never store,
+  while its summary runs. Each event replaces the previous one, and an empty
+  `html` takes a rejected attempt back before the next request. Never store,
   copy or export it. `history_updated` announces the stored summary.
 - `/api/health`, `/api/runtime`, and frontend-ready payloads are versioned and
   validated through `src/core/rest_contracts.py`.

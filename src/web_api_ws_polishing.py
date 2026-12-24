@@ -436,6 +436,9 @@ class _WebApiWsPolishingMixin:
         self._pending_control_payloads[event_type] = payload
         self._ensure_control_broadcast_task()
 
+    def _discard_summary_preview(self, transcript_id: str) -> None:
+        self._pending_control_payloads.pop(f"summary_preview:{transcript_id}", None)
+
     def _ensure_control_broadcast_task(self) -> None:
         if self._control_broadcast_task is not None and not self._control_broadcast_task.done():
             return

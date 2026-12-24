@@ -127,6 +127,10 @@ it("shows a summary while it is written and replaces it with the stored one", as
   expect(screen.getByText("Beginning").getAttribute("onclick")).toBeNull();
   // An unfinished summary cannot be copied or exported.
   expect(screen.queryByRole("button", { name: "Copy summary" })).toBeNull();
+  // A rejected answer disappears before the next attempt has written anything.
+  preview("t1", "");
+  expect(screen.queryByText("Beginning")).toBeNull();
+  expect(screen.getByText("Summary is currently being generated.")).toBeInTheDocument();
 
   act(() => {
     client.setQueryData(["/api/transcripts", "t1"], {

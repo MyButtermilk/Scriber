@@ -510,6 +510,7 @@ class _WebApiDevicePrewarmMixin:
             self._mic_prewarm_retries = 0
             self._mic_watchdog_wake.set()
             return
+        self._mic_prewarm_retries = 0
         self._mic_watchdog_task = self._loop.create_task(
             self._mic_watchdog_loop(),
             name="mic_watchdog",

@@ -661,14 +661,22 @@ class MeetingFinalizer(_MeetingFinalizerAudioMixin):
         provider_derivative: Path | None = None
         try:
             if direct_upload and execution_route.get("transport") in _DERIVATIVE_TRANSPORTS:
-                provider_derivative = await (
+                early = self._provider_derivative_tasks.get(source)
+                if early is not None:
+                    # A cancellation can arrive between the end of the encoder
+                    # and this assignment. Until then the file has its old owner.
+                    try:
+                        provider_derivative = await early
+                    except Exception:
+                        self._provider_derivative_tasks.pop(source, None)
+                        raise
                     self._provider_derivative_tasks.pop(source, None)
-                    or self._create_provider_derivative(
+                else:
+                    provider_derivative = await self._create_provider_derivative(
                         path,
                         source=source,
                         transport=str(execution_route["transport"]),
                     )
-                )
                 provider_input = provider_derivative
             if direct_upload:
                 await pipeline.transcribe_file_direct(str(provider_input))

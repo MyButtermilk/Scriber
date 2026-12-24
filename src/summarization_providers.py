@@ -579,6 +579,8 @@ async def _post_chat_completion_json(
     if show is not None:
         payload = {**payload, "stream": True}
     for attempt in range(retries + 1):
+        if show is not None:
+            show("")  # Nothing of a rejected answer stays visible.
         try:
             async with session.post(url, json=payload, headers=headers) as resp:
                 if show is not None and resp.status < 400 and is_event_stream(resp):
@@ -1135,6 +1137,8 @@ async def _post_gemini_generate_content(
         url = url.replace(":generateContent?", ":streamGenerateContent?alt=sse&", 1)
 
     for attempt in range(retries + 1):
+        if show is not None:
+            show("")  # Nothing of a rejected answer stays visible.
         async with session.post(url, json=payload) as resp:
             if show is not None and resp.status < 400 and is_event_stream(resp):
                 return await read_gemini_stream(resp, max_bytes=8 * 1024 * 1024, on_text=show)

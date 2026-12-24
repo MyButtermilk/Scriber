@@ -66,7 +66,9 @@ _SUPPORTED_HTML_RE = re.compile(
 _ANY_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _FENCED_BLOCK_RE = re.compile(r"```(?:html)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
 _OPEN_FENCE_RE = re.compile(r"^\s*```(?:html)?\s*", re.IGNORECASE)
-_UNFINISHED_MARKUP_RE = re.compile(r"(?:<[^<>]*|&#?\w{0,12}|`+)$")
+_UNFINISHED_MARKUP_RE = re.compile(r"(?:<[^<>]*|&#?\w{0,12})$")
+# A summary is far shorter. The preview runs beside everything else and must stay cheap.
+_PREVIEW_MAX_CHARACTERS = 60_000
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _INLINE_STRONG_RE = re.compile(r"\*\*([^*\n]+)\*\*")
 _INLINE_EM_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
@@ -237,8 +239,8 @@ def normalize_summary_html(value: str) -> str:
 
 def preview_summary_html(value: str) -> str:
     """Return the safe part of a summary that is still being written."""
-    raw = _OPEN_FENCE_RE.sub("", value, count=1)
-    raw = _UNFINISHED_MARKUP_RE.sub("", raw)
+    raw = _OPEN_FENCE_RE.sub("", value[:_PREVIEW_MAX_CHARACTERS], count=1)
+    raw = _UNFINISHED_MARKUP_RE.sub("", raw.rstrip("`"))
     # Wait for the first element instead of showing a preface as the summary.
     html = normalize_summary_html(raw) if _SUPPORTED_HTML_RE.search(raw) else ""
     return html if _ANY_HTML_TAG_RE.sub("", html).strip() else ""

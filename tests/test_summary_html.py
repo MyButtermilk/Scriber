@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from src import export
@@ -151,3 +153,12 @@ def test_summary_export_preserves_definition_list_fact_boundaries():
 )
 def test_preview_shows_only_finished_safe_markup(received, shown):
     assert preview_summary_html(received) == shown
+
+
+@pytest.mark.parametrize(
+    "received", ["<h2>A</h2>" + "`" * 200_000 + "x", "<p>word</p>" * 100_000], ids=["backticks", "long"]
+)
+def test_preview_stays_cheap_for_any_answer(received):
+    started = time.perf_counter()
+    assert len(preview_summary_html(received)) <= 60_000
+    assert time.perf_counter() - started < 5  # The first text once took minutes.

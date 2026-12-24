@@ -1742,6 +1742,45 @@ async def test_next_upload_is_encoded_during_the_current_one_and_never_leaks(mon
     database._close_all_connections()
 
 
+@pytest.mark.asyncio
+async def test_canceled_run_removes_an_upload_that_was_just_finished(monkeypatch, tmp_path):
+    store, meeting_id, audio_root = _meeting_with_two_tracks(monkeypatch, tmp_path, provider="soniox_async")
+    monkeypatch.setattr(MeetingFinalizer, "_has_room_for_two_pcm_tracks", lambda _self: True)
+    finalizer = MeetingFinalizer(
+        store, audio_root, lambda *, on_transcription, **_kwargs: FakePipeline("Hello", on_transcription), AsyncMock()
+    )
+    create = finalizer._create_provider_derivative
+    finished: list[Path] = []
+
+    async def cancel_when_finished(path, *, source, transport):
+        result = await create(path, source=source, transport=transport)
+        if source == "microphone":
+            # The provider step waits for this file and gets canceled in the same loop pass.
+            while "microphone" not in waiting:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            finished.append(result)
+            asyncio.get_running_loop().call_soon(run.cancel)
+        return result
+
+    waiting: set[str] = set()
+    factory = finalizer.pipeline_factory
+
+    def pipeline_factory(**kwargs):
+        waiting.add("microphone")
+        return factory(**kwargs)
+
+    finalizer.pipeline_factory = pipeline_factory
+    monkeypatch.setattr(finalizer, "_create_provider_derivative", cancel_when_finished)
+    run = asyncio.create_task(finalizer.run(meeting_id, _no_progress))
+    with pytest.raises(asyncio.CancelledError):
+        await run
+    assert len(finished) == 1
+    assert not finished[0].exists()
+    assert finalizer._provider_derivative_tasks == {}
+    database._close_all_connections()
+
+
 def _packets(path: Path) -> bytes:
     """Codec configuration, timestamps and every encoded packet, without the random WebM ids."""
     ffprobe = str(require_media_tool("ffprobe"))

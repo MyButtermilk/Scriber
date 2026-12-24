@@ -357,7 +357,10 @@ Validate accepted authentication with a real download before reporting sign-in r
   the open window (`summary_preview` in `src/summarization.py`). It stays one
   request. `src/runtime/generation_stream.py` rebuilds the unstreamed response,
   so length limits, abnormal stops, the HTML contract and fallbacks are checked
-  as before. A stream without a finish reason counts as an interrupted body.
+  as before. Only a finish reason proves a complete text. A stream that breaks
+  off before one counts as an interrupted body, and one that ends with `[DONE]`
+  or reports an error counts as an abnormal stop. Once a finish reason has
+  arrived, a broken connection must not cause a second paid request.
   Dictation and Meeting generations are not streamed.
 - Modulate realtime follows the provider's binary-audio plus empty-text EOS
   protocol and emits finalized `utterance` text only. Do not enable aiohttp's

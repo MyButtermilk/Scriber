@@ -214,6 +214,10 @@ def _is_format_unavailable_error(message: str) -> bool:
     return "requested format is not available" in text
 
 
+def _has_no_usable_format(message: str) -> bool:
+    return _is_format_unavailable_error(message) or "no video formats found" in (message or "").lower()
+
+
 def _normalize_caption_language(value: str | None) -> str:
     return str(value or "").strip().lower().replace("_", "-")
 
@@ -917,7 +921,7 @@ async def download_youtube_audio(
                         except Exception as e:
                             last_error = e
                             # An open URL that fails must not be tried alone again.
-                            decode_everything = True
+                            decoded_everything, decode_everything = decode_everything, True
                             error_str = str(e)
 
                             auth_error = _youtube_auth_error(error_str)
@@ -937,6 +941,12 @@ async def download_youtube_audio(
                                     delay_seconds=delay,
                                 )
                                 time.sleep(delay)
+                                continue
+
+                            # YouTube may refuse the only open track. The protected
+                            # ones, which were left alone so far, can still work.
+                            if not decoded_everything and _has_no_usable_format(error_str):
+                                logger.info("YouTube listed no usable open audio; decoding the protected tracks")
                                 continue
 
                             # Try broader selectors when format is not available.

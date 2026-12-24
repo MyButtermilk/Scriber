@@ -551,18 +551,31 @@ class _WebApiSettingsTranscriptsMixin:
         return settings
 
     def _summary_preview_publisher(self, transcript_id: str) -> Callable[[str], None]:
-        """Show a growing summary in open windows a few times per second."""
+        """Show a growing summary in open windows a few times per second.
+
+        An empty text takes a rejected answer back at once.
+        """
         next_at = 0.0
+        shown = False
+        # Whatever an earlier generation of this transcript still has in the queue is obsolete.
+        self._discard_summary_preview(transcript_id)
 
         def publish(text: str) -> None:
-            nonlocal next_at
+            nonlocal next_at, shown
+            if not text:
+                next_at = 0.0
+                if shown:
+                    shown = False
+                    self._enqueue_control_broadcast(summary_preview_event(transcript_id, ""))
+                return
             now = _wa().time.monotonic()
             if now < next_at or not getattr(self, "_client_count", 0):
                 return
+            next_at = now + _SUMMARY_PREVIEW_INTERVAL_SECONDS
             try:
                 html = preview_summary_html(text)
                 if html:
-                    next_at = now + _SUMMARY_PREVIEW_INTERVAL_SECONDS
+                    shown = True
                     self._enqueue_control_broadcast(summary_preview_event(transcript_id, html))
             except Exception as exc:
                 # The generation goes on and is checked when it is complete.

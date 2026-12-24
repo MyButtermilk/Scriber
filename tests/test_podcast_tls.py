@@ -185,6 +185,20 @@ async def test_refresh_downloads_only_changed_feeds(tmp_path, monkeypatch):
             assert await refresh() == (("/a", '"1"'), 2, False)
             assert await refresh() == (("/a", '"2"'), 2, False)
 
+            # An episode in progress keeps its old data. A 304 would hide the new data for good.
+            with service._store._connect() as con:
+                con.execute("UPDATE episodes SET status='downloading',title='Old' WHERE guid='1'")
+            service._feed_versions.clear()
+            assert (await refresh())[0] == ("/a", None)
+            assert (await refresh())[0] == ("/a", None)
+            with service._store._connect() as con:
+                assert con.execute("SELECT title FROM episodes WHERE guid='1'").fetchone()[0] == "Old"
+                con.execute("UPDATE episodes SET status='failed' WHERE guid='1'")
+            assert (await refresh())[0] == ("/a", None)
+            assert (await refresh())[0] == ("/a", '"2"')
+            with service._store._connect() as con:
+                assert con.execute("SELECT title FROM episodes WHERE guid='1'").fetchone()[0] == "Episode 1"
+
             # Another file must not be compared with the version of the old one.
             state["target"] = "/b"
             assert await refresh() == (("/b", None), 2, False)

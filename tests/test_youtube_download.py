@@ -634,6 +634,45 @@ async def test_download_youtube_audio_reports_default_client_http_403_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Requested format is not available", "No video formats found!"])
+async def test_download_decodes_the_protected_tracks_if_no_open_audio_is_usable(
+    monkeypatch, tmp_path: Path, _challenge_policy: list, message
+):
+    selectors: list[str] = []
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self._options = options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def extract_info(self, _url, *, download):
+            selectors.append(self._options["format"])
+            if len(selectors) == 1:
+                raise RuntimeError(f"ERROR: [youtube] video-id: {message}")
+            Path(self._options["outtmpl"].replace("%(id)s", "video-id").replace("%(ext)s", "webm")).write_bytes(b"a")
+            return {"id": "video-id", "ext": "webm"}
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYoutubeDL))
+    monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
+    with (
+        patch("src.youtube_download._require_ffmpeg"),
+        patch("src.youtube_download.find_media_tool", return_value=None),
+        patch("src.youtube_download._ensure_audio_only_file", new=AsyncMock(side_effect=lambda path: path)),
+    ):
+        result = await download_youtube_audio("https://www.youtube.com/watch?v=video-id", output_dir=tmp_path / "d")
+
+    assert result.name == "video-id.webm"
+    assert len(_challenge_policy) == 1  # Only the first attempt left the protected tracks alone.
+    assert len(selectors) == 2
+    assert selectors[0] == selectors[1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("use_library", [True, False], ids=["library", "subprocess-fallback"])
 async def test_download_youtube_audio_attests_quickjs_without_blocking_event_loop(
     monkeypatch,

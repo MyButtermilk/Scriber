@@ -134,7 +134,11 @@ class _WordObject:
 
         parameters = DISPPARAMS()
         if args:
-            values = (VARIANT * len(args))(*reversed(args))
+            # DISPPARAMS releases its values, and so does the caller's VARIANT.
+            # Assigning a value copies the text. Copying the structure would not.
+            values = (VARIANT * len(args))()
+            for position, argument in enumerate(reversed(args)):
+                values[position].value = argument
             parameters.cArgs = len(args)
             parameters.rgvarg = values
         result = VARIANT()

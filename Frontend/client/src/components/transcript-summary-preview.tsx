@@ -11,7 +11,8 @@ export function TranscriptSummaryPreview({ transcriptId, onStart }: { transcript
   useSharedWebSocket((message) => {
     if (message.type !== "summary_preview" || message.transcriptId !== transcriptId) return;
     setHtml(message.html);
-    onStart();
+    // An empty preview takes a rejected attempt back.
+    if (message.html) onStart();
   }, "summary_preview");
   const prepared = useMemo(() => prepareSummaryHtml(html), [html]);
 

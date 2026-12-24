@@ -46,6 +46,8 @@ def subscription_identifier(feed_url: str) -> str:
 class RefreshResult(NamedTuple):
     queued: int
     discovered: int
+    # False if an episode in progress kept its old address or description.
+    complete: bool = True
 
 
 class PodcastStore:
@@ -377,6 +379,7 @@ class PodcastStore:
     ) -> RefreshResult:
         queued = 0
         discovered = 0
+        complete = True
         initial = created_at is None
         active_urls = {e.media_url for e in feed.episodes}
         for index, episode in enumerate(feed.episodes):
@@ -439,7 +442,7 @@ class PodcastStore:
                 # Publishers may rotate signed enclosure URLs while keeping the
                 # stable GUID. Keep completed episodes streamable too, without
                 # changing processing state or an existing local file's suffix.
-                con.execute(
+                updated = con.execute(
                     """UPDATE OR IGNORE episodes SET title=?,description=?,media_url=?,extension=CASE WHEN downloaded_bytes=0 THEN ? ELSE extension END,
                     published_at=?,duration_seconds=?,
                     auto_hold=CASE WHEN auto_hold='uncertain_identity' THEN auto_hold ELSE ? END
@@ -457,6 +460,7 @@ class PodcastStore:
                         episode.guid,
                     ),
                 )
+                complete = complete and bool(updated.rowcount)
                 continue
 
             # Only a new row may be queued. A fresh subscription is allowed
@@ -484,7 +488,7 @@ class PodcastStore:
                     ("queued" if eligible else "available", stamp if initial else "", episode_id),
                 )
                 queued += int(eligible)
-        return RefreshResult(queued=queued, discovered=discovered)
+        return RefreshResult(queued=queued, discovered=discovered, complete=complete)
 
     @staticmethod
     def _retire_unlisted(con: sqlite3.Connection, identifier: str, feed: PodcastFeed, stamp: str) -> None:
@@ -536,7 +540,7 @@ class PodcastStore:
             con.execute("BEGIN IMMEDIATE")
             row = con.execute("SELECT * FROM subscriptions WHERE id=?", (identifier,)).fetchone()
             if row is None or (generation is not None and row["generation"] != generation):
-                return RefreshResult(queued=0, discovered=0)
+                return RefreshResult(queued=0, discovered=0, complete=False)
             result = self._insert_episodes(
                 con,
                 identifier,
