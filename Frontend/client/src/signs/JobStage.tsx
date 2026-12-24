@@ -23,6 +23,8 @@ export function JobStage({ jobs, importing = null, ...props }: JobStageProps) {
   const [signal] = useState(() => createSoundSource(220));
   const [progress, setProgress] = useState<number | null>(null);
   const pushed = useRef(-Infinity);
+  // The last share of each running attempt, for the time without a connection.
+  const known = useRef(new Map<string, number>());
 
   // Only a new share is a report. A search recreates the list of jobs without one.
   useEffect(() => {
@@ -31,10 +33,16 @@ export function JobStage({ jobs, importing = null, ...props }: JobStageProps) {
 
   useEffect(() => {
     const measure = () => {
-      const shares = jobs.map((job) => {
-        const frame = currentProgress(job, feed.snapshot(job.id));
-        return readMediaEstimate(frame?.estimate, Date.now()).fraction ?? 0;
-      });
+      const measured = new Map(
+        jobs.map((job) => {
+          const attempt = `${job.id} ${job.processingStartedAt ?? ""}`;
+          const frame = currentProgress(job, feed.snapshot(job.id));
+          const share = frame ? readMediaEstimate(frame.estimate, Date.now()).fraction : known.current.get(attempt);
+          return [attempt, share ?? 0];
+        }),
+      );
+      known.current = measured;
+      const shares = [...measured.values()];
       if (importing !== null) shares.push(importing);
       // Whole percents are finer than the drawing can show. The ring closes only
       // when the work is done, which removes the job from the list.

@@ -18,7 +18,8 @@
   --disc: 84px;
   position: relative;
   display: grid;
-  grid-template-rows: minmax(0, 1fr) var(--disc) minmax(0, 1fr);
+  /* Both outer rows grow alike for a long shortcut. The button stays on its sign. */
+  grid-template-rows: minmax(min-content, 1fr) var(--disc) minmax(min-content, 1fr);
   justify-items: center;
   height: 100%;
   min-height: var(--stage-height);
@@ -498,12 +499,8 @@ body:has(.active-dictation) .toast-viewport {
 }
 
 @container dictation (max-width: 40rem) {
-  .recorder.stage {
-    --stage-height: 248px;
-  }
-
-  .recorder-hint {
-    padding-bottom: 0.75rem;
+  .recorder.stage > .stage-art {
+    height: auto;
   }
 
   .recorder-document {

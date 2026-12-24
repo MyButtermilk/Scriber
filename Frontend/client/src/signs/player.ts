@@ -174,7 +174,12 @@ export class SignPlayer {
   update(state: SignState) {
     const { listening, progress } = this.state;
     this.state = state;
-    if (state.listening && !listening) this.since = performance.now();
+    if (state.listening && !listening) {
+      // A quick pause ends before the sign has closed and forgotten its levels.
+      this.since = performance.now();
+      this.voiceTrail.reset();
+      this.othersTrail.reset();
+    }
     if (listening !== state.listening || progress !== state.progress) this.wake();
   }
 
