@@ -1088,6 +1088,7 @@ class FrontendSmokeBackend:
                     "startMs": i * 6_000,
                     "endMs": i * 6_000 + base[i % 2]["durationMs"],
                     "text": f"{i + 1}. " + base[i % 2]["text"],
+                    "alignmentQuality": "estimated",
                 }
                 for i in range(260)
             ]

@@ -222,6 +222,8 @@ export const meetingHistoryOptions = infiniteQueryOptions({
 export interface ReviewTarget {
   id: string;
   reveal?: boolean;
+  /** The control that asked for it. The focus moves on only from there. */
+  from?: Element | null;
 }
 
 export function waitForRouteCommit(): Promise<void> {
