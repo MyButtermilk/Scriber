@@ -141,6 +141,7 @@ def test_summary_export_preserves_definition_list_fact_boundaries():
         ("", ""),
         ("Here is the summ", ""),
         ("```html\n<sec", ""),
+        ("<section><h2>", ""),
         ("```html\n<section><h2>Titl", "<section><h2>Titl"),
         ("<h2>A</h2><p>Tom &am", "<h2>A</h2><p>Tom"),
         ("<h2>A</h2><p>Tom &amp; Ann</p", "<h2>A</h2><p>Tom &amp; Ann"),

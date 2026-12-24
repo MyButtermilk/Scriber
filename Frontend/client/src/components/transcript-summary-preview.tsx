@@ -18,9 +18,5 @@ export function TranscriptSummaryPreview({ transcriptId, onStart }: { transcript
   if (!prepared.html) {
     return <p className="text-base text-muted-foreground italic">{t("Summary is currently being generated.")}</p>;
   }
-  return (
-    <div aria-busy="true">
-      <TranscriptSummaryDocument prepared={prepared} />
-    </div>
-  );
+  return <TranscriptSummaryDocument prepared={prepared} busy />;
 }

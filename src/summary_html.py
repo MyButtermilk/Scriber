@@ -240,7 +240,8 @@ def preview_summary_html(value: str) -> str:
     raw = _OPEN_FENCE_RE.sub("", value, count=1)
     raw = _UNFINISHED_MARKUP_RE.sub("", raw)
     # Wait for the first element instead of showing a preface as the summary.
-    return normalize_summary_html(raw) if _SUPPORTED_HTML_RE.search(raw) else ""
+    html = normalize_summary_html(raw) if _SUPPORTED_HTML_RE.search(raw) else ""
+    return html if _ANY_HTML_TAG_RE.sub("", html).strip() else ""
 
 
 class _HtmlToMarkdown(HTMLParser):

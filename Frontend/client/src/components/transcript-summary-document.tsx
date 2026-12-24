@@ -15,6 +15,7 @@ import { useI18n } from "@/i18n";
 
 interface TranscriptSummaryDocumentProps {
   prepared: PreparedSummaryHtml;
+  busy?: boolean;
 }
 
 interface SummaryTableOfContentsProps {
@@ -99,6 +100,7 @@ function measureTocPath(
 
 export const TranscriptSummaryDocument = memo(function TranscriptSummaryDocument({
   prepared,
+  busy,
 }: TranscriptSummaryDocumentProps) {
   const { t } = useI18n();
   if (!prepared.html) {
@@ -110,7 +112,12 @@ export const TranscriptSummaryDocument = memo(function TranscriptSummaryDocument
   }
 
   return (
-    <div className="summary-document" data-summary-format="html" dangerouslySetInnerHTML={{ __html: prepared.html }} />
+    <div
+      className="summary-document"
+      data-summary-format="html"
+      aria-busy={busy}
+      dangerouslySetInnerHTML={{ __html: prepared.html }}
+    />
   );
 });
 
