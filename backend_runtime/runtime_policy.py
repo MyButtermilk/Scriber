@@ -178,16 +178,25 @@ def validate_runtime_policy_payload(
     return payload
 
 
-_VALIDATED_POLICY_SIGNATURE: tuple[str, bool, str | None, str | None, tuple[bool, ...]] | None = None
+_PolicySignature = tuple[str, str, tuple[int, int], bool, str | None, str | None, tuple[bool, ...]]
+_VALIDATED_POLICY_SIGNATURE: _PolicySignature | None = None
 
 
 def _policy_validation_signature(
     expected_path: Path,
     *,
     require_supervisor_environment: bool,
-) -> tuple[str, bool, str | None, str | None, tuple[bool, ...]]:
+) -> _PolicySignature | None:
+    """Identify what one validation covered. The DLL is loaded, so its size and time suffice."""
+    try:
+        dll = (expected_path.parent / "_internal" / "python315.dll").stat()
+        manifest_sha256 = _sha256(expected_path)
+    except OSError:
+        return None
     return (
         os.fspath(expected_path),
+        manifest_sha256,
+        (dll.st_size, dll.st_mtime_ns),
         bool(require_supervisor_environment),
         os.environ.get(JIT_ENV),
         os.environ.get(PYTHON_RUNTIME_LOCK_SHA256_ENV),
@@ -206,15 +215,17 @@ def validate_packaged_runtime_policy(
     configured_path = os.environ.get(PYTHON_RUNTIME_POLICY_ENV, "").strip()
     if configured_path and Path(configured_path).resolve() != expected_path:
         raise RuntimePolicyError("Python runtime policy path is not the packaged manifest.")
+    # Taken first: a file replaced during the validation no longer matches.
+    signature = _policy_validation_signature(
+        expected_path,
+        require_supervisor_environment=require_supervisor_environment,
+    )
     payload = validate_runtime_policy_payload(
         _load_object(expected_path),
         root,
         require_supervisor_environment=require_supervisor_environment,
     )
-    _VALIDATED_POLICY_SIGNATURE = _policy_validation_signature(
-        expected_path,
-        require_supervisor_environment=require_supervisor_environment,
-    )
+    _VALIDATED_POLICY_SIGNATURE = signature
     return payload
 
 
@@ -226,13 +237,8 @@ def enforce_runtime_policy_if_configured() -> None:
         return
     path = Path(configured_path).resolve()
     require_supervisor = os.getenv("SCRIBER_RUNTIME_MODE") == "tauri-supervised"
-    if (
-        _policy_validation_signature(
-            path,
-            require_supervisor_environment=require_supervisor,
-        )
-        == _VALIDATED_POLICY_SIGNATURE
-    ):
+    signature = _policy_validation_signature(path, require_supervisor_environment=require_supervisor)
+    if signature is not None and signature == _VALIDATED_POLICY_SIGNATURE:
         return
     validate_packaged_runtime_policy(
         path.parent,

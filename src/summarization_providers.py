@@ -14,7 +14,9 @@ import time
 import weakref
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -167,12 +169,28 @@ def _shared_openai_http_client(openai_mod: Any) -> Any | None:
         keepalive_expiry=_OPENAI_KEEPALIVE_SECONDS,
     )
     client = openai_mod.DefaultAsyncHttpxClient(limits=limits)
+    # The pool is shared, also with the unauthenticated prewarm. Keep no cookies.
+    client.cookies.jar.set_policy(DefaultCookiePolicy(allowed_domains=()))
     _OPENAI_HTTP_CLIENTS[loop] = client
     return client
 
 
+def _openai_prewarm_url() -> str | None:
+    """Return the address that the SDK will use, without anything secret in it."""
+    configured = os.getenv("OPENAI_BASE_URL", "").strip()
+    if not configured:
+        return _OPENAI_PREWARM_URL
+    endpoint = urlsplit(configured)
+    if endpoint.scheme != "https" or not endpoint.netloc or "@" in endpoint.netloc:
+        return None
+    return f"https://{endpoint.netloc}/"
+
+
 async def prewarm_openai_http_origin(*, timeout_seconds: float = 2.0, min_interval_seconds: float = 30.0) -> bool:
     """Open an unauthenticated keep-alive TLS socket in OpenAI's shared httpx pool."""
+    url = _openai_prewarm_url()
+    if url is None:
+        return False
     loop = asyncio.get_running_loop()
     now = time.monotonic()
     last = _OPENAI_PREWARM_LAST_AT.get(loop)
@@ -185,7 +203,7 @@ async def prewarm_openai_http_origin(*, timeout_seconds: float = 2.0, min_interv
         if http_client is None:
             return False
         await http_client.options(
-            _OPENAI_PREWARM_URL,
+            url,
             follow_redirects=False,
             timeout=max(0.25, float(timeout_seconds)),
         )

@@ -1544,6 +1544,10 @@
   .meeting-detail[data-capture-view] .meetings-audio-monitor {
     padding-block: 0.375rem;
   }
+  /* Every time carries its own mark and explanation. The lines need the room. */
+  .meeting-detail[data-capture-view] .meeting-estimated {
+    display: none;
+  }
   .meeting-detail[data-capture-view] .meetings-view-link {
     min-height: 2.5rem;
   }

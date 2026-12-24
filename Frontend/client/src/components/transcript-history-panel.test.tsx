@@ -243,6 +243,8 @@ describe("Local transcript history requests", () => {
     mountHistory(search);
     expect(await screen.findByRole("alert")).toHaveTextContent("500 characters");
     expect(screen.getByRole("searchbox")).toHaveValue(search);
+    // Nothing was searched, so there is no number of results.
+    expect(document.querySelector(".transcription-history-toolbar")).not.toHaveTextContent("0");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
   });

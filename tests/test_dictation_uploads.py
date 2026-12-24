@@ -2,11 +2,13 @@
 
 import asyncio
 import contextlib
+import io
 import json
 import subprocess
 import sys
 import threading
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -245,7 +247,7 @@ async def test_a_local_problem_with_the_early_upload_never_costs_the_text(monkey
 
 @pytest.mark.asyncio
 async def test_shutdown_still_asks_the_provider_to_delete_the_recording():
-    requests, waiting = [], asyncio.Event()
+    requests, answered, waiting = [], [], asyncio.Event()
 
     @contextlib.asynccontextmanager
     async def delete(url, **_kwargs):
@@ -253,6 +255,9 @@ async def test_shutdown_still_asks_the_provider_to_delete_the_recording():
         if len(requests) == 1:
             waiting.set()
             await asyncio.Event().wait()
+        # The supervisor cancels again every 50 ms while this answer is on its way.
+        await asyncio.sleep(0.3)
+        answered.append(url.rsplit("/", 2)[1])
         yield SimpleNamespace(status=204)
 
     tasks = AsyncTaskSupervisor(owner="test")
@@ -262,6 +267,52 @@ async def test_shutdown_still_asks_the_provider_to_delete_the_recording():
     assert await tasks.close(timeout_seconds=0.01) == 1
     assert await tasks.drain(timeout_seconds=5, cancel=True) == 0
     assert requests == ["transcriptions", "files"]
+    assert answered == ["files"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["exception", "overload"])
+async def test_a_recording_with_a_gap_is_never_uploaded(monkeypatch, problem):
+    upload = capture_time_encoder.CaptureTimeUpload(
+        "test", lambda *_a: [sys.executable, "-I", "-c", _FAKE_MP3], suffix=".mp3"
+    )
+    upload.offer(b"\1\0" * 100, sample_rate=16_000, channels=1)
+    encoder = upload._encoder
+    if problem == "exception":
+        monkeypatch.setattr(encoder, "offer", Mock(side_effect=MemoryError))
+    else:
+        monkeypatch.setattr(encoder, "_queue_capacity", 0)
+    upload.offer(b"\2\0" * 100, sample_rate=16_000, channels=1)
+    upload.offer(b"\3\0" * 100, sample_rate=16_000, channels=1)
+    assert await upload.finish() is None
+    await asyncio.wait_for(asyncio.wrap_future(encoder._runner), 10)
+    assert encoder._output is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["open", "close"])
+async def test_a_problem_with_the_stored_mp3_never_becomes_a_provider_error(monkeypatch, problem):
+    encoded = io.BytesIO(_MP3_HEADER + b"\0" * 100)
+    path_open = Path.open
+
+    def broken_open(self, mode="r", *args, **kwargs):
+        if self.name != "capture.mp3" or mode != "rb":
+            return path_open(self, mode, *args, **kwargs)
+        if problem == "open":
+            raise PermissionError("held by a scanner")
+        return _BrokenFile(path_open(self, mode, *args, **kwargs), "close")
+
+    @contextlib.asynccontextmanager
+    async def encode_after_stop(source, **_kwargs):
+        yield SimpleNamespace(path=source, implementation="after stop")
+
+    monkeypatch.setattr(Path, "open", broken_open)
+    monkeypatch.setattr(audio_prepare, "prepare_provider_audio_file", encode_after_stop)
+    async with prepare_provider_wav_stream(
+        io.BytesIO(b"RIFF"), provider="deepgram_async", model="nova-3", captured_mp3=CapturedMp3(encoded, 1)
+    ) as (_upload, prepared):
+        implementation = prepared.implementation
+    assert implementation == ("after stop" if problem == "open" else CAPTURE_TIME_MP3)
 
 
 @pytest.mark.parametrize("options", [{"base_url": "https://speech.example.test/v2"}, {"raw_transport": object()}])

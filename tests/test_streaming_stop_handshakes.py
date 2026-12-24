@@ -7,8 +7,10 @@ import json
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import AudioRawFrame, EndFrame, StartFrame, TranscriptionFrame
+from pipecat.frames.frames import AudioRawFrame, EndFrame, ErrorFrame, StartFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.utils.asyncio.task_manager import TaskManager, TaskManagerParams
 
@@ -16,6 +18,7 @@ from src.gemini_realtime_stt import GeminiTranscribeLiveSTTService
 from src.meta_stt import MetaRealtimeSTTService
 from src.modulate_stt import ModulateRealtimeSTTService
 from src.pipeline import ScriberPipeline
+from src.runtime import remote_cleanup
 from src.runtime.remote_cleanup import close_transport_in_background
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 from src.smallest_stt import SmallestRealtimeSTTService
@@ -44,6 +47,34 @@ async def test_close_transport_in_background_runs_inline_without_or_with_sealed_
     supervisor.seal()
     await close_transport_in_background(close, supervisor, name="sealed_close")
     assert closed is True
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_never_ends_the_handshake_is_cut_off(monkeypatch):
+    monkeypatch.setattr(remote_cleanup, "_CLOSE_TIMEOUT_SECONDS", 0.2)
+    handler_done = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.WebSocketResponse:
+        response = web.WebSocketResponse(autoclose=False, autoping=False)
+        await response.prepare(request)
+        try:
+            # Each ping starts aiohttp's own close timeout again.
+            while True:
+                await response.ping()
+                await asyncio.sleep(0.02)
+        except ConnectionError:
+            return response
+        finally:
+            handler_done.set()
+
+    app = web.Application()
+    app.router.add_get("/", handler)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        ws = await session.ws_connect(server.make_url("/"), timeout=aiohttp.ClientWSTimeout(ws_close=0.1))
+        supervisor = AsyncTaskSupervisor(owner="test")
+        await close_transport_in_background(ws.close, supervisor, name="stuck")
+        assert await supervisor.drain(timeout_seconds=3) == 0
+        await asyncio.wait_for(handler_done.wait(), 3)
 
 
 @pytest.mark.asyncio
@@ -199,10 +230,13 @@ async def test_smallest_realtime_detaches_close_and_skips_wait_when_close_stream
     supervisor = AsyncTaskSupervisor(owner="test")
     service.prepare_for_dictation(cleanup_tasks=supervisor)
     texts: list[str] = []
+    errors: list[str] = []
 
     async def capture(frame, _direction=FrameDirection.DOWNSTREAM) -> None:
         if isinstance(frame, TranscriptionFrame):
             texts.append(frame.text)
+        elif isinstance(frame, ErrorFrame):
+            errors.append(frame.error)
 
     service.push_frame = capture  # type: ignore[method-assign]
     await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
@@ -211,7 +245,7 @@ async def test_smallest_realtime_detaches_close_and_skips_wait_when_close_stream
         FrameDirection.DOWNSTREAM,
     )
     await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=0.5)
-    assert texts == ["Hello"]
+    assert texts == ["Hello"] and not errors
     await asyncio.wait_for(close_started.wait(), timeout=0.5)
     assert ws.closed is False
     allow_close.set()
@@ -227,10 +261,35 @@ async def test_smallest_realtime_detaches_close_and_skips_wait_when_close_stream
     service2.prepare_for_dictation(cleanup_tasks=supervisor2)
     service2.push_frame = capture  # type: ignore[method-assign]
     await service2.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
-    await asyncio.wait_for(service2.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=0.5)
+    await asyncio.wait_for(service2.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5)
     assert await supervisor2.drain(timeout_seconds=1.0) == 0
     assert broken_ws.closed is True
     await service2.cleanup()
+
+    # 3. It still delivers an answer that has arrived, and reports a missing one.
+    for answered in (True, False):
+        texts.clear()
+        errors.clear()
+        broken_ws = SlowCloseWs(fail_close_stream=True)
+        service3 = SmallestRealtimeSTTService(api_key="test-key", aiohttp_session=FakeSession(broken_ws))
+        await _setup_processor(service3)
+        service3.push_frame = capture  # type: ignore[method-assign]
+        await service3.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await service3.process_frame(
+            AudioRawFrame(audio=b"\x00" * 3200, sample_rate=16000, num_channels=1), FrameDirection.DOWNSTREAM
+        )
+        if answered:
+            await broken_ws._queue.put(
+                aiohttp.WSMessage(
+                    aiohttp.WSMsgType.TEXT,
+                    json.dumps({"status": "success", "transcript": "Last words", "is_last": True}),
+                    None,
+                )
+            )
+        await asyncio.wait_for(service3.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5)
+        assert texts == (["Last words"] if answered else [])
+        assert len(errors) == (0 if answered else 1)
+        await service3.cleanup()
 
 
 @pytest.mark.asyncio

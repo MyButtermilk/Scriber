@@ -239,11 +239,11 @@ describe("File transcription recovery", () => {
       ),
     );
     expect(request).toHaveBeenCalledTimes(1);
-    expect(request).toHaveBeenCalledWith(
-      "/api/transcripts/history%3A1",
-      { method: "DELETE", credentials: "include" },
-      15_000,
-    );
+    expect(request).toHaveBeenCalledWith("/api/transcripts/history%3A1", {
+      method: "DELETE",
+      credentials: "include",
+      signal: expect.any(AbortSignal),
+    });
     expect(client.getQueryData(detail)).toBe("cached");
     expect(client.getQueryState(files)?.isInvalidated).toBe(false);
 

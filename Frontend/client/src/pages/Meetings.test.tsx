@@ -1703,8 +1703,22 @@ it("shows a cited passage in the full transcript without starting playback", asy
 
   // The mark on the timeline leads to the same passage, not to the audio.
   fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 0" } });
-  fireEvent.click(screen.getByRole("button", { name: "Jump to Cited evidence at 00:20" }));
+  const mark = screen.getByRole("button", { name: "Jump to Cited evidence at 00:20" });
+  mark.focus();
+  fireEvent.click(mark);
   await waitFor(() => expect(observed.scrollToIndex).toHaveBeenLastCalledWith(2, { align: "center" }));
+  await waitFor(() =>
+    expect(screen.getByTestId("meeting-transcript-segment-segment-2").querySelector(".meeting-segment")).toHaveFocus(),
+  );
+
+  // A match at the same time stays reachable beside it. Both do something else.
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "passage 2" } });
+  const match = await screen.findByRole("button", { name: "Jump to Search match at 00:20" });
+  const cited = screen.getByRole("button", { name: "Jump to Cited evidence at 00:20" });
+  expect(match.style.left).toBe(cited.style.left);
+  expect(match).toHaveClass("top-0", "h-3");
+  expect(cited).toHaveClass("top-4");
+  fireEvent.change(screen.getByTestId("meeting-review-search"), { target: { value: "" } });
   expect(audio.play).not.toHaveBeenCalled();
   expect(audio.load).not.toHaveBeenCalled();
 

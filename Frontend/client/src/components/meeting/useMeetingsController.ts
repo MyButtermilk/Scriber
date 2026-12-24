@@ -926,7 +926,7 @@ export function useMeetingsController(selectedId: string) {
       setReviewTimeRange("all");
       if (followPlayback || followAfterCitation.current) followAfterCitation.current = "held";
       setFollowPlayback(false);
-      setReviewTarget({ id: segmentId, reveal: true });
+      setReviewTarget({ id: segmentId, reveal: true, from: document.activeElement });
       setWorkspaceView("transcript");
     },
     [

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import wave
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -170,3 +173,45 @@ async def test_speaker_intelligence_decodes_only_its_clips(tmp_path) -> None:
     assert observed_pcm[0] == pcm[1_000 * 32 : 4_000 * 32]
     assert observed_pcm[1] == pcm[6_000 * 32 : 10_000 * 32]
     assert not list((tmp_path / ".runtime" / "voice-reprocess").glob("*"))
+
+
+@pytest.mark.asyncio
+async def test_the_preview_of_a_long_segment_comes_from_its_middle(tmp_path):
+    finalizer = MeetingFinalizer(None, tmp_path, lambda **_: None, lambda *_: None, artifact_store=SimpleNamespace())
+    voiceprints, previews = [], []
+
+    async def extract_clips(clips):
+        # Every sample is the second of the recording that it comes from.
+        for _source, start_ms, duration_ms, target in clips:
+            samples = array("h", (ms // 1_000 for ms in range(start_ms, start_ms + duration_ms) for _ in range(16)))
+            with wave.open(str(target), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16_000)
+                w.writeframes(samples.tobytes())
+
+    class Model:
+        @staticmethod
+        async def extract(path, start_ms, _end_ms):
+            with wave.open(str(path), "rb") as r:
+                r.setpos(start_ms * 16)
+                voiceprints.append(array("h", r.readframes(1))[0])
+            return [0.5, 0.5]
+
+    def save_preview(_profile_id, audio, **_kwargs):
+        with wave.open(io.BytesIO(audio), "rb") as r:
+            seconds = array("h", r.readframes(r.getnframes()))
+            previews.append((seconds[0], seconds[-1]))
+
+    segment = {"id": "s1", "speakerId": "spk-1", "source": "system", "startMs": 0, "endMs": 120_000}
+    finalizer.store = SimpleNamespace(
+        detail=lambda _mid: {"segments": [segment]},
+        register_speaker_embedding=lambda *_a, **_k: {"profileId": "p"},
+        save_speaker_profile_preview=save_preview,
+    )
+    finalizer.speaker_model = Model()
+    finalizer._extract_pcm_clips = extract_clips
+    track = SimpleNamespace(path=tmp_path / "system.flac", timeline_origin_ms=0)
+    await finalizer._apply_speaker_intelligence("meeting", {"system": track})
+    assert voiceprints == [0]
+    assert previews == [(58, 61)]

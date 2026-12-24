@@ -40,14 +40,21 @@ def reclaim_free_space(connection: sqlite3.Connection, database: Path, may_conti
     needed = 2 * (total - free) + _DISK_RESERVE_BYTES
     if any(shutil.disk_usage(folder).free < needed for folder in (database.parent, tempfile.gettempdir())):
         return 0
+    # Never wait for others here. A waiting checkpoint keeps every writer out,
+    # and neither a new recording nor the shutdown can interrupt it.
+    busy_timeout = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    connection.execute("PRAGMA busy_timeout = 0")
     connection.set_progress_handler(lambda: not may_continue(), _PROGRESS_STEPS)
     try:
         connection.execute("VACUUM")
+        connection.set_progress_handler(None, 0)
+        # With an open reader the file shrinks at a later checkpoint instead.
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     except sqlite3.OperationalError as exc:
         if exc.sqlite_errorcode in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY):
             return None
         raise
     finally:
         connection.set_progress_handler(None, 0)
-    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        connection.execute(f"PRAGMA busy_timeout = {busy_timeout}")
     return total - _sizes(connection)[0]

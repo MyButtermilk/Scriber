@@ -1,11 +1,5 @@
-import { useMemo } from "react";
-import {
-  infiniteQueryOptions,
-  keepPreviousData,
-  useInfiniteQuery,
-  useQueryClient,
-  type InfiniteData,
-} from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
+import { infiniteQueryOptions, useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { useHiddenTranscripts } from "@/lib/hidden-transcripts";
@@ -153,9 +147,20 @@ export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options
     isFetchingNextPage,
   } = useInfiniteQuery({
     ...transcriptHistoryOptions<TItem>(options),
-    placeholderData: keepPreviousData,
+    // Read the previous list from its query, not from this component's last
+    // result, which would still contain a transcript deleted since then.
+    placeholderData: (previous, query) => query?.state.data ?? previous,
   });
-  const hidden = useHiddenTranscripts(useQueryClient());
+  const client = useQueryClient();
+  const { type, q } = options;
+  const loadNextPage = useCallback(async () => {
+    // A running refresh can move rows to another page. Starting the next page
+    // would cancel it and leave the loaded pages outdated for good.
+    if (client.getQueryState(transcriptHistoryQueryKey(type, q))?.fetchStatus === "fetching")
+      await refetch({ cancelRefetch: false });
+    await fetchNextPage();
+  }, [client, type, q, refetch, fetchNextPage]);
+  const hidden = useHiddenTranscripts(client);
   const loaded = useMemo(() => {
     const pages = data?.pages ?? [];
     return pages.length === 1 ? pages[0].items : pages.flatMap((page) => page.items);
@@ -175,7 +180,7 @@ export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options
     isFetchNextPageError,
     refetch,
     hasNextPage,
-    fetchNextPage,
+    fetchNextPage: loadNextPage,
     isFetchingNextPage,
   };
 }

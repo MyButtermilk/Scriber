@@ -460,13 +460,7 @@ class MetaRealtimeSTTService(FrameProcessor):
             if ws is not None and not ws.closed:
                 if self._cleanup_tasks is not None:
                     self._ws = None
-                    await close_transport_in_background(
-                        ws.close,
-                        self._cleanup_tasks,
-                        name="meta_realtime_ws_close",
-                    )
-                else:
-                    await ws.close()
+                await close_transport_in_background(ws.close, self._cleanup_tasks, name="meta_realtime_ws_close")
 
     async def cleanup(self):
         await self._close(finalize=False, direction=FrameDirection.DOWNSTREAM)

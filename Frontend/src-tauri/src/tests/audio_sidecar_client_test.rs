@@ -752,7 +752,7 @@ fn standby_sidecar_reuses_live_worker_without_opening_audio_and_resets_uptime() 
     let sidecar = spawn_standby_test_sidecar(false);
     let expected_pid = sidecar.pid;
 
-    assert!(slot.store_if_current(&program, sidecar, 0, 0));
+    assert!(slot.store_if_current(&program, sidecar, 0, || 0));
     let mut claimed = slot
         .take(&program)
         .expect("standby sidecar matching program should be claimed");
@@ -776,7 +776,7 @@ fn standby_sidecar_is_stopped_by_shutdown_and_blocks_terminal_refill() {
     let program = PathBuf::from(r"C:\test\scriber-audio-sidecar.exe");
     let sidecar = spawn_standby_test_sidecar(false);
 
-    assert!(slot.store_if_current(&program, sidecar, 0, 0));
+    assert!(slot.store_if_current(&program, sidecar, 0, || 0));
     assert_eq!(slot.drain_for_shutdown("shellQuit"), 1);
     assert!(slot.lock_entry().is_none());
     assert!(
@@ -792,13 +792,13 @@ fn standby_sidecar_suspend_and_resume_for_updates() {
     let sidecar = spawn_standby_test_sidecar(false);
     let rejected = spawn_standby_test_sidecar(false);
 
-    assert!(slot.store_if_current(&program, sidecar, 0, 0));
+    assert!(slot.store_if_current(&program, sidecar, 0, || 0));
     assert_eq!(slot.suspend("desktopUpdateBegin"), 1);
     assert_eq!(slot.suspend("desktopUpdateBegin"), 0);
     assert!(!slot.refill_allowed(0));
 
     assert!(
-        !slot.store_if_current(&program, rejected, 0, 0),
+        !slot.store_if_current(&program, rejected, 0, || 0),
         "suspended update state must discard newly spawned standby workers"
     );
     assert!(slot.lock_entry().is_none());
@@ -815,7 +815,7 @@ fn standby_sidecar_exited_before_claim_is_discarded() {
     let _ = sidecar.child.kill();
     let _ = sidecar.child.wait();
 
-    assert!(slot.store_if_current(&program, sidecar, 0, 0));
+    assert!(slot.store_if_current(&program, sidecar, 0, || 0));
     assert!(
         slot.take(&program).is_none(),
         "an exited standby worker must be discarded so caller spawns fresh"
@@ -829,7 +829,7 @@ fn standby_sidecar_with_different_executable_path_is_stopped_not_reused() {
     let program_b = PathBuf::from(r"C:\test\b\scriber-audio-sidecar.exe");
     let sidecar = spawn_standby_test_sidecar(false);
 
-    assert!(slot.store_if_current(&program_a, sidecar, 0, 0));
+    assert!(slot.store_if_current(&program_a, sidecar, 0, || 0));
     assert!(slot.take(&program_b).is_none());
     assert!(slot.lock_entry().is_none());
 }
@@ -841,10 +841,42 @@ fn standby_sidecar_spawn_discarded_when_lifecycle_epoch_changes() {
     let sidecar = spawn_standby_test_sidecar(false);
 
     assert!(
-        !slot.store_if_current(&program, sidecar, 0, 2),
+        !slot.store_if_current(&program, sidecar, 0, || 2),
         "a standby worker spawned before shutdown must be stopped and discarded"
     );
     assert!(slot.lock_entry().is_none());
+}
+
+#[test]
+fn standby_suspension_waits_for_a_worker_that_is_just_starting() {
+    let slot: &'static StandbyAudioSidecarSlot = Box::leak(Box::new(StandbyAudioSidecarSlot::new()));
+    let program = PathBuf::from(r"C:\test\scriber-audio-sidecar.exe");
+    let spawning = slot.lock_spawning();
+    let suspension = thread::spawn(move || slot.suspend("desktopUpdateBegin"));
+    while !slot.suspended.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+
+    let sidecar = spawn_standby_test_sidecar(false);
+    assert!(
+        !suspension.is_finished(),
+        "the update must not continue while a worker is being launched"
+    );
+    assert!(!slot.store_if_current(&program, sidecar, 0, || 0));
+    drop(spawning);
+    assert_eq!(suspension.join().unwrap(), 0);
+    assert!(slot.lock_entry().is_none());
+}
+
+#[test]
+fn standby_epoch_is_read_while_the_slot_is_locked() {
+    let slot = StandbyAudioSidecarSlot::new();
+    let program = PathBuf::from(r"C:\test\scriber-audio-sidecar.exe");
+    let sidecar = spawn_standby_test_sidecar(false);
+    assert!(!slot.store_if_current(&program, sidecar, 0, || {
+        assert!(slot.entry.try_lock().is_err());
+        2
+    }));
 }
 
 #[test]
@@ -928,7 +960,7 @@ fn real_audio_sidecar_standby_capture_matches_cold_capture_and_recovers_from_dea
     let dead_standby = spawn_standby_test_sidecar(true);
     let dead_pid = dead_standby.pid;
     let epoch = AUDIO_LIFECYCLE_EPOCH.load(Ordering::Acquire);
-    assert!(slot.store_if_current(&program, dead_standby, epoch, epoch));
+    assert!(slot.store_if_current(&program, dead_standby, epoch, || epoch));
     let recovered = start_audio_sidecar_capture_at(&program, payload);
     assert!(recovered.success, "{recovered:?}");
     assert_ne!(recovered.pid, Some(dead_pid));

@@ -313,6 +313,18 @@ def _load_silero_vad_analyzer() -> Any | None:
             return None
 
 
+async def _load_live_analyzers(*, silero: bool, smart_turn: bool) -> None:
+    """Import what the recording needs on a thread. The first import takes most of a second."""
+    for needed, name, load in (
+        (silero, "SileroVADAnalyzer", _load_silero_vad_analyzer),
+        (smart_turn, "LocalSmartTurnAnalyzerV3", _load_local_smart_turn_analyzer),
+    ):
+        if needed and name not in globals():
+            # The construction that follows reports what is unavailable.
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(load)
+
+
 def __getattr__(name: str) -> Any:
     if name == "SileroVADAnalyzer":
         return _load_silero_vad_analyzer()
@@ -848,6 +860,10 @@ class ScriberPipeline(
                         provider_replay=self.soniox_replay_url is not None,
                     )
 
+                    await _load_live_analyzers(
+                        silero=needs_vad or (Config.MIC_AUTO_STOP_ENABLED and self.on_silence_timeout is not None),
+                        smart_turn=uses_smart_turn,
+                    )
                     if needs_vad:
                         vad_analyzer = _create_vad_analyzer(
                             quiet_mic=(
