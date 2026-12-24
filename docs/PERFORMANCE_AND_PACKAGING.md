@@ -170,6 +170,36 @@ fake provider that answers in 60 ms and with synthetic databases.
 - Not adopted: a faster transcript parser and memoized speaker turns in the interface, and one
   file handle per shell log record. Each saved less than a user would notice.
 
+**Second round (2026-12-24).** Medians of old and new versions in alternation on the same busy
+workstation. Compare the columns, not the absolute values. Dictation used a local fake provider.
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Stop until text, OpenRouter | 1,140 ms | 145 ms |
+| Stop until text, Deepgram | 927 ms | 116 ms |
+| Stop until text, Gemini | 909 ms | 252 ms |
+| Stop until text, OpenAI | 674 ms | 130 ms |
+| Build the controller at start, 60 meetings | 206 ms | 48 ms |
+| Prepare both audio tracks of a 60-minute meeting, three providers | 9.6 / 8.2 / 6.1 s | 4.6 / 6.2 / 4.2 s |
+| Receive a 300 MB upload | 1.46 s | 0.83 s |
+| Copy and check the local polishing runtime and model, with NVIDIA GPU | 4.5 s | 1.8 s |
+| Echo cancellation, CPU time for one second of meeting audio | 1.60 s | 1.08 s |
+| Echo cancellation, 99th percentile of one 16 ms block | 17.1 ms | 9.7 ms |
+| Open a transcript of 800 turns, click to paint | 312 ms | 135 ms |
+
+- Ten buffered providers now receive an MP3 that was encoded while the user spoke. If that encoder
+  fails, the recording is encoded after stop as before. FFmpeg needs about 2% of one core and 17 MiB
+  while recording. A hard kill can leave the temporary MP3 with speech. A later dictation removes it
+  once it is an hour old.
+- Echo cancellation uses the F32 matrix kernels of the pinned GGML source. The output differs by at
+  most 5e-7 from the former build and is closer to the upstream reference.
+- The first 30 turns of a transcript are laid out at once and the others in idle steps. A search
+  completes the layout before it jumps. Windows below 768 px lay out everything at once.
+- Not tested: real providers, a microphone, a real meeting, a real start of `llama-server` and the
+  installed app.
+- Not adopted: AVX-512 for echo cancellation (no gain), fewer worker threads for it (better mean,
+  worse 99th percentile) and permanent `content-visibility` (shifts text and slows the first scroll).
+
 **Recording overlay in Rust.** The renderer now draws column by column with eight lanes.
 It uses AVX2 when the processor has it and SSE2 otherwise. Microseconds per frame at 150%
 scale, best of three:
