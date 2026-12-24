@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
+from operator import attrgetter
 from pathlib import Path
 
 from src.local_polishing.safety_anchors import (  # noqa: F401
@@ -65,6 +68,8 @@ from src.local_polishing.safety_anchors import (  # noqa: F401
     ProtectedTranscript,
     SafetyError,
     _BoundSemanticAnchor,
+    _break_between,
+    _clause_breaks,
     _compose_german_number_run,
     _digit_kind,
     _digit_list_item_ranges,
@@ -89,10 +94,12 @@ from src.local_polishing.safety_anchors import (  # noqa: F401
     _NumberMention,
     _render_unambiguous_spoken_legal_references,
     _same_clause,
+    _scanned_once,
     _self_correction_ranges,
     _semantic_anchors,
     _semantic_number_anchors,
     _semantic_number_mentions,
+    _Spans,
     _unit_anchors,
     _unit_mentions,
     _UnitMention,
@@ -100,6 +107,7 @@ from src.local_polishing.safety_anchors import (  # noqa: F401
     _valid_time_values,
     _without_explicit_fillers,
     _without_self_corrections,
+    remember_scans,
 )
 
 
@@ -277,50 +285,48 @@ def _render_unambiguous_spoken_format_commands(text: str) -> str:
     return _spoken_format_command_plan(text)[0]
 
 
+@_scanned_once
 def _semantic_lemma(value: str) -> str:
     normalized = _normalize_word(value)
     return _SEMANTIC_FORMS.get(normalized, normalized)
 
 
-def _meaningful_word_mentions(text: str, excluded_ranges: tuple[tuple[int, int], ...]) -> list[_LexicalMention]:
+def _meaningful_word_mentions(text: str, excluded_ranges: tuple[tuple[int, int], ...]) -> tuple[_LexicalMention, ...]:
+    excluded = _Spans(excluded_ranges)
     result: list[_LexicalMention] = []
     for match in _WORD.finditer(text):
-        if any(match.start() < end and start < match.end() for start, end in excluded_ranges):
+        if excluded.overlap(match.start(), match.end()):
             continue
         normalized = _normalize_word(match.group(0))
         if normalized in _SPOKEN_LIST_ITEM_VALUES or match.group(0).isdecimal():
             continue
         result.append(_LexicalMention(match.group(0), normalized, match.start(), match.end()))
-    return result
+    return tuple(result)
 
 
 def _context_words(
-    text: str,
+    words: tuple[_LexicalMention, ...],
+    breaks: tuple[int, ...],
     start: int,
     end: int,
-    excluded_ranges: tuple[tuple[int, int], ...],
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    def has_clause_break(start_offset: int, end_offset: int) -> bool:
-        return any(
-            not any(
-                match.start() < excluded_end and excluded_start < match.end()
-                for excluded_start, excluded_end in excluded_ranges
-            )
-            for match in _CLAUSE_BREAK.finditer(text, start_offset, end_offset)
-        )
+    """Return up to two content words before and one after, within the clause."""
 
-    words = _meaningful_word_mentions(text, excluded_ranges)
-    left = [
-        _semantic_lemma(item.normalized)
-        for item in words
-        if item.end <= start and not has_clause_break(item.end, start) and item.normalized not in _ROLE_CONTEXT_EXEMPT
-    ][-2:]
-    right = [
-        _semantic_lemma(item.normalized)
-        for item in words
-        if item.start >= end and not has_clause_break(end, item.start) and item.normalized not in _ROLE_CONTEXT_EXEMPT
-    ][:1]
-    return tuple(left), tuple(right)
+    left: list[str] = []
+    for index in range(bisect_right(words, start, key=attrgetter("end")) - 1, -1, -1):
+        item = words[index]
+        if len(left) == 2 or _break_between(breaks, item.end, start):
+            break
+        if item.normalized not in _ROLE_CONTEXT_EXEMPT:
+            left.append(_semantic_lemma(item.normalized))
+    right: list[str] = []
+    for index in range(bisect_left(words, end, key=attrgetter("start")), len(words)):
+        item = words[index]
+        if right or _break_between(breaks, end, item.start):
+            break
+        if item.normalized not in _ROLE_CONTEXT_EXEMPT:
+            right.append(_semantic_lemma(item.normalized))
+    return tuple(reversed(left)), tuple(right)
 
 
 def _bound_anchor_kind(mentions: tuple[_NumberMention, ...], unit: str | None) -> str:
@@ -376,9 +382,11 @@ def _bound_semantic_anchors(text: str) -> tuple[_BoundSemanticAnchor, ...]:
         if index not in consumed:
             raw.append((mention.start, mention.end, mention.values, None, (mention,)))
     all_ranges = tuple((start, end) for start, end, _values, _unit, _mentions in raw) + _legal_reference_ranges(text)
+    words = _meaningful_word_mentions(text, all_ranges)
+    breaks = _clause_breaks(text, all_ranges)
     anchors: list[_BoundSemanticAnchor] = []
     for start, end, values, unit, mentions in sorted(raw):
-        left, right = _context_words(text, start, end, all_ranges)
+        left, right = _context_words(words, breaks, start, end)
         anchors.append(
             _BoundSemanticAnchor(
                 start,
@@ -491,6 +499,7 @@ def _format_numeric_mention(
     return None
 
 
+@remember_scans()
 def repair_unambiguous_numeric_anchors(source: str, candidate: str) -> str:
     """Repair only digit-valued candidate anchors whose source role is unique.
 
@@ -588,12 +597,15 @@ def repair_unambiguous_numeric_anchors(source: str, candidate: str) -> str:
     return repaired
 
 
+_SEMANTIC_LEMMAS = frozenset(_SEMANTIC_FORMS.values())
+
+
 def _tokens_equivalent(left: str, right: str) -> bool:
     left_normalized = _semantic_lemma(left)
     right_normalized = _semantic_lemma(right)
     if left_normalized == right_normalized:
         return True
-    if left_normalized in _SEMANTIC_FORMS.values() or right_normalized in _SEMANTIC_FORMS.values():
+    if left_normalized in _SEMANTIC_LEMMAS or right_normalized in _SEMANTIC_LEMMAS:
         return False
     return frozenset({left_normalized, right_normalized}) in _REVIEWED_LEXICAL_EQUIVALENTS
 
@@ -723,13 +735,15 @@ def _sentence_type_marks(text: str) -> tuple[tuple[int, str], ...]:
         + _legal_reference_ranges(text)
         + tuple(match.span() for match in _CRITICAL_LITERAL.finditer(text))
     )
+    excluded = _Spans(excluded_ranges)
+    words = list(_WORD.finditer(text))
     result: list[tuple[int, str]] = []
     for match in re.finditer(r"[.!?]", text):
-        if any(match.start() < end and start < match.end() for start, end in excluded_ranges):
+        if excluded.overlap(match.start(), match.end()):
             continue
         if match.group(0) == ".":
-            preceding = list(_WORD.finditer(text, 0, match.start()))
-            if preceding and _normalize_word(preceding[-1].group(0)) in _SENTENCE_ABBREVIATIONS:
+            preceding = bisect_right(words, match.start(), key=lambda word: word.end())
+            if preceding and _normalize_word(words[preceding - 1].group(0)) in _SENTENCE_ABBREVIATIONS:
                 continue
         result.append((match.start(), match.group(0)))
     return tuple(result)
@@ -817,7 +831,8 @@ def _validate_unbound_semantic_symbols(source: str, candidate: str) -> None:
     raise SafetyError("changed_semantic_symbol")
 
 
-def _lexical_mentions(text: str) -> list[_LexicalMention]:
+@_scanned_once
+def _lexical_mentions(text: str) -> tuple[_LexicalMention, ...]:
     semantic_ranges = tuple(
         (start, end)
         for start, end in [
@@ -830,7 +845,7 @@ def _lexical_mentions(text: str) -> list[_LexicalMention]:
 
 
 def _replace_block_edits(
-    source: list[_LexicalMention], candidate: list[_LexicalMention]
+    source: Sequence[_LexicalMention], candidate: Sequence[_LexicalMention]
 ) -> tuple[list[int], list[int]]:
     if len(source) * len(candidate) > 4096:
         return list(range(len(source))), list(range(len(candidate)))
@@ -1223,6 +1238,7 @@ def validate_content(source: str, candidate: str) -> None:
         raise SafetyError("content_addition")
 
 
+@remember_scans()
 def validate_plain_text_content(source: str, candidate: str) -> None:
     """Prove locally bound semantics and a closed set of permitted deletions."""
 

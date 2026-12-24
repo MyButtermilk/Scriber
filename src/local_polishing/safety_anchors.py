@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
+from functools import wraps
+from typing import Any
 
 
 class SafetyError(ValueError):
@@ -463,6 +469,68 @@ _STANDARD_UST_ID = re.compile(r"(?<!\w)(?:ustid|ust\s*-\s*idnr\.?)(?!\w)", re.IG
 _SPOKEN_COURT_ROMAN = re.compile(r"(?P<prefix>[–—-]\s*)(?P<number>[A-Za-zÄÖÜäöüß]+)\s+(?P<division>ZR|R)(?!\w)")
 
 
+class _CheckMemory(threading.local):
+    results: dict[tuple[Callable[[str], Any], str], Any] | None = None
+
+
+_check_memory = _CheckMemory()
+
+
+@contextmanager
+def remember_scans() -> Iterator[None]:
+    """Let one comparison scan each text once.
+
+    The scans below are pure, and a comparison needs the same few texts many
+    times. Results live until the outermost block ends, so no dictated text
+    stays in memory after its check.
+    """
+
+    if _check_memory.results is not None:
+        yield
+        return
+    _check_memory.results = {}
+    try:
+        yield
+    finally:
+        _check_memory.results = None
+
+
+def _scanned_once[T](scan: Callable[[str], T]) -> Callable[[str], T]:
+    """Remember an immutable result inside ``remember_scans``."""
+
+    @wraps(scan)
+    def remembered(text: str) -> T:
+        results = _check_memory.results
+        if results is None:
+            return scan(text)
+        key = (scan, text)
+        if key not in results:
+            results[key] = scan(text)
+        return results[key]
+
+    return remembered
+
+
+class _Spans:
+    """Overlap test against non-empty half-open ranges in logarithmic time."""
+
+    __slots__ = ("_ends", "_starts")
+
+    def __init__(self, ranges: Iterable[tuple[int, int]]) -> None:
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+        for start, end in sorted(ranges):
+            if self._ends and start <= self._ends[-1]:
+                self._ends[-1] = max(self._ends[-1], end)
+            else:
+                self._starts.append(start)
+                self._ends.append(end)
+
+    def overlap(self, start: int, end: int) -> bool:
+        index = bisect_right(self._ends, start)
+        return index < len(self._starts) and self._starts[index] < end
+
+
 def _german_number_value(word: str) -> int | None:
     normalized = word.casefold()
     direct = _GERMAN_CARDINALS.get(normalized)
@@ -639,6 +707,7 @@ def _next_legal_number(text: str, start: int) -> tuple[tuple[str, ...], int] | N
     return (value,), end
 
 
+@_scanned_once
 def _legal_reference_mentions(text: str) -> tuple[_LegalReferenceMention, ...]:
     result: list[_LegalReferenceMention] = [
         _LegalReferenceMention(match.start(), match.end(), ("ecli", match.group(0).casefold()))
@@ -774,6 +843,7 @@ def _has_explicit_year_context(
     return False
 
 
+@_scanned_once
 def _semantic_number_mentions(text: str) -> tuple[_NumberMention, ...]:
     matches = list(_NUMERIC_OR_WORD.finditer(text))
     tokens = [match.group(0) for match in matches]
@@ -1010,6 +1080,7 @@ def _literal_number_format_bindings(
     return zeroes, frozenset(explicit_plus_offsets)
 
 
+@_scanned_once
 def _unit_mentions(text: str) -> tuple[_UnitMention, ...]:
     numbers = _semantic_number_mentions(text)
     mentions: list[_UnitMention] = []
@@ -1143,16 +1214,28 @@ def _normalize_word(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold().replace("ß", "ss")
 
 
+def _clause_breaks(text: str, excluded_ranges: Iterable[tuple[int, int]]) -> tuple[int, ...]:
+    """Return the ascending positions of break characters outside the ranges."""
+
+    excluded = _Spans(excluded_ranges)
+    return tuple(
+        match.start() for match in _CLAUSE_BREAK.finditer(text) if not excluded.overlap(match.start(), match.end())
+    )
+
+
+def _break_between(breaks: tuple[int, ...], start: int, end: int) -> bool:
+    index = bisect_left(breaks, start)
+    return index < len(breaks) and breaks[index] < end
+
+
+@_scanned_once
+def _clause_breaks_outside_numbers(text: str) -> tuple[int, ...]:
+    return _clause_breaks(text, (*(match.span() for match in _NUMBER.finditer(text)), *_legal_reference_ranges(text)))
+
+
 def _has_clause_break(text: str, left: int, right: int) -> bool:
     start, end = sorted((left, right))
-    excluded_ranges = tuple(match.span() for match in _NUMBER.finditer(text)) + _legal_reference_ranges(text)
-    return any(
-        not any(
-            match.start() < excluded_end and excluded_start < match.end()
-            for excluded_start, excluded_end in excluded_ranges
-        )
-        for match in _CLAUSE_BREAK.finditer(text, start, end)
-    )
+    return _break_between(_clause_breaks_outside_numbers(text), start, end)
 
 
 def _same_clause(text: str, left: int, right: int) -> bool:
