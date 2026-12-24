@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import math
-import struct
 import tempfile
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from src.audio_prepare import (
     CAPTURE_TIME_MP3,
@@ -35,6 +37,146 @@ _MAX_PARTS = 100_000
 _SILENCE_RADIUS_MS = 4_000
 _SILENCE_SAMPLE_RATE = 8_000
 _TIMESTAMP_TOLERANCE_MS = 250
+_MP3_PART_COPY_BYTE_MARGIN = 4_096
+_MP3_PART_COPY_DURATION_MARGIN_MS = 250
+_MPEG_V1_L3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MPEG_V2_L3_BITRATES = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MPEG_SAMPLE_RATES = {
+    3: (44_100, 48_000, 32_000, 0),  # MPEG 1
+    2: (22_050, 24_000, 16_000, 0),  # MPEG 2
+    0: (11_025, 12_000, 8_000, 0),  # MPEG 2.5
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Mp3FrameIndex:
+    """Exact MPEG Layer III frame table for fast planning and part verification."""
+
+    cum_samples: list[int]
+    byte_offsets: list[int]
+    sample_rate: int
+    channels: int
+    byte_length: int
+    has_id3_metadata: bool
+
+    @property
+    def duration_ms(self) -> int:
+        return max(1, round(self.cum_samples[-1] * 1000 / self.sample_rate))
+
+    def to_probe(self) -> ProbedAudioInput:
+        return ProbedAudioInput(
+            audio_format=AudioInputFormat.MP3,
+            container_name="mp3",
+            codec_name="mp3",
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+            duration_ms=self.duration_ms,
+            byte_length=self.byte_length,
+            has_id3_metadata=self.has_id3_metadata,
+        )
+
+    def window_estimate(self, start_ms: int, end_ms: int) -> tuple[int, int]:
+        start_sample = max(0, start_ms * self.sample_rate // 1000)
+        end_sample = max(start_sample, end_ms * self.sample_rate // 1000)
+        last = len(self.cum_samples) - 1
+        left = min(last, bisect.bisect_left(self.cum_samples, start_sample))
+        if left > 0 and self.cum_samples[left] > start_sample:
+            left -= 1
+        right = min(last, bisect.bisect_right(self.cum_samples, end_sample))
+        est_bytes = max(0, self.byte_offsets[right] - self.byte_offsets[left])
+        est_samples = max(0, self.cum_samples[right] - self.cum_samples[left])
+        est_duration_ms = max(1, round(est_samples * 1000 / self.sample_rate)) if est_samples else 0
+        return est_bytes, est_duration_ms
+
+
+def _scan_mp3_frames(path: Path) -> _Mp3FrameIndex | None:
+    """Parse a clean MPEG Layer III file strictly; return ``None`` on any anomaly."""
+    if path.suffix.lower() != ".mp3" or not path.is_file():
+        return None
+    data = path.read_bytes()
+    total_bytes = len(data)
+    if total_bytes < 4:
+        return None
+    pos = 0
+    has_id3 = False
+    if data[:3] == b"ID3" and total_bytes >= 10:
+        b6, b7, b8, b9 = data[6], data[7], data[8], data[9]
+        if (b6 | b7 | b8 | b9) & 0x80:
+            return None
+        tag_size = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9
+        pos = 10 + tag_size + (10 if data[5] & 0x10 else 0)
+        has_id3 = True
+    end = (
+        total_bytes - 128
+        if total_bytes >= 128 and data[total_bytes - 128 : total_bytes - 125] == b"TAG"
+        else total_bytes
+    )
+    if pos >= end:
+        return None
+    cum_samples = [0]
+    byte_offsets = [pos]
+    first_sr = 0
+    first_ch = 0
+    frames = 0
+    while pos + 4 <= end:
+        b0 = data[pos]
+        b1 = data[pos + 1]
+        if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
+            return None
+        version = (b1 >> 3) & 0x03
+        layer = (b1 >> 1) & 0x03
+        if version == 1 or layer != 1:
+            return None
+        b2 = data[pos + 2]
+        bitrate_idx = (b2 >> 4) & 0x0F
+        rate_idx = (b2 >> 2) & 0x03
+        padding = (b2 >> 1) & 0x01
+        if bitrate_idx == 0 or bitrate_idx == 15 or rate_idx == 3:
+            return None
+        sample_rate = _MPEG_SAMPLE_RATES[version][rate_idx]
+        if version == 3:
+            bitrate = _MPEG_V1_L3_BITRATES[bitrate_idx] * 1000
+            samples_per_frame = 1152
+            frame_size = (144 * bitrate) // sample_rate + padding
+        else:
+            bitrate = _MPEG_V2_L3_BITRATES[bitrate_idx] * 1000
+            samples_per_frame = 576
+            frame_size = (72 * bitrate) // sample_rate + padding
+        if frame_size < 4 or pos + frame_size > end:
+            return None
+        if frames == 0:
+            first_sr = sample_rate
+            first_ch = 1 if ((data[pos + 3] >> 6) & 0x03) == 3 else 2
+            if pos + 40 <= pos + frame_size and data[pos + 36 : pos + 40] == b"VBRI":
+                return None
+            xing_offset = pos + 4 + ((17 if first_ch == 1 else 32) if version == 3 else (9 if first_ch == 1 else 17))
+            if xing_offset + 4 <= pos + frame_size and data[xing_offset : xing_offset + 4] in (b"Xing", b"Info"):
+                pos += frame_size
+                byte_offsets[0] = pos
+                frames += 1
+                continue
+        elif sample_rate != first_sr:
+            return None
+        cum_samples.append(cum_samples[-1] + samples_per_frame)
+        pos += frame_size
+        byte_offsets.append(pos)
+        frames += 1
+    if pos != end or cum_samples[-1] <= 0 or first_sr <= 0:
+        return None
+    return _Mp3FrameIndex(
+        cum_samples=cum_samples,
+        byte_offsets=byte_offsets,
+        sample_rate=first_sr,
+        channels=first_ch,
+        byte_length=total_bytes,
+        has_id3_metadata=has_id3,
+    )
+
+
+def _probe_copied_mp3_part(target: Path) -> ProbedAudioInput:
+    """Verify a freshly copied MP3 part via strict MPEG frame scan, falling back to ffprobe."""
+    scanned = _scan_mp3_frames(target)
+    return scanned.to_probe() if scanned is not None else probe_audio_input_file(target)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,14 +406,19 @@ async def _silence_cut(ffmpeg: str, source: Path, candidate_ms: int, minimum_ms:
         return candidate_ms
     if returncode or not pcm:
         return candidate_ms
-    frame_bytes = _SILENCE_SAMPLE_RATE * 2 // 50
+    frame_samples = _SILENCE_SAMPLE_RATE // 50
+    frame_bytes = frame_samples * 2
+    frame_count = len(pcm) // frame_bytes
+    if frame_count <= 0:
+        return candidate_ms
+    samples = np.frombuffer(pcm[: frame_count * frame_bytes], dtype="<i2").reshape(frame_count, frame_samples)
+    energies = np.sum(samples.astype(np.int64) ** 2, axis=1)
+    threshold = frame_samples * 327**2
+    silent_flags = energies <= threshold
     silent_start: int | None = None
     candidates: list[int] = []
-    for frame in range(len(pcm) // frame_bytes + 1):
-        data = pcm[frame * frame_bytes : (frame + 1) * frame_bytes]
-        silent = len(data) == frame_bytes and sum(sample[0] ** 2 for sample in struct.iter_unpack("<h", data)) <= (
-            frame_bytes // 2 * 327**2
-        )
+    for frame in range(frame_count + 1):
+        silent = bool(silent_flags[frame]) if frame < frame_count else False
         if silent and silent_start is None:
             silent_start = frame
         if not silent and silent_start is not None:
@@ -371,6 +518,7 @@ async def _plan_windows(
     overlap_ms: int,
     max_audio_bytes: int,
     max_duration_ms: int | None,
+    frame_index: _Mp3FrameIndex | None = None,
 ) -> tuple[AudioPartWindow, ...]:
     windows: list[AudioPartWindow] = []
     start_ms = 0
@@ -388,9 +536,25 @@ async def _plan_windows(
             )
         for _ in range(32):
             part = _window(start_ms, end_ms, duration_ms, overlap_ms)
+            if frame_index is not None:
+                est_bytes, est_duration_ms = frame_index.window_estimate(part.start_ms, part.end_ms)
+                if (
+                    est_bytes > 0
+                    and est_bytes + _MP3_PART_COPY_BYTE_MARGIN <= max_audio_bytes
+                    and (
+                        max_duration_ms is None
+                        or (
+                            est_duration_ms > 0
+                            and est_duration_ms + _MP3_PART_COPY_DURATION_MARGIN_MS <= max_duration_ms
+                        )
+                    )
+                ):
+                    windows.append(part)
+                    start_ms = end_ms
+                    break
             try:
                 await _run_part_command(_copy_command(ffmpeg, source, target, part), target)
-                probe = await to_thread_cancellation_barrier(probe_audio_input_file, target)
+                probe = await to_thread_cancellation_barrier(_probe_copied_mp3_part, target)
                 _check_probe(probe, max_duration_ms=max_duration_ms)
                 if _fits(probe, max_audio_bytes, max_duration_ms) and target.stat().st_size <= max_audio_bytes:
                     windows.append(part)
@@ -456,6 +620,7 @@ async def plan_mp3_audio_parts(
             target_duration = min(target_duration, max(1, max_duration_ms - _FRAME_MARGIN_MS))
         overlap_ms = min(MP3_PART_OVERLAP_MS, target_duration // 4)
         ffmpeg = require_media_tool("ffmpeg")
+        frame_index = await to_thread_cancellation_barrier(_scan_mp3_frames, source)
         with tempfile.TemporaryDirectory(prefix="scriber-mp3-parts-plan-") as directory:
             while True:
                 try:
@@ -468,6 +633,7 @@ async def plan_mp3_audio_parts(
                         overlap_ms=overlap_ms,
                         max_audio_bytes=max_audio_bytes,
                         max_duration_ms=max_duration_ms,
+                        frame_index=frame_index,
                     )
                     break
                 except _OverlapTooLarge:
@@ -509,7 +675,7 @@ async def _parts(
                 if _source_stamp(source) != stamp:
                     raise ProviderAudioPreparationError("The audio source changed while preparing its parts.")
                 await _run_part_command(_copy_command(ffmpeg, source, target, part), target)
-                probe = await to_thread_cancellation_barrier(probe_audio_input_file, target)
+                probe = await to_thread_cancellation_barrier(_probe_copied_mp3_part, target)
                 _check_probe(probe, max_duration_ms=manifest.max_duration_ms)
                 if (
                     not _fits(probe, manifest.max_audio_bytes, manifest.max_duration_ms)

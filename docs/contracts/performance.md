@@ -65,9 +65,7 @@ Already implemented and should not be regressed:
 - Cached VAD/analyzer setup. Keep `SileroVADAnalyzer`, `LocalSmartTurnAnalyzerV3`,
   and `onnxruntime` lazy in `src/pipeline.py` so cloud-only live dictation and
   Always-On warmup do not load ONNX Runtime or wake the discrete GPU unless VAD,
-  Smart Turn, local ASR, or Voice Library is actually requested. Set
-  `OPENBLAS_NUM_THREADS=1` before importing Pipecat/NumPy so non-noblas source
-  runs do not spawn a multi-core OpenBLAS thread pool.
+  Smart Turn, local ASR, or Voice Library is actually requested.
 - Live Mic admission looks up the single open Meeting through the existing
   partial unique index. Keep this query independent of finished history size.
 - Live Mic teardown shuts down session VAD executors and breaks processor links.
@@ -264,7 +262,10 @@ Already implemented and should not be regressed:
 - Provider-aware file preparation preserves allowed compressed originals,
   prefers MP3 for new batch encodes, and records its exact
   format/capability decision before upload; generated derivatives are cleaned
-  without becoming canonical source evidence.
+  without becoming canonical source evidence. Long-MP3 part planning scans
+  clean MPEG Layer III frames to bound candidate windows and verify copied
+  parts without spawning per-part ffprobe or throwaway copies, failing closed
+  to FFmpeg/ffprobe near limits or on any non-standard frame.
 - CORS origin decision cache.
 - Primary-tab code for Live Mic, Meetings, YouTube, File, Podcasts and Settings loads eagerly
   in the local WebView. Do not restore route-level Suspense blanks for these
