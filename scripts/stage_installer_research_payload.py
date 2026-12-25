@@ -1,4 +1,4 @@
-"""Create the exact, allowlisted payload tree consumed by the NSIS size evaluator."""
+"""Create the exact, allowlisted payload tree for a Python runtime experiment."""
 
 from __future__ import annotations
 
@@ -70,7 +70,7 @@ def stage_payload(
     notices = _resolve_plain(notices, label="THIRD_PARTY_NOTICES.md", directory=False)
     output = Path(output.absolute())
     if output.exists():
-        raise StagingError("output already exists; use a fresh research build root")
+        raise StagingError("output already exists; use a fresh experiment root")
     if output == release_root or release_root in output.parents:
         raise StagingError("output must stay outside the Cargo release tree")
     _validate_plain_tree(release_root / "backend", label="backend payload")

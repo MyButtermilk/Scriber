@@ -109,16 +109,8 @@ Convert-ToPathRedactedBuildMetadataValue -Value $payload |
     }
 
 
-def test_research_builds_remove_volatile_packaged_sidecar_metadata() -> None:
+def test_media_validation_output_stays_out_of_the_copied_tool_list() -> None:
     sidecar = (REPO_ROOT / "scripts" / "build_tauri_backend_sidecar.ps1").read_text(encoding="utf-8")
-    windows_build = (REPO_ROOT / "scripts" / "build_windows.ps1").read_text(encoding="utf-8")
 
-    assert "[switch]$DeterministicResearchMetadata" in sidecar
-    assert '"1970-01-01T00:00:00.0000000Z"' in sidecar
-    assert "$metadataTotalDurationMs = [int64]0" in sidecar
-    assert "$metadataPhases = @()" in sidecar
-    assert '"cacheKey", "sha256", "length"' in sidecar
-    assert '"--deterministic-research-metadata"' in sidecar
     assert "$null = Invoke-ScriberFfmpegFixtureSmoke" in sidecar
     assert "$null = Invoke-ScriberFfmpegProfileManifest" in sidecar
-    assert '"-DeterministicResearchMetadata"' in windows_build

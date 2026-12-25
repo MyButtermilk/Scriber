@@ -72,7 +72,7 @@ moves to Pipecat 1.14: it adds the `loudness` and `sentencex` runtimes and
 `pipecat.utils.types`, and drops the local `pyloudnorm` compatibility package.
 Contract revision 5 introduced Pipecat's canonical `PipelineWorker` and `WorkerRunner` modules and
 freezes the `audioop-lts` PCM RMS runtime, while preserving the revision-4
-bounded installer-research YouTube holdout probe and revision-3
+bounded YouTube holdout probe and revision-3
 `pipecat.transports.base_input` addition. Changing that revision invalidates the
 stable runtime cache instead of reusing an incomplete packaged interpreter.
 Revision 8 additionally binds the RSS parser's standard-library dependencies

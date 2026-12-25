@@ -138,8 +138,8 @@ scripts\project-python.cmd -m ruff format --check src tests scripts
 scripts\project-python.cmd -m mypy src\api src\core src\runtime src\data
 ```
 
-The local suite launcher also runs the full Python checks in the Windows build,
-installer-size packet and meeting evidence scripts. With pytest-xdist installed
+The local suite launcher also runs the full Python checks in the Windows build
+and meeting evidence scripts. With pytest-xdist installed
 it uses `-n 4 --dist loadfile` for the whole suite or at least four paths.
 Use `--serial` to opt out. Smaller selections, explicitly enabled Windows
 hardware probes and environments without xdist default to a single process.
@@ -843,7 +843,7 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   `pipecat.utils.types`, no local `pyloudnorm`); revision 5 replaced Pipecat's deprecated task/runner aliases
   with the canonical `pipecat.pipeline.worker` and `pipecat.workers.runner`
   modules and includes the `audioop-lts` PCM RMS runtime, while preserving the
-  revision-4 bounded installer-research YouTube holdout probe and revision-3
+  revision-4 bounded YouTube holdout probe and revision-3
   `pipecat.transports.base_input` boundary.
 - Runtime contract revision 11 adds the pinned `truststore` package for Podcast
   HTTPS. Both source and frozen import gates reject a missing package; the
@@ -1750,9 +1750,9 @@ them. Caption coverage must verify manual caption priority over automatic
 tracks, original-language preference, markup removal, audio fallback, and the
 no-audio/no-provider fast path.
 
-The focused non-protected product gate runs all six public YouTube route
-families through the candidate's frozen backend without changing the immutable
-installer-size comparison inputs:
+The focused product gate runs all six public YouTube route families through the
+candidate's frozen backend. Its cases come from
+`scripts/perf/profiles/installer-size/youtube-holdouts.json`:
 
 ```powershell
 scripts\project-python.cmd scripts\smoke_quickjs_youtube_runtime.py `
@@ -1763,8 +1763,7 @@ scripts\project-python.cmd scripts\smoke_quickjs_youtube_runtime.py `
 
 It requires a cold sequential probe, exact wrapper/engine/manifest identities,
 bounded output and deadlines, process-tree cleanup, and input immutability. Its
-evidence is intentionally redacted and is a product smoke, not a replacement
-for the protected paired AutoResearch validator.
+evidence is intentionally redacted.
 
 The standard QuickJS runtime builder downloads the exact wrapper recorded in
 `packaging/quickjs-youtube-runtime-lock-v1.json` from the dedicated
