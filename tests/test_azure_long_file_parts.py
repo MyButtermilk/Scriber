@@ -15,9 +15,12 @@ from src.runtime.media_tools import find_media_tool
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.transcript_artifacts import freeze_provider_route
 
+pytestmark = pytest.mark.usefixtures("ffprobe_once_per_content")
 
-@pytest.fixture
-def mp3_recording(tmp_path):
+
+@pytest.fixture(scope="module")
+def encoded_mp3(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("azure-mp3")
     ffmpeg = find_media_tool("ffmpeg")
     if not ffmpeg or not find_media_tool("ffprobe"):
         pytest.skip("FFmpeg and ffprobe are unavailable")
@@ -35,6 +38,13 @@ def mp3_recording(tmp_path):
         timeout=30,
         **hidden_subprocess_kwargs(),
     )
+    return target.read_bytes()
+
+
+@pytest.fixture
+def mp3_recording(tmp_path, encoded_mp3):
+    target = tmp_path / "source.mp3"
+    target.write_bytes(encoded_mp3)
     return target
 
 
@@ -202,8 +212,9 @@ async def test_azure_text_only_parts_keep_text_and_report_missing_word_timing(mo
     assert mp3_recording.exists()
 
 
-@pytest.fixture(params=[AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC])
-def frozen_prepared_recording(tmp_path, request):
+@pytest.fixture(scope="module", params=[AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC])
+def encoded_frozen_recording(tmp_path_factory, request):
+    tmp_path = tmp_path_factory.mktemp("azure-frozen")
     if not find_media_tool("ffprobe"):
         pytest.skip("ffprobe is unavailable")
     source = tmp_path / "frozen.wav"
@@ -226,7 +237,14 @@ def frozen_prepared_recording(tmp_path, request):
             **hidden_subprocess_kwargs(),
         )
         source = target
-    probe = probe_audio_input_file(source)
+    return audio_format, source.name, source.read_bytes(), probe_audio_input_file(source)
+
+
+@pytest.fixture
+def frozen_prepared_recording(tmp_path, encoded_frozen_recording):
+    audio_format, name, content, probe = encoded_frozen_recording
+    source = tmp_path / name
+    source.write_bytes(content)
     route = freeze_provider_route(
         workload="file", provider="azure_mai", audio_input_format=audio_format
     ).execution_route()

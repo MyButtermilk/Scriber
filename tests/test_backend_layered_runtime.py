@@ -63,18 +63,28 @@ def _write_runtime_manifest(runtime_root: Path, executable: Path) -> dict[str, o
     return manifest
 
 
-def _layered_runtime(tmp_path: Path, *, app_runtime_key: str = RUNTIME_KEY) -> tuple[Path, Path, dict[str, object]]:
-    runtime_root = tmp_path / "scriber-backend"
+@pytest.fixture(scope="module")
+def staged_runtime(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, dict[str, object]]:
+    runtime_root = tmp_path_factory.mktemp("layered") / "scriber-backend"
     runtime_root.mkdir()
     executable = runtime_root / "scriber-backend.exe"
     executable.write_bytes(b"stable-frozen-runtime")
     runtime_manifest = _write_runtime_manifest(runtime_root, executable)
-    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=app_runtime_key)
+    stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=RUNTIME_KEY)
     return runtime_root, executable, runtime_manifest
 
 
-def test_application_layer_is_physical_complete_and_bound_to_runtime(tmp_path: Path) -> None:
-    runtime_root, executable, expected_runtime = _layered_runtime(tmp_path)
+@pytest.fixture
+def layered_runtime(staged_runtime):
+    """Share one staged layer. Tests may change web_api.py or add gemini_transcribe.py."""
+    yield staged_runtime
+    source = staged_runtime[0] / "app" / "src"
+    (source / "web_api.py").write_bytes((REPO_ROOT / "src" / "web_api.py").read_bytes())
+    (source / "gemini_transcribe.py").unlink(missing_ok=True)
+
+
+def test_application_layer_is_physical_complete_and_bound_to_runtime(layered_runtime) -> None:
+    runtime_root, executable, expected_runtime = layered_runtime
 
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
     app_manifest = validate_application_layer(runtime_root, runtime_manifest)
@@ -88,8 +98,10 @@ def test_application_layer_is_physical_complete_and_bound_to_runtime(tmp_path: P
     assert not any(path.suffix in {".pyc", ".pyo"} for path in (runtime_root / "app").rglob("*"))
 
 
-def test_nsis_overlay_removes_retired_application_module_before_runtime_validation(tmp_path: Path) -> None:
-    runtime_root, _, runtime_manifest = _layered_runtime(tmp_path)
+def test_nsis_overlay_removes_retired_application_module_before_runtime_validation(
+    tmp_path: Path, layered_runtime
+) -> None:
+    runtime_root, _, runtime_manifest = layered_runtime
     retired = runtime_root / "app" / "src" / "gemini_transcribe.py"
     retired.write_text("# Legacy v0.5.98 application module\n", encoding="utf-8")
     sentinel = tmp_path / "user-data.txt"
@@ -107,8 +119,8 @@ def test_nsis_overlay_removes_retired_application_module_before_runtime_validati
     assert sentinel.read_text(encoding="utf-8") == "preserved"
 
 
-def test_application_layer_rejects_tampering(tmp_path: Path) -> None:
-    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+def test_application_layer_rejects_tampering(layered_runtime) -> None:
+    runtime_root, executable, _runtime_manifest = layered_runtime
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
     web_api = runtime_root / "app" / "src" / "web_api.py"
     web_api.write_text(web_api.read_text(encoding="utf-8") + "\n# tampered\n", encoding="utf-8")
@@ -117,12 +129,11 @@ def test_application_layer_rejects_tampering(tmp_path: Path) -> None:
         validate_application_layer(runtime_root, runtime_manifest)
 
 
-def test_application_layer_rejects_another_runtime_generation(tmp_path: Path) -> None:
-    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path, app_runtime_key="b" * 64)
-    runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
+def test_application_layer_rejects_another_runtime_generation(layered_runtime) -> None:
+    runtime_root, _executable, runtime_manifest = layered_runtime
 
     with pytest.raises(LayerValidationError, match="do not match"):
-        validate_application_layer(runtime_root, runtime_manifest)
+        validate_application_layer(runtime_root, {**runtime_manifest, "cacheKey": "b" * 64})
 
 
 def test_physical_application_import_check_is_repeatable_without_bytecode(
@@ -132,14 +143,30 @@ def test_physical_application_import_check_is_repeatable_without_bytecode(
     runtime_root.mkdir()
     _write_runtime_manifest(runtime_root, Path(sys.executable))
     stage_application_layer(REPO_ROOT, runtime_root, runtime_cache_key=RUNTIME_KEY)
-    command = (
-        "import sys; from pathlib import Path; "
-        "from backend_runtime.launcher import launch_application; "
-        "sys.argv=['scriber-backend','--runtime-import-check']; "
-        "raise SystemExit(launch_application(Path(sys.argv_orig[1])))"
-    )
-    # Keep the runtime root out of the application argv that backend_worker sees.
-    command = command.replace("import sys;", "import sys; sys.argv_orig=list(sys.argv);")
+    # Installed packages keep their own bytecode. Without this, the empty cache
+    # below recompiles all of site-packages, which takes most of a minute.
+    command = """
+import importlib._bootstrap_external as loader, sys
+from pathlib import Path
+from backend_runtime.launcher import launch_application
+
+runtime_root = Path(sys.argv[1])
+application = str(runtime_root.resolve() / "app").casefold()
+redirected = loader.cache_from_source
+
+def cache_from_source(path, *args, **kwargs):
+    if str(path).casefold().startswith(application):
+        return redirected(path, *args, **kwargs)
+    prefix, sys.pycache_prefix = sys.pycache_prefix, None
+    try:
+        return redirected(path, *args, **kwargs)
+    finally:
+        sys.pycache_prefix = prefix
+
+loader.cache_from_source = cache_from_source
+sys.argv = ["scriber-backend", "--runtime-import-check"]
+raise SystemExit(launch_application(runtime_root))
+"""
     env = os.environ.copy()
     env.pop("PYTHONDONTWRITEBYTECODE", None)
     data_dir = tmp_path / "data"
@@ -383,12 +410,13 @@ def test_backend_runtime_has_no_nltk_punkt_build_inputs() -> None:
     for text in (builder, cache_script, spec):
         assert "nltk" not in text.lower()
         assert "punkt" not in text.lower()
+    assert '"sentencex",' in spec
     assert not (REPO_ROOT / "packaging" / "nltk-punkt-tab-lock-v1.json").exists()
     assert not (REPO_ROOT / "scripts" / "prepare_nltk_punkt_data.py").exists()
 
 
-def test_application_layer_rejects_same_length_tampering_in_parallel_hash_pass(tmp_path: Path) -> None:
-    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+def test_application_layer_rejects_same_length_tampering_in_parallel_hash_pass(layered_runtime) -> None:
+    runtime_root, executable, _runtime_manifest = layered_runtime
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
     target = runtime_root / "app" / "src" / "web_api.py"
     original = target.read_bytes()
@@ -400,8 +428,8 @@ def test_application_layer_rejects_same_length_tampering_in_parallel_hash_pass(t
         validate_application_layer(runtime_root, runtime_manifest)
 
 
-def test_application_layer_rejects_missing_file_in_scandir_validation(tmp_path: Path) -> None:
-    runtime_root, executable, _runtime_manifest = _layered_runtime(tmp_path)
+def test_application_layer_rejects_missing_file_in_scandir_validation(layered_runtime) -> None:
+    runtime_root, executable, _runtime_manifest = layered_runtime
     runtime_manifest = validate_runtime_layer(runtime_root, executable_path=executable)
     (runtime_root / "app" / "src" / "web_api.py").unlink()
 
