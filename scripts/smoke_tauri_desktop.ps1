@@ -755,19 +755,6 @@ function Convert-AudioDiagnosticsSummary {
     }
 }
 
-function Get-ProcessTotalCpuSeconds {
-    param([int[]]$ProcessIds)
-
-    $cpuByPid = @{}
-    foreach ($processId in $ProcessIds) {
-        $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
-        if ($process) {
-            $cpuByPid[[int]$processId] = [double]$process.TotalProcessorTime.TotalSeconds
-        }
-    }
-    return $cpuByPid
-}
-
 function Get-ScriberProcessRole {
     param(
         [int]$ProcessId,
