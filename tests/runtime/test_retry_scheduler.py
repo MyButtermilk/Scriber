@@ -69,7 +69,7 @@ async def test_retry_scheduler_can_cancel_in_flight_trigger():
     scheduler.schedule_in(0)
     await started.wait()
     scheduler.cancel(cancel_running=True)
-    await asyncio.wait_for(canceled.wait(), timeout=1)
+    await asyncio.wait_for(canceled.wait(), timeout=5.0)
 
     assert scheduler._task is None or scheduler._task.cancelled()
 

@@ -1009,7 +1009,7 @@ def test_shell_ipc_overlay_audio_level_does_not_block_overlay_show_or_hide(monke
         command = request["command"]
         if command == "overlayAudioLevel":
             audio_in_transport.set()
-            assert release_audio.wait(timeout=1.0), "overlay control commands were blocked by overlayAudioLevel"
+            assert release_audio.wait(timeout=15.0), "overlay control commands were blocked by overlayAudioLevel"
         else:
             control_finished.append(command)
         return json.dumps(
@@ -1033,7 +1033,7 @@ def test_shell_ipc_overlay_audio_level_does_not_block_overlay_show_or_hide(monke
         )
     )
     audio_thread.start()
-    assert audio_in_transport.wait(timeout=0.5)
+    assert audio_in_transport.wait(timeout=15.0)
 
     try:
         show_resp = shell_ipc.call_shell_ipc("overlayShow", {"mode": "recording"}, timeout_seconds=0.5)

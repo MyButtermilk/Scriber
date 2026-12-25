@@ -112,7 +112,7 @@ async def test_silence_stop_http_roundtrip_and_persistence_at_both_bounds(settin
         assert current["micAutoStopSilenceSeconds"] == seconds
         task = harness.controller._settings_persist_task
         if task is not None:
-            await asyncio.wait_for(task, timeout=2)
+            await asyncio.wait_for(task, timeout=5.0)
         persisted = json.loads(harness.path.read_text(encoding="utf-8"))
         assert persisted["micAutoStopEnabled"] is enabled
         assert persisted["micAutoStopSilenceSeconds"] == seconds

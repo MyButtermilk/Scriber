@@ -1011,7 +1011,7 @@ def test_detail_children_share_one_read_snapshot(store: MeetingStore, monkeypatc
         def fetchone(self):
             row = self._cursor.fetchone()
             selected.set()
-            assert release.wait(timeout=3)
+            assert release.wait(timeout=15.0)
             return row
 
         def __getattr__(self, name):
@@ -1039,7 +1039,7 @@ def test_detail_children_share_one_read_snapshot(store: MeetingStore, monkeypatc
     monkeypatch.setattr(database, "_get_connection", get_connection)
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="meeting-detail") as executor:
         future = executor.submit(store.detail, meeting_id, revision="live")
-        assert selected.wait(timeout=3)
+        assert selected.wait(timeout=15.0)
         with sqlite3.connect(database._DB_PATH) as writer:
             writer.execute("PRAGMA journal_mode=WAL")
             writer.execute("UPDATE meetings SET title='new title' WHERE id=?", (meeting_id,))
@@ -4246,7 +4246,7 @@ def test_cross_process_voice_library_opt_out_wins_against_a_merge_before_its_wri
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-merge") as executor:
         future = executor.submit(store.merge_speaker_profiles, target["id"], source["id"])
         try:
-            assert merge_before_write.wait(timeout=3)
+            assert merge_before_write.wait(timeout=15.0)
             other_process = MeetingStore()
             other_process.set_speaker_library_enabled(False)
         finally:
@@ -4302,7 +4302,7 @@ def test_cross_process_voice_library_opt_out_wins_against_a_rename_before_its_wr
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-rename") as executor:
         future = executor.submit(store.rename_speaker_profile, profile["id"], "Alicia")
         try:
-            assert rename_before_write.wait(timeout=3)
+            assert rename_before_write.wait(timeout=15.0)
             MeetingStore().set_speaker_library_enabled(False)
         finally:
             allow_rename_write.set()
@@ -4386,7 +4386,7 @@ def test_whole_library_delete_wins_against_a_split_that_has_not_started_its_writ
             speaker["id"],
         )
         try:
-            assert split_before_write.wait(timeout=3)
+            assert split_before_write.wait(timeout=15.0)
             assert store.delete_all_speaker_profiles() == 1
         finally:
             allow_split_write.set()

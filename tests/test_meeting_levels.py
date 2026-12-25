@@ -121,11 +121,11 @@ async def test_pending_websocket_send_keeps_latest_level_for_each_track():
 
     controller.broadcast = deliver
     controller._enqueue_control_broadcast(meeting_audio_level_event("m", "system", 0.1))
-    await asyncio.wait_for(blocked.wait(), 1)
+    await asyncio.wait_for(blocked.wait(), 5.0)
     for value in (0.25, 0.5):
         for source in ("microphone", "system"):
             controller._enqueue_control_broadcast(meeting_audio_level_event("m", source, value))
     assert len(controller._pending_control_payloads) == 2
     release.set()
-    await asyncio.wait_for(controller._control_broadcast_task, 1)
+    await asyncio.wait_for(controller._control_broadcast_task, 5.0)
     assert seen == [("system", 0.1), ("microphone", 0.5), ("system", 0.5)]

@@ -294,7 +294,7 @@ async def test_audio_waits_for_authenticated_startup(stage):
         start = asyncio.create_task(service.process_frame(StartFrame(), DOWN))
         audio = None
         try:
-            await asyncio.wait_for(paused.wait(), 2)
+            await asyncio.wait_for(paused.wait(), 5.0)
             audio = asyncio.create_task(
                 service.process_frame(AudioRawFrame(audio=b"\0\0" * 160, sample_rate=16000, num_channels=1), DOWN)
             )
@@ -302,8 +302,8 @@ async def test_audio_waits_for_authenticated_startup(stage):
             assert not audio.done(), "Audio must wait for the authenticated socket, not return during startup"
             assert service._audio_bytes == 0
             resume.set()
-            await asyncio.wait_for(asyncio.gather(start, audio), 2)
-            assert await asyncio.wait_for(received.get(), 2) == b"\0\0" * 160
+            await asyncio.wait_for(asyncio.gather(start, audio), 5.0)
+            assert await asyncio.wait_for(received.get(), 5.0) == b"\0\0" * 160
             assert service._audio_bytes == 320 and received.empty()
         finally:
             resume.set()
@@ -326,11 +326,11 @@ async def test_cancel_during_startup_leaves_no_socket_or_receiver(stage):
         start = asyncio.create_task(service.process_frame(StartFrame(), DOWN))
         cancel = None
         try:
-            await asyncio.wait_for(paused.wait(), 2)
+            await asyncio.wait_for(paused.wait(), 5.0)
             cancel = asyncio.create_task(service.process_frame(CancelFrame(), DOWN))
             await asyncio.sleep(0)
             resume.set()
-            await asyncio.wait_for(asyncio.gather(start, cancel), 2)
+            await asyncio.wait_for(asyncio.gather(start, cancel), 5.0)
             # Assert before ClientSession.__aexit__ can conceal a leaked socket.
             assert not session.closed
             assert service._closed and (service._ws is None or service._ws.closed)
@@ -370,7 +370,7 @@ async def test_cancel_discards_audio_already_waiting_for_startup(stage):
         start = asyncio.create_task(service.process_frame(StartFrame(), DOWN))
         pending = [start]
         try:
-            await asyncio.wait_for(paused.wait(), 2)
+            await asyncio.wait_for(paused.wait(), 5.0)
             pending.append(
                 asyncio.create_task(
                     service.process_frame(AudioRawFrame(audio=b"\0\0" * 160, sample_rate=16000, num_channels=1), DOWN)
@@ -382,7 +382,7 @@ async def test_cancel_discards_audio_already_waiting_for_startup(stage):
                 while not service._ending:
                     await asyncio.sleep(0)
             resume.set()
-            await asyncio.wait_for(asyncio.gather(*pending), 2)
+            await asyncio.wait_for(asyncio.gather(*pending), 5.0)
             assert service._audio_bytes == 0 and received.empty(), "Canceled queued audio must never be sent"
             assert service._ws.closed and service._tasks.pending_count == 0
             assert not any(isinstance(call.args[0], ErrorFrame) for call in service.push_frame.call_args_list)

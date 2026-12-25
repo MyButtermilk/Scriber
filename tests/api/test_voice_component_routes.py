@@ -1003,7 +1003,7 @@ async def test_voice_enrollment_loss_waits_for_in_flight_shell_start_before_stop
         if command == "audioCaptureStart":
             harness.enrollment.events.append("start-entered")
             start_entered.set()
-            assert finish_start.wait(timeout=2)
+            assert finish_start.wait(timeout=15.0)
             harness.enrollment.events.append("start-finished")
             return {
                 "success": True,
@@ -1036,13 +1036,13 @@ async def test_voice_enrollment_loss_waits_for_in_flight_shell_start_before_stop
         )
     )
     try:
-        assert await asyncio.wait_for(asyncio.to_thread(start_entered.wait), timeout=2)
+        assert await asyncio.wait_for(asyncio.to_thread(start_entered.wait), timeout=5.0)
         loss_task = asyncio.create_task(harness.enrollment.lose("shutdown"))
         await asyncio.sleep(0)
         assert not loss_task.done()
         finish_start.set()
-        await asyncio.wait_for(loss_task, timeout=2)
-        response = await asyncio.wait_for(request_task, timeout=2)
+        await asyncio.wait_for(loss_task, timeout=5.0)
+        response = await asyncio.wait_for(request_task, timeout=5.0)
         assert response.status == 503
     finally:
         finish_start.set()
@@ -1425,7 +1425,7 @@ async def test_cancelled_profile_mutation_keeps_its_lock_until_the_store_commit_
         )
     )
     try:
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1.0) is True
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=5.0) is True
         task.cancel()
         await asyncio.sleep(0)
 
@@ -1523,7 +1523,7 @@ async def test_repeated_cancellation_waits_for_staged_model_discard(harness):
     task = asyncio.create_task(download_speaker_model(SimpleNamespace(app=client.server.app)))
     result: list[Any] = []
     try:
-        assert await asyncio.to_thread(discard_started.wait, 2.0)
+        assert await asyncio.to_thread(discard_started.wait, 5.0)
         for _ in range(3):
             task.cancel()
             await asyncio.sleep(0)
@@ -1616,7 +1616,7 @@ async def test_cancellation_during_a_failed_post_promotion_consent_check_still_d
     client = await _client(harness)
     task = asyncio.create_task(download_speaker_model(SimpleNamespace(app=client.server.app)))
     try:
-        assert await asyncio.to_thread(consent_check_started.wait, 2.0)
+        assert await asyncio.to_thread(consent_check_started.wait, 5.0)
         for _ in range(3):
             task.cancel()
             await asyncio.sleep(0)

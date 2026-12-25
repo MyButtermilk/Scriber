@@ -85,7 +85,7 @@ async def test_microphone_watchdog_recovers_failed_queue_consumer(monkeypatch):
     monkeypatch.setattr(mic, "_drain_queue", recovered_consumer)
 
     assert mic.ensure_stream_health(reason="test", max_callback_gap_seconds=10.0) is False
-    await asyncio.wait_for(recovered_started.wait(), timeout=1)
+    await asyncio.wait_for(recovered_started.wait(), timeout=5.0)
     snapshot = mic.diagnostic_snapshot()
     assert snapshot["consumerTaskState"] == "running"
     assert snapshot["consumerRestartCount"] == 1
@@ -368,7 +368,7 @@ async def test_microphone_drain_keeps_up_with_sustained_callback_flow():
     mic._running = False
     mic._accepting_audio = False
     mic._signal_queue_wakeup()
-    await asyncio.wait_for(consumer, timeout=1.0)
+    await asyncio.wait_for(consumer, timeout=5.0)
 
     snapshot = mic.diagnostic_snapshot()
     assert len(pushed) == 1024

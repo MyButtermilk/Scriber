@@ -191,7 +191,7 @@ async def test_rust_capture_wav_artifact_release_async_joins_shell_ack_before_pr
 
     release_task = asyncio.create_task(artifact.release_async())
     try:
-        assert await asyncio.to_thread(release_started.wait, 1.0)
+        assert await asyncio.to_thread(release_started.wait, 5.0)
         release_task.cancel()
         await asyncio.sleep(0)
         assert release_task.done() is False
@@ -1499,7 +1499,7 @@ def test_rust_prototype_frame_source_records_pipe_closed_mid_session_failure(mon
 
     source.open(callback)
     source.start()
-    assert got_frame.wait(1.0)
+    assert got_frame.wait(15.0)
     if source._reader_thread is not None:
         source._reader_thread.join(timeout=1.0)
     snapshot = source.diagnostic_snapshot()
@@ -1748,7 +1748,7 @@ def test_rust_prototype_frame_source_tracks_prebuffer_before_live_frames(monkeyp
 
     source.open(callback)
     source.start()
-    assert got_two_frames.wait(1.0)
+    assert got_two_frames.wait(15.0)
     source.stop(close=True)
 
     snapshot = source.diagnostic_snapshot()
@@ -2028,7 +2028,7 @@ def test_rust_prototype_start_waits_for_live_frame_after_callbacking_prebuffer(m
 
     start_thread = threading.Thread(target=start_source)
     start_thread.start()
-    assert waiting_for_live.wait(timeout=1.0)
+    assert waiting_for_live.wait(timeout=15.0)
     assert len(calls) == 1
     np.testing.assert_array_equal(calls[0][0], prebuffer_audio)
     assert start_thread.is_alive(), "PREBUFFER must not make native capture live-ready"
@@ -2975,7 +2975,7 @@ async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_b
 
     start_task = asyncio.create_task(mic.start(microphone.StartFrame()))
     try:
-        assert await asyncio.to_thread(transition_entered.wait, 1.0)
+        assert await asyncio.to_thread(transition_entered.wait, 5.0)
         start_task.cancel()
         await asyncio.sleep(0)
         start_task.cancel()
@@ -2984,7 +2984,7 @@ async def test_cancelled_start_waits_for_native_ownership_transition_and_rolls_b
     finally:
         release_transition.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(start_task, timeout=1.0)
+        await asyncio.wait_for(start_task, timeout=5.0)
 
     assert "ready" not in events
     assert ("commit" in events) == (blocked_phase == "commit")

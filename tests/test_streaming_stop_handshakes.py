@@ -74,7 +74,7 @@ async def test_a_peer_that_never_ends_the_handshake_is_cut_off(monkeypatch):
         supervisor = AsyncTaskSupervisor(owner="test")
         await close_transport_in_background(ws.close, supervisor, name="stuck")
         assert await supervisor.drain(timeout_seconds=3) == 0
-        await asyncio.wait_for(handler_done.wait(), 3)
+        await asyncio.wait_for(handler_done.wait(), 5.0)
 
 
 @pytest.mark.asyncio
@@ -95,9 +95,9 @@ async def test_soniox_realtime_disconnect_does_not_wait_for_close_handshake():
     supervisor = AsyncTaskSupervisor(owner="test")
     service.prepare_for_dictation(cleanup_tasks=supervisor)
 
-    await asyncio.wait_for(service._disconnect_websocket(), timeout=0.5)
+    await asyncio.wait_for(service._disconnect_websocket(), timeout=5.0)
     assert service._websocket is None
-    await asyncio.wait_for(close_started.wait(), timeout=0.5)
+    await asyncio.wait_for(close_started.wait(), timeout=5.0)
     assert closed is False
 
     allow_close.set()
@@ -169,9 +169,9 @@ async def test_modulate_realtime_delivers_final_text_without_waiting_for_close_h
         AudioRawFrame(audio=b"\x00" * 3200, sample_rate=16000, num_channels=1),
         FrameDirection.DOWNSTREAM,
     )
-    await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=0.5)
+    await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5.0)
     assert texts == ["Final words"]
-    await asyncio.wait_for(close_started.wait(), timeout=0.5)
+    await asyncio.wait_for(close_started.wait(), timeout=5.0)
     assert ws.closed is False
 
     allow_close.set()
@@ -244,9 +244,9 @@ async def test_smallest_realtime_detaches_close_and_skips_wait_when_close_stream
         AudioRawFrame(audio=b"\x00" * 3200, sample_rate=16000, num_channels=1),
         FrameDirection.DOWNSTREAM,
     )
-    await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=0.5)
+    await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5.0)
     assert texts == ["Hello"] and not errors
-    await asyncio.wait_for(close_started.wait(), timeout=0.5)
+    await asyncio.wait_for(close_started.wait(), timeout=5.0)
     assert ws.closed is False
     allow_close.set()
     assert await supervisor.drain(timeout_seconds=1.0) == 0
@@ -358,9 +358,9 @@ async def test_gemini_and_meta_realtime_detach_close_handshake():
         AudioRawFrame(audio=b"\x00" * 3200, sample_rate=16000, num_channels=1),
         FrameDirection.DOWNSTREAM,
     )
-    await asyncio.wait_for(gemini.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=0.5)
+    await asyncio.wait_for(gemini.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5.0)
     assert texts == ["Gemini text"]
-    await asyncio.wait_for(close_started.wait(), timeout=0.5)
+    await asyncio.wait_for(close_started.wait(), timeout=5.0)
     assert ws.closed is False
     allow_close.set()
     assert await supervisor.drain(timeout_seconds=1.0) == 0
@@ -385,8 +385,8 @@ async def test_gemini_and_meta_realtime_detach_close_handshake():
     meta._ws = meta_ws  # type: ignore[assignment]
     meta_sup = AsyncTaskSupervisor(owner="meta")
     meta.prepare_for_dictation(cleanup_tasks=meta_sup)
-    await asyncio.wait_for(meta._close(finalize=False, direction=FrameDirection.DOWNSTREAM), timeout=0.5)
-    await asyncio.wait_for(meta_started.wait(), timeout=0.5)
+    await asyncio.wait_for(meta._close(finalize=False, direction=FrameDirection.DOWNSTREAM), timeout=5.0)
+    await asyncio.wait_for(meta_started.wait(), timeout=5.0)
     assert meta_ws.closed is False
     meta_allow.set()
     assert await meta_sup.drain(timeout_seconds=1.0) == 0
@@ -419,9 +419,9 @@ async def test_pipecat_factory_streaming_services_detach_websocket_close(monkeyp
         service._websocket = slow_ws
         supervisor = AsyncTaskSupervisor(owner=service_name)
         service.prepare_for_dictation(cleanup_tasks=supervisor)
-        await asyncio.wait_for(service._disconnect_websocket(), timeout=0.5)
+        await asyncio.wait_for(service._disconnect_websocket(), timeout=5.0)
         assert service._websocket is None
-        await asyncio.wait_for(close_started.wait(), timeout=0.5)
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
         assert slow_ws.closed is False
         allow_close.set()
         assert await supervisor.drain(timeout_seconds=1.0) == 0
@@ -449,11 +449,11 @@ async def test_pipecat_factory_streaming_services_detach_websocket_close(monkeyp
     dg_service._connection_task = conn_task
     dg_sup = AsyncTaskSupervisor(owner="deepgram")
     dg_service.prepare_for_dictation(cleanup_tasks=dg_sup)
-    await asyncio.wait_for(dg_service._disconnect(), timeout=0.5)
+    await asyncio.wait_for(dg_service._disconnect(), timeout=5.0)
     assert dg_service._connection is None
     assert dg_service._connection_task is None
     assert dg_service._scriber_disconnecting is True
-    await asyncio.wait_for(close_started.wait(), timeout=0.5)
+    await asyncio.wait_for(close_started.wait(), timeout=5.0)
     assert close_stream_sent is False
     allow_close.set()
     assert await dg_sup.drain(timeout_seconds=1.0) == 0

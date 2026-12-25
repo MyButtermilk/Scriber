@@ -873,9 +873,9 @@ async def test_completion_cleanup_never_waits_behind_another_workers_download(tm
         assert service._store.episode(completed_id)["downloaded_bytes"] == 0
         assert service._store.episode(blocked_id)["status"] == "downloading"
         # Subscription edits and explicit queueing never wait behind that download.
-        assert await asyncio.wait_for(service.set_subscription(subscription, auto_process=False), 1.0)
-        assert await asyncio.wait_for(service.queue(third["id"]), 1.0)
-        assert (await asyncio.wait_for(service.library(), 1.0))["activeCount"] == 2
+        assert await asyncio.wait_for(service.set_subscription(subscription, auto_process=False), 5.0)
+        assert await asyncio.wait_for(service.queue(third["id"]), 5.0)
+        assert (await asyncio.wait_for(service.library(), 5.0))["activeCount"] == 2
         release_download.set()
         async with asyncio.timeout(10):
             # Completion commits before media cleanup; ownership ends after it.

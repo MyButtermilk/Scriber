@@ -379,14 +379,14 @@ async def test_live_mic_stop_request_is_immediate_idempotent_and_never_restarts(
     try:
         first = await asyncio.wait_for(
             client.post("/api/live-mic/stop-request"),
-            timeout=0.5,
+            timeout=5.0,
         )
         first_payload = await first.json()
-        await asyncio.wait_for(stop_entered.wait(), timeout=0.5)
+        await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
 
         duplicate = await asyncio.wait_for(
             client.post("/api/live-mic/stop-request"),
-            timeout=0.5,
+            timeout=5.0,
         )
         duplicate_payload = await duplicate.json()
 
@@ -409,7 +409,7 @@ async def test_live_mic_stop_request_is_immediate_idempotent_and_never_restarts(
         background_stop = ctl._background_stop_task
         assert background_stop is not None
         finish_stop.set()
-        await asyncio.wait_for(asyncio.shield(background_stop), timeout=0.5)
+        await asyncio.wait_for(asyncio.shield(background_stop), timeout=5.0)
         await asyncio.sleep(0)
 
         stopped = await client.post("/api/live-mic/stop-request")

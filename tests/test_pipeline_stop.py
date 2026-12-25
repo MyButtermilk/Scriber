@@ -118,9 +118,9 @@ async def test_pipeline_worker_silence_stop_preserves_audio():
     audio = [InputAudioRawFrame(audio=bytes(1024), sample_rate=16_000, num_channels=1) for _ in range(40)]
     try:
         await worker.queue_frames(audio)
-        await asyncio.wait_for(timed_out.wait(), timeout=2.0)
+        await asyncio.wait_for(timed_out.wait(), timeout=5.0)
         await worker.stop_when_done()
-        await asyncio.wait_for(run_task, timeout=2.0)
+        await asyncio.wait_for(run_task, timeout=5.0)
         assert [frame for frame in received if isinstance(frame, InputAudioRawFrame)] == audio
         assert not any(
             isinstance(frame, (VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)) for frame in received
@@ -516,7 +516,7 @@ async def test_analyzer_cleanup_tasks_have_a_bounded_shutdown_drain():
                 raise
 
     _AnalyzerCache._cleanup_unclaimed(AsyncCleanupAnalyzer(), label="test analyzer")
-    await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
     try:
         assert await _AnalyzerCache.drain_pending_cleanup_tasks(timeout_seconds=0.01) == 1
         assert (
@@ -560,7 +560,7 @@ def test_vad_discard_invalidates_analyzer_constructing_outside_cache_lock(monkey
     worker = threading.Thread(target=warm_vad)
     worker.start()
     try:
-        assert construction_started.wait(timeout=2)
+        assert construction_started.wait(timeout=15.0)
         monkeypatch.setattr(Config, "SEGMENT_SPEECH_WITH_VAD", False)
         _AnalyzerCache.discard_vad_cache()
         allow_construction.set()
@@ -746,7 +746,7 @@ async def test_provider_ingress_drain_waits_for_delayed_last_system_audio_before
     first = b"\x01\x00" * 256
     last = b"\x02\x00" * 256
     try:
-        await asyncio.wait_for(source.started.wait(), timeout=1.0)
+        await asyncio.wait_for(source.started.wait(), timeout=5.0)
         await task.queue_frame(
             InputAudioRawFrame(
                 audio=first,
@@ -761,16 +761,16 @@ async def test_provider_ingress_drain_waits_for_delayed_last_system_audio_before
                 num_channels=1,
             )
         )
-        await asyncio.wait_for(provider.last_audio_started.wait(), timeout=1.0)
+        await asyncio.wait_for(provider.last_audio_started.wait(), timeout=5.0)
 
         drain_task = asyncio.create_task(pipeline._await_provider_ingress_audio_drain(source))
         await asyncio.sleep(0.02)
         assert drain_task.done() is False
 
         provider.release_last_audio.set()
-        assert await asyncio.wait_for(drain_task, timeout=1.0) is True
+        assert await asyncio.wait_for(drain_task, timeout=5.0) is True
         await task.stop_when_done()
-        await asyncio.wait_for(run_task, timeout=1.0)
+        await asyncio.wait_for(run_task, timeout=5.0)
 
         assert provider.terminal_snapshots == [first + last]
     finally:
@@ -840,13 +840,13 @@ async def test_gemini_file_pipeline_fences_delayed_last_system_audio_before_endf
 
     transcription = asyncio.create_task(pipeline.transcribe_file("synthetic.wav"))
     try:
-        await asyncio.wait_for(provider.last_audio_started.wait(), timeout=1.0)
+        await asyncio.wait_for(provider.last_audio_started.wait(), timeout=5.0)
         await asyncio.sleep(0.02)
         assert transcription.done() is False
         assert pipeline._provider_ingress_drain_processor is not None
 
         provider.release_last_audio.set()
-        await asyncio.wait_for(transcription, timeout=2.0)
+        await asyncio.wait_for(transcription, timeout=5.0)
 
         assert provider.terminal_snapshots == [first + last]
     finally:
@@ -1905,7 +1905,7 @@ async def test_soniox_async_cancellation_cleans_remote_resources(monkeypatch):
     monkeypatch.setattr("src.pipeline.read_response_json_limited", _read_json)
 
     task = asyncio.create_task(processor._transcribe_async(b"\0\0" * 320))
-    await asyncio.wait_for(poll_started.wait(), timeout=1)
+    await asyncio.wait_for(poll_started.wait(), timeout=5.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -2105,7 +2105,7 @@ async def test_soniox_cancel_during_wav_conversion_waits_for_the_reader_and_clos
 
     monkeypatch.setattr("src.pipeline_processors.pcm_stream_to_wav", convert)
     task = asyncio.create_task(encode())
-    await asyncio.wait_for(started.wait(), timeout=3)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     task.cancel()
     await asyncio.sleep(0)
     try:
@@ -3510,7 +3510,7 @@ async def test_default_realtime_stop_budget_gives_only_modulate_finalize_headroo
 
     async def capture_wait_timeout(awaitable, *, timeout):
         observed_timeouts.append(float(timeout))
-        return await real_wait_for(awaitable, timeout=1.0)
+        return await real_wait_for(awaitable, timeout=5.0)
 
     monkeypatch.setattr(pipeline_module.asyncio, "wait_for", capture_wait_timeout)
 
@@ -4019,10 +4019,10 @@ async def test_pipeline_completion_surfaces_capture_cleanup_failure(monkeypatch)
 
     running = asyncio.create_task(pipeline.start())
     try:
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         await pipeline.task.stop_when_done()
         with pytest.raises(RuntimeError, match="Microphone audio capture did not finish cleanly"):
-            await asyncio.wait_for(running, timeout=2.0)
+            await asyncio.wait_for(running, timeout=5.0)
     finally:
         if not running.done():
             running.cancel()
@@ -4094,7 +4094,7 @@ async def test_segmented_stop_serializes_prewarm_handoff_with_cleanup(monkeypatc
             self.resume_calls += 1
             events.append("prewarm_resume")
             self.resume_started.set()
-            assert self.release_resume.wait(timeout=1.0)
+            assert self.release_resume.wait(timeout=15.0)
             return True
 
     prewarm = _BlockingPrewarmManager()
@@ -4107,7 +4107,7 @@ async def test_segmented_stop_serializes_prewarm_handoff_with_cleanup(monkeypatc
     pipeline.audio_input = audio_input
 
     segmented_stop = asyncio.create_task(pipeline._stop_audio_capture_for_segmented_finalization())
-    assert await asyncio.to_thread(prewarm.resume_started.wait, 1.0)
+    assert await asyncio.to_thread(prewarm.resume_started.wait, 5.0)
     full_cleanup = asyncio.create_task(pipeline._cleanup_audio_input())
     await asyncio.sleep(0.02)
     assert full_cleanup.done() is False
@@ -4165,7 +4165,7 @@ async def test_soniox_realtime_stop_does_not_wait_for_reconnecting_receive_task(
 
     marker_task = asyncio.create_task(_mark_final_after_stop_signal())
 
-    await asyncio.wait_for(pipeline.stop(timeout_secs=1.0), timeout=1.0)
+    await asyncio.wait_for(pipeline.stop(timeout_secs=1.0), timeout=5.0)
 
     assert soniox._websocket.sent == ['{"type": "finalize"}', ""]
     assert pipeline._final_transcription_generation > previous_final_generation

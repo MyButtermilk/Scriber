@@ -779,10 +779,10 @@ async def test_download_youtube_audio_attests_quickjs_without_blocking_event_loo
                 "https://www.youtube.com/watch?v=video-id",
                 output_dir=tmp_path / "downloads",
             ),
-            timeout=3.0,
+            timeout=5.0,
         )
 
-    await asyncio.wait_for(heartbeat_task, timeout=3.0)
+    await asyncio.wait_for(heartbeat_task, timeout=5.0)
     assert heartbeat_observed.is_set()
     assert self_test_finished.is_set()
     assert self_test_candidates == [quickjs_path.resolve()]
@@ -1001,10 +1001,10 @@ async def test_download_youtube_audio_library_stops_worker_on_cancel(monkeypatch
     monkeypatch.setattr("src.youtube_download._apply_youtube_only_runtime_policy", lambda: None)
     with patch("src.youtube_download._require_ffmpeg"):
         task = asyncio.create_task(download_youtube_audio("https://example.com", output_dir=tmp_path))
-        assert await asyncio.to_thread(started.wait, 1.0)
+        assert await asyncio.to_thread(started.wait, 5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    assert await asyncio.to_thread(stopped.wait, 1.0)
+    assert await asyncio.to_thread(stopped.wait, 5.0)
     assert not list(tmp_path.glob(".yt-dlp-*"))

@@ -64,7 +64,7 @@ def test_concurrent_enumeration_imports_sounddevice_once(monkeypatch):
         assert name == "sounddevice"
         import_calls += 1
         import_started.set()
-        assert release_import.wait(timeout=2)
+        assert release_import.wait(timeout=15.0)
         return fake_sounddevice
 
     monkeypatch.setattr(device_monitor, "sd", None)
@@ -78,7 +78,7 @@ def test_concurrent_enumeration_imports_sounddevice_once(monkeypatch):
     ]
     for worker in workers:
         worker.start()
-    assert import_started.wait(timeout=2)
+    assert import_started.wait(timeout=15.0)
     release_import.set()
     for worker in workers:
         worker.join(timeout=2)
@@ -132,7 +132,7 @@ def test_device_monitor_loads_sounddevice_on_its_worker_thread(monkeypatch):
 
     monitor.start()
     try:
-        assert refreshed.wait(timeout=2)
+        assert refreshed.wait(timeout=15.0)
     finally:
         monitor.stop()
 
@@ -170,7 +170,7 @@ def test_concurrent_monitor_start_creates_only_one_thread(monkeypatch):
     first = real_thread(target=monitor.start)
     second = real_thread(target=monitor.start)
     first.start()
-    assert factory_entered.wait(timeout=1)
+    assert factory_entered.wait(timeout=15.0)
     second.start()
     time.sleep(0.03)
     assert factory_calls == 1

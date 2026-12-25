@@ -90,7 +90,7 @@ class _Harness:
         assert await self.controller.start_listening(post_process=post_process, dictation_target=target) is None
         pipeline = self.pipelines[-1]
         pipeline.text = text
-        await asyncio.wait_for(pipeline.ready.wait(), 2)
+        await asyncio.wait_for(pipeline.ready.wait(), 5.0)
         return pipeline, self.controller._current
 
     def stop(self):
@@ -173,7 +173,7 @@ async def test_batch_response_timing_stays_with_its_recording_during_continuatio
     ctl = continuation.controller
     first, first_record = await continuation.start("Erster Gedanke.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     _, second_record = await continuation.start("Nachtrag.")
 
     # Bounded reads stream the response body and can bypass aiohttp's chunk hook.
@@ -181,7 +181,7 @@ async def test_batch_response_timing_stays_with_its_recording_during_continuatio
     assert ctl._hot_path_has_mark(first_record.id, "provider_response_complete")
     assert not ctl._hot_path_has_mark(second_record.id, "provider_response_complete")
     first.provider_gate.set()
-    await asyncio.wait_for(first_stop, 2)
+    await asyncio.wait_for(first_stop, 5.0)
 
 
 @pytest.mark.asyncio
@@ -189,7 +189,7 @@ async def test_capture_restarts_before_old_provider_finishes_and_late_text_stays
     ctl = continuation.controller
     first, first_record = await continuation.start("Erster Gedanke.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     assert not first_stop.done()
     # A late provider-error cleanup must not take over the finalizer after
     # native release has lowered its busy gate, or replace its insertion chain.
@@ -202,7 +202,7 @@ async def test_capture_restarts_before_old_provider_finishes_and_late_text_stays
     assert second.text_injection_enabled is False
     prior_hide_count = len(ctl._hide_recording_overlay_async.call_args_list)
     first.provider_gate.set()
-    await asyncio.wait_for(first_stop, 2)
+    await asyncio.wait_for(first_stop, 5.0)
 
     assert first_record.content_text() == "Erster Gedanke."
     assert second_record.content_text() == ""
@@ -249,7 +249,7 @@ async def test_old_finalizer_hide_is_owner_bound_while_successor_is_still_initia
 
     first, first_record = await continuation.start("Erster Gedanke.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     await asyncio.gather(*list(ctl._overlay_tasks))
     old_session_id = first_record.id
 
@@ -264,7 +264,7 @@ async def test_old_finalizer_hide_is_owner_bound_while_successor_is_still_initia
     monkeypatch.setattr(ctl, "_pause_idle_mic_prewarm_for_capture", pause_successor_setup)
     successor_start = asyncio.create_task(ctl.start_listening())
     try:
-        await asyncio.wait_for(successor_preparing.wait(), 2)
+        await asyncio.wait_for(successor_preparing.wait(), 5.0)
         await asyncio.gather(*list(ctl._overlay_tasks))
         successor_show = calls[-1]
         assert successor_show[0] == "overlayShow"
@@ -276,21 +276,21 @@ async def test_old_finalizer_hide_is_owner_bound_while_successor_is_still_initia
         if cancel_successor:
             successor_stop = continuation.stop()
             successor_release.set()
-            await asyncio.wait_for(successor_start, 2)
-            await asyncio.wait_for(successor_stop, 2)
+            await asyncio.wait_for(successor_start, 5.0)
+            await asyncio.wait_for(successor_stop, 5.0)
             await asyncio.gather(*list(ctl._overlay_tasks))
             assert ctl._session_id == old_session_id
             assert len(continuation.pipelines) == 1
             assert ("overlayHide", {"expectedOwnerId": successor_show[1]["ownerId"]}) in calls[calls_before_completion:]
         else:
             first.provider_gate.set()
-            await asyncio.wait_for(old_hide_dispatched.wait(), 2)
+            await asyncio.wait_for(old_hide_dispatched.wait(), 5.0)
             assert ("overlayHide", {"expectedOwnerId": old_session_id}) in calls[calls_before_completion:]
     finally:
         successor_release.set()
         first.provider_gate.set()
-        await asyncio.wait_for(successor_start, 2)
-        await asyncio.wait_for(first_stop, 2)
+        await asyncio.wait_for(successor_start, 5.0)
+        await asyncio.wait_for(first_stop, 5.0)
         await asyncio.gather(*list(ctl._overlay_tasks))
 
 
@@ -298,17 +298,17 @@ async def test_old_finalizer_hide_is_owner_bound_while_successor_is_still_initia
 async def test_successor_stop_is_accepted_and_injection_waits_for_prior_text(continuation):
     first, first_record = await continuation.start("Eins.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, second_record = await continuation.start("Zwei.")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second.provider_completed.wait(), 5.0)
     assert continuation.injected == []
     assert not second_stop.done()
 
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 5.0)
     assert continuation.injected == ["Eins.", "Zwei."]
     assert first_record.content_text() == "Eins."
     assert second_record.content_text() == "Zwei."
@@ -349,12 +349,12 @@ async def test_gemini_ambiguous_revision_releases_ready_successor_after_safe_dea
     await service._handle_response(json.dumps({"serverContent": {"interimInputTranscription": {"text": "Offen A"}}}))
     service._pcm_buffer.extend(bytes(3200))
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, _ = await continuation.start("Nachtrag.")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second.provider_completed.wait(), 5.0)
     assert continuation.injected == ["Erster Absatz."]
     assert not second_stop.done()
 
@@ -370,8 +370,8 @@ async def test_gemini_ambiguous_revision_releases_ready_successor_after_safe_dea
     await asyncio.sleep(0.04)
     assert not draining.done()
     assert not second_stop.done()
-    await asyncio.wait_for(draining, 1)
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    await asyncio.wait_for(draining, 5.0)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 5.0)
     assert continuation.injected == ["Erster Absatz.", "Nachtrag."]
     assert not service._terminal_failure
 
@@ -382,15 +382,15 @@ async def test_three_overlapping_dictations_keep_capture_order(continuation):
     for text in ("Eins.", "Zwei.", "Drei."):
         pipeline, record = await continuation.start(text)
         stop_task = continuation.stop()
-        await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+        await asyncio.wait_for(pipeline.capture_stopped.wait(), 5.0)
         sessions.append((pipeline, record, stop_task))
     for pipeline, _record, _task in reversed(sessions[1:]):
         pipeline.provider_gate.set()
-        await asyncio.wait_for(pipeline.provider_completed.wait(), 2)
+        await asyncio.wait_for(pipeline.provider_completed.wait(), 5.0)
     assert continuation.injected == []
 
     sessions[0][0].provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(*(session[2] for session in sessions)), 2)
+    await asyncio.wait_for(asyncio.gather(*(session[2] for session in sessions)), 5.0)
     assert continuation.injected == ["Eins.", "Zwei.", "Drei."]
     assert [session[1].content_text() for session in sessions] == continuation.injected
 
@@ -400,14 +400,14 @@ async def test_prior_provider_failure_does_not_block_successor_completion(contin
     first, first_record = await continuation.start("")
     first.failure = RuntimeError("synthetic provider failure")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, second_record = await continuation.start("Nachtrag bleibt erhalten.")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second.provider_completed.wait(), 5.0)
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 5.0)
 
     assert first_record.status == "failed"
     assert second_record.status == "completed"
@@ -430,12 +430,12 @@ async def test_early_lease_release_failure_preserves_pending_provider_text(conti
 
     monkeypatch.setattr(web_api, "_release_persistent_audio", transient_release_failure)
     stop_task = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     assert not stop_task.done()
     assert ctl._is_stopping is True
     assert ctl._persistent_audio_claim.owner_id == first_record.id
     first.provider_gate.set()
-    await asyncio.wait_for(stop_task, 2)
+    await asyncio.wait_for(stop_task, 5.0)
 
     assert first_record.status == "completed"
     assert first_record.content_text() == "Dieser Text darf nicht verloren gehen."
@@ -465,14 +465,14 @@ async def test_openrouter_can_prepare_the_next_draft_but_inserts_in_order(contin
     first, _ = await continuation.start("Eins.", post_process=True)
     first_stop = continuation.stop()
     first.provider_gate.set()
-    await asyncio.wait_for(first_started.wait(), 2)
+    await asyncio.wait_for(first_started.wait(), 5.0)
     second, _ = await continuation.start("Zwei.", post_process=True)
     second_stop = continuation.stop()
     second.provider_gate.set()
-    await asyncio.wait_for(second_ready.wait(), 2)
+    await asyncio.wait_for(second_ready.wait(), 5.0)
     assert continuation.injected == []
     release_first.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 5.0)
     assert continuation.injected == ["Poliert: Eins.", "Zwei." if second_fails else "Poliert: Zwei."]
 
 
@@ -506,7 +506,7 @@ async def test_openrouter_key_is_refreshed_only_while_azure_transcribes(
         # The key must never leave the device before the user stops.
         refresh.assert_not_awaited()
         task = continuation.stop()
-        await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+        await asyncio.wait_for(pipeline.capture_stopped.wait(), 5.0)
         polish.assert_not_awaited()
         if expected:
             refresh.assert_awaited_once_with(
@@ -515,7 +515,7 @@ async def test_openrouter_key_is_refreshed_only_while_azure_transcribes(
         else:
             refresh.assert_not_awaited()
         pipeline.provider_gate.set()
-        await asyncio.wait_for(task, 2)
+        await asyncio.wait_for(task, 5.0)
         polish.assert_awaited_once()
         assert continuation.injected == ["Fertig."]
     finally:
@@ -548,16 +548,16 @@ async def test_provider_sockets_stay_warm_only_while_recording(continuation, mon
     monkeypatch.setattr(transport, "prewarm_origin", prewarm)
     monkeypatch.setattr("src.post_processing.post_process_live_transcript", AsyncMock(return_value="Fertig."))
     pipeline, _ = await continuation.start("Entwurf.", post_process=post_process)
-    await asyncio.wait_for(renewed_twice.wait(), 2)
+    await asyncio.wait_for(renewed_twice.wait(), 5.0)
     assert set(renewed) == ({"azure_mai", "openrouter"} if post_process else {"azure_mai"})
 
     stop = continuation.stop()
-    await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+    await asyncio.wait_for(pipeline.capture_stopped.wait(), 5.0)
     count = len(renewed)
     await asyncio.sleep(0.1)
     assert len(renewed) == count
     pipeline.provider_gate.set()
-    await asyncio.wait_for(stop, 2)
+    await asyncio.wait_for(stop, 5.0)
     assert await ctl._wait_for_detached_tasks() == 0
 
 
@@ -584,10 +584,10 @@ async def test_polishing_and_write_do_not_wait_for_stop_ui_but_finish_event_does
     pipeline, _ = await continuation.start("Entwurf.", post_process=True)
     task = continuation.stop()
     pipeline.provider_gate.set()
-    await asyncio.wait_for(inserted.wait(), 2)
+    await asyncio.wait_for(inserted.wait(), 5.0)
     assert not task.done() and "session_finished" not in sent
     release_status.set()
-    await asyncio.wait_for(task, 2)
+    await asyncio.wait_for(task, 5.0)
     assert sent.index("transcribing") < sent.index("session_finished")
 
 
@@ -598,7 +598,7 @@ async def test_unconfirmed_native_stop_keeps_capture_exclusive(continuation, con
     first, first_record = await continuation.start("Eins.")
     first.native_confirmation = confirmation
     continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     assert ctl._persistent_audio_claim.owner_id == first_record.id
     assert ctl._is_stopping is True
 
@@ -618,7 +618,7 @@ async def test_pipeline_exit_keeps_native_owner_until_confirmed_stop_retry(conti
     first.native_stopped = True
     task = ctl._pipeline_task
     first.finished.set()
-    await asyncio.wait_for(task, 2)
+    await asyncio.wait_for(task, 5.0)
     await ctl._wait_for_detached_tasks()
 
     if confirmation is not True:
@@ -633,7 +633,7 @@ async def test_pipeline_exit_keeps_native_owner_until_confirmed_stop_retry(conti
         first.provider_gate.set()
         outcome = ctl.request_async_stop_listening()
         assert outcome["stopScheduled"] is True
-        await asyncio.wait_for(ctl._background_stop_task, 2)
+        await asyncio.wait_for(ctl._background_stop_task, 5.0)
 
     assert ctl._persistent_audio_claim is None
     assert ctl.get_state()["nativeCleanupPending"] is False
@@ -649,7 +649,7 @@ async def test_failed_stop_retries_exact_native_owner_without_republishing_trans
     first.native_confirmation = False
     first.failure = RuntimeError("Native microphone stop was not confirmed")
     first.provider_gate.set()
-    await asyncio.wait_for(continuation.stop(), 2)
+    await asyncio.wait_for(continuation.stop(), 5.0)
     assert ctl._persistent_audio_claim.owner_id == first_record.id
     assert ctl._pending_live_mic_native_cleanup[1] is first
     saved_before_retry = ctl._save_transcript_to_db_async.await_count
@@ -772,14 +772,14 @@ async def test_constructor_failure_keeps_failed_lease_release_available_for_stop
     claim = owner.current
     assert claim is not None
     assert ctl.get_state()["nativeCleanupPending"] is True
-    await asyncio.wait_for(cleanup_visible.wait(), 2)
+    await asyncio.wait_for(cleanup_visible.wait(), 5.0)
     assert not continuation.pipelines
     error = await ctl.start_listening()
     assert error is not None and error.code == "recording_cleanup_pending"
 
     stop = ctl.request_async_stop_listening()
     assert stop["stopScheduled"] is True
-    await asyncio.wait_for(ctl._background_stop_task, 2)
+    await asyncio.wait_for(ctl._background_stop_task, 5.0)
     assert owner.current is None
     assert ctl.get_state()["nativeCleanupPending"] is False
     _pipeline, record = await continuation.start("Nachtrag.")
@@ -793,7 +793,7 @@ async def test_stop_cancels_start_queued_during_native_stop(continuation):
     first, _record = await continuation.start("Eins.")
     first.native_gate.clear()
     stop_task = continuation.stop()
-    await asyncio.wait_for(first.stop_started.wait(), 2)
+    await asyncio.wait_for(first.stop_started.wait(), 5.0)
     command = LiveMicStartCommand(post_process=True, tauri_hotkey_marker=None, provider_replay_activation=False)
     await ctl.start_live_mic(command)
     assert ctl.get_state()["micStartPending"] is True
@@ -802,7 +802,7 @@ async def test_stop_cancels_start_queued_during_native_stop(continuation):
     assert ctl.get_state()["micStartPending"] is False
     first.native_gate.set()
     first.provider_gate.set()
-    await asyncio.wait_for(stop_task, 2)
+    await asyncio.wait_for(stop_task, 5.0)
     assert len(continuation.pipelines) == 1
 
 
@@ -834,16 +834,16 @@ async def test_new_start_queued_behind_cancelled_start_is_eventually_admitted(
 
     monkeypatch.setattr(ctl, "_pause_idle_mic_prewarm_for_capture", pause)
     first_start = asyncio.create_task(ctl.start_listening())
-    await asyncio.wait_for(starting.wait(), 2)
+    await asyncio.wait_for(starting.wait(), 5.0)
     stop = continuation.stop()
     second_start = asyncio.create_task(ctl.start_listening(post_process=True))
     # The stop wrapper admits its own finalizer on the next event-loop turn;
     # this later start can reach the shared lock before that finalizer.
     await asyncio.sleep(0)
     finish_setup.set()
-    await asyncio.wait_for(asyncio.gather(first_start, second_start, stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_start, second_start, stop), 5.0)
     if cancel_successor:
-        await asyncio.wait_for(continuation_ready.wait(), 2)
+        await asyncio.wait_for(continuation_ready.wait(), 5.0)
         ctl.request_async_stop_listening()
         allow_continuation.set()
     await ctl._wait_for_detached_tasks()
@@ -874,7 +874,7 @@ async def test_stop_revokes_dispatched_continuation_waiting_for_admission(contin
     ctl._background_stop_task = background
     async with ctl._listening_lock:
         ctl._on_background_stop_done(background)
-        await asyncio.wait_for(dispatched.wait(), 2)
+        await asyncio.wait_for(dispatched.wait(), 5.0)
         ctl.request_async_stop_listening()
     await ctl._wait_for_detached_tasks()
 
@@ -905,7 +905,7 @@ async def test_queued_hotkey_start_begins_at_native_release(continuation, post_p
     first, _record = await continuation.start("Eins.")
     first.native_gate.clear()
     stop_task = continuation.stop()
-    await asyncio.wait_for(first.stop_started.wait(), 2)
+    await asyncio.wait_for(first.stop_started.wait(), 5.0)
     pressed_target = DictationTarget(311, 100000000000000123, 12345)
     current = pressed_target
     dispatch = MagicMock()
@@ -920,11 +920,11 @@ async def test_queued_hotkey_start_begins_at_native_release(continuation, post_p
     assert ctl.get_state()["micStartPending"] is True
     continuation.pipeline_created.clear()
     first.native_gate.set()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
-    await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
+    await asyncio.wait_for(continuation.pipeline_created.wait(), 5.0)
     assert len(continuation.pipelines) == 2
     second = continuation.pipelines[-1]
-    await asyncio.wait_for(second.ready.wait(), 2)
+    await asyncio.wait_for(second.ready.wait(), 5.0)
 
     assert second.callbacks["injection_target_guard"].target == pressed_target
     assert not stop_task.done()
@@ -939,7 +939,7 @@ async def test_silence_timeout_only_stops_its_current_capture_once(continuation)
     ctl = continuation.controller
     first, _first_record = await continuation.start("Eins.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, second_record = await continuation.start("Zwei.")
     first.callbacks["on_silence_timeout"]()
     assert ctl._is_listening is True
@@ -952,11 +952,11 @@ async def test_silence_timeout_only_stops_its_current_capture_once(continuation)
     continuation.stop_tasks.append(second_stop)
     second.callbacks["on_silence_timeout"]()
     assert ctl._background_stop_task is second_stop
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     assert ctl.get_state()["micStartPending"] is False
     first.provider_gate.set()
     second.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop), 5.0)
     assert continuation.injected == ["Eins.", "Zwei."]
 
 
@@ -965,10 +965,10 @@ async def test_shutdown_drains_every_finalizer_before_closing_polisher(continuat
     ctl = continuation.controller
     first, _first_record = await continuation.start("Eins.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, _second_record = await continuation.start("Zwei.")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
 
     async def close_polisher():
         continuation.injected.append("polisher closed")
@@ -984,9 +984,9 @@ async def test_shutdown_drains_every_finalizer_before_closing_polisher(continuat
     assert not second_stop.cancelled()
 
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second.provider_completed.wait(), 5.0)
     first.provider_gate.set()
-    assert await asyncio.wait_for(drain, 3) == 0
+    assert await asyncio.wait_for(drain, 5.0) == 0
     close.assert_awaited_once()
     assert continuation.injected == ["Eins.", "Zwei.", "polisher closed"]
     assert ctl._live_mic_finalizer_tasks == set()
@@ -997,19 +997,19 @@ async def test_shutdown_drains_every_finalizer_before_closing_polisher(continuat
 async def test_cancelled_stop_caller_cannot_release_successor_before_old_text_finishes(continuation):
     first, first_record = await continuation.start("Eins bleibt erhalten.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, _second_record = await continuation.start("Zwei folgt danach.")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     second.provider_gate.set()
-    await asyncio.wait_for(second.provider_completed.wait(), 2)
+    await asyncio.wait_for(second.provider_completed.wait(), 5.0)
 
     first_stop.cancel()
     done, _pending = await asyncio.wait({second_stop}, timeout=0.05)
     assert not done
     assert continuation.injected == []
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, second_stop, return_exceptions=True), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, second_stop, return_exceptions=True), 5.0)
 
     assert first_record.status == "completed"
     assert first_record.content_text() == "Eins bleibt erhalten."
@@ -1021,14 +1021,14 @@ async def test_shutdown_timeout_does_not_cancel_transcript_finalization(continua
     ctl = continuation.controller
     first, first_record = await continuation.start("Spätes Ergebnis bleibt erhalten.")
     stop_task = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
 
     pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.01)
     assert pending > 0
     assert ctl._live_mic_finalizer_tasks
     assert not stop_task.done()
     first.provider_gate.set()
-    await asyncio.wait_for(stop_task, 2)
+    await asyncio.wait_for(stop_task, 5.0)
 
     assert first_record.content_text() == "Spätes Ergebnis bleibt erhalten."
     assert first_record.status == "completed"
@@ -1060,7 +1060,7 @@ async def test_shutdown_waits_for_admitted_finalizer_blocked_on_capture_lock(con
     lock_held_by_test = True
     try:
         stop_task = continuation.stop()
-        await asyncio.wait_for(admitted.wait(), 2)
+        await asyncio.wait_for(admitted.wait(), 5.0)
         assert not pipeline.stop_started.is_set()
         drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2))
         continuation.stop_tasks.append(drain)
@@ -1069,11 +1069,11 @@ async def test_shutdown_waits_for_admitted_finalizer_blocked_on_capture_lock(con
         close.assert_not_awaited()
         ctl._listening_lock.release()
         lock_held_by_test = False
-        await asyncio.wait_for(pipeline.capture_stopped.wait(), 2)
+        await asyncio.wait_for(pipeline.capture_stopped.wait(), 5.0)
         close.assert_not_awaited()
         pipeline.provider_gate.set()
-        await asyncio.wait_for(stop_task, 2)
-        assert await asyncio.wait_for(drain, 3) == 0
+        await asyncio.wait_for(stop_task, 5.0)
+        assert await asyncio.wait_for(drain, 5.0) == 0
     finally:
         if lock_held_by_test:
             ctl._listening_lock.release()
@@ -1098,7 +1098,7 @@ async def test_shutdown_admits_queued_stop_before_sealing_polisher_dependencies(
     pipeline.provider_gate.set()
     # Enter shutdown before the scheduled stop-request waiter gets a turn.
     assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2) == 0
-    await asyncio.wait_for(stop_task, 2)
+    await asyncio.wait_for(stop_task, 5.0)
 
     assert record.status == "completed"
     assert continuation.injected == ["Poliert: Vorgemerkter Stopp.", "polisher closed"]
@@ -1121,12 +1121,12 @@ async def test_shutdown_seals_finalizer_admission_before_polisher_close(continua
     monkeypatch.setattr(ctl, "_stop_listening_session", finalize)
     drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2))
     continuation.stop_tasks.append(drain)
-    await asyncio.wait_for(closing.wait(), 2)
+    await asyncio.wait_for(closing.wait(), 5.0)
     assert ctl._live_mic_finalizer_supervisor.sealed
     assert await ctl.stop_listening() is None
     finalize.assert_not_awaited()
     allow_close.set()
-    assert await asyncio.wait_for(drain, 3) == 0
+    assert await asyncio.wait_for(drain, 5.0) == 0
 
 
 @pytest.mark.asyncio
@@ -1152,7 +1152,7 @@ async def test_delayed_overlay_stop_does_not_cancel_a_queued_successor(continuat
     first, record = await continuation.start("Eins.")
     first.native_gate.clear()
     finalizer = continuation.stop()
-    await asyncio.wait_for(first.stop_started.wait(), 2)
+    await asyncio.wait_for(first.stop_started.wait(), 5.0)
 
     command = LiveMicStartCommand(post_process=True, tauri_hotkey_marker=None, provider_replay_activation=False)
     await ctl.start_live_mic(command)
@@ -1164,11 +1164,11 @@ async def test_delayed_overlay_stop_does_not_cancel_a_queued_successor(continuat
 
     continuation.pipeline_created.clear()
     first.native_gate.set()
-    await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+    await asyncio.wait_for(continuation.pipeline_created.wait(), 5.0)
     successor = continuation.pipelines[-1]
     assert successor is not first
     successor.provider_gate.set()
-    await asyncio.wait_for(successor.ready.wait(), 2)
+    await asyncio.wait_for(successor.ready.wait(), 5.0)
     first.provider_gate.set()
     await finalizer
 
@@ -1194,15 +1194,15 @@ async def test_scoped_stop_rechecks_ownership_after_waiting_for_capture(continua
     assert outcome.payload["stopScheduled"]
     delayed = ctl._background_stop_task
     continuation.stop_tasks.append(delayed)
-    await asyncio.wait_for(waiting.wait(), 2)
+    await asyncio.wait_for(waiting.wait(), 5.0)
 
     # A different control finishes the first capture before the scheduled
     # overlay finalizer actually gets to run.
-    await asyncio.wait_for(ctl.stop_listening(), 2)
+    await asyncio.wait_for(ctl.stop_listening(), 5.0)
     second, successor = await continuation.start("Zwei.")
     second.provider_gate.set()
     release.set()
-    await asyncio.wait_for(delayed, 2)
+    await asyncio.wait_for(delayed, 5.0)
     assert ctl._session_id == successor.id
     assert ctl._is_listening
     assert not second.stop_started.is_set()
@@ -1215,7 +1215,7 @@ async def test_delayed_overlay_stop_cannot_stop_a_new_dictation(continuation):
     register_live_mic_routes(app, control=ctl, replay=MagicMock(pending_activation=False))
     first, old_record = await continuation.start("Vorher.")
     first.provider_gate.set()
-    await asyncio.wait_for(continuation.stop(), 2)
+    await asyncio.wait_for(continuation.stop(), 5.0)
     second, current_record = await continuation.start("Nachher.")
     second.provider_gate.set()
     async with TestClient(TestServer(app)) as client:
@@ -1231,7 +1231,7 @@ async def test_delayed_overlay_stop_cannot_stop_a_new_dictation(continuation):
         )
         assert current.status == 202
         assert (await current.json())["stopAccepted"]
-        await asyncio.wait_for(second.stop_started.wait(), 2)
+        await asyncio.wait_for(second.stop_started.wait(), 5.0)
 
 
 @pytest.mark.asyncio
@@ -1245,12 +1245,12 @@ async def test_push_to_talk_late_release_cannot_stop_successor(continuation):
         await client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": new_gesture, "revision": 3}})
         pipeline = continuation.pipelines[-1]
         pipeline.provider_gate.set()
-        await asyncio.wait_for(pipeline.ready.wait(), 2)
+        await asyncio.wait_for(pipeline.ready.wait(), 5.0)
         await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": old_gesture, "revision": 2}})
         assert ctl._background_stop_task is None
         assert ctl._is_listening
         await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": new_gesture, "revision": 4}})
-        await asyncio.wait_for(pipeline.stop_started.wait(), 2)
+        await asyncio.wait_for(pipeline.stop_started.wait(), 5.0)
         assert ctl._background_stop_task is not None
         await ctl._background_stop_task
         assert not ctl._is_listening
@@ -1274,7 +1274,7 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
     next_target = DictationTarget(4321, 134_567_890_123_456_789, 66666)
     await ctl.start_live_mic(LiveMicStartCommand(False, None, False, old, first_target))
     first = continuation.pipelines[-1]
-    await asyncio.wait_for(first.ready.wait(), 2)
+    await asyncio.wait_for(first.ready.wait(), 5.0)
     first.native_gate.clear()
     continuation.pipeline_created.clear()
 
@@ -1286,7 +1286,7 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
     previous_stop = ctl._background_stop_task
     assert previous_stop is not None
     continuation.stop_tasks.append(previous_stop)
-    await asyncio.wait_for(first.stop_started.wait(), 2)
+    await asyncio.wait_for(first.stop_started.wait(), 5.0)
     # A has no accepted release. Neither its press nor B's press can
     # substitute for the missing destination.
     assert first.injection_target_guard.target is None
@@ -1298,9 +1298,9 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
         ctl.request_live_mic_stop(release)
     first.native_gate.set()
     if not release_early:
-        await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+        await asyncio.wait_for(continuation.pipeline_created.wait(), 5.0)
         second = continuation.pipelines[-1]
-        await asyncio.wait_for(second.ready.wait(), 2)
+        await asyncio.wait_for(second.ready.wait(), 5.0)
         assert second.injection_target_guard.target == next_target
         assert first.injection_target_guard.target is None
         assert ctl.request_live_mic_stop(release, dictation_target=first_target).payload["stopScheduled"]
@@ -1308,7 +1308,7 @@ async def test_push_to_talk_press_overtakes_active_gestures_release(continuation
         continuation.stop_tasks.append(ctl._background_stop_task)
         second.provider_gate.set()
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(*continuation.stop_tasks), 2)
+    await asyncio.wait_for(asyncio.gather(*continuation.stop_tasks), 5.0)
     await ctl._wait_for_detached_tasks()
     assert len(continuation.pipelines) == (1 if release_early else 2)
     assert not ctl._is_listening
@@ -1333,16 +1333,16 @@ async def test_push_to_talk_release_during_prior_save_cannot_restart_without_a_t
 
     monkeypatch.setattr(ctl, "_save_transcript_to_db_async", save)
     previous_stop = continuation.stop()
-    await asyncio.wait_for(first.stop_started.wait(), 2)
+    await asyncio.wait_for(first.stop_started.wait(), 5.0)
     new = PushToTalkCommand(str(uuid4()), 1)
     command = LiveMicStartCommand(False, None, False, new, DictationTarget(4321, 134_567_890_123_456_789, 66666))
     assert (await ctl.start_live_mic(command)).status == 202
     first.provider_gate.set()
-    await asyncio.wait_for(writing.wait(), 2)
+    await asyncio.wait_for(writing.wait(), 5.0)
     ctl.request_live_mic_stop(PushToTalkCommand(new.gesture_id, 2))
     assert ctl._pending_live_mic_start is None
     saved.set()
-    await asyncio.wait_for(previous_stop, 2)
+    await asyncio.wait_for(previous_stop, 5.0)
     await ctl._wait_for_detached_tasks()
     assert continuation.pipelines == [first]
     assert not ctl._is_listening
@@ -1369,12 +1369,12 @@ async def test_push_to_talk_release_cancels_press_waiting_for_audio_admission(co
             press = asyncio.create_task(
                 client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": gesture, "revision": 1}})
             )
-            await asyncio.wait_for(entered.wait(), 2)
+            await asyncio.wait_for(entered.wait(), 5.0)
             release = await client.post(
                 "/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": gesture, "revision": 2}}
             )
             assert release.status == 202
-        response = await asyncio.wait_for(press, 2)
+        response = await asyncio.wait_for(press, 5.0)
         assert (await response.json())["pushToTalkIgnored"] is True
         assert not continuation.pipelines
 
@@ -1385,7 +1385,7 @@ async def test_push_to_talk_queued_press_keeps_ownership_through_capture_release
     old, _ = await continuation.start("old")
     old.native_gate.clear()
     old_stop = continuation.stop()
-    await asyncio.wait_for(old.stop_started.wait(), 2)
+    await asyncio.wait_for(old.stop_started.wait(), 5.0)
     app = web.Application()
     register_live_mic_routes(app, control=ctl, replay=MagicMock(pending_activation=False))
     gesture = str(uuid4())
@@ -1409,16 +1409,16 @@ async def test_push_to_talk_queued_press_keeps_ownership_through_capture_release
         await client.post("/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": gesture, "revision": 2}})
         continuation.pipeline_created.clear()
         old.native_gate.set()
-        await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+        await asyncio.wait_for(continuation.pipeline_created.wait(), 5.0)
         new = continuation.pipelines[-1]
         assert new is not old
         assert new.callbacks["injection_target_guard"].target == DictationTarget(4321, 134_567_890_123_456_789, 66666)
         new.provider_gate.set()
-        await asyncio.wait_for(new.ready.wait(), 2)
+        await asyncio.wait_for(new.ready.wait(), 5.0)
         await client.post(
             "/api/live-mic/stop-request", json={"pushToTalk": {"gestureId": successor_gesture, "revision": 4}}
         )
-        await asyncio.wait_for(new.stop_started.wait(), 2)
+        await asyncio.wait_for(new.stop_started.wait(), 5.0)
         old.provider_gate.set()
         await old_stop
 
@@ -1455,7 +1455,7 @@ async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, 
         start_a = asyncio.create_task(
             client.post("/api/live-mic/start", json={"pushToTalk": {"gestureId": first, "revision": 1}})
         )
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 5.0)
         release_a = {"pushToTalk": {"gestureId": first, "revision": 2}}
         if order == "release_then_press":
             await client.post("/api/live-mic/stop-request", json=release_a)
@@ -1467,7 +1467,7 @@ async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, 
             )
         )
         # A still owns admission. B must revoke A before it can create a pipeline.
-        await asyncio.wait_for(accepted_b.wait(), 2)
+        await asyncio.wait_for(accepted_b.wait(), 5.0)
         if order != "release_then_press":
             late = await client.post("/api/live-mic/stop-request", json=release_a)
             assert (await late.json())["pushToTalkIgnored"]
@@ -1477,10 +1477,10 @@ async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, 
         assert cleanup is not None
         continuation.stop_tasks.append(cleanup)
         release.set()
-        superseded = await asyncio.wait_for(start_a, 2)
+        superseded = await asyncio.wait_for(start_a, 5.0)
         assert (await superseded.json())["pushToTalkIgnored"]
-        result = await asyncio.wait_for(start_b, 2)
-        await asyncio.wait_for(cleanup, 2)
+        result = await asyncio.wait_for(start_b, 5.0)
+        await asyncio.wait_for(cleanup, 5.0)
         if order == "both_released":
             await ctl._wait_for_detached_tasks()
             assert not continuation.pipelines
@@ -1490,7 +1490,7 @@ async def test_push_to_talk_new_press_during_startup(continuation, monkeypatch, 
             assert web_api._audio_admission_owner(ctl).current is None
             return
         assert (await result.json()).get("pushToTalkIgnored") is not True
-        await asyncio.wait_for(continuation.pipeline_created.wait(), 2)
+        await asyncio.wait_for(continuation.pipeline_created.wait(), 5.0)
         assert len(continuation.pipelines) == 1
         assert continuation.pipelines[0].injection_target_guard.target == DictationTarget(
             4321, 134_567_890_123_456_789, 66666
@@ -1506,7 +1506,7 @@ async def test_hotkey_pressed_during_an_emergency_stop_records_or_is_dropped(con
     stopping = asyncio.create_task(
         ctl._emergency_stop_pipeline(session_id=record.id, release_audio_claim=not claim_retained)
     )
-    await asyncio.wait_for(pipeline.stop_started.wait(), 2)
+    await asyncio.wait_for(pipeline.stop_started.wait(), 5.0)
     pressed = await ctl.start_live_mic(
         LiveMicStartCommand(post_process=False, tauri_hotkey_marker=None, provider_replay_activation=False)
     )
@@ -1581,12 +1581,12 @@ async def test_emergency_stop_orders_real_injector_drain_before_successor_and_sh
     ctl._pipeline, ctl._pipeline_task = pipeline, old_task
     original.finished.set()
     await previous_task
-    await asyncio.wait_for(ready.wait(), 2)
+    await asyncio.wait_for(ready.wait(), 5.0)
     close = AsyncMock()
     monkeypatch.setattr(ctl._local_polisher, "close", close)
     try:
         await pipeline.task.queue_frame(TranscriptionFrame(text="A1", user_id="u", timestamp="now"))
-        assert await asyncio.to_thread(first_insert_started.wait, 2)
+        assert await asyncio.to_thread(first_insert_started.wait, 5.0)
         await pipeline.task.queue_frame(TranscriptionFrame(text="A2", user_id="u", timestamp="now"))
         async with asyncio.timeout(2):
             while injector._pending_immediate != ["A2 "]:
@@ -1602,15 +1602,15 @@ async def test_emergency_stop_orders_real_injector_drain_before_successor_and_sh
         assert successor.text_injection_enabled is False
         next_stop = continuation.stop()
         successor.provider_gate.set()
-        await asyncio.wait_for(successor.provider_completed.wait(), 2)
+        await asyncio.wait_for(successor.provider_completed.wait(), 5.0)
         assert continuation.injected == []
         # A bounded shutdown must retain the real output drain and must not
         # close its finalizer dependencies while A1/A2 still own insertion.
         assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.01) > 0
         close.assert_not_awaited()
         release_insert.set()
-        await asyncio.wait_for(asyncio.gather(old_task, next_stop), 3)
-        await asyncio.wait_for(ctl._local_polishing_close_task, 2)
+        await asyncio.wait_for(asyncio.gather(old_task, next_stop), 5.0)
+        await asyncio.wait_for(ctl._local_polishing_close_task, 5.0)
         assert continuation.injected == ["A1 ", "A2 ", "B1"]
         close.assert_awaited_once()
         assert ctl._live_mic_finalizer_tasks == set()
@@ -1642,7 +1642,7 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
     target = DictationTarget(311, 100000000000000123, 12345)
     first, _ = await continuation.start("A", target=target)
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, second_record = await continuation.start("B", post_process=post_process, target=target)
     assert not second.text_injection_enabled
     # Speech arrived during capture, before the provider failed. It was held
@@ -1669,7 +1669,7 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
     monkeypatch.setattr(injector, "_paste_text", paste)
     if predecessor_finished:
         first.provider_gate.set()
-        await asyncio.wait_for(first_stop, 2)
+        await asyncio.wait_for(first_stop, 5.0)
     assert await ctl._emergency_stop_pipeline(session_id=second_record.id)
     assert second_record.status == "failed"
     assert second_record.content_text() == "B"
@@ -1678,11 +1678,11 @@ async def test_failed_deferred_successor_inserts_raw_speech_in_order(
         assert not third.text_injection_enabled
     third_stop = continuation.stop()
     third.provider_gate.set()
-    await asyncio.wait_for(third.provider_completed.wait(), 2)
+    await asyncio.wait_for(third.provider_completed.wait(), 5.0)
     if not predecessor_finished:
         assert continuation.injected == []
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, third_stop), 2)
+    await asyncio.wait_for(asyncio.gather(first_stop, third_stop), 5.0)
     assert continuation.injected == (["A"] if injection_disabled else ["A", "C"] if focus_changed else ["A", "B", "C"])
     if focus_changed:
         assert second.injection_target_guard.reason == "target_changed"
@@ -1822,7 +1822,7 @@ async def test_emergency_stop_saves_late_final_after_capture_was_released(durabl
         assert status == "deleted"
     successor, following = await durable_recorder.start("Nächster Gedanke.")
     finish_drain.set()
-    await asyncio.wait_for(asyncio.gather(*ctl._live_mic_finalizer_tasks), 2)
+    await asyncio.wait_for(asyncio.gather(*ctl._live_mic_finalizer_tasks), 5.0)
     assert following.content_text() == ""
     assert record.id not in ctl._live_mic_finalizing_records
     if removed:

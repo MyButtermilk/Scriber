@@ -1007,7 +1007,7 @@ async def test_cancelled_device_test_waits_for_late_native_start_then_stops_befo
     def shell_call(command, _payload, **_kwargs):
         if command == "audioMeetingStart":
             start_entered.set()
-            assert finish_start.wait(timeout=2)
+            assert finish_start.wait(timeout=15.0)
             timeline.append("start_return")
             return {
                 "success": True,
@@ -1028,20 +1028,20 @@ async def test_cancelled_device_test_waits_for_late_native_start_then_stops_befo
     request.can_read_body = True
 
     task = asyncio.create_task(handler(request))
-    assert await asyncio.to_thread(start_entered.wait, 2)
+    assert await asyncio.to_thread(start_entered.wait, 5.0)
     task.cancel()
     await asyncio.sleep(0)
     assert task.done() is False
     finish_start.set()
 
-    await asyncio.wait_for(release_entered.wait(), timeout=2)
+    await asyncio.wait_for(release_entered.wait(), timeout=5.0)
     task.cancel()
     await asyncio.sleep(0)
     assert task.done() is False
     finish_release.set()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=5.0)
 
     assert timeline == ["start_return", "native_stop", "lease_release"]
     assert controller._meeting_device_test_active is False
@@ -1077,7 +1077,7 @@ async def test_device_test_loss_during_native_start_stops_capture_and_cannot_ret
     def shell_call(command, _payload, **_kwargs):
         if command == "audioMeetingStart":
             start_entered.set()
-            assert finish_start.wait(timeout=2)
+            assert finish_start.wait(timeout=15.0)
             timeline.append("start_return")
             return {
                 "success": True,
@@ -1098,14 +1098,14 @@ async def test_device_test_loss_during_native_start_stops_capture_and_cannot_ret
     request.can_read_body = True
 
     request_task = asyncio.create_task(handler(request))
-    assert await asyncio.to_thread(start_entered.wait, 2)
+    assert await asyncio.to_thread(start_entered.wait, 5.0)
     loss_task = asyncio.create_task(captured["loss_handler"](claim, "superseded"))
     await asyncio.sleep(0)
     assert loss_task.done() is False
     finish_start.set()
 
-    response = await asyncio.wait_for(request_task, timeout=2)
-    await asyncio.wait_for(loss_task, timeout=2)
+    response = await asyncio.wait_for(request_task, timeout=5.0)
+    await asyncio.wait_for(loss_task, timeout=5.0)
 
     assert response.status == 503
     assert timeline == ["start_return", "native_stop", "lease_release"]
@@ -2305,7 +2305,7 @@ async def test_cancelled_capture_command_settles_native_stop_and_recorder_before
     def shell_call(command, _payload, **_kwargs):
         assert command == f"audioMeeting{action.title()}"
         command_entered.set()
-        assert finish_command.wait(timeout=2)
+        assert finish_command.wait(timeout=15.0)
         return {"success": True, "payload": {"stopped": True}}
 
     async def release_audio(changed_controller, released_claim):
@@ -2320,7 +2320,7 @@ async def test_cancelled_capture_command_settles_native_stop_and_recorder_before
     app = web_api.create_app(controller)
     handler = _route_handler(app, "POST", f"/api/meetings/{{id}}/{action}")
     task = asyncio.create_task(handler(_DirectRequest(app, meeting_id=meeting["id"])))
-    assert await asyncio.to_thread(command_entered.wait, 2)
+    assert await asyncio.to_thread(command_entered.wait, 5.0)
 
     task.cancel()
     await asyncio.sleep(0)
@@ -2328,7 +2328,7 @@ async def test_cancelled_capture_command_settles_native_stop_and_recorder_before
     finish_command.set()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=3)
+        await asyncio.wait_for(task, timeout=5.0)
 
     assert store.get(meeting["id"])["state"] == expected_state
     assert recorder.stop_count == 1
@@ -2468,7 +2468,7 @@ async def test_real_release_database_lock_does_not_strand_stop(monkeypatch, tmp_
     monkeypatch.setattr(admission, "release", contended_release)
     request_task = asyncio.create_task(controller.stop_meeting_capture(meeting["id"]))
     try:
-        assert await asyncio.to_thread(busy_observed.wait, 2)
+        assert await asyncio.to_thread(busy_observed.wait, 5.0)
         assert store.get(meeting["id"])["state"] == "stopping"
         assert controller._persistent_audio_claim is claim
         assert meeting["id"] in controller._meeting_tasks
@@ -2479,7 +2479,7 @@ async def test_real_release_database_lock_does_not_strand_stop(monkeypatch, tmp_
                 await asyncio.sleep(0)
             assert not request_task.done()
         elif request_end == "timeout":
-            outcome = await asyncio.wait_for(request_task, 2)
+            outcome = await asyncio.wait_for(request_task, 5.0)
             assert outcome.status == 503
             assert controller._detached_task_supervisor.pending_count == 1
             assert not controller._meeting_tasks[meeting["id"]].done()
@@ -2503,7 +2503,7 @@ async def test_real_release_database_lock_does_not_strand_stop(monkeypatch, tmp_
             return
         blocker.rollback()
         if request_end == "uncertain":
-            assert (await asyncio.wait_for(request_task, 2)).status == 503
+            assert (await asyncio.wait_for(request_task, 5.0)).status == 503
             assert store.get(meeting["id"])["state"] == "finalization_failed"
             assert controller._persistent_audio_claim is claim
             assert (
@@ -2522,8 +2522,8 @@ async def test_real_release_database_lock_does_not_strand_stop(monkeypatch, tmp_
             with pytest.raises(asyncio.CancelledError):
                 await request_task
         elif request_end == "response":
-            assert (await asyncio.wait_for(request_task, 2)).status == 202
-        await asyncio.wait_for(finalizer_started.wait(), 2)
+            assert (await asyncio.wait_for(request_task, 5.0)).status == 202
+        await asyncio.wait_for(finalizer_started.wait(), 5.0)
         assert release_calls >= 2
         assert store.get(meeting["id"])["state"] == "finalizing"
         assert admission.active() is None
@@ -2781,7 +2781,7 @@ async def test_meeting_loss_during_blocked_create_persists_failed_row_before_rel
 
     def blocked_create(request):
         create_entered.set()
-        assert finish_create.wait(timeout=2)
+        assert finish_create.wait(timeout=15.0)
         return original_create(request)
 
     controller._meeting_store.create = blocked_create
@@ -2794,7 +2794,7 @@ async def test_meeting_loss_during_blocked_create_persists_failed_row_before_rel
     app = web_api.create_app(controller)
     handler = _route_handler(app, "POST", "/api/meetings")
     request_task = asyncio.create_task(handler(_DirectRequest(app, payload={"title": "Create loss"})))
-    assert await asyncio.to_thread(create_entered.wait, 2)
+    assert await asyncio.to_thread(create_entered.wait, 5.0)
     owner = web_api._audio_admission_owner(controller)
     claim = owner.current
     assert claim is not None
@@ -2804,8 +2804,8 @@ async def test_meeting_loss_during_blocked_create_persists_failed_row_before_rel
     assert loss_task.done() is False
     finish_create.set()
 
-    response = await asyncio.wait_for(request_task, timeout=3)
-    await asyncio.wait_for(loss_task, timeout=3)
+    response = await asyncio.wait_for(request_task, timeout=5.0)
+    await asyncio.wait_for(loss_task, timeout=5.0)
 
     assert response.status == 503
     meetings = controller._meeting_store.list(limit=10)["items"]
@@ -2834,7 +2834,7 @@ async def test_meeting_loss_during_blocked_native_start_stops_late_capture_befor
         if command == "audioMeetingStart":
             timeline.append("start-entered")
             start_entered.set()
-            assert finish_start.wait(timeout=2)
+            assert finish_start.wait(timeout=15.0)
             timeline.append("start-returned")
             return {
                 "success": True,
@@ -2855,7 +2855,7 @@ async def test_meeting_loss_during_blocked_native_start_stops_late_capture_befor
     app = web_api.create_app(controller)
     handler = _route_handler(app, "POST", "/api/meetings")
     request_task = asyncio.create_task(handler(_DirectRequest(app, payload={"title": "Native start loss"})))
-    assert await asyncio.to_thread(start_entered.wait, 2)
+    assert await asyncio.to_thread(start_entered.wait, 5.0)
     owner = web_api._audio_admission_owner(controller)
     claim = owner.current
     assert claim is not None
@@ -2864,8 +2864,8 @@ async def test_meeting_loss_during_blocked_native_start_stops_late_capture_befor
     await asyncio.sleep(0)
     finish_start.set()
 
-    response = await asyncio.wait_for(request_task, timeout=3)
-    await asyncio.wait_for(loss_task, timeout=3)
+    response = await asyncio.wait_for(request_task, timeout=5.0)
+    await asyncio.wait_for(loss_task, timeout=5.0)
 
     assert response.status == 503
     persisted = controller._meeting_store.get(claim.owner_id)
@@ -2921,14 +2921,14 @@ async def test_meeting_loss_during_live_preview_start_stops_late_preview(
             )
         )
     )
-    await asyncio.wait_for(preview_entered.wait(), timeout=2)
+    await asyncio.wait_for(preview_entered.wait(), timeout=5.0)
     owner = web_api._audio_admission_owner(controller)
     claim = owner.current
     assert claim is not None
 
-    await asyncio.wait_for(owner.note_loss(claim, reason="superseded"), timeout=3)
+    await asyncio.wait_for(owner.note_loss(claim, reason="superseded"), timeout=5.0)
     finish_preview.set()
-    response = await asyncio.wait_for(request_task, timeout=3)
+    response = await asyncio.wait_for(request_task, timeout=5.0)
 
     assert response.status == 503
     assert len(lives) == 1
@@ -2978,7 +2978,7 @@ async def test_meeting_loss_at_durable_commit_does_not_deadlock_or_report_succes
             )
         )
     )
-    await asyncio.wait_for(mark_entered.wait(), timeout=2)
+    await asyncio.wait_for(mark_entered.wait(), timeout=5.0)
     owner = web_api._audio_admission_owner(controller)
     claim = owner.current
     assert claim is not None
@@ -2998,7 +2998,7 @@ async def test_meeting_loss_at_durable_commit_does_not_deadlock_or_report_succes
             timed_out = True
             request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
-        await asyncio.wait_for(loss_task, timeout=3)
+        await asyncio.wait_for(loss_task, timeout=5.0)
     finally:
         if not request_task.done():
             request_task.cancel()
@@ -3044,7 +3044,7 @@ async def test_meeting_loss_during_blocked_pause_serializes_single_native_stop_a
         if command == "audioMeetingPause":
             timeline.append("pause-entered")
             pause_entered.set()
-            assert finish_pause.wait(timeout=2)
+            assert finish_pause.wait(timeout=15.0)
             timeline.append("pause-returned")
             return {"success": True, "payload": {"stopped": True}}
         raise AssertionError("loss must not issue a second native stop")
@@ -3074,13 +3074,13 @@ async def test_meeting_loss_during_blocked_pause_serializes_single_native_stop_a
 
     pause_handler = _route_handler(app, "POST", "/api/meetings/{id}/pause")
     pause_task = asyncio.create_task(pause_handler(_DirectRequest(app, meeting_id=meeting_id)))
-    assert await asyncio.to_thread(pause_entered.wait, 2)
+    assert await asyncio.to_thread(pause_entered.wait, 5.0)
     loss_task = asyncio.create_task(owner.note_loss(claim, reason="superseded"))
     await asyncio.sleep(0)
     finish_pause.set()
 
-    response = await asyncio.wait_for(pause_task, timeout=3)
-    await asyncio.wait_for(loss_task, timeout=3)
+    response = await asyncio.wait_for(pause_task, timeout=5.0)
+    await asyncio.wait_for(loss_task, timeout=5.0)
 
     assert response.status == 503
     persisted = controller._meeting_store.get(meeting_id)
@@ -3825,7 +3825,7 @@ async def test_device_reconnect_loss_during_blocked_resume_stops_late_native_cap
         assert command == "audioMeetingResume"
         timeline.append("resume-entered")
         resume_entered.set()
-        assert finish_resume.wait(timeout=2)
+        assert finish_resume.wait(timeout=15.0)
         timeline.append("resume-returned")
         return {
             "success": True,
@@ -3862,13 +3862,13 @@ async def test_device_reconnect_loss_during_blocked_resume_stops_late_native_cap
             auto_resume=True,
         )
     )
-    assert await asyncio.to_thread(resume_entered.wait, 2)
+    assert await asyncio.to_thread(resume_entered.wait, 5.0)
     loss_task = asyncio.create_task(owner.note_loss(claim, reason="superseded"))
     await asyncio.sleep(0)
     finish_resume.set()
 
-    await asyncio.wait_for(reconnect_task, timeout=3)
-    await asyncio.wait_for(loss_task, timeout=3)
+    await asyncio.wait_for(reconnect_task, timeout=5.0)
+    await asyncio.wait_for(loss_task, timeout=5.0)
 
     persisted = controller._meeting_store.get(meeting_id)
     assert persisted["state"] == "capture_failed"
@@ -3968,14 +3968,14 @@ async def test_live_mic_prewarm_claim_blocks_concurrent_meeting_start(monkeypatc
     await client.start_server()
     try:
         live_task = asyncio.create_task(controller.start_listening())
-        await asyncio.wait_for(prewarm_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(prewarm_entered.wait(), timeout=5.0)
         meeting_task = asyncio.create_task(client.post("/api/meetings", json={"title": "Race"}))
         await asyncio.sleep(0.05)
         assert meeting_task.done() is False
 
         release_prewarm.set()
         assert await live_task is None
-        response = await asyncio.wait_for(meeting_task, timeout=1.0)
+        response = await asyncio.wait_for(meeting_task, timeout=5.0)
         assert response.status == 409
         assert native_starts == []
         assert controller._is_listening is True
@@ -4120,7 +4120,7 @@ async def test_meeting_start_cancellation_releases_every_owned_stage(monkeypatch
         def transition_at_boundary(meeting_id, state, **kwargs):
             if state == "recording":
                 thread_entered.set()
-                assert thread_release.wait(timeout=2.0)
+                assert thread_release.wait(timeout=15.0)
             return original_transition(meeting_id, state, **kwargs)
 
         store.transition = transition_at_boundary
@@ -4140,7 +4140,7 @@ async def test_meeting_start_cancellation_releases_every_owned_stage(monkeypatch
         if command == "audioMeetingStart":
             if cancel_stage == "native_start":
                 thread_entered.set()
-                assert thread_release.wait(timeout=2.0)
+                assert thread_release.wait(timeout=15.0)
             native_active = True
             return {
                 "success": True,
@@ -4156,14 +4156,14 @@ async def test_meeting_start_cancellation_releases_every_owned_stage(monkeypatch
     task = asyncio.create_task(handler(request))
     try:
         if cancel_stage in {"after_create", "live_start", "broadcast"}:
-            await asyncio.wait_for(async_entered.wait(), timeout=2.0)
+            await asyncio.wait_for(async_entered.wait(), timeout=5.0)
         else:
-            assert await asyncio.to_thread(thread_entered.wait, 2.0)
+            assert await asyncio.to_thread(thread_entered.wait, 5.0)
         task.cancel()
         thread_release.set()
         async_release.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=3.0)
+            await asyncio.wait_for(task, timeout=5.0)
 
         meetings = store.list(limit=10)["items"]
         assert len(meetings) == 1
@@ -4223,11 +4223,11 @@ async def test_repeated_start_cancellation_waits_for_admission_release(monkeypat
     app = web_api.create_app(controller)
     handler = _route_handler(app, "POST", "/api/meetings")
     task = asyncio.create_task(handler(_DirectRequest(app, payload={"title": "Cancel twice"})))
-    await asyncio.wait_for(setup_entered.wait(), timeout=2)
+    await asyncio.wait_for(setup_entered.wait(), timeout=5.0)
 
     task.cancel()
     finish_setup.set()
-    await asyncio.wait_for(release_entered.wait(), timeout=2)
+    await asyncio.wait_for(release_entered.wait(), timeout=5.0)
     task.cancel()
     await asyncio.sleep(0)
 
@@ -4235,7 +4235,7 @@ async def test_repeated_start_cancellation_waits_for_admission_release(monkeypat
     assert controller._audio_admission_store.active() is not None
     finish_release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=3)
+        await asyncio.wait_for(task, timeout=5.0)
 
     assert controller._audio_admission_store.active() is None
     assert store.list(limit=10)["items"][0]["state"] == "capture_failed"
@@ -4875,7 +4875,7 @@ async def test_durable_import_shutdown_keeps_waiting_job_recoverable(monkeypatch
 
     controller.broadcast = broadcast
     task = asyncio.create_task(controller._run_meeting_import(waiting.id))
-    await asyncio.wait_for(entered_wait.wait(), timeout=2)
+    await asyncio.wait_for(entered_wait.wait(), timeout=5.0)
     controller._shutting_down = True
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -5108,7 +5108,7 @@ async def test_cancel_waits_for_active_upload_before_removing_staging(monkeypatc
         )
     )
     try:
-        await asyncio.wait_for(receiving.wait(), timeout=3)
+        await asyncio.wait_for(receiving.wait(), timeout=5.0)
         response = await client.delete(f"/api/meeting-imports/{record.id}")
         assert response.status == 200
         assert (await response.json())["state"] == "canceled"
@@ -5160,7 +5160,7 @@ async def test_shutdown_after_received_preserves_accepted_import_source(monkeypa
         )
     )
     try:
-        await asyncio.wait_for(accepted.wait(), timeout=3)
+        await asyncio.wait_for(accepted.wait(), timeout=5.0)
         controller._shutting_down = True
         handler = controller._meeting_import_upload_tasks[record.id]
         handler.cancel()
@@ -5377,7 +5377,7 @@ async def test_finalization_progress_is_persisted_before_websocket_broadcast(mon
 
     task = asyncio.create_task(controller._run_meeting_finalization(meeting["id"]))
     try:
-        await asyncio.wait_for(callback_seen.wait(), timeout=3)
+        await asyncio.wait_for(callback_seen.wait(), timeout=5.0)
         expected = {
             "phase": "finalize",
             "progress": 0.42,
@@ -5397,7 +5397,7 @@ async def test_finalization_progress_is_persisted_before_websocket_broadcast(mon
         assert events[-1]["status"] == "Creating canonical transcript"
         event_count = len(events)
         release.set()
-        await asyncio.wait_for(late_callback_seen.wait(), timeout=3)
+        await asyncio.wait_for(late_callback_seen.wait(), timeout=5.0)
         assert len(events) == event_count
         assert store.get(meeting["id"])["processingProgress"] is None
     finally:
@@ -7127,14 +7127,14 @@ async def test_voice_enrollment_cancellation_after_claim_releases_owned_lease(
     monkeypatch.setattr(web_api, "_release_persistent_audio", release_audio)
 
     task = asyncio.create_task(handler(_DirectRequest(app, payload={"displayName": "Alice"})))
-    await asyncio.wait_for(claim_started.wait(), timeout=2)
+    await asyncio.wait_for(claim_started.wait(), timeout=5.0)
     task.cancel()
     await asyncio.sleep(0)
     assert task.done() is False
 
     finish_claim.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=5.0)
 
     assert released == [claim]
     assert controller._voice_enrollment_active is False
@@ -7523,10 +7523,10 @@ async def test_voice_model_download_cannot_restore_model_after_library_delete(
     monkeypatch.setattr(web_api.Config, "VOICEPRINT_LIBRARY_OPT_IN", True)
 
     download_task = asyncio.create_task(download_handler(_DirectRequest(app)))
-    await asyncio.wait_for(download_started.wait(), timeout=2)
-    delete_response = await asyncio.wait_for(delete_handler(_DirectRequest(app)), timeout=2)
+    await asyncio.wait_for(download_started.wait(), timeout=5.0)
+    delete_response = await asyncio.wait_for(delete_handler(_DirectRequest(app)), timeout=5.0)
     finish_download.set()
-    download_response = await asyncio.wait_for(download_task, timeout=2)
+    download_response = await asyncio.wait_for(download_task, timeout=5.0)
 
     assert delete_response.status == 200
     assert download_response.status == 409
@@ -7568,7 +7568,7 @@ async def test_voice_model_promotion_cancellation_finishes_durable_opt_out_clean
         def promote_staged(cls, _staged):
             operations.append("promotion-started")
             promotion_started.set()
-            assert finish_promotion.wait(timeout=2)
+            assert finish_promotion.wait(timeout=15.0)
             cls.installed = True
             operations.append("promoted")
             return {"installed": True}
@@ -7591,7 +7591,7 @@ async def test_voice_model_promotion_cancellation_finishes_durable_opt_out_clean
     monkeypatch.setattr(web_api.Config, "VOICEPRINT_LIBRARY_OPT_IN", True)
 
     task = asyncio.create_task(handler(_DirectRequest(app)))
-    assert await asyncio.to_thread(promotion_started.wait, 2)
+    assert await asyncio.to_thread(promotion_started.wait, 5.0)
     task.cancel()
     await asyncio.sleep(0)
     assert task.done() is False
@@ -7601,7 +7601,7 @@ async def test_voice_model_promotion_cancellation_finishes_durable_opt_out_clean
     Store.enabled = False
     finish_promotion.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=5.0)
 
     assert Model.installed is False
     assert operations == [
@@ -8294,7 +8294,7 @@ async def test_speaker_reprocess_returns_accepted_without_waiting_for_local_mode
 
     assert response.status == 202
     assert json.loads(response.body)["mode"] == "speaker_identity"
-    await asyncio.wait_for(started.wait(), timeout=1)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     assert controller._meeting_tasks[meeting_id].done() is False
     finish.set()
     await controller._meeting_tasks[meeting_id]

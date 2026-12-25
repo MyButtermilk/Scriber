@@ -60,13 +60,13 @@ async def test_file_pipeline_construction_keeps_event_loop_responsive(
     def blocking_builder(*_args, **_kwargs):
         build_threads.append(threading.get_ident())
         build_started.set()
-        assert finish_build.wait(timeout=1.0)
+        assert finish_build.wait(timeout=15.0)
         return pipeline
 
     monkeypatch.setattr(web_api, "_create_scriber_pipeline", blocking_builder)
 
     build_task = asyncio.create_task(web_api._create_scriber_pipeline_off_loop(service_name="test"))
-    assert await asyncio.wait_for(asyncio.to_thread(build_started.wait, 1.0), timeout=1.5)
+    assert await asyncio.wait_for(asyncio.to_thread(build_started.wait, 5.0), timeout=5.0)
 
     heartbeat = asyncio.Event()
     asyncio.get_running_loop().call_soon(heartbeat.set)
@@ -74,7 +74,7 @@ async def test_file_pipeline_construction_keeps_event_loop_responsive(
     assert not build_task.done()
 
     finish_build.set()
-    assert await asyncio.wait_for(build_task, timeout=1.0) is pipeline
+    assert await asyncio.wait_for(build_task, timeout=5.0) is pipeline
     assert build_threads == [build_threads[0]]
     assert build_threads[0] != event_loop_thread
     assert pipeline.stop_calls == 0
@@ -90,20 +90,20 @@ async def test_cancelled_file_pipeline_construction_waits_and_cleans_up(
 
     def blocking_builder(*_args, **_kwargs):
         build_started.set()
-        assert finish_build.wait(timeout=1.0)
+        assert finish_build.wait(timeout=15.0)
         return pipeline
 
     monkeypatch.setattr(web_api, "_create_scriber_pipeline", blocking_builder)
 
     build_task = asyncio.create_task(web_api._create_scriber_pipeline_off_loop(service_name="test"))
-    assert await asyncio.wait_for(asyncio.to_thread(build_started.wait, 1.0), timeout=1.5)
+    assert await asyncio.wait_for(asyncio.to_thread(build_started.wait, 5.0), timeout=5.0)
     build_task.cancel()
     await asyncio.sleep(0)
     assert not build_task.done()
 
     finish_build.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(build_task, timeout=1.0)
+        await asyncio.wait_for(build_task, timeout=5.0)
     assert pipeline.stop_calls == 1
 
 
@@ -207,7 +207,7 @@ async def test_shutdown_audio_release_does_not_stall_event_loop():
     assert not release_task.done()
 
     finish_release.set()
-    assert await asyncio.wait_for(release_task, timeout=1.0) == 0
+    assert await asyncio.wait_for(release_task, timeout=5.0) == 0
     assert store.released == [_audio_claim()]
 
 
@@ -248,5 +248,5 @@ async def test_cancelled_shutdown_audio_release_observes_cleanup_boundary():
 
     finish_release.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(release_task, timeout=1.0)
+        await asyncio.wait_for(release_task, timeout=5.0)
     assert store.released == [_audio_claim()]

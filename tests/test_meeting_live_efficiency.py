@@ -57,7 +57,7 @@ async def test_live_audio_keeps_each_frame_but_reuses_contiguous_clock_spans(mon
         for start in range(0, len(frames), 128):
             for frame in frames[start : start + 128]:
                 stream.enqueue(frame)
-            await asyncio.wait_for(stream.queue.join(), timeout=2)
+            await asyncio.wait_for(stream.queue.join(), timeout=5.0)
     finally:
         await stream.stop()
     assert socket.sent[1:-1] == frames

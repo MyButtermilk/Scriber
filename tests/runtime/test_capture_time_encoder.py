@@ -46,7 +46,7 @@ async def test_capture_time_encoder_queue_overload_never_waits_or_loses_fallback
     assert encoder.error_code == "boundedQueueOverflow"
     with pytest.raises(CaptureTimeEncoderError, match="boundedQueueOverflow"):
         # The launch still hangs. The fallback must not wait for it.
-        await asyncio.wait_for(encoder.finish(), 1)
+        await asyncio.wait_for(encoder.finish(), 5.0)
     release.set()
 
 

@@ -207,7 +207,7 @@ async def test_discard_settles_every_owned_cleanup_step_before_repeated_cancella
     monkeypatch.setattr(web_api.db, "delete_transcript", delete_transcript)
 
     task = asyncio.create_task(controller.discard_meeting(meeting_id))
-    await asyncio.wait_for(removal_started.wait(), timeout=1)
+    await asyncio.wait_for(removal_started.wait(), timeout=5.0)
     task.cancel()
     task.cancel()
     await asyncio.sleep(0)

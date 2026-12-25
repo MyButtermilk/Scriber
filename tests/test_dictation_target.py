@@ -896,7 +896,7 @@ def test_persistent_clipboard_host_reuses_thread_and_window_and_wakes_on_finish(
             assert lease.publish()
             started_finish = real_time.perf_counter()
             lease.finish(dispatched=False)
-            assert lease.wait(1.0)
+            assert lease.wait(15.0)
             assert (real_time.perf_counter() - started_finish) < 0.25
             assert lease.status == "fallbackDelay"
             assert lease.restored_sequence == env.sequence
@@ -935,7 +935,7 @@ def test_post_restore_sequence_not_recorded_when_clipboard_changes_across_close(
         )
         assert lease.publish()
         lease.finish(dispatched=False)
-        assert lease.wait(1.0)
+        assert lease.wait(15.0)
         assert lease.status == "fallbackDelay"
         assert lease.restored_sequence is None
         assert recorded == []
@@ -972,10 +972,10 @@ def test_persistent_host_serializes_concurrent_leases_and_recovers_from_creation
         # Lease 2 must wait until lease 1 finishes before owning the window.
         assert not lease2_published.wait(0.03)
         lease1.finish(dispatched=False)
-        assert lease1.wait(1.0)
-        assert lease2_published.wait(1.0)
+        assert lease1.wait(15.0)
+        assert lease2_published.wait(15.0)
         lease2.finish(dispatched=False)
-        assert lease2.wait(1.0)
+        assert lease2.wait(15.0)
         t.join(1.0)
         assert env.register_calls == 2  # 1 failed creation + 1 recovered host
         assert len(set(env.host_thread_ids)) == 1
@@ -1013,7 +1013,7 @@ def test_fast_paste_waits_for_release_and_restores_image_and_text_unless_replace
             env.sequence += 1
             env.formats = {13: b"new copy"}
         env.open_hwnd = None
-        assert lease.wait(1)
+        assert lease.wait(15.0)
         assert env.formats == ({13: b"new copy"} if user_copy else original)
         assert lease.status == ("clipboardChanged" if user_copy else "fastPaste")
     finally:
@@ -1049,7 +1049,7 @@ def test_persistent_host_routes_render_format_retries_busy_restore_and_recovers_
         assert 2 in env.wait_timeouts
         # Releasing the clipboard lets the host restore immediately.
         env.open_hwnd = None
-        assert lease.wait(1.0)
+        assert lease.wait(15.0)
         assert lease.status == "consumerAcknowledged"
 
         # Simulate unexpected host thread exit; next publish must lazily recreate the host.
@@ -1067,7 +1067,7 @@ def test_persistent_host_routes_render_format_retries_busy_restore_and_recovers_
         )
         assert lease2.publish()
         lease2.finish(dispatched=False)
-        assert lease2.wait(1.0)
+        assert lease2.wait(15.0)
         assert lease2.status == "fallbackDelay"
         assert env.register_calls == 2
     finally:

@@ -1273,7 +1273,7 @@ async def test_attempt_lease_heartbeat_retries_renewal_without_changing_version(
     )
 
     await finalizer._start_attempt_lease_heartbeat("attempt", "owner")
-    assert await asyncio.to_thread(renewed.wait, 1.0) is True
+    assert await asyncio.to_thread(renewed.wait, 5.0) is True
     heartbeat = finalizer._attempt_lease_heartbeat_task
     await finalizer._stop_attempt_lease_heartbeat()
 

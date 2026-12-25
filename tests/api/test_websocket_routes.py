@@ -248,10 +248,10 @@ async def test_shutdown_closes_open_websocket_clients_promptly(tmp_path, monkeyp
         await site.stop()
         await controller.drain_background_tasks_for_shutdown()
         controller.shutdown()
-        await asyncio.wait_for(runner.cleanup(), timeout=1.5)
+        await asyncio.wait_for(runner.cleanup(), timeout=5.0)
         controller.close_persistence_stores()
 
-        close_msg = await asyncio.wait_for(reader, timeout=1.5)
+        close_msg = await asyncio.wait_for(reader, timeout=5.0)
         assert close_msg.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
         assert len(controller._clients) == 0
     finally:

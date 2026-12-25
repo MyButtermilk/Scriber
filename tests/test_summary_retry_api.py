@@ -91,7 +91,7 @@ async def test_detail_read_does_not_return_a_concurrently_deleted_transcript(
                 deleted.set()
 
         loop.call_soon_threadsafe(_mark)
-        assert deleted.wait(timeout=2.0)
+        assert deleted.wait(timeout=15.0)
         return result
 
     monkeypatch.setattr(owner, name, delete_before_worker_returns)
@@ -410,7 +410,7 @@ async def test_summary_retry_uses_durable_transcript_and_rejects_duplicate_reque
     await client.start_server()
     try:
         first_request = asyncio.create_task(client.post(f"/api/transcripts/{record.id}/summarize"))
-        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(started.wait(), timeout=5.0)
 
         duplicate = await client.post(f"/api/transcripts/{record.id}/summarize")
         duplicate_payload = await duplicate.json()

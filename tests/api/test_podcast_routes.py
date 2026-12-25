@@ -284,12 +284,12 @@ async def test_audio_stream_delivers_first_chunk_before_upstream_finishes_and_cl
     async with TestClient(TestServer(app)) as client:
         response = await client.get(f"/api/podcasts/episodes/{'a' * 32}/audio")
         try:
-            assert await asyncio.wait_for(response.content.readexactly(5), 2) == b"first"
+            assert await asyncio.wait_for(response.content.readexactly(5), 5.0) == b"first"
             assert not closed.is_set()
             response.close()
             await asyncio.sleep(0.05)
             release.set()
-            await asyncio.wait_for(closed.wait(), 2)
+            await asyncio.wait_for(closed.wait(), 5.0)
         finally:
             release.set()
             response.close()

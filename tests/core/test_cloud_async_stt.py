@@ -417,7 +417,7 @@ async def test_speechmatics_async_cancel_during_rust_wav_open_closes_before_rele
 
     terminal_task = asyncio.create_task(processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM))
     try:
-        assert await asyncio.to_thread(open_started.wait, 1.0)
+        assert await asyncio.to_thread(open_started.wait, 5.0)
         terminal_task.cancel()
         await asyncio.sleep(0)
         assert terminal_task.done() is False

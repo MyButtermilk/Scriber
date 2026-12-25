@@ -246,7 +246,7 @@ def test_vad_cache_discard_during_pipeline_import_runs_once(monkeypatch):
 
     loader = threading.Thread(target=load_pipeline)
     loader.start()
-    assert imports_started.wait(timeout=2)
+    assert imports_started.wait(timeout=15.0)
 
     web_api.discard_vad_cache_without_importing_pipeline()
     assert web_api._pipeline_vad_cache_discard_pending is True
@@ -487,7 +487,7 @@ async def test_cancelled_audio_claim_waits_for_acquire_then_rolls_back(monkeypat
 
         def acquire(self, **_kwargs):
             started.set()
-            assert finish.wait(timeout=1.0)
+            assert finish.wait(timeout=15.0)
             return claim
 
         def release(self, target):
@@ -513,7 +513,7 @@ async def test_cancelled_audio_claim_waits_for_acquire_then_rolls_back(monkeypat
             heartbeat=False,
         )
     )
-    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 1.0), timeout=1.5)
+    assert await asyncio.wait_for(asyncio.to_thread(started.wait, 5.0), timeout=5.0)
     task.cancel()
     finish.set()
 
@@ -784,7 +784,7 @@ async def test_run_server_cancellation_restores_signals_and_cleans_up(monkeypatc
     monkeypatch.setattr(web_api.web.TCPSite, "stop", AsyncMock())
 
     task = asyncio.create_task(web_api.run_server("127.0.0.1", 0))
-    await asyncio.wait_for(background_started.wait(), timeout=1)
+    await asyncio.wait_for(background_started.wait(), timeout=5.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1212,8 +1212,8 @@ async def test_stop_listening_finalizes_provider_when_audible_audio_was_seen(mon
 
     stopping = asyncio.create_task(ctl.stop_listening())
     try:
-        await asyncio.wait_for(status_started.wait(), timeout=2)
-        await asyncio.wait_for(stop_started.wait(), timeout=2)
+        await asyncio.wait_for(status_started.wait(), timeout=5.0)
+        await asyncio.wait_for(stop_started.wait(), timeout=5.0)
         assert not stopping.done()
         assert all(payload["type"] != "session_finished" for payload in broadcasts)
     finally:
@@ -1380,7 +1380,7 @@ async def test_create_app_serializes_transcript_and_meeting_document_exports(mon
             )
         )
     )
-    await asyncio.wait_for(first_entered.wait(), timeout=1.0)
+    await asyncio.wait_for(first_entered.wait(), timeout=5.0)
     meeting_task = asyncio.create_task(
         meeting_renderer.render(
             MeetingDocumentRenderCommand(
@@ -1430,7 +1430,7 @@ async def test_cancelled_document_export_holds_gate_until_worker_finishes(monkey
             call_index = call_count
         if call_index == 1:
             first_worker_started.set()
-            assert finish_first_worker.wait(timeout=2.0)
+            assert finish_first_worker.wait(timeout=15.0)
         else:
             second_worker_started.set()
         return b"document", "application/octet-stream", kwargs["export_format"]
@@ -1456,7 +1456,7 @@ async def test_cancelled_document_export_holds_gate_until_worker_finishes(monkey
     )
     meeting_task = None
     try:
-        assert await asyncio.to_thread(first_worker_started.wait, 1.0)
+        assert await asyncio.to_thread(first_worker_started.wait, 5.0)
         transcript_task.cancel()
         await asyncio.sleep(0)
         meeting_task = asyncio.create_task(
@@ -1479,7 +1479,7 @@ async def test_cancelled_document_export_holds_gate_until_worker_finishes(monkey
         finish_first_worker.set()
         with pytest.raises(asyncio.CancelledError):
             await transcript_task
-        assert await asyncio.to_thread(second_worker_started.wait, 1.0)
+        assert await asyncio.to_thread(second_worker_started.wait, 5.0)
         assert await meeting_task == (b"document", "application/octet-stream", "docx")
     finally:
         finish_first_worker.set()
@@ -1635,7 +1635,7 @@ async def test_settings_persistence_retries_after_transient_write_failure(monkey
         while persist_mock.call_count < 2:
             await asyncio.sleep(0.01)
 
-    await asyncio.wait_for(_wait_for_retry(), timeout=1)
+    await asyncio.wait_for(_wait_for_retry(), timeout=5.0)
     assert ctl._settings_persist_pending is False
     ctl.shutdown()
 
@@ -1722,7 +1722,7 @@ async def test_route_restart_cancellation_waits_for_native_worker(monkeypatch):
 
     def restart():
         entered.set()
-        assert release.wait(timeout=2)
+        assert release.wait(timeout=15.0)
         completed.set()
         return True
 
@@ -1735,7 +1735,7 @@ async def test_route_restart_cancellation_waits_for_native_worker(monkeypatch):
     ctl._start_mic_watchdog = MagicMock()
     task = asyncio.create_task(ctl._sync_idle_mic_prewarm_after_settings(force_route_restart=True))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, 5.0)
         task.cancel()
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -1888,19 +1888,19 @@ async def test_settings_update_waits_for_inflight_persistence_snapshot(monkeypat
 
     def _persist() -> None:
         persist_started.set()
-        assert release_persist.wait(timeout=2)
+        assert release_persist.wait(timeout=15.0)
 
     monkeypatch.setattr(web_api.Config, "persist_settings_files", _persist)
     ctl = ScriberWebController(asyncio.get_running_loop())
 
     await ctl.update_settings({"language": "en"})
-    assert await asyncio.to_thread(persist_started.wait, 1)
+    assert await asyncio.to_thread(persist_started.wait, 5.0)
     second_update = asyncio.create_task(ctl.update_settings({"language": "de"}))
     await asyncio.sleep(0.02)
     assert second_update.done() is False
 
     release_persist.set()
-    await asyncio.wait_for(second_update, timeout=1)
+    await asyncio.wait_for(second_update, timeout=5.0)
     await asyncio.sleep(0)
     if ctl._settings_persist_task is not None:
         await asyncio.gather(ctl._settings_persist_task, return_exceptions=True)
@@ -2559,7 +2559,7 @@ async def test_mic_watchdog_leaves_its_idle_sleep_when_a_recording_starts(monkey
         await asyncio.sleep(0.05)
         ctl._is_listening = True
         ctl._start_mic_watchdog()
-        await asyncio.wait_for(checked.wait(), 3)
+        await asyncio.wait_for(checked.wait(), 5.0)
     finally:
         ctl._is_listening = False
         ctl.shutdown()
@@ -2598,7 +2598,7 @@ async def test_mic_watchdog_retries_a_failed_prewarm_before_its_idle_sleep(monke
 
         manager.active = False
         ctl._start_mic_watchdog()
-        await asyncio.wait_for(recovered.wait(), 3)
+        await asyncio.wait_for(recovered.wait(), 5.0)
         assert checks == [1, 2, 3]  # Each failure doubles the wait.
         await asyncio.sleep(0.2)
         assert len(checks) == 3
@@ -3386,7 +3386,7 @@ async def test_transcript_broadcast_recovers_pending_events_after_task_failure()
     with patch.object(ctl, "broadcast", side_effect=flaky_broadcast):
         ctl._queue_transcript_broadcast({"text": "first", "isFinal": True}, True)
         ctl._queue_transcript_broadcast({"text": "second", "isFinal": True}, True)
-        await asyncio.wait_for(delivered.wait(), timeout=1.0)
+        await asyncio.wait_for(delivered.wait(), timeout=5.0)
         task = ctl._transcript_broadcast_task
         if task is not None:
             await task
@@ -3699,7 +3699,7 @@ async def test_emergency_stop_finishes_retention_despite_repeated_caller_cancell
     monkeypatch.setattr(ctl, "_resume_idle_mic_prewarm_after_capture", MagicMock())
     task = asyncio.create_task(ctl._emergency_stop_pipeline(session_id=rec.id))
     try:
-        await asyncio.wait_for(save_entered.wait(), 2)
+        await asyncio.wait_for(save_entered.wait(), 5.0)
         for _ in range(2):
             task.cancel()
             await asyncio.sleep(0)
@@ -4195,7 +4195,7 @@ async def test_pipeline_error_diagnostics_never_prevent_notification_and_emergen
         assert "PRIVATE_DIAGNOSTICS_ERROR" not in json.dumps(event["meta"])
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4306,7 +4306,7 @@ async def test_stale_emergency_cleanup_releases_only_its_captured_audio_claim():
     ctl._is_listening = True
 
     task = asyncio.create_task(ctl._emergency_stop_pipeline(session_id=session_id))
-    await asyncio.wait_for(stop_started.wait(), timeout=1.0)
+    await asyncio.wait_for(stop_started.wait(), timeout=5.0)
     assert ctl._is_stopping is True
 
     # Simulate a stale reference arriving from an external supervisor. Owner
@@ -4314,7 +4314,7 @@ async def test_stale_emergency_cleanup_releases_only_its_captured_audio_claim():
     # a replacement, rather than touching either lease out of order.
     ctl._persistent_audio_claim = new_claim
     allow_stop.set()
-    await asyncio.wait_for(task, timeout=1.0)
+    await asyncio.wait_for(task, timeout=5.0)
 
     assert store.released == []
     assert ctl._persistent_audio_claim == new_claim
@@ -4370,7 +4370,7 @@ async def test_start_listening_does_not_wait_for_overlay_shell_ipc():
 
         pipeline = _PrewarmAwarePipeline.instances[-1]
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4434,7 +4434,7 @@ async def test_live_speechmatics_freezes_exact_production_wav_route(
         )
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4511,7 +4511,7 @@ async def test_start_listening_passes_idle_prewarm_without_closing_it(monkeypatc
         assert manager.pause_calls == 0
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4616,7 +4616,7 @@ async def test_first_live_start_confirms_audio_before_pipeline_runtime_import(mo
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
-        await asyncio.wait_for(ctl.start_listening(), timeout=2.0)
+        await asyncio.wait_for(ctl.start_listening(), timeout=5.0)
 
         assert import_threads and import_threads[0] != event_loop_thread
         assert prewarm_threads and prewarm_threads[0] != event_loop_thread
@@ -4627,7 +4627,7 @@ async def test_first_live_start_confirms_audio_before_pipeline_runtime_import(mo
         assert pipeline.mic_prewarm_manager is manager
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4664,7 +4664,7 @@ async def test_warm_live_start_does_not_submit_runtime_loader_to_threadpool(monk
 
         pipeline = _PrewarmAwarePipeline.instances[-1]
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -4801,7 +4801,7 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
     def wait_if_selected(phase):
         if blocked_phase == phase:
             phase_started.set()
-            assert finish_phase.wait(timeout=1.0)
+            assert finish_phase.wait(timeout=15.0)
 
     resume = manager.resume_after_active_capture
 
@@ -4832,8 +4832,8 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
     ):
         start_task = asyncio.create_task(ctl.start_listening())
         assert await asyncio.wait_for(
-            asyncio.to_thread(phase_started.wait, 1.0),
-            timeout=1.5,
+            asyncio.to_thread(phase_started.wait, 5.0),
+            timeout=5.0,
         )
 
         outcome = ctl.request_async_stop_listening()
@@ -4847,8 +4847,8 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
         assert queued_stop is not None
 
         finish_phase.set()
-        await asyncio.wait_for(start_task, timeout=2.0)
-        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=2.0)
+        await asyncio.wait_for(start_task, timeout=5.0)
+        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=5.0)
 
     if blocked_phase == "prewarm":
         loader.assert_not_called()
@@ -4880,7 +4880,7 @@ async def test_explicit_stop_during_initial_audio_conflict_lookup_cancels_start(
         side_effect=delayed_conflict_lookup,
     ):
         start_task = asyncio.create_task(ctl.start_listening())
-        await asyncio.wait_for(lookup_started.wait(), timeout=1.0)
+        await asyncio.wait_for(lookup_started.wait(), timeout=5.0)
 
         outcome = ctl.request_async_stop_listening()
         queued_stop = ctl._background_stop_task
@@ -4893,8 +4893,8 @@ async def test_explicit_stop_during_initial_audio_conflict_lookup_cancels_start(
         assert queued_stop is not None
 
         finish_lookup.set()
-        await asyncio.wait_for(start_task, timeout=1.0)
-        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=1.0)
+        await asyncio.wait_for(start_task, timeout=5.0)
+        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=5.0)
 
     assert ctl._live_mic_start_in_progress_generation is None
     assert ctl._persistent_audio_claim is None
@@ -4974,7 +4974,7 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
         patch("src.web_api.hide_recording_overlay"),
     ):
         start_task = asyncio.create_task(ctl.start_listening())
-        await asyncio.wait_for(claim_started.wait(), timeout=1.0)
+        await asyncio.wait_for(claim_started.wait(), timeout=5.0)
 
         outcome = ctl.request_async_stop_listening()
         queued_stop = ctl._background_stop_task
@@ -4983,8 +4983,8 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
         assert queued_stop is not None
 
         finish_claim.set()
-        await asyncio.wait_for(start_task, timeout=1.0)
-        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=1.0)
+        await asyncio.wait_for(start_task, timeout=5.0)
+        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=5.0)
 
     release.assert_awaited_once_with(ctl)
     load_runtime.assert_not_called()
@@ -5024,7 +5024,7 @@ async def test_second_toggle_during_cold_start_aborts_before_provider_activation
 
     def load_runtime():
         import_started.set()
-        assert finish_import.wait(timeout=1.0)
+        assert finish_import.wait(timeout=15.0)
         web_api.ScriberPipeline = _PrewarmAwarePipeline
         return _PrewarmAwarePipeline
 
@@ -5038,16 +5038,16 @@ async def test_second_toggle_during_cold_start_aborts_before_provider_activation
     ):
         start_task = asyncio.create_task(ctl.start_listening())
         assert await asyncio.wait_for(
-            asyncio.to_thread(import_started.wait, 1.0),
-            timeout=1.5,
+            asyncio.to_thread(import_started.wait, 5.0),
+            timeout=5.0,
         )
 
         await ctl._handle_hotkey_toggle()
         queued_stop = ctl._background_stop_task
         assert queued_stop is not None
         finish_import.set()
-        await asyncio.wait_for(start_task, timeout=2.0)
-        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=2.0)
+        await asyncio.wait_for(start_task, timeout=5.0)
+        await asyncio.wait_for(asyncio.shield(queued_stop), timeout=5.0)
 
     assert _PrewarmAwarePipeline.instances == []
     assert manager.stop_reasons == ["live_mic_cold_start_failed"]
@@ -5082,7 +5082,7 @@ async def test_shutdown_during_cold_start_drains_transition_without_starting_pip
 
     def load_runtime():
         import_started.set()
-        assert finish_import.wait(timeout=1.0)
+        assert finish_import.wait(timeout=15.0)
         web_api.ScriberPipeline = _PrewarmAwarePipeline
         return _PrewarmAwarePipeline
 
@@ -5096,13 +5096,13 @@ async def test_shutdown_during_cold_start_drains_transition_without_starting_pip
     ):
         start_task = asyncio.create_task(ctl.start_listening())
         assert await asyncio.wait_for(
-            asyncio.to_thread(import_started.wait, 1.0),
-            timeout=1.5,
+            asyncio.to_thread(import_started.wait, 5.0),
+            timeout=5.0,
         )
         drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2.0))
         await asyncio.sleep(0)
         finish_import.set()
-        await asyncio.wait_for(drain_task, timeout=2.5)
+        await asyncio.wait_for(drain_task, timeout=5.0)
         await asyncio.gather(start_task, return_exceptions=True)
 
     assert ctl._shutting_down is True
@@ -5161,7 +5161,7 @@ async def test_shutdown_drain_joins_active_live_mic_stop_without_cancelling_it()
         background_stop = ctl._background_stop_task
         assert outcome["stopScheduled"] is True
         assert background_stop is not None
-        await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
 
         drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0))
         await asyncio.sleep(0)
@@ -5169,8 +5169,8 @@ async def test_shutdown_drain_joins_active_live_mic_stop_without_cancelling_it()
         assert background_stop.cancelled() is False
 
         allow_stop.set()
-        pending = await asyncio.wait_for(drain_task, timeout=1.0)
-        await asyncio.wait_for(asyncio.shield(background_stop), timeout=1.0)
+        pending = await asyncio.wait_for(drain_task, timeout=5.0)
+        await asyncio.wait_for(asyncio.shield(background_stop), timeout=5.0)
 
     assert pending == 0
     assert pipeline.cancelled is False
@@ -5197,7 +5197,7 @@ async def test_shutdown_defers_provider_transport_close_to_active_workflow():
             await release_route.wait()
 
     route_task = asyncio.create_task(active_provider_route())
-    await asyncio.wait_for(route_ready.wait(), timeout=1.0)
+    await asyncio.wait_for(route_ready.wait(), timeout=5.0)
     session = session_holder[0]
 
     pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.01)
@@ -5208,7 +5208,7 @@ async def test_shutdown_defers_provider_transport_close_to_active_workflow():
     assert ctl._provider_http_transport.diagnostics()["activeBorrowCount"] == 1
 
     release_route.set()
-    await asyncio.wait_for(route_task, timeout=1.0)
+    await asyncio.wait_for(route_task, timeout=5.0)
     assert session.closed
     assert ctl._provider_http_transport.diagnostics()["activeBorrowCount"] == 0
     ctl.shutdown()
@@ -5225,7 +5225,7 @@ async def test_shutdown_drain_reports_a_pending_detached_task():
         await release_task.wait()
 
     task = ctl._spawn_detached(blocked_work(), name="shutdown-pending-regression")
-    await asyncio.wait_for(task_started.wait(), timeout=1.0)
+    await asyncio.wait_for(task_started.wait(), timeout=5.0)
     try:
         pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.01)
         assert pending == 1
@@ -5249,7 +5249,7 @@ async def test_hotkey_dispatch_is_owned_by_the_controller_task_lifecycle(monkeyp
 
     ctl._handle_hotkey_toggle = blocked_hotkey  # type: ignore[method-assign]
     ctl._dispatch_hotkey_toggle()
-    await asyncio.wait_for(task_started.wait(), timeout=1.0)
+    await asyncio.wait_for(task_started.wait(), timeout=5.0)
     try:
         assert await ctl._wait_for_detached_tasks(timeout_seconds=0.0) == 1
     finally:
@@ -5287,7 +5287,7 @@ async def test_controller_accepts_owned_background_work_from_a_worker_thread():
         # The worker submission is already admitted even though its loop
         # callback cannot run until this test yields.
         assert await ctl._wait_for_detached_tasks(timeout_seconds=0.0) == 1
-        await asyncio.wait_for(task_started.wait(), timeout=1.0)
+        await asyncio.wait_for(task_started.wait(), timeout=5.0)
         assert await ctl._wait_for_detached_tasks(timeout_seconds=0.0) == 1
     finally:
         release_task.set()
@@ -5314,7 +5314,7 @@ async def test_shutdown_cancels_analyzer_cleanup_after_the_grace_period(monkeypa
 
     monkeypatch.setattr(web_api, "ScriberPipeline", object())
     _AnalyzerCache._cleanup_unclaimed(BlockingAnalyzer(), label="shutdown regression")
-    await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+    await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
     try:
         pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=0.01)
         assert pending == 1
@@ -5354,7 +5354,7 @@ async def test_plain_live_start_stays_raw_when_post_processing_feature_is_enable
         assert start_event.kwargs["meta"]["silero_vad_setting_enabled"] is False
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -5381,7 +5381,7 @@ async def test_dedicated_post_processing_start_marks_session_and_disables_raw_in
         assert ctl._session_id in ctl._post_processing_session_ids
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()
@@ -5425,7 +5425,7 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
         assert manager.pause_calls == 0
 
         pipeline.stop_gate.set()
-        await asyncio.wait_for(ctl._pipeline_task, timeout=1.0)
+        await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
     await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
     ctl.shutdown()

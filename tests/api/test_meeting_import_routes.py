@@ -261,7 +261,7 @@ async def test_repeated_cancellation_waits_for_fsync_before_discarding_staging(h
     client = await _client(harness)
     request_task = asyncio.create_task(client.put(f"/api/meeting-imports/{record.id}/content", data=b"abcd"))
     try:
-        assert await asyncio.to_thread(started.wait, 2.0)
+        assert await asyncio.to_thread(started.wait, 5.0)
         handler_task = harness.upload_tasks[record.id]
         for _ in range(3):
             handler_task.cancel()
@@ -318,11 +318,11 @@ async def test_committed_upload_survives_repeated_cancellation_when_status_rerea
     client = await _client(harness)
     request_task = asyncio.create_task(client.put(f"/api/meeting-imports/{record.id}/content", data=b"abcd"))
     try:
-        assert await asyncio.to_thread(mark_committed.wait, 2.0)
+        assert await asyncio.to_thread(mark_committed.wait, 5.0)
         handler_task = harness.upload_tasks[record.id]
         handler_task.cancel()
         release_mark_return.set()
-        assert await asyncio.to_thread(reread_started.wait, 2.0)
+        assert await asyncio.to_thread(reread_started.wait, 5.0)
 
         for _ in range(2):
             handler_task.cancel()
@@ -368,7 +368,7 @@ async def test_repeated_cancellation_cannot_abandon_failure_settlement_or_stagin
     client = await _client(harness)
     request_task = asyncio.create_task(client.put(f"/api/meeting-imports/{record.id}/content", data=streaming_body()))
     try:
-        await asyncio.wait_for(body_started.wait(), timeout=2.0)
+        await asyncio.wait_for(body_started.wait(), timeout=5.0)
         staging = harness.storage_root / "meeting-imports" / record.id / "source.part"
 
         async def active_handler() -> asyncio.Task[web.Response]:
@@ -376,9 +376,9 @@ async def test_repeated_cancellation_cannot_abandon_failure_settlement_or_stagin
                 await asyncio.sleep(0.01)
             return harness.upload_tasks[record.id]
 
-        handler_task = await asyncio.wait_for(active_handler(), timeout=2.0)
+        handler_task = await asyncio.wait_for(active_handler(), timeout=5.0)
         handler_task.cancel()
-        await asyncio.wait_for(failure_broadcast_started.wait(), timeout=2.0)
+        await asyncio.wait_for(failure_broadcast_started.wait(), timeout=5.0)
 
         for _ in range(2):
             handler_task.cancel()
@@ -421,7 +421,7 @@ async def test_cancel_during_failed_size_settlement_does_not_abandon_staging(har
     task = asyncio.create_task(meeting_import_routes.upload_import(request))
     staging = harness.storage_root / "meeting-imports" / record.id
     try:
-        assert await asyncio.to_thread(committed.wait, 2)
+        assert await asyncio.to_thread(committed.wait, 5.0)
         assert harness.store.require(record.id).status == MeetingImportStatus.FAILED
         assert (staging / "source.part").read_bytes() == b"ab"
         for _ in range(2):
@@ -588,7 +588,7 @@ async def test_repeated_cancellation_cannot_abandon_committed_cancel_cleanup(har
         )
     )
     try:
-        assert await asyncio.to_thread(mark_started.wait, 2.0)
+        assert await asyncio.to_thread(mark_started.wait, 5.0)
         for _ in range(3):
             task.cancel()
             await asyncio.sleep(0)

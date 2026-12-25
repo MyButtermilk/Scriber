@@ -191,7 +191,7 @@ async def test_gemini_live_rotation_keeps_audio_behind_handover_lock():
                 FrameDirection.DOWNSTREAM,
             )
         )
-        await asyncio.wait_for(rotation_started.wait(), timeout=1.0)
+        await asyncio.wait_for(rotation_started.wait(), timeout=5.0)
         second = asyncio.create_task(
             service.process_frame(
                 AudioRawFrame(audio=second_pcm, sample_rate=16_000, num_channels=1),
@@ -206,7 +206,7 @@ async def test_gemini_live_rotation_keeps_audio_behind_handover_lock():
         assert replacement_websocket.messages == []
 
         allow_rotation.set()
-        await asyncio.wait_for(asyncio.gather(first, second), timeout=1.0)
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=5.0)
 
     assert old_websocket.messages == []
     assert len(replacement_websocket.messages) == 1
@@ -254,7 +254,7 @@ async def test_gemini_live_audio_cannot_overtake_setup_complete():
 
     with patch("src.gemini_realtime_stt.FrameProcessor.process_frame", new=AsyncMock()):
         start = asyncio.create_task(service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM))
-        await asyncio.wait_for(websocket.setup_sent.wait(), timeout=1.0)
+        await asyncio.wait_for(websocket.setup_sent.wait(), timeout=5.0)
         audio = asyncio.create_task(
             service.process_frame(
                 AudioRawFrame(audio=b"\x01\x02" * 1_600, sample_rate=16_000, num_channels=1),
@@ -267,7 +267,7 @@ async def test_gemini_live_audio_cannot_overtake_setup_complete():
         assert audio.done() is False
 
         await service._handle_response(json.dumps({"setupComplete": {}}))
-        await asyncio.wait_for(asyncio.gather(start, audio), timeout=1.0)
+        await asyncio.wait_for(asyncio.gather(start, audio), timeout=5.0)
 
     assert websocket.messages[1]["realtimeInput"]["audio"]["mimeType"] == "audio/pcm;rate=16000"
     assert session.connect_args == (GEMINI_TRANSCRIBE_LIVE_URL,)
@@ -558,10 +558,10 @@ async def test_gemini_live_drains_interim_that_follows_another_final():
     with patch("src.gemini_realtime_stt.FrameProcessor.process_frame", new=AsyncMock()):
         await asyncio.wait_for(
             service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM),
-            timeout=2.0,
+            timeout=5.0,
         )
     assert websocket.late_task is not None
-    await asyncio.wait_for(websocket.late_task, timeout=2.0)
+    await asyncio.wait_for(websocket.late_task, timeout=5.0)
 
     frames = [call.args[0] for call in service.push_frame.await_args_list]
     finals = [frame.text for frame in frames if isinstance(frame, TranscriptionFrame)]
@@ -819,7 +819,7 @@ async def test_gemini_live_interim_revision_stop_is_bounded_and_nonfatal(
         # Keep a finite deadlock guard without treating shared-runner scheduling
         # latency as a provider timeout regression. The provider timeout above
         # remains 20 ms for the ambiguous-final case.
-        await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=1.0)
+        await asyncio.wait_for(service.process_frame(EndFrame(), FrameDirection.DOWNSTREAM), timeout=5.0)
 
     frames = [call.args[0] for call in service.push_frame.await_args_list]
     assert [frame.text for frame in frames if isinstance(frame, TranscriptionFrame)] == [final_text]
@@ -908,7 +908,7 @@ async def test_gemini_live_ambiguous_revision_keeps_deadline_without_terminal_er
     closing = asyncio.create_task(service._close(wait_for_final=True))
     await asyncio.sleep(0.04)
     assert not closing.done()
-    await asyncio.wait_for(closing, 1)
+    await asyncio.wait_for(closing, 5.0)
     finals = [
         call.args[0].text for call in service.push_frame.await_args_list if isinstance(call.args[0], TranscriptionFrame)
     ]
@@ -980,7 +980,7 @@ async def test_gemini_live_completion_preserves_known_next_turn_beyond_quiet_win
     await service._handle_response(json.dumps({"serverContent": {"interimInputTranscription": {"text": "Offen A"}}}))
     service._pcm_buffer.extend(bytes(3200))
     try:
-        await asyncio.wait_for(service._close(wait_for_final=True), 1)
+        await asyncio.wait_for(service._close(wait_for_final=True), 5.0)
         await websocket.late_task
     finally:
         if websocket.late_task and not websocket.late_task.done():

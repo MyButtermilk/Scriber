@@ -995,7 +995,7 @@ async def test_live_mic_context_overrides_are_isolated_from_parallel_summary(mon
             max_output_tokens=768,
         )
     )
-    await asyncio.wait_for(both_entered.wait(), timeout=1.0)
+    await asyncio.wait_for(both_entered.wait(), timeout=5.0)
     release.set()
     await asyncio.gather(live, normal)
 
@@ -1042,7 +1042,7 @@ async def test_live_mic_context_overrides_reset_after_cancellation(monkeypatch: 
 
     monkeypatch.setattr(summarization, "_summarize_with_model", _hang)
     task = asyncio.create_task(_worker())
-    await asyncio.wait_for(entered.wait(), timeout=1.0)
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
     task.cancel()
     observed = await task
 

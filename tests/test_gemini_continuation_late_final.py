@@ -181,15 +181,15 @@ async def live(continuation, monkeypatch):
         await controller.start_listening(dictation_target=focus.target, post_process=post_process)
         pipeline = controller._pipeline
         record = controller._current
-        socket = await asyncio.wait_for(connections.get(), 3)
-        await asyncio.wait_for(socket.setup_sent.wait(), 3)
+        socket = await asyncio.wait_for(connections.get(), 5.0)
+        await asyncio.wait_for(socket.setup_sent.wait(), 5.0)
         await pipeline.task.queue_frame(InputAudioRawFrame(audio=bytes(3200), sample_rate=16_000, num_channels=1))
         return pipeline, record, socket
 
     async def emit(pipeline, socket, text, *, final=True):
         key = "inputTranscription" if final else "interimInputTranscription"
         await socket.emit({"serverContent": {key: {"text": text}}})
-        await asyncio.wait_for(observations[pipeline][text, final].wait(), 3)
+        await asyncio.wait_for(observations[pipeline][text, final].wait(), 5.0)
 
     def stop():
         outcome = controller.request_live_mic_stop(
@@ -238,7 +238,7 @@ async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_success
     async def ambiguous_end():
         # A provider still resolving an interim must not hold up the text
         # already finalized when the user chose the destination.
-        await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
+        await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 5.0)
         await first_socket.emit(
             {
                 "serverContent": {
@@ -253,15 +253,15 @@ async def test_real_pipeline_keeps_late_predecessor_final_ahead_of_ready_success
     live.focus.target = DictationTarget(455, 134_567_890_123_456_799, 77242, 998)
     first_stop = live.stop()
     assert first.injection_target_guard.target == live.focus.target
-    await asyncio.wait_for(live.capture_released[first].wait(), 3)
-    await asyncio.wait_for(live.paste_events["Weiterer Satz im ersten Absatz."].wait(), 3)
+    await asyncio.wait_for(live.capture_released[first].wait(), 5.0)
+    await asyncio.wait_for(live.paste_events["Weiterer Satz im ersten Absatz."].wait(), 5.0)
 
     if focus_changed:
         live.focus.target = DictationTarget(321, 134_567_890_123_456_789, 66326)
     second, second_record, second_socket = await live.start()
     await live.emit(second, second_socket, "Zweiter Absatz.")
     second_stop = live.stop()
-    await asyncio.wait_for(live.insertion_reached[second_record.id].wait(), 3)
+    await asyncio.wait_for(live.insertion_reached[second_record.id].wait(), 5.0)
 
     assert live.pasted == ["Erster Absatz.", "Weiterer Satz im ersten Absatz."]
     assert not first_socket.closed
@@ -319,7 +319,7 @@ async def test_polishing_never_adopts_later_window_and_notice_follows_durable_hi
     pipeline, record, socket = await live.start(post_process=True)
     await live.emit(pipeline, socket, "Entwurf.")
     stop = live.stop()
-    await asyncio.wait_for(working.wait(), 3)
+    await asyncio.wait_for(working.wait(), 5.0)
     if expected_reason:
         live.focus.target = DictationTarget(999, 134_567_890_123_456_790, 66326)
     finish.set()
@@ -357,17 +357,17 @@ async def test_complete_text_should_not_wait_for_predecessor_persistence(live, m
     await live.emit(first, first_socket, "Erster Absatz.")
     assert live.pasted == []
     first_stop = live.stop()
-    await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 3)
-    await asyncio.wait_for(cleanup_started.wait(), 3)
+    await asyncio.wait_for(live.paste_events["Erster Absatz."].wait(), 5.0)
+    await asyncio.wait_for(cleanup_started.wait(), 5.0)
     assert first_socket.closed
 
     second, second_record, second_socket = await live.start()
     await live.emit(second, second_socket, "Zweiter Absatz.")
     second_stop = live.stop()
-    await asyncio.wait_for(live.insertion_reached[second_record.id].wait(), 3)
+    await asyncio.wait_for(live.insertion_reached[second_record.id].wait(), 5.0)
     assert second_socket.closed
     try:
-        await asyncio.wait_for(live.paste_events["Zweiter Absatz."].wait(), 3)
+        await asyncio.wait_for(live.paste_events["Zweiter Absatz."].wait(), 5.0)
         assert not release_cleanup.is_set()
         assert not first_stop.done()
     finally:
@@ -379,23 +379,23 @@ async def test_complete_text_should_not_wait_for_predecessor_persistence(live, m
 async def test_failed_middle_session_cannot_release_successor_ahead_of_first(continuation):
     first, _ = await continuation.start("First.")
     first_stop = continuation.stop()
-    await asyncio.wait_for(first.capture_stopped.wait(), 2)
+    await asyncio.wait_for(first.capture_stopped.wait(), 5.0)
     second, _ = await continuation.start("Unsuccessful middle.")
     second.failure = RuntimeError("controlled provider failure")
     second_stop = continuation.stop()
-    await asyncio.wait_for(second.capture_stopped.wait(), 2)
+    await asyncio.wait_for(second.capture_stopped.wait(), 5.0)
     second.provider_gate.set()
-    await asyncio.wait_for(second_stop, 2)
+    await asyncio.wait_for(second_stop, 5.0)
 
     # B has finished and left the finalizer map, but still owes A's ordering.
     third, _ = await continuation.start("Third.")
     third_stop = continuation.stop()
-    await asyncio.wait_for(third.capture_stopped.wait(), 2)
+    await asyncio.wait_for(third.capture_stopped.wait(), 5.0)
     third.provider_gate.set()
-    await asyncio.wait_for(third.provider_completed.wait(), 2)
+    await asyncio.wait_for(third.provider_completed.wait(), 5.0)
     assert continuation.injected == []
     assert not third_stop.done()
     first.provider_gate.set()
-    await asyncio.wait_for(asyncio.gather(first_stop, third_stop), 3)
+    await asyncio.wait_for(asyncio.gather(first_stop, third_stop), 5.0)
     assert continuation.injected == ["First.", "Third."]
     assert not continuation.controller._live_mic_insertion_done

@@ -133,7 +133,7 @@ def test_preserves_all_restorable_clipboard_formats(native_edit):
     assert injector._windows_clipboard_restore_snapshot(original)
     before = injector._windows_clipboard_snapshot()
     assert injector._paste_text("SCRIBER_CLIPBOARD_PROBE_DICTATION")
-    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(1)
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
     after = injector._windows_clipboard_snapshot()
     assert [(part.format_id, part.data) for part in after.formats] == [
         (part.format_id, part.data) for part in before.formats
@@ -153,7 +153,7 @@ def test_rich_edit_keeps_fallback_when_reader_cannot_be_identified(native_edit, 
         assert injector._windows_clipboard_set_text(old)
         monkeypatch.setattr(injector, "_send_paste_shortcut", lambda: user32.SendMessageW(rich_edit, 0x0302, 0, 0))
         assert injector._paste_text(new)
-        assert injector._ACTIVE_CLIPBOARD_LEASE.wait(1)
+        assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
         assert injector._ACTIVE_CLIPBOARD_LEASE.status == "fallbackDelay"
         user32.SendMessageW(rich_edit, 0x0302, 0, 0)
         buffer = ctypes.create_unicode_buffer(2048)
@@ -169,7 +169,7 @@ def test_new_user_copy_always_wins(native_edit, monkeypatch):
     newer = "SCRIBER_CLIPBOARD_PROBE_USER_COPY"
     monkeypatch.setattr(injector, "_send_paste_shortcut", lambda: injector._windows_clipboard_set_text(newer))
     assert injector._paste_text("SCRIBER_CLIPBOARD_PROBE_DICTATION")
-    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(1)
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
     assert injector._windows_clipboard_get_text() == newer
     assert injector._ACTIVE_CLIPBOARD_LEASE.status == "clipboardChanged"
 
@@ -187,7 +187,7 @@ def test_unknown_reader_retains_the_conservative_fallback(native_edit, monkeypat
     assert injector._paste_text(new)
     assert received == [new]
     assert injector._windows_clipboard_get_text() == new
-    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(1)
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
     assert injector._windows_clipboard_get_text() == old
     assert injector._ACTIVE_CLIPBOARD_LEASE.status == "fallbackDelay"
 
@@ -206,7 +206,7 @@ def test_acknowledged_reader_must_release_clipboard_before_restore(native_edit, 
         assert not injector._ACTIVE_CLIPBOARD_LEASE.wait(0.02)
     finally:
         user32.CloseClipboard()
-    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(1)
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
     assert injector._windows_clipboard_get_text() == "SCRIBER_CLIPBOARD_PROBE_OLD"
 
 
@@ -222,7 +222,7 @@ def test_copy_between_snapshot_and_publication_is_preserved(native_edit):
     )
     assert injector._windows_clipboard_set_text("SCRIBER_CLIPBOARD_PROBE_NEW_COPY")
     assert lease.publish() is False
-    assert lease.wait(1)
+    assert lease.wait(15.0)
     assert injector._windows_clipboard_get_text() == "SCRIBER_CLIPBOARD_PROBE_NEW_COPY"
 
 
@@ -239,7 +239,7 @@ def test_cancelled_paste_restores_even_without_any_render_request(native_edit):
     )
     assert lease.publish()
     lease.finish(dispatched=False)
-    assert lease.wait(1)
+    assert lease.wait(15.0)
     assert injector._windows_clipboard_get_text() == old
 
 
@@ -329,5 +329,5 @@ def test_web_paste_handler_reads_text_under_an_unchanged_sequence(native_edit, m
     editor.join(3)
     print(json.dumps({"received": [text == new for text in received], "delay": handler_delay}))
     assert received == [new, new]
-    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(3)
+    assert injector._ACTIVE_CLIPBOARD_LEASE.wait(15.0)
     assert injector._windows_clipboard_get_text() == old

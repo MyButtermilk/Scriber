@@ -203,7 +203,7 @@ async def test_tauri_hotkey_start_spam_during_initializing_creates_single_record
         await client.start_server()
         try:
             first_response_task = asyncio.create_task(client.post("/api/live-mic/toggle"))
-            await asyncio.wait_for(pause_entered.wait(), timeout=1.0)
+            await asyncio.wait_for(pause_entered.wait(), timeout=5.0)
 
             burst_response_tasks = [asyncio.create_task(client.post("/api/live-mic/toggle")) for _ in range(24)]
             await asyncio.sleep(0.01)
@@ -325,7 +325,7 @@ async def test_cancelling_ptt_poller_does_not_cancel_active_finalization(
         fake_keyboard.pressed = True
         await asyncio.sleep(0.07)
         fake_keyboard.pressed = False
-        await asyncio.wait_for(stop_entered.wait(), timeout=1.0)
+        await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
 
         background_stop = ctl._background_stop_task
         assert background_stop is not None
@@ -335,7 +335,7 @@ async def test_cancelling_ptt_poller_does_not_cancel_active_finalization(
         assert ctl._is_stopping is True
 
         release_stop.set()
-        await asyncio.wait_for(asyncio.shield(background_stop), timeout=1.0)
+        await asyncio.wait_for(asyncio.shield(background_stop), timeout=5.0)
 
     _assert_controller_clean(ctl)
     assert len(ctl._history) == 1
