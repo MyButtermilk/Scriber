@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,7 @@ from src.version import __version__
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_SCRIPT = REPO_ROOT / "scripts" / "run_hybrid_release_readiness.ps1"
+PLAN_HOST_SCRIPT = REPO_ROOT / "tests" / "powershell" / "release_readiness_plan_host.ps1"
 
 
 def powershell_exe() -> str:
@@ -21,27 +22,51 @@ def powershell_exe() -> str:
     return exe
 
 
-def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    script_env = os.environ.copy()
-    if env:
-        script_env.update(env)
+def run_runner(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [powershell_exe(), *args],
+        [powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RUNNER_SCRIPT), *args],
         cwd=REPO_ROOT,
-        env=script_env,
         text=True,
         capture_output=True,
         check=False,
     )
 
 
+@pytest.fixture(scope="module")
+def plan_host() -> Iterator[subprocess.Popen[str]]:
+    """Plan in one PowerShell process, because starting one costs more than a plan."""
+    with subprocess.Popen(
+        [powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PLAN_HOST_SCRIPT)],
+        cwd=REPO_ROOT,
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        yield process
+        process.stdin.close()
+
+
+@pytest.fixture
+def run_plan(plan_host: subprocess.Popen[str]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        parameters: dict[str, str | bool] = {}
+        for index, arg in enumerate(args):
+            if arg.startswith("-"):
+                name = arg[1:]
+                parameters[name] = True
+            else:
+                assert args[index - 1] == f"-{name}", f"{arg} does not belong to a parameter"
+                parameters[name] = arg
+        plan_host.stdin.write(json.dumps(parameters) + "\n")
+        plan_host.stdin.flush()
+        result = json.loads(plan_host.stdout.readline())
+        return subprocess.CompletedProcess(args, result["exitCode"], result["stdout"], result["stderr"])
+
+    return run
+
+
 def test_hybrid_release_readiness_runner_plan_only_writes_operator_plan(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
+    result = run_runner(
         "-PlanOnly",
         "-HardwareInputDir",
         str(tmp_path),
@@ -217,14 +242,8 @@ def test_hybrid_release_readiness_runner_plan_only_writes_operator_plan(tmp_path
     assert written == payload
 
 
-def test_hybrid_release_readiness_runner_can_plan_microphone_matrix_run(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_can_plan_microphone_matrix_run(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunMicrophoneHardwareMatrix",
@@ -296,14 +315,9 @@ def test_hybrid_release_readiness_runner_can_plan_microphone_matrix_run(tmp_path
 
 def test_hybrid_release_readiness_runner_rejects_forced_refresh_for_device_refresh_evidence(
     tmp_path: Path,
+    run_plan,
 ) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunMicrophoneHardwareMatrix",
@@ -316,14 +330,8 @@ def test_hybrid_release_readiness_runner_rejects_forced_refresh_for_device_refre
     assert "-MicrophoneMatrixForceRefreshEachPoll cannot be used" in result.stderr
 
 
-def test_hybrid_release_readiness_runner_can_plan_release_build(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_can_plan_release_build(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunReleaseBuild",
@@ -394,15 +402,9 @@ def test_hybrid_release_readiness_runner_can_plan_release_build(tmp_path: Path) 
     assert authenticode_evidence["releaseBuildReport"].endswith("release-metadata\\authenticode.json")
 
 
-def test_hybrid_release_readiness_runner_plans_required_rust_audio_sidecar_smoke(tmp_path: Path) -> None:
+def test_hybrid_release_readiness_runner_plans_required_rust_audio_sidecar_smoke(tmp_path: Path, run_plan) -> None:
     sidecar_exe = tmp_path / "scriber-audio-sidecar.exe"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunRustAudioSidecarSmoke",
@@ -455,14 +457,8 @@ def test_hybrid_release_readiness_runner_plans_required_rust_audio_sidecar_smoke
     assert "--require-rust-audio-sidecar-prewarm-adoption" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_treats_sidecar_prewarm_adoption_as_required(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_treats_sidecar_prewarm_adoption_as_required(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RustAudioSidecarPrewarmBeforeCapture",
@@ -487,15 +483,11 @@ def test_hybrid_release_readiness_runner_treats_sidecar_prewarm_adoption_as_requ
     assert "--require-rust-audio-sidecar-prewarm-adoption" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_rust_audio_prewarm_sidecar_smoke(tmp_path: Path) -> None:
+def test_hybrid_release_readiness_runner_plans_required_rust_audio_prewarm_sidecar_smoke(
+    tmp_path: Path, run_plan
+) -> None:
     sidecar_exe = tmp_path / "scriber-audio-sidecar.exe"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunRustAudioPrewarmSidecarSmoke",
@@ -539,15 +531,11 @@ def test_hybrid_release_readiness_runner_plans_required_rust_audio_prewarm_sidec
     assert "--require-rust-audio-prewarm-sidecar-smoke" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_long_rust_audio_app_prewarm_smoke(tmp_path: Path) -> None:
+def test_hybrid_release_readiness_runner_plans_required_long_rust_audio_app_prewarm_smoke(
+    tmp_path: Path, run_plan
+) -> None:
     sidecar_exe = tmp_path / "scriber-audio-sidecar.exe"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunRustAudioAppPrewarmSmoke",
@@ -598,14 +586,8 @@ def test_hybrid_release_readiness_runner_plans_required_long_rust_audio_app_prew
     assert "--require-device-refresh-evidence" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_treats_app_prewarm_min_duration_as_required(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_treats_app_prewarm_min_duration_as_required(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-MinRustAudioAppPrewarmDurationSec",
@@ -636,14 +618,8 @@ def test_hybrid_release_readiness_runner_treats_app_prewarm_min_duration_as_requ
     assert "--min-rust-audio-app-prewarm-prewarm-duration-sec 1800" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_treats_app_prewarm_min_cycles_as_required(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_treats_app_prewarm_min_cycles_as_required(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-MinRustAudioAppPrewarmCaptureCycles",
@@ -663,14 +639,8 @@ def test_hybrid_release_readiness_runner_treats_app_prewarm_min_cycles_as_requir
     assert "--min-rust-audio-app-prewarm-cycles 2" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_recording_hot_path_comparison(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_required_recording_hot_path_comparison(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireRecordingHotPathComparison",
@@ -707,16 +677,10 @@ def test_hybrid_release_readiness_runner_plans_required_recording_hot_path_compa
     assert "--require-recording-hot-path-comparison" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_can_plan_recording_hot_path_comparison_run(tmp_path: Path) -> None:
+def test_hybrid_release_readiness_runner_can_plan_recording_hot_path_comparison_run(tmp_path: Path, run_plan) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text("SONIOX_API_KEY=do-not-log\n", encoding="utf-8")
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunRecordingHotPathComparison",
@@ -781,14 +745,10 @@ def test_hybrid_release_readiness_runner_can_plan_recording_hot_path_comparison_
     assert "--require-recording-hot-path-comparison" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_installed_live_recording_smoke(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_required_installed_live_recording_smoke(
+    tmp_path: Path, run_plan
+) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireInstalledLiveRecordingSmoke",
@@ -818,14 +778,9 @@ def test_hybrid_release_readiness_runner_plans_required_installed_live_recording
 
 def test_hybrid_release_readiness_runner_treats_installed_live_recording_min_duration_as_required(
     tmp_path: Path,
+    run_plan,
 ) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-MinInstalledLiveRecordingDurationSec",
@@ -848,14 +803,10 @@ def test_hybrid_release_readiness_runner_treats_installed_live_recording_min_dur
     assert "--min-installed-live-recording-duration-sec 600" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_installed_live_recording_rust_audio(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_required_installed_live_recording_rust_audio(
+    tmp_path: Path, run_plan
+) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireInstalledLiveRecordingRustAudio",
@@ -884,15 +835,9 @@ def test_hybrid_release_readiness_runner_plans_required_installed_live_recording
     assert "--require-installed-live-recording-rust-audio" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_can_run_installed_live_recording_smoke(tmp_path: Path) -> None:
+def test_hybrid_release_readiness_runner_can_run_installed_live_recording_smoke(tmp_path: Path, run_plan) -> None:
     installer = tmp_path / "Scriber_0.1.0_x64-setup.exe"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunInstalledLiveRecordingSmoke",
@@ -953,14 +898,8 @@ def test_hybrid_release_readiness_runner_can_run_installed_live_recording_smoke(
     assert "-DisableLiveTextInjection" in live_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_full_rust_audio_promotion_gate(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_full_rust_audio_promotion_gate(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireRustAudioPromotionReadiness",
@@ -1051,14 +990,8 @@ def test_hybrid_release_readiness_runner_plans_full_rust_audio_promotion_gate(tm
     assert "--require-device-refresh-evidence" in readiness_command
 
 
-def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_smoke(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_smoke(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireTauriTextInjectionSmoke",
@@ -1082,14 +1015,8 @@ def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_smo
     assert "--require-tauri-text-injection-smoke" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_can_plan_tauri_text_injection_smoke_run(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_can_plan_tauri_text_injection_smoke_run(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunTauriTextInjectionSmoke",
@@ -1132,14 +1059,8 @@ def test_hybrid_release_readiness_runner_can_plan_tauri_text_injection_smoke_run
     assert "--require-tauri-text-injection-smoke" in readiness_command["command"]
 
 
-def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_matrix(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_matrix(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireTauriTextInjectionMatrix",
@@ -1168,16 +1089,11 @@ def test_hybrid_release_readiness_runner_plans_required_tauri_text_injection_mat
 
 def test_hybrid_release_readiness_runner_can_plan_tauri_text_injection_matrix_builder(
     tmp_path: Path,
+    run_plan,
 ) -> None:
     input_dir = tmp_path / "text-injection-reports"
     word_report = input_dir / "word.json"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RunTauriTextInjectionMatrixBuilder",
@@ -1220,12 +1136,7 @@ def test_hybrid_release_readiness_runner_can_plan_tauri_text_injection_matrix_bu
 
 
 def test_hybrid_release_readiness_runner_requires_authenticode_paths_before_backend_work(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
+    result = run_runner(
         "-HardwareInputDir",
         str(tmp_path),
     )
@@ -1234,14 +1145,8 @@ def test_hybrid_release_readiness_runner_requires_authenticode_paths_before_back
     assert "-AuthenticodePath is required" in result.stderr
 
 
-def test_hybrid_release_readiness_runner_can_reuse_existing_external_reports(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_release_readiness_runner_can_reuse_existing_external_reports(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-UseExistingMediaPreparationReport",
@@ -1274,14 +1179,8 @@ def test_hybrid_release_readiness_runner_can_reuse_existing_external_reports(tmp
     assert "authenticode.json" in commands["authenticodeValidation"]
 
 
-def test_hybrid_plan_can_require_full_meeting_release_matrix(tmp_path: Path) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
+def test_hybrid_plan_can_require_full_meeting_release_matrix(tmp_path: Path, run_plan) -> None:
+    result = run_plan(
         "-HardwareInputDir",
         str(tmp_path),
         "-RequireMeetingReleaseMatrix",
