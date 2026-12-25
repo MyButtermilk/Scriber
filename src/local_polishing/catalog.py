@@ -260,55 +260,6 @@ def catalog_identity(catalog: ModelCatalog, variant: CatalogVariant) -> str:
     return hashlib.sha256(_canonical_identity_json(payload)).hexdigest()
 
 
-@dataclass(frozen=True, slots=True)
-class LegacyRevisionDescriptor:
-    """Exact identities eligible for a future, explicitly requested legacy removal."""
-
-    repository_id: str
-    revision: str
-    variant_catalog_identities: Mapping[LegacyVariant, str]
-    catalog: ModelCatalog
-
-    def __post_init__(self) -> None:
-        if len(self.repository_id.split("/")) != 2 or not all(self.repository_id.split("/")):
-            raise CatalogError("legacy repository_id must use the owner/repository form")
-        if not _COMMIT.fullmatch(self.revision):
-            raise CatalogError("legacy revision must be a full 40-character Git commit")
-        if set(self.variant_catalog_identities) != set(LEGACY_VARIANTS):
-            raise CatalogError("legacy descriptor must bind exactly q8_0 and bf16")
-        identities: dict[LegacyVariant, str] = {}
-        for variant in LEGACY_VARIANTS:
-            identity = self.variant_catalog_identities[variant].removeprefix("sha256:")
-            if not _SHA256.fullmatch(identity):
-                raise CatalogError("legacy catalog identity must contain exact SHA-256")
-            identities[variant] = identity
-        object.__setattr__(self, "variant_catalog_identities", MappingProxyType(identities))
-        self.catalog.require_materialized()
-        if self.catalog.repository_id != self.repository_id or self.catalog.revision != self.revision:
-            raise CatalogError("legacy descriptor catalog identity mismatch")
-        if {variant: catalog_identity(self.catalog, variant) for variant in LEGACY_VARIANTS} != identities:
-            raise CatalogError("legacy descriptor catalog identities do not match its full catalog")
-
-    @classmethod
-    def from_catalog(cls, catalog: ModelCatalog) -> LegacyRevisionDescriptor:
-        catalog.require_materialized()
-        assert catalog.revision is not None
-        return cls(
-            repository_id=catalog.repository_id,
-            revision=catalog.revision,
-            variant_catalog_identities={variant: catalog_identity(catalog, variant) for variant in LEGACY_VARIANTS},
-            catalog=catalog,
-        )
-
-    def identity_for(self, variant: LegacyVariant) -> str:
-        return self.variant_catalog_identities[variant]
-
-
-# Former Gemma product revisions are deliberately absent. The empty tuple is
-# retained only as a constructor-compatible migration seam; no Gemma repository,
-# artifact path, hash, prompt, or selectable variant remains in the product.
-LEGACY_REVISION_DESCRIPTORS: tuple[LegacyRevisionDescriptor, ...] = ()
-
 _LFM2_QAD_PROMPT_TEMPLATE = (
     "Aufgabe: Glätte das folgende deutsche Speech-to-Text-Transkript sprachlich, "
     "typografisch und strukturell. Bewahre Inhalt, Reihenfolge, Zahlen, Namen und "

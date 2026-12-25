@@ -129,7 +129,6 @@ async def continuation(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "_select_available_provider", lambda: "azure_mai")
     monkeypatch.setattr(controller, "_schedule_live_provider_tls_prewarm", MagicMock())
     monkeypatch.setattr(controller, "_validate_live_provider_ready", lambda _provider: None)
-    monkeypatch.setattr(controller, "_get_overlay", lambda: None)
     monkeypatch.setattr(controller, "_pause_idle_mic_prewarm_for_capture", AsyncMock())
     monkeypatch.setattr(controller, "_resume_idle_mic_prewarm_after_capture", MagicMock())
     monkeypatch.setattr(controller, "_start_mic_watchdog", MagicMock())
@@ -1769,7 +1768,6 @@ async def test_unexpected_runner_exit_reports_uncopied_partial_once_after_saving
     pipeline.finished.set()
     await asyncio.gather(task, return_exceptions=True)
     await ctl._wait_for_detached_tasks()
-    await ctl._wait_for_pending_transcript_writes()
 
     saved = database.get_transcript(record.id)
     assert saved["status"] == "failed"

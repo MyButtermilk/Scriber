@@ -32,7 +32,7 @@ from src.local_polishing import (
 )
 from src.local_polishing.safety import (
     SafetyError,
-    load_policy_markers,
+    parse_policy_markers_bytes,
     repair_unambiguous_numeric_anchors,
     validate_plain_text_content,
 )
@@ -596,12 +596,12 @@ def test_lfm_qad_policy_is_exactly_bound_to_raw_plain_completion(tmp_path: Path)
     policy_path = tmp_path / "scriber-protection-policy.json"
     policy_path.write_text(json.dumps(policy, ensure_ascii=False), encoding="utf-8")
 
-    assert load_policy_markers(policy_path) == tuple(f"⟦KEEP_{label}⟧" for label in labels)
+    assert parse_policy_markers_bytes(policy_path.read_bytes()) == tuple(f"⟦KEEP_{label}⟧" for label in labels)
 
     policy["model_binding"]["runtime_input"] = "protected_markers"
     policy_path.write_text(json.dumps(policy, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(SafetyError, match="invalid_protection_policy"):
-        load_policy_markers(policy_path)
+        parse_policy_markers_bytes(policy_path.read_bytes())
 
 
 def test_schema_two_cannot_carry_an_identity_unbound_generation_cap() -> None:

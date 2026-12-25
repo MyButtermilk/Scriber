@@ -4163,7 +4163,6 @@ async def test_pipeline_error_diagnostics_never_prevent_notification_and_emergen
         patch.object(ctl, "broadcast", new=AsyncMock()) as broadcast,
         patch.object(ctl, "_emergency_stop_pipeline", new=AsyncMock()) as emergency_stop,
         patch.object(ctl, "_emit_workflow_event") as emit_event,
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -4212,7 +4211,6 @@ async def test_start_listening_missing_provider_key_returns_error_without_histor
 
     with (
         patch.object(ctl, "broadcast", new=AsyncMock()) as broadcast_mock,
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.ScriberPipeline") as pipeline_mock,
         patch("src.web_api.show_initializing_overlay") as show_initializing_mock,
     ):
@@ -4455,7 +4453,6 @@ async def test_late_mic_ready_is_ignored_while_stop_is_in_progress():
         patch.object(ctl, "broadcast", new=AsyncMock()),
         patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
         patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay") as show_recording_mock,
         patch("src.web_api.show_transcribing_overlay"),
@@ -4503,7 +4500,6 @@ async def test_start_listening_passes_idle_prewarm_without_closing_it(monkeypatc
         patch("src.web_api.ScriberPipeline", _PrewarmAwarePipeline),
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -4617,7 +4613,6 @@ async def test_first_live_start_confirms_audio_before_pipeline_runtime_import(mo
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -4660,7 +4655,6 @@ async def test_warm_live_start_does_not_submit_runtime_loader_to_threadpool(monk
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -4711,7 +4705,6 @@ async def test_cold_runtime_failure_releases_claim_and_stops_unretained_prewarm(
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.hide_recording_overlay"),
         pytest.raises(RuntimeError, match="synthetic pipeline import failure"),
@@ -4760,8 +4753,6 @@ async def test_early_pipeline_failure_releases_claim_and_temporary_prewarm(
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
         patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
-        patch.object(ctl, "_schedule_transcript_save"),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.hide_recording_overlay"),
     ):
@@ -4834,7 +4825,6 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
         patch.object(ctl, "broadcast", new=AsyncMock()),
         patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()),
         patch.object(ctl, "_save_transcript_to_db_async", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
         patch("src.web_api.show_transcribing_overlay"),
@@ -4980,7 +4970,6 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.hide_recording_overlay"),
     ):
@@ -5044,7 +5033,6 @@ async def test_second_toggle_during_cold_start_aborts_before_provider_activation
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.hide_recording_overlay"),
     ):
@@ -5054,7 +5042,7 @@ async def test_second_toggle_during_cold_start_aborts_before_provider_activation
             timeout=1.5,
         )
 
-        await ctl.toggle_listening()
+        await ctl._handle_hotkey_toggle()
         queued_stop = ctl._background_stop_task
         assert queued_stop is not None
         finish_import.set()
@@ -5103,7 +5091,6 @@ async def test_shutdown_during_cold_start_drains_transition_without_starting_pip
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.hide_recording_overlay"),
     ):
@@ -5351,7 +5338,6 @@ async def test_plain_live_start_stays_raw_when_post_processing_feature_is_enable
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch.object(ctl, "_emit_workflow_event") as emit_workflow_event,
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
@@ -5386,7 +5372,6 @@ async def test_dedicated_post_processing_start_marks_session_and_disables_raw_in
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "_validate_live_provider_ready", return_value=None),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -5428,7 +5413,6 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
         patch("src.web_api.ScriberPipeline", _PrewarmAwarePipeline),
         patch.object(ctl, "_select_available_provider", return_value="openai"),
         patch.object(ctl, "broadcast", new=AsyncMock()),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
     ):
@@ -5676,7 +5660,6 @@ async def test_warm_live_mic_start_skips_second_conflict_read_when_idle_prewarm_
             patch.object(ctl, "_select_available_provider", return_value="openai"),
             patch.object(ctl, "_validate_live_provider_ready", return_value=None),
             patch.object(ctl, "broadcast", new=AsyncMock()),
-            patch.object(ctl, "_get_overlay", return_value=None),
             patch("src.web_api.show_initializing_overlay"),
             patch("src.web_api.hide_recording_overlay"),
         ):
@@ -5724,7 +5707,6 @@ async def test_warm_live_mic_start_rechecks_without_foreign_claim_when_active_pr
             patch.object(ctl, "_select_available_provider", return_value="openai"),
             patch.object(ctl, "_validate_live_provider_ready", return_value=None),
             patch.object(ctl, "broadcast", new=AsyncMock()),
-            patch.object(ctl, "_get_overlay", return_value=None),
             patch("src.web_api.show_initializing_overlay"),
             patch("src.web_api.hide_recording_overlay"),
         ):

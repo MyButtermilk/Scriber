@@ -300,7 +300,7 @@ async def _background_init(controller: ScriberWebController) -> None:
 
             # In installed Tauri builds, this verifies the shell IPC overlay
             # endpoint without importing any GUI runtime into the backend.
-            await asyncio.to_thread(get_overlay, on_stop=None)
+            await asyncio.to_thread(get_overlay)
             _wa().logger.info("Native overlay endpoint prewarmed")
         except Exception as e:
             _wa().logger.debug(f"Overlay prewarm skipped: {e}")

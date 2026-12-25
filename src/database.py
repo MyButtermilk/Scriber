@@ -616,26 +616,6 @@ def _transcript_rows(conn: sqlite3.Connection, sql: str, params: Sequence[Any] =
     return cursor.fetchall()
 
 
-def load_all_transcripts() -> list[dict]:
-    """Load complete transcripts, newest first."""
-    try:
-        with _get_connection() as conn:
-            return _transcript_rows(conn, f"SELECT {_DETAIL_COLUMNS} FROM transcripts t ORDER BY t.created_at DESC")
-    except Exception as exc:
-        logger.error(f"Failed to load transcripts: {exc}")
-        return []
-
-
-def load_transcript_metadata() -> list[dict]:
-    """Load all metadata with empty body fields for lazy loading."""
-    try:
-        with _get_connection() as conn:
-            return _transcript_rows(conn, f"SELECT {_METADATA_COLUMNS} FROM transcripts t ORDER BY t.created_at DESC")
-    except Exception as exc:
-        logger.error(f"Failed to load transcript metadata: {exc}")
-        return []
-
-
 def load_interrupted_imports() -> list[dict]:
     """Metadata of file and YouTube imports left queued or half deleted by the last run."""
     try:

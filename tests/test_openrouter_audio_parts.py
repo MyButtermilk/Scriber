@@ -98,13 +98,13 @@ async def test_later_part_failure_never_replays_completed_parts_and_cleans(monke
 
 
 @pytest.mark.asyncio
-async def test_size_alone_triggers_automatic_splitting(monkeypatch, mp3_recording):
+async def test_size_alone_triggers_automatic_splitting(mp3_recording):
     from src import openrouter_audio
 
-    monkeypatch.setattr(openrouter_audio, "OPENROUTER_STT_MAX_AUDIO_BYTES", 60_000)
-    monkeypatch.setattr(openrouter_audio, "OPENROUTER_PART_TARGET_BYTES", 48_000)
     parts = []
-    async with openrouter_audio.openrouter_audio_parts(mp3_recording) as iterator:
+    async with openrouter_audio.mp3_audio_parts(
+        mp3_recording, max_audio_bytes=60_000, target_audio_bytes=48_000
+    ) as iterator:
         async for part in iterator:
             assert 0 < part.path.stat().st_size <= 60_000
             parts.append(part)

@@ -24,14 +24,8 @@ from src.microphone_rust_source import (
     RustCaptureWavArtifact as RustCaptureWavArtifact,
     RustPrototypeFrameSource as RustPrototypeFrameSource,
     _hash_private_hint as _hash_private_hint,
-    _provider_replay_capture_fixture_metadata as _provider_replay_capture_fixture_metadata,
-    _read_exact as _read_exact,
-    _release_invalid_capture_artifact_payload as _release_invalid_capture_artifact_payload,
-    _RustPrototypeStreamHandle as _RustPrototypeStreamHandle,
 )
 from src.runtime.audio_frame_pipe import (
-    AUDIO_FRAME_FLAG_END_OF_STREAM as AUDIO_FRAME_FLAG_END_OF_STREAM,
-    AUDIO_FRAME_FLAG_PREBUFFER as AUDIO_FRAME_FLAG_PREBUFFER,
     AUDIO_FRAME_HEADER_LEN as AUDIO_FRAME_HEADER_LEN,
     AUDIO_FRAME_VERSION as AUDIO_FRAME_VERSION,
 )
@@ -89,19 +83,6 @@ def _select_best_mono_channel(
     mono = np.clip(mono, -32768, 32767).astype(np.int16) if mono.dtype != np.int16 else np.ascontiguousarray(mono)
 
     return mono.reshape(-1, 1), chosen_channel
-
-
-def _determine_capture_channels(output_channels: int, max_channels: int) -> int:
-    """Choose capture channel count for robust mono transcription.
-
-    For mono output we still capture several channels on mic arrays, then pick
-    the strongest channel in the callback. This avoids silent-channel devices.
-    """
-    safe_max = max(1, int(max_channels))
-    safe_output = max(1, min(int(output_channels), safe_max))
-    if safe_output == 1 and safe_max >= 2:
-        return min(8, safe_max)
-    return safe_output
 
 
 def _requested_audio_engine() -> str:
@@ -167,13 +148,6 @@ def _record_rust_audio_mid_session_failure(reason: str) -> None:
         global _RUST_AUDIO_FALLBACK_UNTIL, _RUST_AUDIO_FALLBACK_REASON
         _RUST_AUDIO_FALLBACK_UNTIL = max(_RUST_AUDIO_FALLBACK_UNTIL, until)
         _RUST_AUDIO_FALLBACK_REASON = reason
-
-
-def _reset_rust_audio_fallback_circuit() -> None:
-    with _RUST_AUDIO_FALLBACK_LOCK:
-        global _RUST_AUDIO_FALLBACK_UNTIL, _RUST_AUDIO_FALLBACK_REASON
-        _RUST_AUDIO_FALLBACK_UNTIL = 0.0
-        _RUST_AUDIO_FALLBACK_REASON = ""
 
 
 def _rust_first_frame_timeout_seconds() -> float:
@@ -468,7 +442,6 @@ class MicrophoneInput(BaseInputTransport):
         self._dropped_chunks = 0
         self._drained_chunks = 0
         self._max_queue_depth = 0
-        self._last_drop_log_at = 0.0
         self._consumer_error = ""
         self._capture_integrity_error = ""
         self._consumer_last_state = "not_started"
@@ -1104,23 +1077,6 @@ class MicrophoneInput(BaseInputTransport):
                 self._release_active_stream()
             logger.warning(f"Microphone capture stream restart failed ({reason}): {exc}")
             return False
-
-    def force_stop_from_external_error(self, *, reason: str = "external_error") -> None:
-        logger.warning(f"Microphone capture stopped by pipeline error ({reason})")
-        self._running = False
-        self._accepting_audio = False
-        self._signal_queue_wakeup()
-        with get_device_guard_lock():
-            if self.stream:
-                try:
-                    if self._source_owns_stream():
-                        self._frame_source.stop(close=False)
-                        self._sync_frame_source_state()
-                    else:
-                        self.stream.stop()
-                except Exception as exc:
-                    logger.debug(f"Microphone stream stop after pipeline error failed: {exc}")
-            self._release_active_stream()
 
     def request_stop_from_external_error(self, *, reason: str = "external_error") -> None:
         """Stop queueing frames immediately; async teardown releases WASAPI.

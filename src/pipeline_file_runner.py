@@ -42,7 +42,6 @@ from src.pipeline_processors import (
     _format_speaker_transcript_tokens,
     _provider_commit_results,
     _ProviderIngressDrainProcessor,
-    _raise_soniox_status,
     _soniox_transcription_request,
 )
 from src.soniox_region import soniox_rest_api_base_url
@@ -1029,7 +1028,7 @@ class _ScriberPipelineFileRunnerMixin:
                         ) as resp:
                             if checkpoint is not None and resp.status >= 400:
                                 await checkpoint.mark_rejected(0, resp.status)
-                            await _raise_soniox_status(resp, "upload")
+                            await _pl()._raise_soniox_status(resp, "upload")
                             file_id = (await _pl().read_response_json_limited(resp, 64 * 1024 * 1024))["id"]
                             if checkpoint is not None:
                                 await checkpoint.save_remote_id(0, file_id)
@@ -1048,7 +1047,7 @@ class _ScriberPipelineFileRunnerMixin:
                     ) as resp2:
                         if checkpoint is not None and resp2.status >= 400:
                             await checkpoint.mark_rejected(1, resp2.status)
-                        await _raise_soniox_status(resp2, "transcription_create")
+                        await _pl()._raise_soniox_status(resp2, "transcription_create")
                         transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
                         if checkpoint is not None:
                             await checkpoint.save_remote_id(1, transcription_id)
@@ -1073,7 +1072,7 @@ class _ScriberPipelineFileRunnerMixin:
                         headers=headers,
                         timeout=aiohttp.ClientTimeout(total=15),
                     ) as r:
-                        await _raise_soniox_status(r, "transcription_poll")
+                        await _pl()._raise_soniox_status(r, "transcription_poll")
                         status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
                         status = (status_payload.get("status") or "").lower()
 
@@ -1103,7 +1102,7 @@ class _ScriberPipelineFileRunnerMixin:
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=60),
                 ) as r3:
-                    await _raise_soniox_status(r3, "transcript_fetch")
+                    await _pl()._raise_soniox_status(r3, "transcript_fetch")
                     transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
                     if not isinstance(transcript_payload, dict) or not (
                         isinstance(transcript_payload.get("text"), str)

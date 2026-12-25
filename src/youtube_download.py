@@ -301,54 +301,6 @@ def _clean_caption_text(value: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", value).strip()
 
 
-def _caption_text_from_json3_bytes(payload: bytes) -> str:
-    data = json.loads(payload.decode("utf-8-sig", errors="replace"))
-    events = data.get("events") if isinstance(data, dict) else None
-    if not isinstance(events, list):
-        return ""
-    lines: list[str] = []
-    for event in events:
-        if not isinstance(event, dict):
-            continue
-        segments = event.get("segs")
-        if not isinstance(segments, list):
-            continue
-        raw_text = "".join(str(segment.get("utf8") or "") for segment in segments if isinstance(segment, dict))
-        for raw_line in raw_text.splitlines() or [raw_text]:
-            line = _clean_caption_text(raw_line)
-            if line and (not lines or line != lines[-1]):
-                lines.append(line)
-    return "\n".join(lines).strip()
-
-
-def _caption_text_from_vtt_bytes(payload: bytes) -> str:
-    text = payload.decode("utf-8-sig", errors="replace")
-    lines: list[str] = []
-    in_note = False
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if stripped.startswith(("NOTE", "STYLE", "REGION")):
-            in_note = True
-            continue
-        if in_note:
-            if not stripped:
-                in_note = False
-            continue
-        if (
-            not stripped
-            or stripped == "WEBVTT"
-            or "-->" in stripped
-            or stripped.isdigit()
-            or stripped.startswith("Kind:")
-            or stripped.startswith("Language:")
-        ):
-            continue
-        line = _clean_caption_text(stripped)
-        if line and (not lines or line != lines[-1]):
-            lines.append(line)
-    return "\n".join(lines).strip()
-
-
 def _caption_milliseconds(value: Any, *, allow_zero: bool) -> int | None:
     """Parse an upstream millisecond value without accepting booleans/NaN."""
     if isinstance(value, bool) or value is None:

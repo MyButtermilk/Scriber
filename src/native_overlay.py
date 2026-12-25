@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -248,12 +247,6 @@ _audio_level_pump = _OverlayAudioLevelPump()
 class RecordingOverlay:
     """Overlay facade preserving the old Python overlay API."""
 
-    def __init__(self, on_stop: Callable[[], None] | None = None):
-        self._on_stop = on_stop
-
-    def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
-        self._on_stop = on_stop
-
     def start(self) -> dict[str, Any] | None:
         global _last_synced_visualizer_settings
         if _tauri_overlay_enabled():
@@ -341,13 +334,11 @@ class RecordingOverlay:
 _overlay: RecordingOverlay | None = None
 
 
-def get_overlay(on_stop: Callable[[], None] | None = None) -> RecordingOverlay:
+def get_overlay() -> RecordingOverlay:
     global _overlay
     if _overlay is None:
-        _overlay = RecordingOverlay(on_stop=on_stop)
+        _overlay = RecordingOverlay()
         _overlay.start()
-    elif on_stop is not None:
-        _overlay.set_on_stop(on_stop)
     return _overlay
 
 
