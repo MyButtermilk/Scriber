@@ -180,11 +180,6 @@ it("starts a fresh grid row at a period boundary and counts each group once", as
           items={["first", "second", "third", "fourth", "fifth", "sixth"]}
           getItemKey={(item) => item}
           getItemGroup={(_, index) => (index < 2 ? { key: "a", label: "Today" } : { key: "b", label: "Yesterday" })}
-          renderGroupHeader={(group, count) => (
-            <h3>
-              {group.label} {count}
-            </h3>
-          )}
           viewMode="grid"
           renderItem={(item, index) => (
             <span>
@@ -195,8 +190,8 @@ it("starts a fresh grid row at a period boundary and counts each group once", as
       </div>
     </LocaleProvider>,
   );
-  expect(screen.getByText("Today 2")).toBeInTheDocument();
-  expect(screen.getByText("Yesterday 4")).toBeInTheDocument();
+  expect(screen.getByText("Today").parentElement).toHaveTextContent("Today2");
+  expect(screen.getByText("Yesterday").parentElement).toHaveTextContent("Yesterday4");
   expect(screen.getByText("second 1").closest("[data-index]")).not.toBe(
     screen.getByText("third 2").closest("[data-index]"),
   );

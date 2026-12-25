@@ -28,7 +28,6 @@ interface PodcastCoverProps {
   /** Cover version from the backend; versioned URLs may be cached by the browser. */
   version?: string;
   size?: PodcastCoverSize;
-  className?: string;
 }
 
 const inks = [
@@ -85,7 +84,7 @@ function CoverArt({ seed }: { seed: number }) {
  * fallback while loading, when no cover is known, or when it fails to load.
  * Decorative: the podcast title is always rendered next to it.
  */
-export function PodcastCover({ id, title, hasArtwork = true, version, size = "rail", className }: PodcastCoverProps) {
+export function PodcastCover({ id, title, hasArtwork = true, version, size = "rail" }: PodcastCoverProps) {
   const query = version ? `?v=${encodeURIComponent(version)}` : "";
   const src = id && hasArtwork ? apiUrl(`/api/podcasts/artwork/${encodeURIComponent(id)}${query}`) : "";
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -114,7 +113,7 @@ export function PodcastCover({ id, title, hasArtwork = true, version, size = "ra
 
   return (
     <span
-      className={cn("podcast-cover", `podcast-cover--${size}`, className)}
+      className={cn("podcast-cover", `podcast-cover--${size}`)}
       data-cover-state={showImage ? (isLoaded ? "image" : "loading") : "fallback"}
       data-cover-instant={isInstant ? "true" : "false"}
       aria-hidden="true"

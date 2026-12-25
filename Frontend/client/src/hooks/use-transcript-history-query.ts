@@ -75,13 +75,11 @@ export async function fetchTranscriptHistoryPage<TItem>({
   type,
   q,
   offset,
-  pageSize = TRANSCRIPT_HISTORY_PAGE_SIZE,
   signal,
 }: {
   type: TranscriptHistoryType;
   q: string;
   offset: number;
-  pageSize?: number;
   signal?: AbortSignal;
 }): Promise<TranscriptHistoryPage<TItem>> {
   validateTranscriptSearch(q);
@@ -89,7 +87,7 @@ export async function fetchTranscriptHistoryPage<TItem>({
   if (q) params.set("q", q);
   params.set("type", type);
   params.set("offset", String(offset));
-  params.set("limit", String(pageSize));
+  params.set("limit", String(TRANSCRIPT_HISTORY_PAGE_SIZE));
 
   const page = await fetchJsonWithTimeout<TranscriptHistoryPage<TItem>>(
     apiUrl(`/api/transcripts?${params}`),
@@ -114,15 +112,13 @@ export async function fetchTranscriptHistoryPage<TItem>({
 interface TranscriptHistoryOptions {
   type: TranscriptHistoryType;
   q: string;
-  pageSize?: number;
 }
 
 // The preloader and visible tab must use identical keys and pagination rules.
-export function transcriptHistoryOptions<TItem>({ type, q, pageSize }: TranscriptHistoryOptions) {
+export function transcriptHistoryOptions<TItem>({ type, q }: TranscriptHistoryOptions) {
   return infiniteQueryOptions({
     queryKey: transcriptHistoryQueryKey(type, q),
-    queryFn: ({ pageParam, signal }) =>
-      fetchTranscriptHistoryPage<TItem>({ type, q, offset: pageParam, pageSize, signal }),
+    queryFn: ({ pageParam, signal }) => fetchTranscriptHistoryPage<TItem>({ type, q, offset: pageParam, signal }),
     initialPageParam: 0,
     getNextPageParam: (last: TranscriptHistoryPage<TItem>) =>
       last.hasMore && last.items.length ? last.offset + last.items.length : undefined,

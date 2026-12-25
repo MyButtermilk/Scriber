@@ -58,10 +58,10 @@ export function ApiKeyLink({ helpKey, children }: { helpKey: ApiKeyHelpKey; chil
   );
 }
 
-export function LanguageFlag({ value, className }: { value: string; className?: string }) {
+export function LanguageFlag({ value }: { value: string }) {
   if (value === "auto" || !LANGUAGE_OPTIONS.some((option) => option.value === value)) {
     return (
-      <span className={cn("language-flag-icon", className)} aria-hidden="true">
+      <span className="language-flag-icon" aria-hidden="true">
         <Globe className="globe-svg" />
       </span>
     );
@@ -69,7 +69,7 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
 
   if (value === "de") {
     return (
-      <span className={cn("language-flag-icon", className)} aria-hidden="true">
+      <span className="language-flag-icon" aria-hidden="true">
         <svg className="rect-flag" viewBox="0 0 3 3" preserveAspectRatio="none">
           <rect width="3" height="1" y="0" fill="#000000" />
           <rect width="3" height="1" y="1" fill="#FF0000" />
@@ -81,7 +81,7 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
 
   if (value === "en") {
     return (
-      <span className={cn("language-flag-icon", className)} aria-hidden="true">
+      <span className="language-flag-icon" aria-hidden="true">
         <svg className="rect-flag" viewBox="0 0 64 64" preserveAspectRatio="none">
           <rect width="64" height="64" fill="#012169" />
           <line x1="0" y1="0" x2="64" y2="64" stroke="#fff" strokeWidth="12" />
@@ -99,7 +99,7 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
 
   if (value === "es") {
     return (
-      <span className={cn("language-flag-icon", className)} aria-hidden="true">
+      <span className="language-flag-icon" aria-hidden="true">
         <svg className="rect-flag" viewBox="0 0 3 3" preserveAspectRatio="none">
           <rect width="3" height="0.75" y="0" fill="#AA151B" />
           <rect width="3" height="1.5" y="0.75" fill="#F1BF00" />
@@ -112,7 +112,7 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
 
   if (value === "fr") {
     return (
-      <span className={cn("language-flag-icon", className)} aria-hidden="true">
+      <span className="language-flag-icon" aria-hidden="true">
         <svg className="rect-flag" viewBox="0 0 3 3" preserveAspectRatio="none">
           <rect width="1" height="3" x="0" fill="#0055A4" />
           <rect width="1" height="3" x="1" fill="#FFFFFF" />
@@ -123,7 +123,7 @@ export function LanguageFlag({ value, className }: { value: string; className?: 
   }
 
   return (
-    <span className={cn("language-flag-icon", className)} aria-hidden="true">
+    <span className="language-flag-icon" aria-hidden="true">
       <svg className="rect-flag" viewBox="0 0 3 3" preserveAspectRatio="none">
         <rect width="1" height="3" x="0" fill="#009246" />
         <rect width="1" height="3" x="1" fill="#FFFFFF" />
@@ -169,7 +169,6 @@ type SettingGroup = {
   description?: string;
   icon?: LucideIcon;
   children: ReactNode;
-  className?: string;
 };
 
 /** One area of the settings: its stage with title and purpose, then the settings themselves. */
@@ -240,10 +239,9 @@ export function SettingsSubsection({
   icon: Icon,
   action,
   children,
-  className,
 }: SettingGroup & { action?: ReactNode }) {
   return (
-    <div id={id} tabIndex={id ? -1 : undefined} className={cn("settings-subsection", className)}>
+    <div id={id} tabIndex={id ? -1 : undefined} className="settings-subsection">
       <div className="settings-subheading">
         {Icon && <Icon aria-hidden="true" />}
         <div>
