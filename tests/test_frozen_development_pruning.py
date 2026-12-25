@@ -80,10 +80,10 @@ def test_analysis_excludes_optional_typechecker_plugins_before_their_native_depe
     assert names.isdisjoint({"pydantic", "pydantic_core", "typing_extensions", "mypy_extensions"})
 
 
-def test_runtime_providers_work_with_optional_typechecker_imports_unavailable() -> None:
+def test_backend_worker_import_check_passes_with_optional_typechecker_imports_unavailable() -> None:
     probe = """
 import importlib.abc
-import json
+import runpy
 import sys
 
 blocked = ('mypy', 'mypyc', 'pydantic.mypy', 'pydantic.v1.mypy')
@@ -94,14 +94,14 @@ class NoTypechecking(importlib.abc.MetaPathFinder):
             attempts.append(fullname)
             raise ModuleNotFoundError(fullname)
 sys.meta_path.insert(0, NoTypechecking())
-from scripts.check_backend_runtime_imports import check_imports, check_provider_initialization_matrix
-failures = check_imports() + check_provider_initialization_matrix()
-assert not failures, failures
-assert not attempts, attempts
-print(json.dumps({'failures': failures, 'blockedImportsAttempted': attempts}))
+sys.argv = ['backend_worker', '--runtime-import-check']
+try:
+    runpy.run_module('src.backend_worker', run_name='__main__')
+finally:
+    assert not attempts, attempts
 """
     result = subprocess.run(
         [sys.executable, "-c", probe], cwd=ROOT, text=True, capture_output=True, timeout=90, check=False
     )
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout.splitlines()[-1]) == {"failures": [], "blockedImportsAttempted": []}
+    assert json.loads(result.stdout.splitlines()[-1]) == {"ok": True, "missing": []}
