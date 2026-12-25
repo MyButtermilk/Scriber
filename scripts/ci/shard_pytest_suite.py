@@ -60,7 +60,6 @@ KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/test_meeting_capture.py": 6.1,
     "tests/test_backend_runtime_import_check.py": 5.9,
     "tests/test_azure_long_file_parts.py": 5.8,
-    "tests/test_workspace_prune_safety.py": 5.8,
     "tests/test_mp3_audio_parts_manifest.py": 5.7,
     "tests/test_web_api_security.py": 5.7,
     "tests/test_mic_auto_stop_settings.py": 5.6,

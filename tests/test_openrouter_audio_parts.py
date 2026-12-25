@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import wave
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,20 +12,47 @@ from src.runtime.ffmpeg_commands import mp3_transcode_args
 from src.runtime.media_tools import find_media_tool
 
 
-@pytest.fixture
-def mp3_recording(tmp_path):
+@pytest.fixture(scope="module")
+def encoded_recording(tmp_path_factory):
     ffmpeg = find_media_tool("ffmpeg")
     if not ffmpeg or not find_media_tool("ffprobe"):
         pytest.skip("FFmpeg and ffprobe are unavailable")
-    wav = tmp_path / "source.wav"
+    directory = tmp_path_factory.mktemp("recording")
+    wav = directory / "source.wav"
     with wave.open(str(wav), "wb") as target:
         target.setnchannels(1)
         target.setsampwidth(2)
         target.setframerate(16_000)
         target.writeframes(b"\x01\x00" * 16_000 * 13)
-    mp3 = tmp_path / "source.mp3"
+    mp3 = directory / "source.mp3"
     subprocess.run(mp3_transcode_args(ffmpeg, wav, mp3), check=True, capture_output=True, timeout=30)
+    return mp3.read_bytes()
+
+
+@pytest.fixture
+def mp3_recording(tmp_path, encoded_recording):
+    mp3 = tmp_path / "source.mp3"
+    mp3.write_bytes(encoded_recording)
     return mp3
+
+
+@pytest.fixture(scope="module")
+def planned_parts(tmp_path_factory, encoded_recording):
+    """The real plan for three parts, for tests about what follows planning."""
+    from src import openrouter_audio
+
+    mp3 = tmp_path_factory.mktemp("plan") / "source.mp3"
+    mp3.write_bytes(encoded_recording)
+    manifest = asyncio.run(
+        openrouter_audio.plan_mp3_audio_parts(mp3, max_audio_bytes=60_000, target_audio_bytes=48_000)
+    )
+
+    async def plan(_source, *, max_audio_bytes, max_duration_ms=None, **_kwargs):
+        # Thirteen seconds stay below every provider's duration limit.
+        assert max_audio_bytes == 60_000
+        return replace(manifest, max_duration_ms=max_duration_ms)
+
+    return plan
 
 
 @pytest.mark.asyncio
@@ -67,12 +95,15 @@ async def test_long_mp3_is_split_and_merged_in_order(monkeypatch, mp3_recording)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["rejected", "cancelled"])
-async def test_later_part_failure_never_replays_completed_parts_and_cleans(monkeypatch, mp3_recording, outcome):
+async def test_later_part_failure_never_replays_completed_parts_and_cleans(
+    monkeypatch, mp3_recording, planned_parts, outcome
+):
     from src import openrouter_audio
     from src.core.provider_errors import ProviderTransportError, provider_transport_error
 
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_STT_MAX_AUDIO_BYTES", 60_000)
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_PART_TARGET_BYTES", 48_000)
+    monkeypatch.setattr(openrouter_audio, "plan_mp3_audio_parts", planned_parts)
     paths = []
 
     async def transcribe(**kwargs):
@@ -133,7 +164,7 @@ async def test_small_mp3_is_uploaded_unchanged(monkeypatch, mp3_recording):
 
 
 @pytest.mark.asyncio
-async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(monkeypatch, mp3_recording):
+async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(monkeypatch, mp3_recording, planned_parts):
     from src import openrouter_audio
     from src.config import Config
     from src.pipeline import ScriberPipeline
@@ -141,6 +172,7 @@ async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(mon
 
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_STT_MAX_AUDIO_BYTES", 60_000)
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_PART_TARGET_BYTES", 48_000)
+    monkeypatch.setattr(openrouter_audio, "plan_mp3_audio_parts", planned_parts)
     monkeypatch.setattr(Config, "get_api_key", lambda _provider: "inert")
     calls = []
     emitted = []
@@ -176,7 +208,7 @@ async def test_direct_pipeline_emits_one_complete_transcript_after_all_parts(mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [429, 503, "cancel"])
 async def test_restart_reuses_paid_parts_and_only_resumes_known_rejection(
-    monkeypatch, mp3_recording, tmp_path, failure
+    monkeypatch, mp3_recording, planned_parts, tmp_path, failure
 ):
     from src import openrouter_audio
     from src.core.provider_errors import ProviderTransportError, provider_transport_error
@@ -185,6 +217,8 @@ async def test_restart_reuses_paid_parts_and_only_resumes_known_rejection(
 
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_STT_MAX_AUDIO_BYTES", 60_000)
     monkeypatch.setattr(openrouter_audio, "OPENROUTER_PART_TARGET_BYTES", 48_000)
+    if failure != 429:  # The case that resumes also plans again, as a restarted app does.
+        monkeypatch.setattr(openrouter_audio, "plan_mp3_audio_parts", planned_parts)
     database = tmp_path / "parts.sqlite"
     store = JobStore(database)
     job = store.enqueue(transcript_id="durable-parts", job_type="file")

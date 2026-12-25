@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "scripts/smoke_tauri_desktop.ps1").read_text(encoding="utf-8")
@@ -81,75 +82,66 @@ def test_failure_evidence_is_collected_and_written_before_cleanup() -> None:
     assert cleanup_failure.index("Write-SmokeJson") < cleanup_failure.index("throw $cleanupFailure")
 
 
-@pytest.mark.parametrize(
-    ("stderr", "expected_error"),
-    [
-        ("", None),
-        ("backend exited with code 1; restarting\ncontrolled shutdown completed\n", None),
-        ("diagnostic: thread 'example' panicked at is a sample error message\n", None),
-        (
-            "thread 'reqwest-internal-sync-runtime' (21248) panicked at C:\\private\\sentinel-token.rs:12:7:\n"
-            "sentinel-secret-payload\n",
-            "Tauri shell reported an unexpected Rust panic.",
-        ),
-        (
-            "thread 'shell-ipc-client' panicked at 'event loop thread panicked', sentinel-private.rs:1:2\n",
-            "Tauri shell reported an unexpected Rust panic.",
-        ),
-        (
-            "thread 'first' panicked at sentinel-secret.rs:1:2:\n" + "ordinary later output\n" * 2000,
-            "Tauri shell reported an unexpected Rust panic.",
-        ),
-        ("thread caused non-unwinding panic. aborting.\n", "Tauri shell reported an unexpected Rust panic."),
-        (None, "Tauri shell stderr could not be verified."),
-        ("x" * (8 * 1024 * 1024 + 1), "Tauri shell stderr could not be verified."),
-    ],
-    ids=[
-        "empty",
-        "backend-recovery",
-        "quoted-example",
-        "rust-thread-id",
-        "rust-legacy",
-        "panic-before-tail",
-        "abort",
-        "missing",
-        "oversized",
-    ],
-)
-def test_shell_panic_gate_checks_real_headers_without_disclosing_stderr(
-    tmp_path: Path, stderr: str | None, expected_error: str | None
-) -> None:
-    shell = shutil.which("powershell.exe") or shutil.which("pwsh")
-    if shell is None:
-        pytest.skip("PowerShell is unavailable")
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    if stderr is not None:
-        (logs / "smoke-shell.stderr.log").write_text(stderr, encoding="utf-8")
-    script = ROOT / "tests/powershell/test_tauri_startup_diagnostics.ps1"
-    command = [
-        shell,
-        "-NoProfile",
-        "-NonInteractive",
-        "-File",
-        str(script),
-        "-RuntimeDataDir",
-        str(tmp_path),
-        "-CheckShellPanic",
-    ]
-    if stderr is not None:
-        command.append("-HoldShellLogOpen")
-    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=30)
-    combined = result.stdout + result.stderr
-    assert "sentinel-" not in combined
+PANIC = "Tauri shell reported an unexpected Rust panic."
+UNVERIFIED = "Tauri shell stderr could not be verified."
+SHELL_STDERR: dict[str, tuple[str | None, str | None]] = {
+    "empty": ("", None),
+    "backend-recovery": ("backend exited with code 1; restarting\ncontrolled shutdown completed\n", None),
+    "quoted-example": ("diagnostic: thread 'example' panicked at is a sample error message\n", None),
+    "rust-thread-id": (
+        "thread 'reqwest-internal-sync-runtime' (21248) panicked at C:\\private\\sentinel-token.rs:12:7:\n"
+        "sentinel-secret-payload\n",
+        PANIC,
+    ),
+    "rust-legacy": (
+        "thread 'shell-ipc-client' panicked at 'event loop thread panicked', sentinel-private.rs:1:2\n",
+        PANIC,
+    ),
+    "panic-before-tail": (
+        "thread 'first' panicked at sentinel-secret.rs:1:2:\n" + "ordinary later output\n" * 2000,
+        PANIC,
+    ),
+    "abort": ("thread caused non-unwinding panic. aborting.\n", PANIC),
+    "missing": (None, UNVERIFIED),
+    "oversized": ("x" * (8 * 1024 * 1024 + 1), UNVERIFIED),
+}
+
+
+@pytest.fixture(scope="module")
+def panic_checks(tmp_path_factory: pytest.TempPathFactory) -> dict[str, ScriptResult]:
+    root = tmp_path_factory.mktemp("shell-panic")
+    cases = []
+    for name, (stderr, _expected_error) in SHELL_STDERR.items():
+        logs = root / name / "logs"
+        logs.mkdir(parents=True)
+        if stderr is not None:
+            (logs / "smoke-shell.stderr.log").write_text(stderr, encoding="utf-8")
+        cases.append(
+            ScriptCase(
+                ROOT / "tests/powershell/test_tauri_startup_diagnostics.ps1",
+                {
+                    "RuntimeDataDir": str(root / name),
+                    "CheckShellPanic": True,
+                    "HoldShellLogOpen": stderr is not None,
+                },
+            )
+        )
+    return dict(zip(SHELL_STDERR, run_script_cases(root, cases), strict=True))
+
+
+@pytest.mark.parametrize("case", SHELL_STDERR)
+def test_shell_panic_gate_checks_real_headers_without_disclosing_stderr(panic_checks, case: str) -> None:
+    result = panic_checks[case]
+    expected_error = SHELL_STDERR[case][1]
+    assert "sentinel-" not in result.output
     if expected_error is None:
-        assert result.returncode == 0, combined
-        evidence = json.loads(result.stdout)
+        assert not result.failed, result.output
+        evidence = json.loads(result.output)
         assert evidence["verified"] is True
         assert evidence["panicDetected"] is False
     else:
-        assert result.returncode != 0
-        assert expected_error in combined
+        assert result.failed
+        assert expected_error in result.output
 
 
 def test_shell_panic_gate_runs_before_success_and_after_cleanup() -> None:

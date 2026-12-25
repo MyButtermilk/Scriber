@@ -18,12 +18,13 @@ from src.runtime.media_tools import find_media_tool
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 
 
-@pytest.fixture
-def recording(tmp_path):
+@pytest.fixture(scope="module")
+def encoded_recording(tmp_path_factory):
     ffmpeg = find_media_tool("ffmpeg")
     if not ffmpeg or not find_media_tool("ffprobe"):
         pytest.skip("FFmpeg and ffprobe are unavailable")
-    source = tmp_path / "source.wav"
+    directory = tmp_path_factory.mktemp("recording")
+    source = directory / "source.wav"
     # A short repeating tone and a genuine quiet interval exercise the shipped
     # PCM codec path without depending on full-build lavfi/silencedetect.
     second = struct.pack("<16000h", *(int(2000 * math.sin(i * math.tau * 440 / 16000)) for i in range(16000)))
@@ -33,7 +34,7 @@ def recording(tmp_path):
         output.setframerate(16_000)
         for index in range(65):
             output.writeframes(b"\0" * 32_000 if 25 <= index <= 27 else second)
-    target = tmp_path / "source.mp3"
+    target = directory / "source.mp3"
     subprocess.run(
         mp3_transcode_args(ffmpeg, source, target),
         check=True,
@@ -41,6 +42,13 @@ def recording(tmp_path):
         timeout=30,
         **hidden_subprocess_kwargs(),
     )
+    return target.read_bytes()
+
+
+@pytest.fixture
+def recording(tmp_path, encoded_recording):
+    target = tmp_path / "source.mp3"
+    target.write_bytes(encoded_recording)
     return target
 
 

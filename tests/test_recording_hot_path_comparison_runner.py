@@ -1,71 +1,59 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
-import subprocess
+import uuid
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER_SCRIPT = REPO_ROOT / "scripts" / "run_recording_hot_path_comparison.ps1"
 
 
-def powershell_exe() -> str:
-    exe = shutil.which("powershell") or shutil.which("pwsh")
-    if not exe:
-        pytest.skip("PowerShell is required for the recording hot-path comparison runner.")
-    return exe
-
-
-def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    script_env = os.environ.copy()
-    if env:
-        script_env.update(env)
-    return subprocess.run(
-        [powershell_exe(), *args],
-        cwd=REPO_ROOT,
-        env=script_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
-def test_recording_hot_path_comparison_runner_plan_only_wires_python_and_rust_runs(tmp_path: Path) -> None:
-    output_dir = REPO_ROOT / "tmp" / f"pytest-{tmp_path.name}"
-    env_file = tmp_path / "provider.env"
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory: pytest.TempPathFactory):
+    root = tmp_path_factory.mktemp("hot-path")
+    env_file = root / "provider.env"
     env_file.write_text("SONIOX_API_KEY=do-not-log\n", encoding="utf-8")
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
-        "-OutputDir",
-        str(output_dir),
-        "-RecordingHotPathIterations",
-        "2",
-        "-RecordingHotPathSeconds",
-        "3",
-        "-MaxAudioOwnedP95RegressionMs",
-        "75",
-        "-RecordingHotPathSpeechPrompt",
-        "Scriber comparison evidence",
-        "-RecordingHotPathEnvFile",
-        str(env_file),
-        "-RecordingHotPathDefaultStt",
-        "soniox",
-        "-RecordingHotPathSonioxMode",
-        "realtime",
-        "-RustAlwaysOnMic",
-    )
+    # The runner accepts output directories inside the repository only.
+    output = REPO_ROOT / "tmp" / f"pytest-hot-path-{uuid.uuid4().hex}"
+    parameters: dict[str, dict[str, object]] = {
+        "soniox": {
+            "PlanOnly": True,
+            "RecordingHotPathIterations": 2,
+            "RecordingHotPathSeconds": 3,
+            "MaxAudioOwnedP95RegressionMs": 75,
+            "RecordingHotPathSpeechPrompt": "Scriber comparison evidence",
+            "RecordingHotPathEnvFile": str(env_file),
+            "RecordingHotPathDefaultStt": "soniox",
+            "RecordingHotPathSonioxMode": "realtime",
+            "RustAlwaysOnMic": True,
+        },
+        "synthetic": {"PlanOnly": True, "RustCaptureMode": "synthetic"},
+        "real-run-without-always-on": {},
+    }
+    try:
+        results = run_script_cases(
+            root,
+            [
+                ScriptCase(RUNNER_SCRIPT, {**values, "OutputDir": str(output / name)})
+                for name, values in parameters.items()
+            ],
+        )
+        yield env_file, dict(zip(parameters, results, strict=True))
+    finally:
+        shutil.rmtree(output, ignore_errors=True)
 
-    assert result.returncode == 0, result.stderr
-    assert "do-not-log" not in result.stdout
-    payload = json.loads(result.stdout)
+
+def test_recording_hot_path_comparison_runner_plan_only_wires_python_and_rust_runs(runs) -> None:
+    env_file, results = runs
+    result: ScriptResult = results["soniox"]
+
+    assert not result.failed, result.output
+    assert "do-not-log" not in result.output
+    payload = json.loads(result.output)
     assert payload["ok"] is True
     assert payload["planOnly"] is True
     assert payload["rustCaptureMode"] == "wasapi"
@@ -117,23 +105,11 @@ def test_recording_hot_path_comparison_runner_plan_only_wires_python_and_rust_ru
     assert "--output" in comparison_command
 
 
-def test_recording_hot_path_comparison_runner_plan_only_can_select_synthetic_capture(tmp_path: Path) -> None:
-    output_dir = REPO_ROOT / "tmp" / f"pytest-{tmp_path.name}"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-PlanOnly",
-        "-OutputDir",
-        str(output_dir),
-        "-RustCaptureMode",
-        "synthetic",
-    )
+def test_recording_hot_path_comparison_runner_plan_only_can_select_synthetic_capture(runs) -> None:
+    result = runs[1]["synthetic"]
 
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
+    assert not result.failed, result.output
+    payload = json.loads(result.output)
     commands = {entry["name"]: entry for entry in payload["commands"]}
     assert "-RecordingHotPathIterations 3" in commands["pythonRecordingHotPath"]["command"]
     assert "--min-samples-per-report 3" in commands["comparisonValidation"]["command"]
@@ -143,17 +119,8 @@ def test_recording_hot_path_comparison_runner_plan_only_can_select_synthetic_cap
     assert rust_env["SCRIBER_RUST_AUDIO_SYNTHETIC_CAPTURE"] == "1"
 
 
-def test_recording_hot_path_comparison_runner_rejects_actual_run_without_always_on(tmp_path: Path) -> None:
-    output_dir = REPO_ROOT / "tmp" / f"pytest-{tmp_path.name}"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUNNER_SCRIPT),
-        "-OutputDir",
-        str(output_dir),
-    )
+def test_recording_hot_path_comparison_runner_rejects_actual_run_without_always_on(runs) -> None:
+    result = runs[1]["real-run-without-always-on"]
 
-    assert result.returncode != 0
-    assert "requires -RustAlwaysOnMic" in result.stderr
+    assert result.failed
+    assert "requires -RustAlwaysOnMic" in result.output

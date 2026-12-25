@@ -1,33 +1,17 @@
 from __future__ import annotations
 
 import json
-import os
-import subprocess
-import sys
 from hashlib import sha256
 from pathlib import Path
 
 import yaml
+from script_cases import run_python_script
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATE_SCRIPT = REPO_ROOT / "scripts" / "validate_tauri_updater_metadata.py"
 PREPARE_SCRIPT = REPO_ROOT / "scripts" / "prepare_tauri_updater_config.py"
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release-windows.yml"
 TAG_RELEASE_PREFLIGHT_SCRIPT = REPO_ROOT / "scripts" / "ci" / "validate_tag_release_preflight.ps1"
-
-
-def run_script(script: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    script_env = os.environ.copy()
-    if env:
-        script_env.update(env)
-    return subprocess.run(
-        [sys.executable, str(script), *args],
-        cwd=REPO_ROOT,
-        env=script_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
 
 
 def write_manifest(path: Path, *, signature: str = "signed-update") -> None:
@@ -83,7 +67,7 @@ def test_validate_tauri_updater_metadata_accepts_signed_manifest(tmp_path: Path)
     manifest = tmp_path / "latest.json"
     write_manifest(manifest)
 
-    result = run_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
+    result = run_python_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["ok"] is True
@@ -93,7 +77,7 @@ def test_validate_tauri_updater_metadata_rejects_missing_signature(tmp_path: Pat
     manifest = tmp_path / "latest.json"
     write_manifest(manifest, signature="")
 
-    result = run_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
+    result = run_python_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
 
     assert result.returncode == 1
     assert "signature is required" in result.stderr
@@ -108,7 +92,7 @@ def test_validate_tauri_updater_metadata_links_platform_to_artifact(tmp_path: Pa
     )
     manifest.write_text(json.dumps(data), encoding="utf-8")
 
-    result = run_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
+    result = run_python_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
 
     assert result.returncode == 1
     assert "must match exactly one" in result.stderr
@@ -121,7 +105,7 @@ def test_validate_tauri_updater_metadata_links_platform_signature_to_artifact(tm
     data["platforms"]["windows-x86_64"]["signature"] = "different-signature"
     manifest.write_text(json.dumps(data), encoding="utf-8")
 
-    result = run_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
+    result = run_python_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--require-signatures")
 
     assert result.returncode == 1
     assert "must match the selected artifact signature" in result.stderr
@@ -135,8 +119,8 @@ def test_validate_tauri_updater_metadata_allows_local_urls_only_when_not_require
     data["artifacts"][0]["url"] = "Scriber_0.1.0_x64-setup.exe"
     manifest.write_text(json.dumps(data), encoding="utf-8")
 
-    local_result = run_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--allow-local-urls")
-    release_result = run_script(
+    local_result = run_python_script(VALIDATE_SCRIPT, "--metadata", str(manifest), "--allow-local-urls")
+    release_result = run_python_script(
         VALIDATE_SCRIPT,
         "--metadata",
         str(manifest),
@@ -152,7 +136,7 @@ def test_validate_tauri_updater_metadata_allows_local_urls_only_when_not_require
 def test_validate_tauri_updater_metadata_verifies_local_artifacts_and_sums(tmp_path: Path) -> None:
     manifest, artifact_dir, sums, _checksum = write_local_release_fixture(tmp_path)
 
-    result = run_script(
+    result = run_python_script(
         VALIDATE_SCRIPT,
         "--metadata",
         str(manifest),
@@ -173,7 +157,7 @@ def test_validate_tauri_updater_metadata_rejects_local_artifact_checksum_mismatc
     manifest, artifact_dir, sums, _checksum = write_local_release_fixture(tmp_path)
     (artifact_dir / "Scriber_0.1.0_x64-setup.exe").write_bytes(b"tampered setup")
 
-    result = run_script(
+    result = run_python_script(
         VALIDATE_SCRIPT,
         "--metadata",
         str(manifest),
@@ -230,7 +214,7 @@ def test_prepare_tauri_updater_config_writes_signed_release_config(tmp_path: Pat
         encoding="utf-8",
     )
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -271,7 +255,7 @@ def test_prepare_tauri_updater_config_writes_release_overlay_without_mutating_so
     }
     config.write_text(json.dumps(source_payload), encoding="utf-8")
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -302,7 +286,7 @@ def test_prepare_tauri_updater_config_adds_windows_authenticode_signing(tmp_path
     config.write_text("{}", encoding="utf-8")
     thumbprint = "A1" * 20
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -330,7 +314,7 @@ def test_prepare_tauri_updater_config_rejects_insecure_timestamp_url(tmp_path: P
     config = tmp_path / "tauri.conf.json"
     config.write_text("{}", encoding="utf-8")
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -360,7 +344,7 @@ def test_prepare_tauri_updater_config_empty_env_endpoint_uses_default(tmp_path: 
         encoding="utf-8",
     )
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -389,7 +373,7 @@ def test_prepare_tauri_updater_config_can_embed_runtime_without_artifacts(tmp_pa
     output = tmp_path / "tauri.generated.conf.json"
     config.write_text("{}", encoding="utf-8")
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -427,7 +411,7 @@ def test_prepare_tauri_updater_config_reads_public_key_from_env(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),
@@ -459,7 +443,7 @@ def test_prepare_tauri_updater_config_requires_signing_key(tmp_path: Path) -> No
         "TAURI_SIGNING_PRIVATE_KEY_PATH": "",
     }
 
-    result = run_script(
+    result = run_python_script(
         PREPARE_SCRIPT,
         "--config",
         str(config),

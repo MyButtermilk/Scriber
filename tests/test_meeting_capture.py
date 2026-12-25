@@ -8,6 +8,7 @@ import time
 import wave
 
 import pytest
+from migrated_database import migrated_database  # noqa: F401
 
 from src import database, meeting_capture
 from src.data.meeting_store import MeetingConflict, MeetingCreate, MeetingStore
@@ -17,6 +18,8 @@ from src.meeting_capture import (
     MeetingDeviceLevelProbe,
 )
 from src.runtime.audio_frame_pipe import AUDIO_FRAME_FLAG_END_OF_STREAM, AudioFrameHeader, encode_audio_frame
+
+pytestmark = pytest.mark.usefixtures("migrated_database")
 
 
 class ReaderFactory:
