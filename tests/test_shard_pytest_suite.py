@@ -38,9 +38,9 @@ def test_parse_collected_files_aggregates_counts_per_file_with_posix_paths() -> 
 
 def test_partition_is_deterministic_disjoint_and_complete() -> None:
     files = [f"tests/test_{index}.py" for index in range(9)]
-    first = sharder.partition_test_files(files, 4)
+    first = sharder.partition_test_files(files, 4, shard_headstarts=(0.0,) * 4)
 
-    assert first == sharder.partition_test_files(files[::-1], 4)
+    assert first == sharder.partition_test_files(files[::-1], 4, shard_headstarts=(0.0,) * 4)
     assert sorted(path for shard in first for path in shard) == files
     assert all(first)
 
