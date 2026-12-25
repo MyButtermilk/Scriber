@@ -281,8 +281,9 @@ def _validate(root: Path, payload: dict[str, object], count: int = 2) -> dict[st
 
 
 def _lifecycle_payload(root: Path, samples_per_scenario: int = 2) -> dict[str, object]:
-    full = _payload(root, samples_per_scenario=samples_per_scenario)
-    samples = [sample for sample in full["samples"] if sample["scenario"] in endpoint_probe.APP_UX_LIFECYCLE_SCENARIOS]
+    scenarios = tuple(name for name in EXPECTED_SCENARIOS if name in endpoint_probe.APP_UX_LIFECYCLE_SCENARIOS)
+    full = _payload(root, samples_per_scenario=samples_per_scenario, scenarios=scenarios)
+    samples = full["samples"]
     resource_payload = {
         "runId": full["runId"],
         "installedExeSha256": full["installedExeSha256"],
@@ -299,9 +300,7 @@ def _lifecycle_payload(root: Path, samples_per_scenario: int = 2) -> dict[str, o
         "installedExeSha256": full["installedExeSha256"],
         "harnessManifestSha256": full["harnessManifestSha256"],
         "samplesPerScenario": samples_per_scenario,
-        "scenarioOrder": [
-            scenario for scenario in EXPECTED_SCENARIOS if scenario in endpoint_probe.APP_UX_LIFECYCLE_SCENARIOS
-        ],
+        "scenarioOrder": list(scenarios),
         "samples": samples,
         "resourceEvidence": {**resource_payload, "artifact": resource_artifact},
     }
@@ -397,23 +396,23 @@ def test_duplicate_iteration_does_not_inflate_scenario_count(_base_app_ux) -> No
 
 
 def test_tampered_uia_artifact_blocks_sample(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+    payload = _payload(tmp_path, 1)
     (tmp_path / "observer-cold_app_launch-1.json").write_text("tampered", encoding="utf-8")
 
-    result = _validate(tmp_path, payload)
+    result = _validate(tmp_path, payload, 1)
 
     assert result["metricEligible"] is False
     assert any("stable_frame_artifact_sha256_mismatch" in invalid["reasons"] for invalid in result["invalidSamples"])
 
 
 def test_unbound_or_tampered_process_generation_blocks_sample(tmp_path: Path) -> None:
-    payload = _payload(tmp_path)
+    payload = _payload(tmp_path, 1)
     generation_path = tmp_path / payload["samples"][0]["processGeneration"]["artifact"]["path"]
     generation = json.loads(generation_path.read_text(encoding="utf-8"))
     generation["app"]["creationTime100ns"] += 1
     generation_path.write_text(json.dumps(generation), encoding="utf-8")
 
-    result = _validate(tmp_path, payload)
+    result = _validate(tmp_path, payload, 1)
 
     assert result["metricEligible"] is False
     assert any(
@@ -508,7 +507,8 @@ def test_lifecycle_import_accepts_exact_three_scenario_matrix(tmp_path: Path) ->
 def test_lifecycle_import_fails_closed_for_missing_or_uia_scenario(tmp_path: Path) -> None:
     payload = _lifecycle_payload(tmp_path)
     payload["samples"].pop()
-    payload["samples"].append(_payload(tmp_path)["samples"][0])
+    foreign = _payload(tmp_path, 1, ("cold_app_launch",))["samples"][0]
+    payload["samples"].append({**foreign, "sampleId": "f" * 32})
 
     result = _validate_lifecycle(tmp_path, payload)
 

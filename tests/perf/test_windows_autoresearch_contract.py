@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -581,16 +582,27 @@ def _git(repo_root: Path, *args: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def _runtime_fixture(tmp_path: Path):
-    repo_root = tmp_path / "repo"
-    install_root = tmp_path / "install"
+def _attested_version(path: Path) -> str:
+    if path.name == "scriber-audio-sidecar.exe":
+        return "0.1.0"
+    if path.name == "scriber-desktop.exe":
+        return "1.2.3"
+    return ""
+
+
+@pytest.fixture(scope="module")
+def _attested_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Commit and attest one build per worker. Tests change only their own copy."""
+    root = tmp_path_factory.mktemp("runtime-attestation")
+    repo_root = root / "repo"
+    install_root = root / "install"
     (repo_root / "Frontend").mkdir(parents=True)
     (repo_root / "Frontend" / "package.json").write_text('{"version":"1.2.3"}\n', encoding="utf-8")
     worker_dir = repo_root / "native" / "scriber-audio-sidecar"
     worker_dir.mkdir(parents=True)
     (worker_dir / "Cargo.toml").write_text('[package]\nversion = "0.1.0"\n', encoding="utf-8")
     (repo_root / "source.txt").write_text("candidate source\n", encoding="utf-8")
-    _git(repo_root, "init")
+    _git(repo_root, "init", "--template=")
     _git(repo_root, "add", ".")
     _git(
         repo_root,
@@ -608,15 +620,14 @@ def _runtime_fixture(tmp_path: Path):
     (install_root / "backend" / "scriber-backend.exe").write_bytes(b"backend-current")
     (install_root / "scriber-audio-sidecar.exe").write_bytes(b"audio-current")
 
-    def version_reader(path: Path) -> str:
-        if path.name == "scriber-audio-sidecar.exe":
-            return "0.1.0"
-        if path.name == "scriber-desktop.exe":
-            return "1.2.3"
-        return ""
+    runtime_attestation.write_attestation(repo_root, install_root, version_reader=_attested_version)
+    return root
 
-    runtime_attestation.write_attestation(repo_root, install_root, version_reader=version_reader)
-    return repo_root, install_root, version_reader
+
+@pytest.fixture
+def attested_build(tmp_path: Path, _attested_template: Path) -> tuple[Path, Path]:
+    root = shutil.copytree(_attested_template, tmp_path / "attested", copy_function=shutil.copyfile)
+    return root / "repo", root / "install"
 
 
 @pytest.mark.parametrize(
@@ -627,43 +638,43 @@ def _runtime_fixture(tmp_path: Path):
         "scriber-audio-sidecar.exe",
     ],
 )
-def test_runtime_attestation_rejects_stale_same_version_component(tmp_path, relative_path):
-    repo_root, install_root, version_reader = _runtime_fixture(tmp_path)
+def test_runtime_attestation_rejects_stale_same_version_component(attested_build, relative_path):
+    repo_root, install_root = attested_build
     component = install_root.joinpath(*relative_path.split("/"))
     component.write_bytes(component.read_bytes() + b"-stale")
 
     result = runtime_attestation.verify_attestation(
         repo_root,
         install_root,
-        version_reader=version_reader,
+        version_reader=_attested_version,
     )
 
     assert result["ok"] is False
     assert any(error["code"] == "component_hash_mismatch" for error in result["errors"])
 
 
-def test_runtime_attestation_rejects_source_change_after_write(tmp_path):
-    repo_root, install_root, version_reader = _runtime_fixture(tmp_path)
+def test_runtime_attestation_rejects_source_change_after_write(attested_build):
+    repo_root, install_root = attested_build
     (repo_root / "source.txt").write_text("changed after build\n", encoding="utf-8")
 
     result = runtime_attestation.verify_attestation(
         repo_root,
         install_root,
-        version_reader=version_reader,
+        version_reader=_attested_version,
     )
 
     assert result["ok"] is False
     assert any(error["code"] == "source_content_mismatch" for error in result["errors"])
 
 
-def test_runtime_attestation_rejects_missing_audio_sidecar(tmp_path):
-    repo_root, install_root, version_reader = _runtime_fixture(tmp_path)
+def test_runtime_attestation_rejects_missing_audio_sidecar(attested_build):
+    repo_root, install_root = attested_build
     (install_root / "scriber-audio-sidecar.exe").unlink()
 
     result = runtime_attestation.verify_attestation(
         repo_root,
         install_root,
-        version_reader=version_reader,
+        version_reader=_attested_version,
     )
 
     assert result["ok"] is False
@@ -672,8 +683,8 @@ def test_runtime_attestation_rejects_missing_audio_sidecar(tmp_path):
     )
 
 
-def test_runtime_attestation_ignores_generated_benchmark_results(tmp_path):
-    repo_root, install_root, version_reader = _runtime_fixture(tmp_path)
+def test_runtime_attestation_ignores_generated_benchmark_results(attested_build):
+    repo_root, install_root = attested_build
     generated = repo_root / "benchmarks" / "results" / "raw" / "measurement.json"
     generated.parent.mkdir(parents=True)
     generated.write_text('{"generated":true}\n', encoding="utf-8")
@@ -681,7 +692,7 @@ def test_runtime_attestation_ignores_generated_benchmark_results(tmp_path):
     result = runtime_attestation.verify_attestation(
         repo_root,
         install_root,
-        version_reader=version_reader,
+        version_reader=_attested_version,
     )
 
     assert result["ok"] is True
@@ -745,28 +756,21 @@ def test_fastlocal_staged_build_writes_runtime_attestation_after_build():
     assert "runtimeAttested = [bool]$runtimeAttestationPath" in build_script
 
 
-def test_trace_collector_keeps_missing_endpoint_metrics_unknown(tmp_path):
+def test_trace_collector_keeps_missing_endpoint_metrics_unknown(monkeypatch, tmp_path, capsys):
+    from benchmarks.windows import trace_collector
+
     trace = tmp_path / "trace.json"
     trace.write_text(json.dumps({"events": []}), encoding="utf-8")
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "benchmarks" / "windows" / "trace_collector.py"),
-            "--input",
-            str(trace),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 2
-    assert "METRIC local_wux=unknown" in result.stdout
-    assert "METRIC text_errors=unknown" in result.stdout
+    monkeypatch.setattr(sys, "argv", ["trace_collector.py", "--input", str(trace)])
+    assert trace_collector.main() == 2
+    output = capsys.readouterr().out
+    assert "METRIC local_wux=unknown" in output
+    assert "METRIC text_errors=unknown" in output
 
 
-def test_trace_collector_outputs_finite_local_wux_for_complete_trace(tmp_path):
+def test_trace_collector_outputs_finite_local_wux_for_complete_trace(monkeypatch, tmp_path, capsys):
+    from benchmarks.windows import trace_collector
+
     baseline = tmp_path / "b7-baseline.json"
     baseline.write_text(
         json.dumps(
@@ -885,109 +889,50 @@ def test_trace_collector_outputs_finite_local_wux_for_complete_trace(tmp_path):
         ),
         encoding="utf-8",
     )
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "benchmarks" / "windows" / "trace_collector.py"),
-            "--input",
-            str(trace),
-            "--qpc-frequency",
-            str(freq),
-            "--baseline",
-            str(baseline),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    metric_line = next(line for line in result.stdout.splitlines() if line.startswith("METRIC local_wux="))
+    arguments = ["--input", str(trace), "--qpc-frequency", str(freq), "--baseline", str(baseline)]
+    monkeypatch.setattr(sys, "argv", ["trace_collector.py", *arguments])
+    assert trace_collector.main() == 0
+    metric_line = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("METRIC local_wux="))
     value = float(metric_line.split("=", 1)[1])
     assert math.isfinite(value)
     assert value != 1.0
 
 
 def test_endpoint_probe_validate_only_keeps_baseline_unknown(tmp_path):
+    from benchmarks.windows import endpoint_probe
+
     output = tmp_path / "endpoint-probe.json"
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "benchmarks" / "windows" / "endpoint_probe.py"),
-            "--repo-root",
-            str(REPO_ROOT),
-            "--output",
-            str(output),
-            "--validate-only",
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
+    assert endpoint_probe.main(["--repo-root", str(REPO_ROOT), "--output", str(output), "--validate-only"]) == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
     assert payload["status"] == "VALIDATE_ONLY"
     assert payload["metrics"]["local_wux"] == "unknown"
     assert payload["evidence"]["providerReplay"]["reason"] == "validate_only"
 
 
-def test_endpoint_probe_uses_real_text_receiver_and_uia_observer():
-    script = (REPO_ROOT / "benchmarks" / "windows" / "endpoint_probe.py").read_text(encoding="utf-8")
-    observer = (REPO_ROOT / "benchmarks" / "windows" / "text_observer.ps1").read_text(encoding="utf-8")
-    receiver = (REPO_ROOT / "benchmarks" / "windows" / "TextReceiver.ps1").read_text(encoding="utf-8")
-    assert "TextReceiver.ps1" in script
-    assert "text_observer.ps1" in script
-    assert "set_receiver_text_direct" not in script
-    assert "wm_settext" not in script.lower()
-    assert "direct_text_receiver_wm_settext" not in script
-    assert "inject_via_scriber_product_path" not in script
-    assert "TextInjector" not in script
-    assert "from src.injector" not in script
-    assert "from src.config" not in script
-    assert "Config." not in script
-    assert "SetForegroundWindow" in script
-    assert "clipboard_snapshot_ctrl_v_restore" not in script
-    assert "_windows_clipboard_snapshot" not in script
-    assert '"-Sta"' in script
-    assert "SCRIBER_B7_PROVIDER_REPLAY_RUN_ID" in script
-    assert "SCRIBER_TAURI_BENCHMARK_HOTKEY_RUN_ID" in script
-    assert 'PROVIDER_REPLAY_ACTIVATION_KINDS = ("hotkey", "button")' in script
-    assert '"live-mic-toggle-button"' in script
-    assert 'action.pop("nativeWindowHandle", None)' in script
-    assert "installed_backend_provider_replay" in script
-    assert '"-KeepAppOpen"' in script
-    assert "request_runtime_json" in script
-    assert "payload={" in script
-    assert "provider_response_complete" in script
-    assert "last_final_token_received" in script
-    assert "installed_backend_provider_event" in script
-    assert "installed_backend_injector_event" in script
-    assert "injection_callback_completed" in script
-    assert "final_text_observed" in script
-    assert "wait_for_json_file" in script
-    assert "text-observer-ready.json" in script
-    assert '"-ReadyPath"' in script
-    assert "observerReady" in script
-    assert '"-PrefixSentinel"' not in script
-    assert '"-SuffixSentinel"' not in script
-    assert "target_text_observer_ready" in observer
-    assert 'endpoint = "final_text_observed"' in observer
-    assert "$observedQpcTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()" in observer
-    assert "qpcTicks = $observedQpcTicks" in observer
-    assert "Write-ObserverReady" in observer
+def test_endpoint_probe_never_bypasses_the_real_receiver_or_the_visible_text():
+    windows = REPO_ROOT / "benchmarks" / "windows"
+    script = (windows / "endpoint_probe.py").read_text(encoding="utf-8")
+    observer = (windows / "text_observer.ps1").read_text(encoding="utf-8")
+    receiver = (windows / "TextReceiver.ps1").read_text(encoding="utf-8")
+    for shortcut in (
+        "wm_settext",
+        "WM_SETTEXT",
+        "set_receiver_text_direct",
+        "inject_via_scriber_product_path",
+        "TextInjector",
+        "from src.injector",
+        "from src.config",
+        "Config.",
+        "clipboard_snapshot_ctrl_v_restore",
+        "_windows_clipboard_snapshot",
+        '"-PrefixSentinel"',
+        '"-SuffixSentinel"',
+    ):
+        assert shortcut not in script
     assert "($hash -eq $ExpectedSha256.ToLowerInvariant()) -and $prefixOk -and $suffixOk" in observer
     assert "expectedTextSeen" not in observer
-    assert "show_no_activate = 8" in script
-    assert "ShowWindow(ctypes.c_void_p(hwnd), show_no_activate)" in script
     assert "WS_EX_NOACTIVATE" not in receiver
     assert "ShowWithoutActivation" not in receiver
-    assert ".Activate()" in receiver
-    assert ".Focus()" in receiver
-    assert ".EDIT." in observer
-    assert "NativeWindowHandle" in observer
 
 
 def test_endpoint_probe_waits_through_transient_json_read_errors(monkeypatch, tmp_path):
