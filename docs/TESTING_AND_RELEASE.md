@@ -1173,8 +1173,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1 `
 ```
 
 `-FastLocalInstaller` enables Profile B media tools, sidecar cache reuse,
-runtime dependency footprint checks, and local `bzip2` NSIS compression by
-default. Build metadata records the effective compression and marks these
+runtime dependency footprint checks, `-ParallelizeIndependentBuilds` and an
+uncompressed installer by default. `-ParallelizeIndependentBuilds:$false`
+builds one step after the other.
+Without compression the installer-size limit is off unless `-MaxInstallerSizeMB`
+is passed. Build metadata records the effective compression and marks these
 artifacts as `devOnly=true`. Explicit `-NsisCompression zlib`, `bzip2`, `lzma`,
 or `none` remains available for installer builds; GitHub signed tag releases
 may set the `SCRIBER_NSIS_COMPRESSION` repository variable when a measured

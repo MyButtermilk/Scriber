@@ -495,8 +495,9 @@ Already implemented and should not be regressed:
   they overlap producer compilation, polls cold product readiness every 2
   seconds, and pipelines cold backend download and import while
   `prepare-tauri-cold` finishes.
-- `Frontend\src-tauri\tauri.conf.json` and `-FastLocalInstaller` default to
-  efficient NSIS `/SOLID bzip2` compression (`SetCompressor /SOLID "bzip2"` in
+- `-FastLocalInstaller` builds uncompressed installers with
+  `-ParallelizeIndependentBuilds` by default.
+  `Frontend\src-tauri\tauri.conf.json` defaults to efficient NSIS `/SOLID bzip2` compression (`SetCompressor /SOLID "bzip2"` in
   `installer-template.nsi`), while signed-tag production releases may set
   `SCRIBER_NSIS_COMPRESSION=zlib` for faster `makensis` packaging and 3–5×
   faster NSIS decompression during installed smoke and user updates while

@@ -1434,6 +1434,22 @@ def test_forwarded_script_arguments_are_declared_by_the_called_script(caller: st
     assert forwarded <= accepted, f"{callee}.ps1 does not accept {sorted(forwarded - accepted)}"
 
 
+def test_fast_local_installer_defaults_give_way_to_explicit_parameters() -> None:
+    build = read_script("scripts/build_windows.ps1")
+    block = build.split("\nif ($FastLocalInstaller) {\n", 1)[1].split("\n}\n", 1)[0]
+
+    assert "if (-not $NsisCompression) {" in block
+    assert '$NsisCompression = "none"' in block
+    # An uncompressed installer cannot meet the limit for compressed ones.
+    assert 'if ($NsisCompression -eq "none" -and -not $PSBoundParameters.ContainsKey("MaxInstallerSizeMB")) {' in block
+    assert "$MaxInstallerSizeMB = 0" in block
+    assert '-not $PSBoundParameters.ContainsKey("ParallelizeIndependentBuilds")) {' in block
+    assert "$ParallelizeIndependentBuilds = $true" in block
+    # Releases choose both themselves.
+    assert "$ParallelizeIndependentBuilds = $true" not in build.replace(block, "")
+    assert '$NsisCompression = "none"' not in build.replace(block, "")
+
+
 def test_desktop_installer_and_build_scripts_support_bundle_gate() -> None:
     desktop = read_script("scripts/smoke_tauri_desktop.ps1")
     installer = read_script("scripts/smoke_windows_installer.ps1")

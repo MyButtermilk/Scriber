@@ -718,7 +718,16 @@ if ($FastLocalInstaller) {
         $ValidateSlimMediaTools = $true
     }
     if (-not $NsisCompression) {
-        $NsisCompression = "bzip2"
+        # Local installers are for testing. Compressing one takes longer than
+        # compiling a small change.
+        $NsisCompression = "none"
+    }
+    if (-not $PSBoundParameters.ContainsKey("ParallelizeIndependentBuilds")) {
+        $ParallelizeIndependentBuilds = $true
+    }
+    if ($NsisCompression -eq "none" -and -not $PSBoundParameters.ContainsKey("MaxInstallerSizeMB")) {
+        # The size limit applies to compressed installers.
+        $MaxInstallerSizeMB = 0
     }
 
     if ($MaxScipyRuntimeDependencyMB -le 0) {

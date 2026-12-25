@@ -1924,7 +1924,7 @@ Data and frontend:
   This measures a synthetic backend and browser cache, not installed app
   startup. It does not show a speedup.
   A small catalog for the first frame followed by the full one was measured
-  and rejected: it delayed the page by 16 to 21 ms, and by about 110 ms with
+  and rejected: it delayed the page by about 20 ms cold, and by about 110 ms with
   the processor slowed to a quarter.
   The shared layout no longer creates a nested Wouter router or keyed page
   remount on tab changes. A 2026-07-09 real-browser smoke measured zero blank
@@ -2269,7 +2269,8 @@ Packaging/build:
   default staged smoke. In v0.5.116 the redundant staged smoke took 50.65 seconds;
   in v0.5.115 it took 8.12 seconds. These are avoided stage times, not a forecast
   for total future release latency.
-- The standard GitHub release passes `-ParallelizeIndependentBuilds`. On one
+- The standard GitHub release passes `-ParallelizeIndependentBuilds`, and
+  `-FastLocalInstaller` turns it on. On one
   runner it starts frontend type checking, sidecar preparation, and the Tauri
   `--no-bundle` app compile together. The compile helper writes a generated
   config overlay identical to the release config except that
@@ -2459,12 +2460,24 @@ packaged backend.
 
 Fast local installer:
 
-The 2026-12-25 local comparison with empty project build caches took 398 s
-on `df25226e` and 406 s after cleanup. Checking the cached Profile B tools
-once per preparation reduced that phase from 16.5 s to 8.3 s. Copied tools
-still undergo separate validation. An earlier incremental build with a
-verified sidecar cache hit took 107 s. All runs used existing Profile B tools
-and `-FastLocalInstaller -SkipChecks -SkipSmoke`. The builds exercised staged
+Local measurements from 2026-12-25 on one Ryzen AI 9 HX 370 laptop with
+`-FastLocalInstaller -SkipChecks -SkipSmoke` and existing Profile B tools:
+
+| Build | `df25226e` | One after the other | Parallel (default) |
+| --- | ---: | ---: | ---: |
+| Repeated, all caches valid | 70 s | 46, 47, 49 s | 32, 36, 37 s |
+| Empty project caches | 398 s | 343, 435 s | 276, 301 s |
+
+The cold builds after `df25226e` copied the pinned Sherpa-ONNX and llama.cpp
+archives from `%LOCALAPPDATA%\ScriberDev\downloads`. Each worktree used to
+download them again, which took between 60 and more than 200 s. Deleting that
+folder is safe. A copy is used only if its SHA-256 matches, and GitHub Actions
+ignores the folder.
+
+Tool checks no longer wait for the one-second polling of
+`Start-Process -Wait`. Running the compilers at a lower priority did not help
+PyInstaller and was dropped. Other work on the computer distorts these times:
+a parallel build beside a test run took 502 s. The builds exercised staged
 resources and media preparation. They did not install the application or
 measure signed release time.
 
@@ -2482,8 +2495,8 @@ What it does:
 - Reuses sidecar when backend/runtime inputs are unchanged; frontend asset
   changes are handled by Tauri and do not rebuild the Python sidecar.
 - Reuses the Rust audio sidecar when Rust audio inputs are unchanged.
-- Builds Tauri/NSIS. `-FastLocalInstaller` defaults NSIS compression to `bzip2`.
-  The build records
+- Builds Tauri/NSIS. `-FastLocalInstaller` overlaps the sidecar preparation with
+  the app compile and leaves the installer uncompressed. The build records
   `buildMode.devOnly=true` plus `buildMode.nsisCompression` in
   `build-timing.json`. Signed tag release builds can also set
   `-NsisCompression` through the `SCRIBER_NSIS_COMPRESSION` GitHub variable;

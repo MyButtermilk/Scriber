@@ -662,7 +662,7 @@
   `backend/tools/local-polishing`; model repos may provide only catalog-pinned
   data artifacts and never executable code.
 - `scripts/build_windows.ps1`: Windows installer orchestration. Official GitHub
-  releases use `-ParallelizeIndependentBuilds`: frontend typecheck, Python
+  releases and `-FastLocalInstaller` use `-ParallelizeIndependentBuilds`: frontend typecheck, Python
   sidecar preparation, and the Tauri `--no-bundle` app compile overlap. That
   compile uses a generated overlay whose `bundle.resources` and `bundle.externalBin`
   are JSON `[]`, so
