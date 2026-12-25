@@ -3,8 +3,6 @@ import { isTauriRuntime } from "@/lib/backend";
 import { downloadDocument } from "@/lib/document-export";
 import { meetingAudioExportMeetingId, meetingExportNativeCommandError } from "@/lib/meeting-export-utils";
 
-export { meetingExportFolderName } from "@/lib/meeting-export-utils";
-
 export interface SavedDesktopMeetingExport {
   status: "saved";
   desktop: true;

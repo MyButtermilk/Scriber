@@ -617,12 +617,10 @@ def test_transcript_views_share_fields_without_loading_bodies_in_history(monkeyp
             summaryUpdatedAt="yesterday",
         )
         database.save_transcript(record)
-        assert database.load_all_transcripts() == [record]
         assert database.get_transcript(record["id"]) == record
         meta = {**record, "content": "", "summary": "", "_previewText": record["preview"]}
         assert database.load_transcript_metadata_page()["items"] == [meta]
         del meta["preview"]
-        assert database.load_transcript_metadata() == [meta]
         assert database.search_transcript_metadata("Unique")["items"] == [meta]
     finally:
         database._close_all_connections()
@@ -943,4 +941,4 @@ def test_search_orders_by_rank_then_newest_across_types(startup_db):
 
     assert [item["id"] for item in first["items"] + second["items"]] == ["new", "old", "weak"]
     assert (first["total"], first["hasMore"], second["total"], second["hasMore"]) == (3, True, 3, False)
-    assert set(first["items"][0]) == set(database.load_transcript_metadata()[0])
+    assert set(first["items"][0]) == set(database.load_transcript_metadata_page()["items"][0]) - {"preview"}

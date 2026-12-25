@@ -60,74 +60,6 @@ async def _summary_http_session(provider: str) -> AsyncIterator[Any]:
         raise provider_transport_error(provider, "summarization_response", code="invalid_json") from None
 
 
-def _is_meta_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._is_meta_model(*args, **kwargs))
-
-
-def _is_openrouter_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._is_openrouter_model(*args, **kwargs))
-
-
-def _cerebras_model_id(*args: Any, **kwargs: Any) -> str:
-    return str(_sm()._cerebras_model_id(*args, **kwargs))
-
-
-def _gemini_thinking_level_for_model(*args: Any, **kwargs: Any) -> str | None:
-    return _sm()._gemini_thinking_level_for_model(*args, **kwargs)
-
-
-def _is_gemini_thinking_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._is_gemini_thinking_model(*args, **kwargs))
-
-
-def _is_openrouter_reasoning_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._is_openrouter_reasoning_model(*args, **kwargs))
-
-
-def _is_openrouter_provider_routed_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._is_openrouter_provider_routed_model(*args, **kwargs))
-
-
-def _openrouter_payload_model(*args: Any, **kwargs: Any) -> str:
-    return str(_sm()._openrouter_payload_model(*args, **kwargs))
-
-
-def _openrouter_provider_order_for_model(*args: Any, **kwargs: Any) -> list[str]:
-    return list(_sm()._openrouter_provider_order_for_model(*args, **kwargs))
-
-
-def _openrouter_provider_allow_fallbacks_for_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._openrouter_provider_allow_fallbacks_for_model(*args, **kwargs))
-
-
-def _openrouter_model_candidates(*args: Any, **kwargs: Any) -> list[str]:
-    return list(_sm()._openrouter_model_candidates(*args, **kwargs))
-
-
-def _openrouter_fallback_models(*args: Any, **kwargs: Any) -> list[str]:
-    return list(_sm()._openrouter_fallback_models(*args, **kwargs))
-
-
-def _openrouter_nitro_model(*args: Any, **kwargs: Any) -> str:
-    return str(_sm()._openrouter_nitro_model(*args, **kwargs))
-
-
-def _openrouter_model_family(*args: Any, **kwargs: Any) -> str:
-    return str(_sm()._openrouter_model_family(*args, **kwargs))
-
-
-def _same_openrouter_model(*args: Any, **kwargs: Any) -> bool:
-    return bool(_sm()._same_openrouter_model(*args, **kwargs))
-
-
-def _env_int(*args: Any, **kwargs: Any) -> int:
-    return int(_sm()._env_int(*args, **kwargs))
-
-
-def _env_float(*args: Any, **kwargs: Any) -> float:
-    return float(_sm()._env_float(*args, **kwargs))
-
-
 _OPENAI_HTTP_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Any] = weakref.WeakKeyDictionary()
 _OPENAI_PREWARM_LAST_AT: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, float] = weakref.WeakKeyDictionary()
 _OPENAI_PREWARM_URL = "https://api.openai.com/v1/responses"
@@ -351,7 +283,7 @@ def _build_openrouter_payload(
     models: str | Sequence[str],
     max_output_tokens: int | None,
 ) -> dict[str, Any]:
-    normalized_models = _openrouter_model_candidates(models)
+    normalized_models = _sm()._openrouter_model_candidates(models)
 
     payload: dict[str, Any] = {
         "messages": [{"role": "user", "content": prompt}],
@@ -361,12 +293,12 @@ def _build_openrouter_payload(
     if max_output_tokens is not None:
         payload["max_tokens"] = max_output_tokens
     if len(normalized_models) == 1:
-        payload["model"] = _openrouter_payload_model(normalized_models[0])
-        provider_order = _openrouter_provider_order_for_model(normalized_models[0])
+        payload["model"] = _sm()._openrouter_payload_model(normalized_models[0])
+        provider_order = _sm()._openrouter_provider_order_for_model(normalized_models[0])
         if provider_order:
             payload["provider"] = {
                 "order": provider_order,
-                "allow_fallbacks": _openrouter_provider_allow_fallbacks_for_model(normalized_models[0]),
+                "allow_fallbacks": _sm()._openrouter_provider_allow_fallbacks_for_model(normalized_models[0]),
             }
     else:
         payload["models"] = normalized_models
@@ -572,7 +504,7 @@ async def _post_chat_completion_json(
     retries = (
         max(0, min(3, int(retries_override)))
         if retries_override is not None
-        else _env_int("SCRIBER_SUMMARY_PAYLOAD_RETRIES", 1, min_value=0, max_value=3)
+        else _sm()._env_int("SCRIBER_SUMMARY_PAYLOAD_RETRIES", 1, min_value=0, max_value=3)
     )
     retryable_errors = (aiohttp.ClientPayloadError, aiohttp.ClientConnectionError)
     show = _sm()._summary_preview.get() if provider in _STREAMED_CHAT_PROVIDERS else None
@@ -635,13 +567,15 @@ async def _post_openrouter_chat_completion(
 def _openrouter_used_model(data: dict[str, Any], fallbacks: str | Sequence[str]) -> str:
     model = data.get("model") if isinstance(data, dict) else None
     candidate = _safe_model_identifier(model)
-    allowed_models = {configured for configured in _sm()._MODEL_OUTPUT_TOKEN_CAPS if _is_openrouter_model(configured)}
+    allowed_models = {
+        configured for configured in _sm()._MODEL_OUTPUT_TOKEN_CAPS if _sm()._is_openrouter_model(configured)
+    }
     fallback_models = [fallbacks] if isinstance(fallbacks, str) else list(fallbacks)
     safe_fallbacks = [
         safe for fallback in fallback_models if (safe := _safe_model_identifier(fallback)) and safe != "unknown"
     ]
     allowed_models.update(safe_fallbacks)
-    if candidate and any(_same_openrouter_model(candidate, allowed) for allowed in allowed_models):
+    if candidate and any(_sm()._same_openrouter_model(candidate, allowed) for allowed in allowed_models):
         return candidate
     return safe_fallbacks[0] if safe_fallbacks else "unknown"
 
@@ -654,12 +588,12 @@ def _openrouter_retry_candidates(
 ) -> list[str]:
     source = list(attempted)
     if allow_default_fallbacks:
-        source.extend(_openrouter_fallback_models())
+        source.extend(_sm()._openrouter_fallback_models())
     retry: list[str] = []
     for candidate in source:
-        if used_model and _same_openrouter_model(candidate, used_model):
+        if used_model and _sm()._same_openrouter_model(candidate, used_model):
             continue
-        model = _openrouter_nitro_model(candidate)
+        model = _sm()._openrouter_nitro_model(candidate)
         if model and model not in retry:
             retry.append(model)
     return retry
@@ -667,11 +601,11 @@ def _openrouter_retry_candidates(
 
 def _openrouter_retry_output_cap(models: Sequence[str], initial_max_output_tokens: int) -> int:
     model_caps = [
-        _sm()._MODEL_OUTPUT_TOKEN_CAPS.get(_openrouter_nitro_model(model), initial_max_output_tokens)
+        _sm()._MODEL_OUTPUT_TOKEN_CAPS.get(_sm()._openrouter_nitro_model(model), initial_max_output_tokens)
         for model in models
     ]
     model_cap = max(model_caps) if model_caps else initial_max_output_tokens
-    requested_cap = _env_int(
+    requested_cap = _sm()._env_int(
         "SCRIBER_SUMMARY_OPENROUTER_RETRY_MAX_TOKENS",
         8192,
         min_value=initial_max_output_tokens,
@@ -692,7 +626,7 @@ def _openrouter_next_output_budget(
         minimum_increment = max(minimum_increment, reasoning_tokens)
     if isinstance(completion_tokens, int) and completion_tokens > current_tokens:
         current_tokens = completion_tokens
-    growth = _env_float("SCRIBER_SUMMARY_OPENROUTER_MAX_TOKENS_RETRY_GROWTH", 2.0, min_value=1.1)
+    growth = _sm()._env_float("SCRIBER_SUMMARY_OPENROUTER_MAX_TOKENS_RETRY_GROWTH", 2.0, min_value=1.1)
     grown = math.ceil(current_tokens * growth)
     return min(retry_cap, max(current_tokens + minimum_increment, grown))
 
@@ -715,7 +649,7 @@ async def _summarize_openrouter(
         "HTTP-Referer": "https://scriber.local",
         "X-OpenRouter-Title": "Scriber",
     }
-    requested_models = _openrouter_model_candidates(models)
+    requested_models = _sm()._openrouter_model_candidates(models)
 
     def bounded_attempt_models(candidates: Sequence[str]) -> list[str]:
         normalized = list(candidates)
@@ -727,7 +661,9 @@ async def _summarize_openrouter(
         # Live Mic is deliberately one semantic generation. Do not expand an
         # explicitly selected direct model into OpenRouter's multi-model route.
         initial_models = bounded_attempt_models(requested_models)
-    elif isinstance(models, str) and requested_models and _is_openrouter_provider_routed_model(requested_models[0]):
+    elif (
+        isinstance(models, str) and requested_models and _sm()._is_openrouter_provider_routed_model(requested_models[0])
+    ):
         initial_models = requested_models
     elif isinstance(models, str):
         initial_models = _openrouter_retry_candidates(
@@ -777,7 +713,7 @@ async def _summarize_openrouter(
                 )
             )
             if length_limited:
-                length_limited_attempts.add((_openrouter_model_family(used_model), attempt_max_tokens))
+                length_limited_attempts.add((_sm()._openrouter_model_family(used_model), attempt_max_tokens))
             if length_limited and attempt_max_tokens is None:
                 last_empty_detail = _openrouter_empty_response_detail(data)
                 alternate_models = _openrouter_retry_candidates(
@@ -788,7 +724,7 @@ async def _summarize_openrouter(
                 alternate_models = [
                     candidate
                     for candidate in alternate_models
-                    if (_openrouter_model_family(candidate), None) not in length_limited_attempts
+                    if (_sm()._openrouter_model_family(candidate), None) not in length_limited_attempts
                 ]
                 alternate_models = bounded_attempt_models(alternate_models)
                 alternate_key: tuple[tuple[str, ...], int | None] = (tuple(alternate_models), None)
@@ -824,7 +760,7 @@ async def _summarize_openrouter(
                 alternate_models = [
                     candidate
                     for candidate in alternate_models
-                    if (_openrouter_model_family(candidate), attempt_max_tokens) not in length_limited_attempts
+                    if (_sm()._openrouter_model_family(candidate), attempt_max_tokens) not in length_limited_attempts
                 ]
                 alternate_models = bounded_attempt_models(alternate_models)
                 alternate_key = (tuple(alternate_models), attempt_max_tokens)
@@ -914,7 +850,7 @@ async def _summarize_openrouter(
                     _sm()._observe_live_mic_openrouter_model(used_model)
                     return normalized_html
 
-                invalid_html_model_families.add(_openrouter_model_family(used_model))
+                invalid_html_model_families.add(_sm()._openrouter_model_family(used_model))
                 retry_models = _openrouter_retry_candidates(
                     attempt_models,
                     used_model=used_model,
@@ -923,7 +859,7 @@ async def _summarize_openrouter(
                 retry_models = [
                     candidate
                     for candidate in retry_models
-                    if _openrouter_model_family(candidate) not in invalid_html_model_families
+                    if _sm()._openrouter_model_family(candidate) not in invalid_html_model_families
                 ]
                 retry_models = bounded_attempt_models(retry_models)
                 retry_key = (tuple(retry_models), attempt_max_tokens)
@@ -993,7 +929,7 @@ async def _post_meta_chat_completion(
 async def _summarize_meta(prompt: str, model: str, max_output_tokens: int | None) -> str:
     """Generate text with Meta's OpenAI-compatible Model API."""
 
-    if not _is_meta_model(model):
+    if not _sm()._is_meta_model(model):
         raise ValueError(_sm()._UNSUPPORTED_META_MODEL)
     api_key = getattr(_sm().Config, "MODEL_API_KEY", "") or ""
     if not api_key:
@@ -1080,7 +1016,7 @@ def _build_cerebras_payload(
     max_output_tokens: int | None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "model": _cerebras_model_id(model),
+        "model": _sm()._cerebras_model_id(model),
         "messages": [{"role": "user", "content": prompt}],
     }
     if max_output_tokens is not None:
@@ -1094,7 +1030,7 @@ def _build_gemini_payload(prompt: str, model: str, _max_output_tokens: int | Non
     if temperature_raw:
         generation_config["temperature"] = min(1.0, max(0.0, float(temperature_raw)))
 
-    thinking_level = _gemini_thinking_level_for_model(model)
+    thinking_level = _sm()._gemini_thinking_level_for_model(model)
     if thinking_level is not None:
         generation_config["thinkingConfig"] = {"thinkingLevel": thinking_level}
 
@@ -1217,7 +1153,7 @@ async def _summarize_gemini(prompt: str, model: str, _max_output_tokens: int | N
         http_retries = (
             max(0, int(retries_override))
             if retries_override is not None
-            else _env_int("SCRIBER_SUMMARY_GEMINI_RETRIES", 2, min_value=0)
+            else _sm()._env_int("SCRIBER_SUMMARY_GEMINI_RETRIES", 2, min_value=0)
         )
         async with _summary_http_session("gemini") as session:
             payload = _build_gemini_payload(prompt, model, None)

@@ -182,11 +182,6 @@ def collect_debug_logs(*, limit: int = _DEFAULT_LIMIT) -> dict[str, Any]:
     }
 
 
-def _read_entries(path: Path, *, stat: Any, start_offset: int, limit: int) -> tuple[tuple[DebugLogEntry, ...], bool]:
-    entries, _, truncated = _read_entries_with_sort_values(path, stat=stat, start_offset=start_offset, limit=limit)
-    return entries, truncated
-
-
 def _read_entries_with_sort_values(
     path: Path, *, stat: Any, start_offset: int, limit: int
 ) -> tuple[tuple[DebugLogEntry, ...], tuple[float, ...], bool]:

@@ -585,11 +585,9 @@ def test_json_settings_loader_rejects_oversized_or_non_object_payload(monkeypatc
     target = tmp_path / "settings.json"
     monkeypatch.setattr(config_module, "_JSON_SETTINGS_PATH", target)
     target.write_bytes(b"x" * (config_module._MAX_JSON_SETTINGS_BYTES + 1))
-    assert config_module._load_json_settings() == {}
     assert config_module._load_json_settings_with_status() == ({}, False)
 
     target.write_text('["not", "an", "object"]', encoding="utf-8")
-    assert config_module._load_json_settings() == {}
     assert config_module._load_json_settings_with_status() == ({}, False)
 
 

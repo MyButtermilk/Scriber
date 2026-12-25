@@ -338,25 +338,28 @@ def test_registry_is_one_active_sample_and_arm_is_one_shot():
     with pytest.raises(ProviderReplayConflict):
         registry.prepare(run_id=RUN_ID, provider="soniox")
 
-    unsupported = registry.arm_unsupported(
+    armed = registry.begin_arm(
         run_id=RUN_ID,
         sample_id=SAMPLE_ID.hex,
         target_process_id=999,
         target_creation_time_100ns=123456,
+        activation_kind="hotkey",
     )
-    assert unsupported["state"] == "unsupported"
-    assert len(unsupported["targetGenerationSha256"] or "") == 64
-    assert unsupported["sessionId"] is None
-    assert unsupported["markers"] == []
+    assert armed["state"] == "activation_armed"
+    assert len(armed["targetGenerationSha256"] or "") == 64
+    assert armed["sessionId"] is None
+    assert armed["markers"] == []
 
     with pytest.raises(ProviderReplayConflict):
-        registry.arm_unsupported(
+        registry.begin_arm(
             run_id=RUN_ID,
             sample_id=SAMPLE_ID.hex,
             target_process_id=999,
             target_creation_time_100ns=123456,
+            activation_kind="hotkey",
         )
 
+    registry.fail(run_id=RUN_ID, sample_id=SAMPLE_ID.hex, error_code="arm_failed")
     next_prepared = registry.prepare(run_id=RUN_ID, provider="soniox")
     assert next_prepared["sampleId"] == SECOND_SAMPLE_ID.hex
 
@@ -377,19 +380,21 @@ def test_registry_binds_cloud_post_processing_to_the_runtime_generation():
 def test_arm_binds_target_process_generation_without_exposing_raw_identity():
     first = ProviderReplayRegistry(enabled_gate(), uuid_factory=lambda: SAMPLE_ID)
     first_sample = first.prepare(run_id=RUN_ID, provider="microsoft")
-    first_status = first.arm_unsupported(
+    first_status = first.begin_arm(
         run_id=RUN_ID,
         sample_id=first_sample["sampleId"],
         target_process_id=999,
         target_creation_time_100ns=123456,
+        activation_kind="hotkey",
     )
     second = ProviderReplayRegistry(enabled_gate(), uuid_factory=lambda: SAMPLE_ID)
     second_sample = second.prepare(run_id=RUN_ID, provider="microsoft")
-    second_status = second.arm_unsupported(
+    second_status = second.begin_arm(
         run_id=RUN_ID,
         sample_id=second_sample["sampleId"],
         target_process_id=999,
         target_creation_time_100ns=123457,
+        activation_kind="hotkey",
     )
     assert first_status["targetGenerationSha256"] != second_status["targetGenerationSha256"]
     assert "targetProcessId" not in first_status

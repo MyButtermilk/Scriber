@@ -104,7 +104,10 @@ def test_the_availability_check_needs_both_packages(monkeypatch, missing):
     assert onnx_stt.is_onnx_available() is False
 
 
-def test_cloud_pipeline_import_does_not_load_onnxruntime():
+def test_cloud_pipeline_import_does_not_load_onnxruntime(monkeypatch):
+    # Async Soniox can legitimately prewarm Silero when segmentation is enabled.
+    monkeypatch.setenv("SCRIBER_SONIOX_MODE", "realtime")
+    monkeypatch.setenv("SCRIBER_SEGMENT_SPEECH_WITH_VAD", "true")
     code = (
         "import sys; "
         "from src.pipeline import ScriberPipeline, _AnalyzerCache, _live_analyzer_diagnostics, "

@@ -17,19 +17,34 @@ from src.data import free_space
 from src.runtime.user_idle import seconds_since_input
 
 
-@pytest.fixture
-def connection(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def fragmented_database(tmp_path_factory) -> bytes:
     """The real schema: its expression indexes need the functions of the application."""
-    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    path = tmp_path_factory.mktemp("free-space") / "transcripts.db"
     database._close_all_connections()
-    database.init_database()
-    conn = database._get_connection()
-    conn.execute("CREATE TABLE ballast (id INTEGER PRIMARY KEY, body BLOB)")
-    conn.executemany("INSERT INTO ballast VALUES (?, ?)", ((i, os.urandom(40_000)) for i in range(200)))
-    conn.execute("DELETE FROM ballast WHERE id % 2")
-    conn.commit()
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-    yield conn
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(database, "_DB_PATH", path)
+        try:
+            database.init_database()
+            conn = database._get_connection()
+            conn.execute("CREATE TABLE ballast (id INTEGER PRIMARY KEY, body BLOB)")
+            conn.executemany("INSERT INTO ballast VALUES (?, ?)", ((i, os.urandom(40_000)) for i in range(200)))
+            conn.execute("DELETE FROM ballast WHERE id % 2")
+            conn.commit()
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            assert not busy
+        finally:
+            database._close_all_connections()
+    return path.read_bytes()
+
+
+@pytest.fixture
+def connection(tmp_path, monkeypatch, fragmented_database):
+    path = tmp_path / "transcripts.db"
+    path.write_bytes(fragmented_database)
+    monkeypatch.setattr(database, "_DB_PATH", path)
+    database._close_all_connections()
+    yield database._get_connection()
     database._close_all_connections()
 
 
@@ -110,7 +125,7 @@ def test_a_killed_rebuild_loses_nothing(connection, tmp_path):
         "while True: c.execute('VACUUM')\n"
     )
     for delay in (0.01, 0.05, 0.12):
-        child = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE)
+        child = subprocess.Popen([sys.executable, "-I", "-S", "-c", code, str(path)], stdout=subprocess.PIPE)
         assert child.stdout is not None
         child.stdout.readline()
         time.sleep(delay)

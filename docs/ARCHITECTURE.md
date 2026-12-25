@@ -72,7 +72,7 @@ moves to Pipecat 1.14: it adds the `loudness` and `sentencex` runtimes and
 `pipecat.utils.types`, and drops the local `pyloudnorm` compatibility package.
 Contract revision 5 introduced Pipecat's canonical `PipelineWorker` and `WorkerRunner` modules and
 freezes the `audioop-lts` PCM RMS runtime, while preserving the revision-4
-bounded installer-research YouTube holdout probe and revision-3
+bounded YouTube holdout probe and revision-3
 `pipecat.transports.base_input` addition. Changing that revision invalidates the
 stable runtime cache instead of reusing an incomplete packaged interpreter.
 Revision 8 additionally binds the RSS parser's standard-library dependencies
@@ -258,7 +258,7 @@ File:
 
 Meetings:
 
-1. The eager **Meetings** tab creates a durable meeting row with a frozen
+1. The **Meetings** tab creates a durable meeting row with a frozen
    transcription mode and provider snapshot before capture. Only one meeting
    may own capture at a time. The mode is selected in Settings, not on the
    start surface: `live_final` adds best-effort live text and then a canonical
@@ -1539,9 +1539,10 @@ tests.
 
 Key modules:
 
-- `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
-  Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
-  transcript detail and not-found load on demand.
+- `Frontend/client/src/App.tsx` loads the primary Wouter route that opens
+  first, then the other tabs (Live Mic, Meetings, YouTube, File, Podcasts,
+  Settings) during idle periods once translations and the backend are ready.
+  Debug Console and transcript detail follow. The not-found page loads on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI on the shared stage,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
@@ -2377,7 +2378,7 @@ earlier audio from long files or dictations when the buffer limit is reached.
 
 The optional `cohere-transcribe-2` entry uses its own Q4 decoder through the
 same `onnx_local` provider. `src/cohere_model.py` maintains the revision and
-digests. `src/cohere_transcribe.py` streams WAV blocks, extracts features
+digests. `src/cohere_transcribe.py` resamples audio in blocks, extracts features
 with the packaged ONNX frontend and generates text locally. It splits long
 buffers again into clips up to 30 seconds. File jobs use the model recorded
 in their frozen route, so changing the live selection cannot redirect a

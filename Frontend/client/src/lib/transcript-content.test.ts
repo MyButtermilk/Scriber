@@ -3,7 +3,7 @@ import test from "node:test";
 import {
   countTranscriptWords,
   wrappedMatchIndex,
-  findTranscriptMatches,
+  findPreparedTranscriptMatches,
   foldSearchText,
   genericSpeakerNumber,
   parseTranscriptContent,
@@ -12,6 +12,10 @@ import {
   speakerColorIndex,
   type TranscriptBlock,
 } from "./transcript-content";
+
+function findTranscriptMatches(blocks: TranscriptBlock[], query: string) {
+  return findPreparedTranscriptMatches(prepareTranscriptSearchIndex(blocks), query);
+}
 
 function textOf(blocks: TranscriptBlock[]): string[] {
   return blocks.map((block) => block.text);

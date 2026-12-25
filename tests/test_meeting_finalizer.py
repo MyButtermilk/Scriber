@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from migrated_database import migrated_database  # noqa: F401
 
 from src import database
 from src.config import Config
@@ -25,6 +26,8 @@ from src.meeting_audio_retention import compact_ready_meeting_audio
 from src.meeting_finalizer import MeetingFinalizer, MeetingPlaybackError, PreparedMeetingTrack
 from src.provider_transcript import has_speaker_evidence
 from src.runtime.media_tools import require_media_tool
+
+pytestmark = pytest.mark.usefixtures("migrated_database")
 
 
 @pytest.fixture(autouse=True)
@@ -1071,7 +1074,7 @@ async def test_finalizer_recovery_reuses_completed_track_without_second_provider
     }
     assert detail["outputs"][0]["schemaVersion"] == "1"
     assert detail["outputs"][0]["payload"]["decisions"][0]["segmentIds"]
-    global_item = next(item for item in database.load_all_transcripts() if item["id"] == meeting["id"])
+    global_item = database.get_transcript(meeting["id"])
     assert global_item["type"] == "meeting"
     assert global_item["summary"] == "The launch was approved."
     assert "[0:00]" in global_item["content"]

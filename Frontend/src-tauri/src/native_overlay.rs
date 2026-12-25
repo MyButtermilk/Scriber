@@ -637,21 +637,12 @@ pub fn show_dictation_insertion_skipped_notification(payload: &Value) -> Result<
     Err("desktop notification runtime is unavailable in tests".to_string())
 }
 
-#[allow(dead_code)]
-pub fn handle_shell_command(command: &str, payload: &Value) -> Result<Value, String> {
-    // This entry point is intentionally non-scheduling for code already running on Tauri's UI
-    // thread. Off-thread callers (shell IPC, global hotkeys, smoke workers) must use
-    // `handle_shell_command_on_ui_thread`; scheduling and synchronously waiting from the UI thread
-    // itself would deadlock until the bounded timeout.
-    handle_shell_command_now(command, payload)
-}
-
 #[cfg_attr(all(not(test), windows), allow(dead_code))]
 fn overlay_command_requires_ui_thread(command: &str) -> bool {
     matches!(command, "overlayPrepare" | "overlayShow" | "overlayHide")
 }
 
-#[cfg(all(not(test), windows))]
+#[cfg(any(test, windows))]
 pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
     // On Windows, the native Win32 overlay runs on its own dedicated Win32
     // thread, so routing through Tauri's main UI thread is unnecessary and
@@ -675,11 +666,6 @@ pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Resu
     result_rx
         .recv_timeout(OVERLAY_UI_COMMAND_TIMEOUT)
         .map_err(|_| "overlay UI dispatch timed out".to_string())?
-}
-
-#[cfg(test)]
-pub fn handle_shell_command_on_ui_thread(command: &str, payload: &Value) -> Result<Value, String> {
-    handle_shell_command_now(command, payload)
 }
 
 fn handle_shell_command_now(command: &str, payload: &Value) -> Result<Value, String> {

@@ -9,11 +9,7 @@ type CopyActionButtonProps = {
   disabled?: boolean;
   copied?: boolean;
   title?: string;
-  label?: string;
-  copiedLabel?: string;
   ariaLabel: string;
-  size?: "md" | "sm";
-  className?: string;
 };
 
 export function CopyActionButton({
@@ -21,30 +17,20 @@ export function CopyActionButton({
   disabled = false,
   copied = false,
   title,
-  label = "Copy",
-  copiedLabel = "Copied",
   ariaLabel,
-  size = "md",
-  className,
 }: CopyActionButtonProps) {
   const { t } = useI18n();
-  const hoverLabel = t(copied ? copiedLabel : label);
 
   return (
     <button
       type="button"
-      className={cn(
-        "copy-pill ui-pressable ui-hit-target",
-        size === "sm" && "copy-pill--sm",
-        copied && "is-copied",
-        className,
-      )}
+      className={cn("copy-pill ui-pressable ui-hit-target", copied && "is-copied")}
       onClick={onClick}
       onKeyDown={(event) => event.stopPropagation()}
       disabled={disabled}
-      data-label={hoverLabel}
+      data-label={t(copied ? "Copied" : "Copy")}
       title={title}
-      aria-label={copied ? t(copiedLabel) : ariaLabel}
+      aria-label={copied ? t("Copied") : ariaLabel}
     >
       <TransitionIcon
         state={copied ? "b" : "a"}

@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import threading
 import time
-from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -98,14 +97,12 @@ def _overlay_state_matches(
 _last_synced_visualizer_settings: tuple[str, int] | None = None
 
 
-def _configured_overlay_visualizer_settings(style_override: str | None = None) -> tuple[str, int]:
+def _configured_overlay_visualizer_settings() -> tuple[str, int]:
     from src.config import Config
 
-    style = (style_override or "").strip().lower()
+    style = str(Config.OVERLAY_VISUALIZER_STYLE).strip().lower()
     if style not in Config.OVERLAY_VISUALIZER_STYLES:
-        style = str(Config.OVERLAY_VISUALIZER_STYLE).strip().lower()
-        if style not in Config.OVERLAY_VISUALIZER_STYLES:
-            style = "bars"
+        style = "bars"
     try:
         bar_count = max(16, min(128, int(getattr(Config, "VISUALIZER_BAR_COUNT", 60))))
     except TypeError, ValueError:
@@ -145,27 +142,22 @@ def _show_overlay_mode(
     return _call_overlay_response("overlayShow", payload)
 
 
-def sync_overlay_visualizer_settings(
-    *,
-    style: str | None = None,
-    bar_count: int | None = None,
-) -> dict[str, Any] | None:
+def sync_overlay_visualizer_settings() -> dict[str, Any] | None:
     """Push the active overlay visualizer style and bar count to the native shell."""
     global _last_synced_visualizer_settings
     if not _tauri_overlay_enabled():
         return None
-    resolved_style, default_count = _configured_overlay_visualizer_settings(style)
-    resolved_count = max(16, min(128, int(bar_count))) if bar_count is not None else default_count
+    style, bar_count = _configured_overlay_visualizer_settings()
     response = _call_overlay_response(
         "overlayPrepare",
         {
             "mode": "initializing",
-            "visualizerStyle": resolved_style,
-            "visualizerBarCount": resolved_count,
+            "visualizerStyle": style,
+            "visualizerBarCount": bar_count,
         },
     )
     if response.get("success") is True:
-        _last_synced_visualizer_settings = (resolved_style, resolved_count)
+        _last_synced_visualizer_settings = (style, bar_count)
     return response
 
 
@@ -247,12 +239,6 @@ _audio_level_pump = _OverlayAudioLevelPump()
 
 class RecordingOverlay:
     """Overlay facade preserving the old Python overlay API."""
-
-    def __init__(self, on_stop: Callable[[], None] | None = None):
-        self._on_stop = on_stop
-
-    def set_on_stop(self, on_stop: Callable[[], None] | None) -> None:
-        self._on_stop = on_stop
 
     def start(self) -> dict[str, Any] | None:
         global _last_synced_visualizer_settings
@@ -341,13 +327,11 @@ class RecordingOverlay:
 _overlay: RecordingOverlay | None = None
 
 
-def get_overlay(on_stop: Callable[[], None] | None = None) -> RecordingOverlay:
+def get_overlay() -> RecordingOverlay:
     global _overlay
     if _overlay is None:
-        _overlay = RecordingOverlay(on_stop=on_stop)
+        _overlay = RecordingOverlay()
         _overlay.start()
-    elif on_stop is not None:
-        _overlay.set_on_stop(on_stop)
     return _overlay
 
 

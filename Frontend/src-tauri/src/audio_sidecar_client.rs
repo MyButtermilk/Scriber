@@ -1,4 +1,5 @@
 use crate::audio_codec::{EncoderImplementation, EncoderPlan};
+use crate::shell_ipc::hash_sensitive_identifier;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::{

@@ -1909,8 +1909,23 @@ Data and frontend:
   and operation-appropriate deadlines so wedged workers do not leave permanent
   loading states.
 - Production frontend build uses manual vendor chunks.
-- Live Mic, YouTube, File, and Settings are eager primary-tab modules in the
-  local WebView. Debug Console, transcript detail, and not-found remain lazy.
+- The main window imports the selected tab immediately. Idle imports for
+  other primary tabs start once the backend is online.
+  Debug Console and transcript detail also preload. Not-found loads on demand.
+  On 2026-12-25, compared with `df25226e`, the German Live Mic page needed
+  1,188 kB of JS and CSS until it was visible (previously 1,932 kB, 38.5%
+  less). After idle imports both versions loaded about 2.18 MB. These are
+  decoded resource sizes, excluding fonts and images. The tray and overlay fell
+  from about 1,940 kB each to 544 and 548 kB at first commit.
+  `Frontend/vite.config.ts` fails the build when a window or the German Live
+  Mic page outgrows its budget.
+  In 10 alternating production-browser visits per build and cache state,
+  median time to that page was 189 and 190 ms cold and 143 and 151 ms warm.
+  This measures a synthetic backend and browser cache, not installed app
+  startup. It does not show a speedup.
+  A small catalog for the first frame followed by the full one was measured
+  and rejected: it delayed the page by about 20 ms cold, and by about 110 ms with
+  the processor slowed to a quarter.
   The shared layout no longer creates a nested Wouter router or keyed page
   remount on tab changes. A 2026-07-09 real-browser smoke measured zero blank
   and zero loading samples across seven primary-tab transitions; the slowest
@@ -2254,7 +2269,8 @@ Packaging/build:
   default staged smoke. In v0.5.116 the redundant staged smoke took 50.65 seconds;
   in v0.5.115 it took 8.12 seconds. These are avoided stage times, not a forecast
   for total future release latency.
-- The standard GitHub release passes `-ParallelizeIndependentBuilds`. On one
+- The standard GitHub release passes `-ParallelizeIndependentBuilds`, and
+  `-FastLocalInstaller` turns it on. On one
   runner it starts frontend type checking, sidecar preparation, and the Tauri
   `--no-bundle` app compile together. The compile helper writes a generated
   config overlay identical to the release config except that
@@ -2444,6 +2460,27 @@ packaged backend.
 
 Fast local installer:
 
+Local measurements from 2026-12-25 on one Ryzen AI 9 HX 370 laptop with
+`-FastLocalInstaller -SkipChecks -SkipSmoke` and existing Profile B tools:
+
+| Build | `df25226e` | One after the other | Parallel (default) |
+| --- | ---: | ---: | ---: |
+| Repeated, all caches valid | 70 s | 46, 47, 49 s | 32, 36, 37 s |
+| Empty project caches | 398 s | 343, 435 s | 276, 301 s |
+
+The cold builds after `df25226e` copied the pinned Sherpa-ONNX and llama.cpp
+archives from `%LOCALAPPDATA%\ScriberDev\downloads`. Each worktree used to
+download them again, which took between 60 and more than 200 s. Deleting that
+folder is safe. A copy is used only if its SHA-256 matches, and GitHub Actions
+ignores the folder.
+
+Tool checks no longer wait for the one-second polling of
+`Start-Process -Wait`. Running the compilers at a lower priority did not help
+PyInstaller and was dropped. Other work on the computer distorts these times:
+a parallel build beside a test run took 502 s. The builds exercised staged
+resources and media preparation. They did not install the application or
+measure signed release time.
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1 `
   -FastLocalInstaller `
@@ -2458,8 +2495,8 @@ What it does:
 - Reuses sidecar when backend/runtime inputs are unchanged; frontend asset
   changes are handled by Tauri and do not rebuild the Python sidecar.
 - Reuses the Rust audio sidecar when Rust audio inputs are unchanged.
-- Builds Tauri/NSIS. `-FastLocalInstaller` defaults NSIS compression to `lzma`
-  so local installer sizes match GitHub release builds; it records
+- Builds Tauri/NSIS. `-FastLocalInstaller` overlaps the sidecar preparation with
+  the app compile and leaves the installer uncompressed. The build records
   `buildMode.devOnly=true` plus `buildMode.nsisCompression` in
   `build-timing.json`. Signed tag release builds can also set
   `-NsisCompression` through the `SCRIBER_NSIS_COMPRESSION` GitHub variable;
@@ -2883,7 +2920,7 @@ Priority order:
 | `PERF-MTG-09` | P1 | Reuse buffers in the Rust Mic/System/AEC relay | Sidecar CPU, allocator churn, and jitter |
 | `PERF-MTG-10` | P1 | Replace five-ms WASAPI polling with event-driven capture | Idle wakeups and prewarm CPU |
 | `PERF-MTG-11` | P1 | Gate relay deadlines and Meeting resource slopes | Detect stalls, leaks, and false-positive soaks |
-| `PERF-UI-01` | P2 | Keep eager tab shells but idle-load heavy subtrees | Startup parse/execute time |
+| `PERF-UI-01` | P2 | Idle-load heavy subtrees inside the tabs | Startup parse/execute time |
 | `PERF-BUILD-01` | P3 | Overlap hot-cache typecheck and sidecar-current proof | Repeated release-build wall time |
 
 Implementation update (2026-07-12): the broadly useful portions of
@@ -3356,19 +3393,17 @@ on a small laptop or a parallel dictation is not measured.
   Add deliberate stall, CPU, and leak fixtures; all three must fail validation
   while stable physical evidence remains green.
 
-### `PERF-UI-01` - Eager shells with idle-loaded heavy subtrees
+### `PERF-UI-01` - Idle-loaded heavy subtrees
 
 **Evidence**
 
-- Primary tabs are intentionally eager to prevent blank WebView navigation.
-  Current source size is nevertheless concentrated in Settings and Meetings,
-  and heavy dialogs/sections are parsed even when the user opens another tab.
-  The current build's main App chunk is about 313 KiB and total JS assets about
-  1.2 MiB; this is not proof that parse/execute is the startup bottleneck.
+- Since 2026-12-25 only the first tab loads before the first frame and the others
+  follow while the app is idle. Heavy dialogs and sections are still parsed with
+  their tab. No measurement shows that parse/execute is the startup bottleneck.
 
 **Implementation boundary**
 
-- Preserve a real eager shell for every primary page: heading, navigation,
+- Preserve a real shell for every primary page: heading, navigation,
   latest data, and stable skeleton. Locally split heavy Settings sections,
   Meeting detail/import/email dialogs, and File dropzone only if an installed
   startup trace assigns material time to them.

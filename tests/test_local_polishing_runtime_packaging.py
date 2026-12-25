@@ -95,7 +95,47 @@ def _fixture(tmp_path: Path, *, unsafe_name: str | None = None) -> tuple[Path, P
     return lock_path, cache
 
 
+@pytest.mark.parametrize("on_github", [False, True])
+def test_worktrees_share_one_verified_download(tmp_path, monkeypatch, on_github: bool) -> None:
+    payload = b"locked runtime payload"
+    entry = {
+        "filename": "runtime.bin",
+        "url": "https://example.invalid/runtime.bin",
+        "bytes": len(payload),
+        "sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
+    }
+    requests: list[str] = []
+
+    def fake_urlopen(request, *, timeout):
+        requests.append(request.full_url)
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(local_polishing_runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
+    if on_github:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    else:
+        monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    shared = tmp_path / "user" / "ScriberDev" / "downloads" / "runtime.bin"
+
+    for worktree in ("first", "second"):
+        result = local_polishing_runtime._download(entry, tmp_path / worktree, "runtime archive")
+        assert result.read_bytes() == payload
+    assert len(requests) == (2 if on_github else 1)
+    assert shared.exists() is not on_github
+    if on_github:
+        return
+
+    # A damaged copy is never used. The next download replaces it.
+    shared.write_bytes(b"x" * len(payload))
+    result = local_polishing_runtime._download(entry, tmp_path / "third", "runtime archive")
+    assert result.read_bytes() == shared.read_bytes() == payload
+    assert len(requests) == 2
+    assert not list(tmp_path.rglob("*.part"))
+
+
 def test_locked_download_retries_transient_http_failures(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user"))
     payload = b"locked runtime payload"
     entry = {
         "filename": "runtime.bin",

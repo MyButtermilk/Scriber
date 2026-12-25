@@ -327,7 +327,7 @@ Local transcript polishing:
 
 Meetings:
 
-- The eager Meetings tab now owns a durable capture-to-analysis state machine,
+- The Meetings tab now owns a durable capture-to-analysis state machine,
   recovery, canonical/live revisions, notes, editable action items, cited chat,
   exports, playback, retention, and webhook delivery surfaces.
 - Meeting delivery was the first domain extracted from `create_app`; Runtime,
@@ -1849,11 +1849,7 @@ so later work does not silently inherit changed inputs.
   [`runtime.py`](../src/local_polishing/runtime.py) validates llama.cpp b10158's
   exact `stop_type` response: only `eos` or `word` may reach the output safety
   gate, while `limit`, `none`, prompt truncation, token-budget exhaustion, or
-  malformed evidence return the unchanged transcript. The manager also has an
-  explicit legacy-removal seam bound to the allowlisted repository, revision,
-  variant, catalog identity, installation manifest, and managed path. It is not
-  automatic: Gemma installations are inactive but are removed only through the
-  explicit verified legacy-removal boundary.
+  malformed evidence return the unchanged transcript.
 - The bundled b10158 Vulkan path no longer assumes that the host's first
   enumerated adapter is the intended GPU. It strictly parses `--list-devices`,
   accepts only one unambiguous NVIDIA adapter, and verifies a second

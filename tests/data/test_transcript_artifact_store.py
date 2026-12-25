@@ -25,6 +25,14 @@ SHA_A = "a" * 64
 SHA_B = "b" * 64
 
 
+def _matching_segment_ids(store: TranscriptArtifactStore, term: str) -> list[str]:
+    rows = store._connect().execute(
+        "SELECT segment_id FROM canonical_transcript_segments_fts WHERE canonical_transcript_segments_fts MATCH ?",
+        (term,),
+    )
+    return [row["segment_id"] for row in rows]
+
+
 def _create_legacy_database(db_path: Path, *transcript_ids: str) -> None:
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute(
@@ -612,7 +620,6 @@ def test_stage_result_and_speaker_zero_survive_restart_without_provider_rerun(tm
     store.close()
 
     reopened = TranscriptArtifactStore(db_path)
-    assert [item.attempt.id for item in reopened.list_recoverable_provider_results()] == [attempt.id]
     assert reopened.latest_recoverable_for_transcript("transcript-1").attempt.id == attempt.id
     assert reopened.latest_recoverable_for_transcript("transcript-2") is None
     bundle = reopened.claim_recovery_bundle(
@@ -625,7 +632,7 @@ def test_stage_result_and_speaker_zero_survive_restart_without_provider_rerun(tm
     assert bundle.stage_result.id == stage.id
     assert bundle.stage_result.units[0].speaker_key == "0"
     assert bundle.route_snapshot.model == "stt-async-v5"
-    assert reopened.list_recoverable_provider_results() == ()
+    assert reopened.latest_recoverable_for_transcript("transcript-1") is None
     reopened.close()
 
 
@@ -896,10 +903,7 @@ def test_canonical_commit_updates_head_attempt_and_legacy_projection_atomically(
         assert conn.execute("SELECT COUNT(*) FROM canonical_artifact_inputs").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM canonical_transcript_segments_fts").fetchone()[0] == 2
 
-    matches = artifact_store.search_canonical_segments("transcript-1", "nächster")
-    assert len(matches) == 1
-    assert matches[0].segment_id == result.artifact.segments[1].segment_id
-    assert matches[0].start_ms == 1500
+    assert _matching_segment_ids(artifact_store, "nächster") == [result.artifact.segments[1].segment_id]
 
 
 def test_completion_evidence_reads_only_current_head_metadata(artifact_store):
@@ -1025,7 +1029,7 @@ def test_canonical_fts_migration_restores_rowid_parity_and_indexed_integrity_loo
             .execute("SELECT sql FROM sqlite_master WHERE name='trg_canonical_segment_fts_delete'")
             .fetchone()[0]
         )
-        matches = migrated.search_canonical_segments("transcript-1", "nächster")
+        matches = _matching_segment_ids(migrated, "nächster")
     finally:
         migrated.close()
 

@@ -112,7 +112,7 @@ function PodcastAttentionBadge({ collapsed }: { collapsed: boolean }) {
 function Brand() {
   return (
     <div className="flex items-center gap-1.5">
-      <BrandMark className="size-9" decorative />
+      <BrandMark className="size-9" />
       <span className="font-heading text-[1.375rem] font-semibold tracking-[-0.035em]">Scriber</span>
     </div>
   );

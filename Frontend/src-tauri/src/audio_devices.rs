@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,

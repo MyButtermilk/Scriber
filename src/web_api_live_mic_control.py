@@ -1144,23 +1144,6 @@ class _WebApiLiveMicControlMixin:
             self._spawn_detached(self._start_pending_live_mic(), name="live_mic_continuation_start")
         return stop_error_info
 
-    async def toggle_listening(self, *, post_process: bool = False) -> None:
-        if self._cancel_pending_live_mic_start():
-            return
-        if self._live_mic_start_in_progress_generation is not None:
-            if self._should_ignore_duplicate_start_toggle():
-                return
-            self.request_background_stop_listening()
-            return
-        if self._is_stopping:
-            self._queue_live_mic_start(post_process=post_process)
-            return
-
-        if self._is_listening:
-            await self.stop_listening()
-        else:
-            await self.start_listening(post_process=post_process)
-
     def _dispatch_hotkey_toggle(self) -> None:
         now = _wa().time.monotonic()
         if now - self._last_hotkey_dispatch_at < self._hotkey_dispatch_debounce_seconds:

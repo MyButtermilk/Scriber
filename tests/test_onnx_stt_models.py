@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 import src.onnx_stt as onnx_stt
-from src import cohere_transcribe
 
 
 def test_primeline_model_advertises_uploaded_quantizations():
@@ -108,7 +107,6 @@ async def test_float_wav_reaches_local_models_as_normalized_audio(tmp_path, monk
         np.testing.assert_array_equal(samples, [-0.25, 0.25, 1.0])
 
     check(*onnx_stt._audio_bytes_to_float32(path.read_bytes(), 16000))
-    check(*next(cohere_transcribe._audio_blocks(path, 16000)))
 
     class Model:
         def recognize(self, samples, *, sample_rate, **_kwargs):
@@ -116,7 +114,7 @@ async def test_float_wav_reaches_local_models_as_normalized_audio(tmp_path, monk
             return "OK"
 
     monkeypatch.setattr(onnx_stt, "load_model", lambda *_args: Model())
-    assert await onnx_stt.transcribe_audio(path, "nemo-canary-1b-v2") == "OK"
+    assert await onnx_stt.transcribe_audio_bytes(path.read_bytes(), model_name="nemo-canary-1b-v2") == "OK"
 
 
 def test_invalid_float_wav_never_reaches_inference():
@@ -126,6 +124,18 @@ def test_invalid_float_wav_never_reaches_inference():
         writer.writeframes(np.array([np.nan, np.inf], dtype="<f4").tobytes())
     with pytest.raises(ValueError, match="Non-finite"):
         onnx_stt._audio_bytes_to_float32(data.getvalue(), 16000)
+
+
+def test_damaged_wav_is_rejected_instead_of_partly_decoded():
+    data = io.BytesIO()
+    with wave.open(data, "wb") as writer:
+        writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        writer.writeframes(bytes(800))
+    raw = data.getvalue()
+    with pytest.raises(ValueError, match="Incomplete"):
+        onnx_stt._audio_bytes_to_float32(raw[:-2], 16000)
+    with pytest.raises((ValueError, wave.Error)):
+        onnx_stt._audio_bytes_to_float32(raw[:24] + bytes(4) + raw[28:], 16000)
 
 
 def test_raw_stereo_is_mixed_down_before_recognition():
@@ -502,49 +512,13 @@ async def test_transcribe_audio_does_not_split_string_vad_result(monkeypatch, tm
         writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         writer.writeframes(bytes(8))
 
-    text = await onnx_stt.transcribe_audio(
-        str(audio_path),
+    text = await onnx_stt.transcribe_audio_bytes(
+        audio_path.read_bytes(),
         model_name="nemo-canary-1b-v2",
         use_vad=True,
     )
 
     assert text == "whole result"
-
-
-@pytest.mark.asyncio
-async def test_transcribe_audio_normalizes_non_wav_and_removes_temporary_file(
-    monkeypatch,
-    tmp_path,
-):
-    source_path = tmp_path / "audio.mp3"
-    source_path.write_bytes(b"ID3 synthetic")
-    prepared_path = tmp_path / "prepared.wav"
-    with wave.open(str(prepared_path), "wb") as writer:
-        writer.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        writer.writeframes(np.array([16384, -8192], dtype="<i2").tobytes())
-
-    class FakeModel:
-        @staticmethod
-        def recognize(audio, *, sample_rate, **_kwargs):
-            np.testing.assert_array_equal(audio, [0.5, -0.25])
-            assert sample_rate == 16000
-            assert prepared_path.exists()
-            return "normalized result"
-
-    async def _prepare(_path):
-        return prepared_path, prepared_path
-
-    monkeypatch.setattr(onnx_stt, "_prepare_onnx_audio_path", _prepare)
-    monkeypatch.setattr(onnx_stt, "load_model", lambda *_args, **_kwargs: FakeModel())
-
-    text = await onnx_stt.transcribe_audio(
-        str(source_path),
-        model_name="nemo-canary-1b-v2",
-        use_vad=True,
-    )
-
-    assert text == "normalized result"
-    assert prepared_path.exists() is False
 
 
 def test_primeline_archive_download_status_requires_extracted_files(monkeypatch, tmp_path):

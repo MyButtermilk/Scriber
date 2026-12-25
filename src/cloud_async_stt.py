@@ -40,6 +40,7 @@ from src.core.provider_errors import (
 )
 from src.core.provider_text import first_record, records, speaker_blocks, vocabulary_terms
 from src.gladia_stt import (
+    provider_language_code,
     transcribe_with_gladia_pre_recorded as transcribe_with_gladia_pre_recorded,
 )
 from src.runtime.audio_spool import (
@@ -73,15 +74,6 @@ _OPENROUTER_AUDIO_FORMAT_BY_CONTENT_TYPE = {
 }
 _OPENROUTER_BASE64_READ_BYTES = 3 * 256 * 1024
 _OPENROUTER_JSON_AUDIO_SENTINEL = "__SCRIBER_OPENROUTER_AUDIO_BASE64__"
-
-
-def provider_language_code(language: Language | str | None) -> str:
-    if not language:
-        return ""
-    raw = str(language.value if isinstance(language, Language) else language).strip().lower()
-    if not raw or raw == "auto":
-        return ""
-    return raw.replace("_", "-").split("-", 1)[0]
 
 
 _GEMINI_DEFAULT_LANGUAGE_CODES = {
@@ -1353,5 +1345,4 @@ from src.cloud_async_processors import (  # noqa: E402, F401
     OpenAIAsyncProcessor,
     OpenRouterSTTProcessor,
     SpeechmaticsAsyncProcessor,
-    _BufferedAsyncProcessor,
 )

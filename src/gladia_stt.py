@@ -21,7 +21,7 @@ from src.runtime.task_supervisor import AsyncTaskSupervisor
 _GLADIA_BASE_URL = "https://api.gladia.io/v2"
 
 
-def gladia_language_code(language: Language | str | None) -> str:
+def provider_language_code(language: Language | str | None) -> str:
     if not language:
         return ""
     raw = str(language.value if isinstance(language, Language) else language).strip().lower()
@@ -76,7 +76,7 @@ def _build_pre_recorded_payload(
         "callback": False,
     }
 
-    language_code = gladia_language_code(language)
+    language_code = provider_language_code(language)
     if language_code:
         payload["language_config"] = {
             "languages": [language_code],

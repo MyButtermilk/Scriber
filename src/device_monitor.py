@@ -341,14 +341,6 @@ class DeviceMonitor:
             "forcePortAudioRefresh": force_portaudio_refresh,
         }
 
-    def refresh_now(self, *, force_portaudio_refresh: bool = True) -> list[dict[str, str]]:
-        self._refresh_devices(
-            trigger="manual",
-            force=False,
-            refresh_portaudio=force_portaudio_refresh,
-        )
-        return self.get_devices()
-
     def diagnostic_snapshot(self) -> dict[str, object]:
         now = time.monotonic()
 

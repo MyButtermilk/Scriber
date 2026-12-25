@@ -1,12 +1,8 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 
-import { cn } from "@/lib/utils";
-
 interface ErrorShakeProps {
-  active: boolean;
   trigger: unknown;
   children: ReactNode;
-  className?: string;
 }
 
 function motionDuration(name: string, fallback: number): number {
@@ -14,17 +10,12 @@ function motionDuration(name: string, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
 }
 
-export function ErrorShake({ active, trigger, children, className }: ErrorShakeProps) {
+export function ErrorShake({ trigger, children }: ErrorShakeProps) {
   const inputRef = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input) return;
-    if (!active) {
-      input.classList.remove("is-shaking");
-      return;
-    }
-
     input.classList.remove("is-shaking");
     void input.offsetWidth;
     input.classList.add("is-shaking");
@@ -34,11 +25,11 @@ export function ErrorShake({ active, trigger, children, className }: ErrorShakeP
       window.clearTimeout(timer);
       input.classList.remove("is-shaking");
     };
-  }, [active, trigger]);
+  }, [trigger]);
 
   return (
-    <div className={cn("t-input-wrap", active && "is-error", className)}>
-      <div ref={inputRef} className={cn("t-input", active && "is-error")}>
+    <div className="t-input-wrap is-error">
+      <div ref={inputRef} className="t-input is-error">
         {children}
       </div>
     </div>

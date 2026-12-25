@@ -370,10 +370,10 @@
   and host access to `http://127.0.0.1:8765`. Preserve the injected action
   across YouTube SPA navigation and keep the toolbar popup fallback.
   See [YouTube session handling](providers-and-media.md#youtube-session-handling).
-- `Frontend/client/src/App.tsx`: routes; the six primary user tabs are eager,
-  while Debug Console, transcript detail, and not-found surfaces remain lazy.
-  `lib/route-preload.ts` keeps the first two and the command palette once loaded,
-  so they open without a loading screen.
+- `Frontend/client/src/App.tsx` requests the selected route immediately.
+  Once translations and the backend are ready, the other primary tabs load
+  during idle periods. `lib/route-preload.ts` caches loaded pages and the
+  command palette. Keep the current page visible while a requested tab loads.
 - `StartingWorkspace` in `components/layout/AppLayout.tsx` shows the real sidebar
   until the first health and session check succeeds. Pages can be chosen, search
   is disabled. It must not request data, open the socket or mount a page.
@@ -482,8 +482,9 @@
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count/search/list-grid toolbar for Live Mic, YouTube, and File history.
 - `Frontend/client/src/index.css`: Tailwind v4 CSS-first design system entry
-  point importing modular domain stylesheets under `Frontend/client/src/styles/`
-  (with Debug Console styles lazy-loaded in `DebugConsole.tsx`). The six primary tabs
+  point for shared styles. `Frontend/client/src/app.css` fixes the cascade
+  order of the main window styles regardless of which tab opens first.
+  Debug Console loads its own styles in `DebugConsole.tsx`. The six primary tabs
   and the lazy Debug Console share the `app-page-shell` 1320 px desktop frame and expose a
   stable `data-page-shell` hook; do not introduce per-tab maximum widths.
   At desktop widths, center the first row of each `PageIntro` on the sidebar
@@ -661,7 +662,7 @@
   `backend/tools/local-polishing`; model repos may provide only catalog-pinned
   data artifacts and never executable code.
 - `scripts/build_windows.ps1`: Windows installer orchestration. Official GitHub
-  releases use `-ParallelizeIndependentBuilds`: frontend typecheck, Python
+  releases and `-FastLocalInstaller` use `-ParallelizeIndependentBuilds`: frontend typecheck, Python
   sidecar preparation, and the Tauri `--no-bundle` app compile overlap. That
   compile uses a generated overlay whose `bundle.resources` and `bundle.externalBin`
   are JSON `[]`, so
@@ -722,18 +723,12 @@
   dependency/toolchain-keyed Rust state as the Tauri producer, keep a
   independent worker rebuild on the shared `Frontend\src-tauri\target`, and
   parallelize only the standalone diarization worker inside the sidecar build.
-- `scripts/perf/profiles/installer-size/`, `scripts/perf/installer_size/`, and
-  `scripts/run_installer_size_packet.ps1`: isolated installer-size
-  AutoResearch profile. It freezes a hermetic Python/Node/Rust/NSIS toolchain,
-  requires one fully gated bzip2 baseline before arming its fixed 43,200-second
-  clock, evaluates one immutable hypothesis packet at a time, and retains
-  inventory-, functional-, upgrade/uninstall-, YouTube-runtime-, and install-
-  timing evidence. Promotion still requires two fresh final inventories plus
-  the counterbalanced install-timing evidence. It is an unsigned local research
-  workflow only; never treat its artifacts as signed release evidence. The
-  byte-locked profile inputs, validators, legacy Deno wrapper, and current
-  QuickJS build inputs are forced to LF by `.gitattributes`; preserve those
-  rules so a Windows `core.autocrlf` checkout cannot invalidate raw-byte locks.
+- `scripts/perf/profiles/installer-size/`: the QuickJS runtime lock and the
+  YouTube holdout cases, kept from the finished installer-size campaign because
+  the sidecar build, release cache keys and YouTube smokes read them. These
+  files, the QuickJS wrapper sources and the QuickJS build inputs are forced to
+  LF by `.gitattributes`; preserve those rules so a Windows `core.autocrlf`
+  checkout cannot invalidate raw-byte locks.
 - `native/scriber-diarization-sidecar/`: isolated, statically linked
   Sherpa-ONNX worker; release preparation stages its attested EXE under backend
   `tools/diarization`. Its worker cache and pinned Sherpa archive cache remain

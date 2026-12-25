@@ -173,9 +173,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
 }
-.meeting-inputs select:not(:disabled) {
-  cursor: pointer;
-}
 .meeting-devices-note {
   margin-top: 0.75rem;
   color: var(--meeting-quiet);
@@ -851,9 +848,6 @@
   }
   .meeting-view-select {
     display: block;
-  }
-  .meeting-assignments {
-    margin-bottom: 0;
   }
 }
 .meetings-detail-content > section {

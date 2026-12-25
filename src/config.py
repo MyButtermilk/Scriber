@@ -180,12 +180,6 @@ def _load_json_settings_with_status() -> tuple[dict, bool]:
         return {}, False
 
 
-def _load_json_settings() -> dict:
-    """Load settings from JSON file."""
-    settings, _rewrite_safe = _load_json_settings_with_status()
-    return settings
-
-
 def _save_json_settings(settings: dict) -> None:
     """Save settings to JSON file."""
     payload = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"

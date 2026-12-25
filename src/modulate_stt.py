@@ -275,6 +275,7 @@ class ModulateRealtimeSTTService(FrameProcessor):
         self._close_requested = False
         self._local_close_requested = False
         self._stream_closed = False
+        # Keeps a shielded publication alive after its waiter is cancelled.
         self._error_publish_task: asyncio.Task | None = None
         self._close_lock = asyncio.Lock()
         self._connect_lock = asyncio.Lock()
@@ -412,30 +413,6 @@ class ModulateRealtimeSTTService(FrameProcessor):
         except Exception as exc:
             logger.debug(f"Modulate terminal error delivery warning: {redact_modulate_error(exc, self._api_key)}")
         return True
-
-    async def _prepare_for_start(self) -> None:
-        """Reset a fully closed stream before a first or post-Stop start."""
-
-        async with self._close_lock, self._connect_lock:
-            if self._ws and not self._ws.closed:
-                # A duplicate StartFrame for an already active stream does
-                # not create a second provider connection.
-                return
-            self._eos_sent = False
-            self._done_received = False
-            self._connect_failed = False
-            self._terminal_error_emitted = False
-            self._audio_bytes_sent = 0
-            self._connected_at_monotonic = None
-            self._eos_sent_at_monotonic = None
-            self._last_provider_message_at_monotonic = None
-            self._provider_message_count = 0
-            self._final_utterance_count = 0
-            self._close_requested = False
-            self._local_close_requested = False
-            self._stream_closed = False
-            self._error_publish_task = None
-            self._terminal_event.clear()
 
     async def _ensure_connected(self, direction: FrameDirection) -> bool:
         if self._connect_failed or self._stream_closed or self._close_requested or self._local_close_requested:

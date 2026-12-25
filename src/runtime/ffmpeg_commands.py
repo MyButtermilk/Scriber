@@ -219,15 +219,6 @@ def lossless_flac_track_args(
     ]
 
 
-def meeting_opus_mix_args(
-    ffmpeg: str,
-    microphone_path: str | Path,
-    system_path: str | Path,
-    target_path: str | Path,
-) -> list[str]:
-    return meeting_opus_playback_args(ffmpeg, [microphone_path, system_path], target_path)
-
-
 def meeting_opus_playback_args(
     ffmpeg: str,
     source_paths: list[str | Path],

@@ -9,10 +9,8 @@ import math
 import re
 import sqlite3
 import struct
-import sys
 import wave
 from collections.abc import Iterable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -26,14 +24,8 @@ from src.data.meeting_store_models import (
     VoiceLibraryDisabled,
     _generated_speaker_profile_name,
     _is_generated_speaker_profile_name,
+    _utc_now,
 )
-
-
-def _utc_now() -> str:
-    ms = sys.modules.get("src.data.meeting_store")
-    if ms is not None and hasattr(ms, "_utc_now"):
-        return str(ms._utc_now())
-    return datetime.now(UTC).isoformat()
 
 
 class _MeetingStoreSpeakersMixin:

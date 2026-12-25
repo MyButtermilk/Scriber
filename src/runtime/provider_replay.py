@@ -16,30 +16,8 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from src.runtime.provider_replay_transports import (
-    _AZURE_REPLAY_DEFINITION as _AZURE_REPLAY_DEFINITION,
-    _AZURE_REPLAY_INPUT_SAMPLE_RATE as _AZURE_REPLAY_INPUT_SAMPLE_RATE,
-    _AZURE_REPLAY_OUTPUT_SAMPLE_RATE as _AZURE_REPLAY_OUTPUT_SAMPLE_RATE,
-    _AZURE_REPLAY_REFERENCE_CACHE as _AZURE_REPLAY_REFERENCE_CACHE,
-    _AZURE_REPLAY_REFERENCE_CACHE_BYTES as _AZURE_REPLAY_REFERENCE_CACHE_BYTES,
-    _AZURE_REPLAY_REFERENCE_CACHE_LOCK as _AZURE_REPLAY_REFERENCE_CACHE_LOCK,
-    _AZURE_REPLAY_REFERENCE_CACHE_MAX_BYTES as _AZURE_REPLAY_REFERENCE_CACHE_MAX_BYTES,
-    _AZURE_REPLAY_URL as _AZURE_REPLAY_URL,
     PROVIDER_REPLAY_AZURE_REGION as PROVIDER_REPLAY_AZURE_REGION,
     LocalSonioxReplayServer as LocalSonioxReplayServer,
-    _azure_replay_block_tail_duration_ms as _azure_replay_block_tail_duration_ms,
-    _azure_replay_block_tail_frames as _azure_replay_block_tail_frames,
-    _azure_replay_reference_cache_get as _azure_replay_reference_cache_get,
-    _azure_replay_reference_cache_put as _azure_replay_reference_cache_put,
-    _azure_replay_reference_decode as _azure_replay_reference_decode,
-    _load_authoritative_azure_replay_pcm as _load_authoritative_azure_replay_pcm,
-    _ObservedSonioxMessages as _ObservedSonioxMessages,
-    _provider_replay_capture_block_size_frames as _provider_replay_capture_block_size_frames,
-    _read_azure_replay_mp3_fully as _read_azure_replay_mp3_fully,
-    _read_binary_source_fully as _read_binary_source_fully,
-    _run_azure_replay_ffmpeg_pipe as _run_azure_replay_ffmpeg_pipe,
-    _speechmatics_replay_json_v2 as _speechmatics_replay_json_v2,
-    _validate_azure_replay_mp3 as _validate_azure_replay_mp3,
-    _validate_speechmatics_replay_wav as _validate_speechmatics_replay_wav,
     create_azure_mai_replay_transport as create_azure_mai_replay_transport,
     create_speechmatics_batch_replay_transport as create_speechmatics_batch_replay_transport,
     install_soniox_replay_receive_observer as install_soniox_replay_receive_observer,
@@ -762,31 +740,6 @@ class ProviderReplayRegistry:
             )
             return self._public_locked(sample, now=now)
 
-    def arm_unsupported(
-        self,
-        *,
-        run_id: str,
-        sample_id: str,
-        target_process_id: int,
-        target_creation_time_100ns: int,
-    ) -> dict[str, Any]:
-        now = self._monotonic()
-        with self._lock:
-            self._expire_locked(now)
-            sample = self._sample_locked(
-                run_id=run_id,
-                sample_id=sample_id,
-                now=now,
-            )
-            if sample.state != "prepared":
-                raise ProviderReplayConflict("provider replay sample is not prepared")
-            target_material = (f"provider-replay-target-v1\0{target_process_id}\0{target_creation_time_100ns}").encode(
-                "ascii"
-            )
-            sample.target_generation_sha256 = hashlib.sha256(target_material).hexdigest()
-            sample.state = "unsupported"
-            return self._public_locked(sample, now=now)
-
     def begin_arm(
         self,
         *,
@@ -893,7 +846,7 @@ class ProviderReplayRegistry:
                 sample_id=sample_id,
                 now=now,
             )
-            if sample.state in {"completed", "failed", "unsupported"}:
+            if sample.state in {"completed", "failed"}:
                 return self._public_locked(sample, now=now)
             sample.state = "failed"
             sample.error_code = normalized_error
@@ -955,8 +908,6 @@ class ProviderReplayRegistry:
         run_id: str,
         sample_id: str,
         session_id: str,
-        qpc_ticks: int | None = None,
-        qpc_frequency: int | None = None,
     ) -> dict[str, Any]:
         """Bind the visible frontend Stop request to one ready replay sample."""
 
@@ -982,10 +933,7 @@ class ProviderReplayRegistry:
                 raise ProviderReplayConflict("provider replay manual stop request binding failed")
             if sample.manual_stop_request is not None:
                 raise ProviderReplayConflict("provider replay manual stop request already recorded")
-            ticks, frequency = self._manual_stop_timestamp(
-                qpc_ticks=qpc_ticks,
-                qpc_frequency=qpc_frequency,
-            )
+            ticks, frequency = self._manual_stop_timestamp()
             artifact = {
                 "contractVersion": PROVIDER_REPLAY_CONTRACT_VERSION,
                 "source": "uia_stop_request",

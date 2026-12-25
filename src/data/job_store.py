@@ -1359,7 +1359,6 @@ class JobStore(ThreadLocalSQLiteStore):
         updated_at: str,
         next_retry_at: str | None = None,
         last_error: str | None = None,
-        extra_sql: str = "",
         expected_statuses: tuple[JobStatus, ...] = (),
         arm_terminal_projection: bool = False,
     ) -> bool:
@@ -1378,7 +1377,7 @@ class JobStore(ThreadLocalSQLiteStore):
                 "terminal_projection_pending = CASE WHEN status IN (?, ?) THEN 1 ELSE terminal_projection_pending END"
             )
             params.extend((JobStatus.QUEUED.value, JobStatus.RUNNING.value))
-        sql = f"UPDATE jobs SET {', '.join(set_parts)}{extra_sql} WHERE id = ?"
+        sql = f"UPDATE jobs SET {', '.join(set_parts)} WHERE id = ?"
         params.append(job_id)
         if expected_statuses:
             placeholders = ",".join("?" for _ in expected_statuses)

@@ -165,8 +165,6 @@ _FORMAT_PARTS: dict[AudioInputFormat, tuple[AudioContainer, AudioCodec]] = {
     AudioInputFormat.G729: (AudioContainer.G729, AudioCodec.G729),
 }
 
-_FORMAT_BY_PARTS = {parts: audio_format for audio_format, parts in _FORMAT_PARTS.items()}
-
 
 class ProviderAudioRouteKind(StrEnum):
     BATCH = "batch"
@@ -178,7 +176,6 @@ class CapabilityEvidenceKind(StrEnum):
     OFFICIAL_ENDPOINT_DOCS = "official_endpoint_docs"
     OFFICIAL_SDK_SCHEMA = "official_sdk_schema"
     SCRIBER_INTEGRATION_TEST = "scriber_integration_test"
-    BOUNDED_LIVE_PROBE = "bounded_live_probe"
 
 
 class AudioSelectionMode(StrEnum):
@@ -941,22 +938,6 @@ def coerce_audio_input_format(value: AudioInputFormat | str) -> AudioInputFormat
         raise UnsupportedAudioInputFormat("Audio input must name an exact verified container/codec format.") from exc
 
 
-def exact_audio_input_format(
-    container: AudioContainer | str,
-    codec: AudioCodec | str,
-) -> AudioInputFormat:
-    """Resolve an exact pair without inferring a codec from its container."""
-
-    try:
-        container_value = container if isinstance(container, AudioContainer) else AudioContainer(_normalized(container))
-        codec_value = codec if isinstance(codec, AudioCodec) else AudioCodec(_normalized(codec))
-        return _FORMAT_BY_PARTS[(container_value, codec_value)]
-    except (KeyError, ValueError) as exc:
-        raise UnsupportedAudioInputFormat(
-            "Container and codec do not identify a registered exact audio format."
-        ) from exc
-
-
 def batch_route_for_provider(provider: str) -> str | None:
     return _BATCH_ROUTE_BY_PROVIDER.get(_normalized(provider))
 
@@ -977,7 +958,6 @@ def resolve_provider_audio_capabilities(
     model_family: str,
     *,
     custom_endpoint: bool = False,
-    include_inactive: bool = False,
 ) -> ProviderAudioInputCapabilities:
     """Resolve only an exact, verified provider/route/model capability key."""
 
@@ -987,7 +967,7 @@ def resolve_provider_audio_capabilities(
     capability = _CAPABILITY_INDEX.get(key)
     if capability is None:
         raise UnsupportedProviderAudioRoute("Provider route/model has no verified audio format capability.")
-    if not capability.active and not include_inactive:
+    if not capability.active:
         raise InactiveProviderAudioRoute("Provider audio route is documented but not active in Scriber.")
     return capability
 
@@ -997,7 +977,6 @@ def resolve_batch_provider_audio_capabilities(
     model: str,
     *,
     custom_endpoint: bool = False,
-    include_inactive: bool = False,
 ) -> ProviderAudioInputCapabilities:
     """Resolve Scriber's exact batch route for a configured provider/model."""
 
@@ -1012,7 +991,6 @@ def resolve_batch_provider_audio_capabilities(
         route,
         model_family,
         custom_endpoint=custom_endpoint,
-        include_inactive=include_inactive,
     )
 
 
@@ -1107,12 +1085,11 @@ def select_audio_input_format(
     *,
     route_kind: ProviderAudioRouteKind | str,
     original_format: AudioInputFormat | str | None = None,
-    allow_inactive: bool = False,
 ) -> AudioInputSelection:
     """Keep accepted compressed originals; prefer MP3 for new batch encodes."""
 
     kind = _coerce_route_kind(route_kind)
-    if not capability.active and not allow_inactive:
+    if not capability.active:
         raise InactiveProviderAudioRoute("Provider audio route is documented but not active in Scriber.")
     if kind != capability.route_kind or kind == ProviderAudioRouteKind.LOCAL_NO_UPLOAD:
         raise UnsupportedProviderAudioRoute("Provider capability does not support this audio route kind.")

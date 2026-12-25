@@ -269,7 +269,6 @@ class _WebApiMeetingSessionMixin:
         *,
         command: str,
         target_state: str,
-        deferred_cancellation: list[asyncio.CancelledError] | None = None,
     ) -> MeetingCaptureOutcome:
         try:
             current = await asyncio.to_thread(self._meeting_store.get, meeting_id)
@@ -334,9 +333,6 @@ class _WebApiMeetingSessionMixin:
 
         def finish(outcome: MeetingCaptureOutcome) -> MeetingCaptureOutcome:
             if pending_cancel is None:
-                return outcome
-            if deferred_cancellation is not None:
-                deferred_cancellation.append(pending_cancel)
                 return outcome
             raise pending_cancel
 

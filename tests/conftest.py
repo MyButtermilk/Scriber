@@ -1,9 +1,11 @@
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +43,32 @@ for provider_key in (
     "MODULATE_API_KEY",
 ):
     os.environ[provider_key] = "scriber-test-placeholder-never-send"
+
+
+@pytest.fixture(scope="session")
+def _ffprobe_results() -> dict[tuple[str, ...], subprocess.CompletedProcess[bytes]]:
+    return {}
+
+
+@pytest.fixture
+def ffprobe_once_per_content(monkeypatch, _ffprobe_results):
+    """Run the real ffprobe once for identical file content. Starting it costs more than the check."""
+    from src import audio_prepare
+
+    run = subprocess.run
+
+    def probe(command, **kwargs):
+        source = Path(command[-1])
+        key = (*command[:-1], hashlib.sha256(source.read_bytes()).hexdigest(), source.suffix)
+        if key not in _ffprobe_results:
+            _ffprobe_results[key] = run(command, **kwargs)
+        return _ffprobe_results[key]
+
+    monkeypatch.setattr(
+        audio_prepare,
+        "subprocess",
+        SimpleNamespace(run=probe, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError),
+    )
 
 
 @pytest.fixture(scope="session")

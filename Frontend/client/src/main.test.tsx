@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const boot = vi.hoisted(() => ({
   locale: Promise.resolve(),
   windowModule: Promise.resolve(),
+  page: vi.fn((): Promise<unknown> => Promise.resolve()),
   view: null as ReactNode,
   localeReady: false,
   imports: [] as string[],
@@ -20,11 +21,7 @@ vi.mock("react-dom/client", () => ({ createRoot: boot.createRoot }));
 vi.mock("@fontsource/inter/latin-400.css", () => ({}));
 vi.mock("@carrot-kpi/switzer-font/latin-400.css", () => ({}));
 vi.mock("./index.css", () => ({}));
-vi.mock("./interface-polish.css", () => ({}));
-vi.mock("./styles/capture-polish.css", () => ({}));
-vi.mock("./styles/meetings-polish.css", () => ({}));
-vi.mock("./styles/podcasts-polish.css", () => ({}));
-vi.mock("./styles/settings-polish.css", () => ({}));
+vi.mock("./lib/route-preload", () => ({ preloadRouteChunk: boot.page }));
 vi.mock("./i18n", () => ({
   initializeLocaleCatalog: () => boot.locale,
   LocaleProvider: ({ children }: { children: ReactNode }) => children,
@@ -50,6 +47,7 @@ beforeEach(() => {
   boot.localeReady = false;
   boot.view = null;
   boot.windowModule = Promise.resolve();
+  boot.page.mockReset().mockResolvedValue(undefined);
   boot.render.mockReset();
   boot.createRoot.mockReset().mockReturnValue({ render: boot.render });
   boot.observe.mockClear();
@@ -97,6 +95,7 @@ describe("localized window bootstrap", () => {
     expect(boot.access).toHaveBeenCalledTimes(expected === "overlay" ? 0 : 1);
     expect(boot.createRoot).not.toHaveBeenCalled();
     expect(boot.localeReady).toBe(false);
+    expect(boot.page.mock.calls).toEqual(expected === "main" ? [["/"]] : []);
     expect(boot.observe).toHaveBeenCalledTimes(expected === "main" ? 1 : 0);
     if (expected === "overlay") {
       expect(document.documentElement.dataset.scriberOverlayWindow).toBe("true");
@@ -110,6 +109,20 @@ describe("localized window bootstrap", () => {
     await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
     expect(boot.localeReady).toBe(true);
     expect(boot.observe).toHaveBeenCalledTimes(expected === "main" ? 1 : 0);
+  });
+
+  it("waits for the page it opens on, but starts without it when that import fails", async () => {
+    boot.locale = Promise.resolve();
+    const page = deferred();
+    boot.page.mockReturnValue(page.promise);
+    window.history.replaceState(null, "", "/settings");
+    await import("./main");
+    await vi.waitFor(() => expect(boot.imports).toEqual(["main"]));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(boot.page).toHaveBeenCalledExactlyOnceWith("/settings");
+    expect(boot.render).not.toHaveBeenCalled();
+    page.reject(new Error("chunk unavailable"));
+    await vi.waitFor(() => expect(boot.render).toHaveBeenCalledOnce());
   });
 
   it("shows the loaded app in the first commit instead of suspending once more", async () => {

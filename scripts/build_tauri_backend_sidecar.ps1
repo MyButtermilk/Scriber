@@ -57,7 +57,6 @@ param(
     [string]$RustDiarizationResultPath = "",
     [string]$RustDiarizationPrestageBackendDir = "",
     [switch]$ValidateRustWorkerCachesOnly,
-    [switch]$DeterministicResearchMetadata,
     [switch]$LocalPyInstallerNoClean,
     [ValidateSet("Official", "ClangPgo", "ClangPgoTail")]
     [string]$PythonRuntimeFlavor = "Official",
@@ -72,12 +71,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($DeterministicResearchMetadata -and $InstallPyInstaller) {
-    throw "Deterministic research builds require PyInstaller to be preinstalled; network installation is forbidden."
-}
-if ($DeterministicResearchMetadata -and $AuthenticodeCertificateThumbprint) {
-    throw "Deterministic research builds cannot contain nondeterministic Authenticode timestamps."
-}
 $script:BuildTimingStarted = [System.Diagnostics.Stopwatch]::StartNew()
 $script:BuildTimingPhases = [System.Collections.Generic.List[object]]::new()
 
@@ -292,6 +285,38 @@ function Invoke-TimedStep {
     }
 }
 
+function Invoke-HiddenProcess {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = $RepoRoot
+    )
+
+    # Start-Process -Wait polls once a second in Windows PowerShell 5.1, so each
+    # of these short checks took at least that long. Arguments contain no spaces.
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = $Arguments -join " "
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Stdout = $stdoutTask.GetAwaiter().GetResult()
+            Stderr = $stderr
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Stop-ChildProcessTree {
     param(
         [System.Diagnostics.Process]$Process,
@@ -402,37 +427,6 @@ function Get-Sha256Hex {
     }
 }
 
-function Normalize-CargoTomlForCache {
-    param([string]$Text)
-
-    $lines = $Text -split "\r\n|\n|\r"
-    $inPackage = $false
-    $output = [System.Collections.Generic.List[string]]::new()
-    foreach ($line in $lines) {
-        if ($line -match '^\[package\]\s*$') {
-            $inPackage = $true
-        } elseif ($line -match '^\[') {
-            $inPackage = $false
-        }
-        if ($inPackage -and $line -match '^version\s*=') {
-            $output.Add('version = "__app_version__"')
-        } else {
-            $output.Add($line)
-        }
-    }
-    return ($output -join "`n")
-}
-
-function Normalize-CargoLockForCache {
-    param([string]$Text)
-
-    return [regex]::Replace(
-        $Text,
-        '(?ms)(\[\[package\]\]\s+name = "scriber-desktop"\s+version = )"[^"]+"',
-        '${1}"__app_version__"'
-    )
-}
-
 function Normalize-PythonVersionForCache {
     param([string]$Text)
 
@@ -474,19 +468,6 @@ function Get-ContentHashEntry {
         length = [int64]$bytes.Length
         sha256 = Get-StringSha256 -Value $canonicalContent
     }
-}
-
-function Get-NormalizedFileHashEntry {
-    param(
-        [string]$Root,
-        [string]$RelativePath,
-        [scriptblock]$Normalizer
-    )
-
-    $path = Join-Path $Root $RelativePath
-    $content = Get-Content -LiteralPath $path -Raw
-    $normalized = & $Normalizer $content
-    return Get-ContentHashEntry -Root $Root -Path $path -Content $normalized
 }
 
 function Get-FileHashEntry {
@@ -2160,14 +2141,28 @@ function Get-SherpaOnnxStaticArchive {
     }
 
     if (-not $cacheHit) {
+        # Every worktree has its own build folder. One copy per user serves them all.
+        $sharedPath = ""
+        $sharedHit = $false
+        if ($env:LOCALAPPDATA -and -not $env:GITHUB_ACTIONS) {
+            $sharedPath = Join-Path $env:LOCALAPPDATA "ScriberDev\downloads\$archiveName"
+            $sharedHit = (Test-Path -LiteralPath $sharedPath -PathType Leaf) -and
+                (Get-Item -LiteralPath $sharedPath).Length -le $maxArchiveBytes -and
+                (Get-Sha256Hex -Path $sharedPath) -eq $expectedSha256
+        }
         $partialPath = Join-Path $CacheRoot ("$archiveName.part-" + $PID)
         Assert-UnderRoot -Root $CacheRoot -Path $partialPath -Label "Sherpa-ONNX partial archive"
         try {
             if (Test-Path -LiteralPath $partialPath -PathType Leaf) {
                 Remove-Item -LiteralPath $partialPath -Force
             }
-            Write-Host "Downloading pinned Sherpa-ONNX 1.13.3 static archive."
-            Invoke-BoundedDownload -Uri $archiveUrl -OutputPath $partialPath -MaxBytes $maxArchiveBytes
+            if ($sharedHit) {
+                Write-Host "Copying pinned Sherpa-ONNX 1.13.3 static archive from the shared downloads."
+                Copy-Item -LiteralPath $sharedPath -Destination $partialPath
+            } else {
+                Write-Host "Downloading pinned Sherpa-ONNX 1.13.3 static archive."
+                Invoke-BoundedDownload -Uri $archiveUrl -OutputPath $partialPath -MaxBytes $maxArchiveBytes
+            }
             $partialItem = Get-Item -LiteralPath $partialPath
             if ($partialItem.Length -gt $maxArchiveBytes) {
                 throw "Sherpa-ONNX static archive exceeds the pinned size ceiling."
@@ -2180,6 +2175,17 @@ function Get-SherpaOnnxStaticArchive {
         } finally {
             if (Test-Path -LiteralPath $partialPath -PathType Leaf) {
                 Remove-Item -LiteralPath $partialPath -Force
+            }
+        }
+        if ($sharedPath -and -not $sharedHit) {
+            $sharedPartialPath = "$sharedPath.part-$PID"
+            try {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sharedPath) | Out-Null
+                Copy-Item -LiteralPath $archivePath -Destination $sharedPartialPath
+                Move-Item -LiteralPath $sharedPartialPath -Destination $sharedPath -Force
+            } catch {
+                Write-Host "The archive was not added to the shared downloads: $($_.Exception.Message)"
+                Remove-Item -LiteralPath $sharedPartialPath -Force -ErrorAction SilentlyContinue
             }
         }
     }
@@ -2837,47 +2843,14 @@ function Write-SidecarBuildMetadata {
     }
 
     $script:BuildTimingStarted.Stop()
-    $metadataGeneratedAt = if ($DeterministicResearchMetadata) {
-        "1970-01-01T00:00:00.0000000Z"
-    } else {
-        (Get-Date).ToUniversalTime().ToString("o")
-    }
-    $metadataPreparedMediaTools = $PreparedMediaTools
-    $metadataMediaToolsCopied = $MediaToolsCopied
-    $metadataRustAudioSidecarCopied = $RustAudioSidecarCopied
-    $metadataRustDiarizationSidecarCopied = $RustDiarizationSidecarCopied
     $metadataLocalPolishingRuntimePrepared = Get-DeterministicResearchSidecarIdentity `
         -Value $LocalPolishingRuntimePrepared `
         -Fields @("manifestSha256", "manifestLength", "serverSha256", "serverLength", "version")
     $metadataTotalDurationMs = [int64]$script:BuildTimingStarted.ElapsedMilliseconds
     $metadataPhases = @($script:BuildTimingPhases)
-    if ($DeterministicResearchMetadata) {
-        # The packaged metadata is diagnostic-only. Research replicas retain
-        # the functional identities used by Test-SidecarTargetCurrent while
-        # excluding cache history, absolute paths, wall-clock timestamps, and
-        # timing jitter that can otherwise perturb NSIS compression size.
-        $metadataPreparedMediaTools = Get-DeterministicResearchSidecarIdentity `
-            -Value $PreparedMediaTools `
-            -Fields @("profile", "profileName", "manifestSha256", "manifestLength")
-        $metadataMediaToolsCopied = @(
-            $MediaToolsCopied | ForEach-Object {
-                if ($_ -is [string]) { Split-Path -Leaf ([string]$_) } else { $_ }
-            }
-        )
-        $metadataRustAudioSidecarCopied = Get-DeterministicResearchSidecarIdentity `
-            -Value $RustAudioSidecarCopied `
-            -Fields @("cacheKey", "sha256", "length", "isolatedCargoTarget")
-        $metadataRustDiarizationSidecarCopied = Get-DeterministicResearchSidecarIdentity `
-            -Value $RustDiarizationSidecarCopied `
-            -Fields @("cacheKey", "sha256", "length", "manifestSha256", "manifestLength")
-        $metadataTotalDurationMs = [int64]0
-        $metadataPhases = @()
-    }
-
     $metadata = [ordered]@{
         apiVersion = "1"
-        generatedAt = $metadataGeneratedAt
-        deterministicResearchMetadata = [bool]$DeterministicResearchMetadata
+        generatedAt = (Get-Date).ToUniversalTime().ToString("o")
         sidecarDir = $SidecarDir
         sidecarExe = $SidecarExe
         sidecar = [ordered]@{
@@ -2923,10 +2896,10 @@ function Write-SidecarBuildMetadata {
             pythonRuntimeFlavor = [string]$PythonRuntimeFlavor
             pythonJitMode = [string]$PythonJitMode
         }
-        preparedMediaTools = $metadataPreparedMediaTools
-        mediaToolsCopied = $metadataMediaToolsCopied
-        rustAudioSidecarCopied = $metadataRustAudioSidecarCopied
-        rustDiarizationSidecarCopied = $metadataRustDiarizationSidecarCopied
+        preparedMediaTools = $PreparedMediaTools
+        mediaToolsCopied = $MediaToolsCopied
+        rustAudioSidecarCopied = $RustAudioSidecarCopied
+        rustDiarizationSidecarCopied = $RustDiarizationSidecarCopied
         localPolishingRuntimePrepared = $metadataLocalPolishingRuntimePrepared
         totalDurationMs = $metadataTotalDurationMs
         phases = $metadataPhases
@@ -3001,35 +2974,19 @@ function Invoke-BackendRuntimeImportCheck {
 function Invoke-FrozenBackendRuntimeLayerCheck {
     param(
         [string]$SidecarExe,
-        [string]$SidecarDir,
-        [string]$LogRoot
+        [string]$SidecarDir
     )
 
-    New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-    $stdoutPath = Join-Path $LogRoot "frozen-runtime-layer-check.out"
-    $stderrPath = Join-Path $LogRoot "frozen-runtime-layer-check.err"
-    Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-    $process = Start-Process `
-        -FilePath $SidecarExe `
-        -ArgumentList @("--runtime-layer-check") `
-        -WorkingDirectory $SidecarDir `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $stdoutPath `
-        -RedirectStandardError $stderrPath `
-        -Wait `
-        -PassThru
-    if ($process.ExitCode -ne 0) {
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-        throw "Frozen backend runtime-layer check failed with exit code $($process.ExitCode). stdout: $stdout stderr: $stderr"
+    $check = Invoke-HiddenProcess -FilePath $SidecarExe -Arguments @("--runtime-layer-check") -WorkingDirectory $SidecarDir
+    if ($check.ExitCode -ne 0) {
+        throw "Frozen backend runtime-layer check failed with exit code $($check.ExitCode). stdout: $($check.Stdout) stderr: $($check.Stderr)"
     }
 }
 
 function Invoke-FrozenBackendRuntimeImportCheck {
     param(
         [string]$SidecarExe,
-        [string]$SidecarDir,
-        [string]$LogRoot
+        [string]$SidecarDir
     )
 
     $requiredPaths = @(
@@ -3046,11 +3003,6 @@ function Invoke-FrozenBackendRuntimeImportCheck {
     if ($missingPaths.Count -gt 0) {
         throw "Frozen backend sidecar is missing runtime dependencies: $($missingPaths -join ', ')"
     }
-
-    New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-    $stdoutPath = Join-Path $LogRoot "frozen-runtime-import-check.out"
-    $stderrPath = Join-Path $LogRoot "frozen-runtime-import-check.err"
-    Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
 
     $policyPath = Join-Path $SidecarDir "python-runtime-manifest.json"
     if (-not (Test-Path -LiteralPath $policyPath -PathType Leaf)) {
@@ -3086,15 +3038,7 @@ function Invoke-FrozenBackendRuntimeImportCheck {
         "Process"
     )
     try {
-        $process = Start-Process `
-            -FilePath $SidecarExe `
-            -ArgumentList @("--runtime-import-check") `
-            -WorkingDirectory $SidecarDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
+        $check = Invoke-HiddenProcess -FilePath $SidecarExe -Arguments @("--runtime-import-check") -WorkingDirectory $SidecarDir
     } finally {
         foreach ($name in $runtimeEnv) {
             [System.Environment]::SetEnvironmentVariable(
@@ -3105,10 +3049,8 @@ function Invoke-FrozenBackendRuntimeImportCheck {
         }
     }
 
-    if ($process.ExitCode -ne 0) {
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-        throw "Frozen backend runtime dependency check failed with exit code $($process.ExitCode). stdout: $stdout stderr: $stderr"
+    if ($check.ExitCode -ne 0) {
+        throw "Frozen backend runtime dependency check failed with exit code $($check.ExitCode). stdout: $($check.Stdout) stderr: $($check.Stderr)"
     }
 }
 
@@ -3279,27 +3221,9 @@ function Test-MediaToolExecutable {
         throw "$Name executable was not found: $Path"
     }
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-    $process = $null
-    try {
-        $process = Start-Process `
-            -FilePath $Path `
-            -ArgumentList $VersionArguments `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
-    } finally {
-        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($null -eq $process) {
-        throw "$Name executable validation did not start: $Path"
-    }
-    if ($process.ExitCode -ne 0) {
-        throw "$Name executable failed validation with exit code $($process.ExitCode): $Path"
+    $check = Invoke-HiddenProcess -FilePath $Path -Arguments $VersionArguments
+    if ($check.ExitCode -ne 0) {
+        throw "$Name executable failed validation with exit code $($check.ExitCode): $Path"
     }
 }
 
@@ -3310,33 +3234,12 @@ function Invoke-MediaToolText {
         [string]$Label
     )
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-    $process = $null
-    try {
-        $process = Start-Process `
-            -FilePath $Path `
-            -ArgumentList $Arguments `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
-
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-    } finally {
-        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+    $result = Invoke-HiddenProcess -FilePath $Path -Arguments $Arguments
+    if ($result.ExitCode -ne 0) {
+        throw "$Label validation failed with exit code $($result.ExitCode): $($result.Stderr)"
     }
 
-    if ($null -eq $process) {
-        throw "$Label validation did not start: $Path"
-    }
-    if ($process.ExitCode -ne 0) {
-        throw "$Label validation failed with exit code $($process.ExitCode): $stderr"
-    }
-
-    return "$stdout`n$stderr"
+    return "$($result.Stdout)`n$($result.Stderr)"
 }
 
 function Assert-MediaToolOutputContains {
@@ -3419,8 +3322,7 @@ function Invoke-ScriberFfmpegProfileManifest {
     param(
         [string]$FfmpegPath,
         [string]$FfprobePath,
-        [string]$OutputPath,
-        [bool]$DeterministicMetadata = $false
+        [string]$OutputPath
     )
 
     $validator = Join-Path $RepoRoot "scripts\ffmpeg\validate_ffmpeg_profile.py"
@@ -3439,9 +3341,6 @@ function Invoke-ScriberFfmpegProfileManifest {
     )
     if ($FfprobePath) {
         $validatorArgs += @("--ffprobe", $FfprobePath)
-    }
-    if ($DeterministicMetadata) {
-        $validatorArgs += "--deterministic-research-metadata"
     }
 
     & $PythonPath @validatorArgs
@@ -3512,8 +3411,7 @@ function Copy-MediaTools {
         $null = Invoke-ScriberFfmpegProfileManifest `
             -FfmpegPath $copiedFfmpeg `
             -FfprobePath $copiedFfprobe `
-            -OutputPath $profileManifestPath `
-            -DeterministicMetadata ([bool]$DeterministicResearchMetadata)
+            -OutputPath $profileManifestPath
         $copied += $profileManifestPath
     }
 
@@ -3801,11 +3699,10 @@ if ($UseProfileBFfmpeg -and -not $MediaToolsDir) {
             }
             $script:PreparedProfileBReport = $buildReport
             $script:PreparedProfileBMediaToolsDir = (Resolve-Path ([string]$buildReport.mediaToolsDir)).Path
+            Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe") -Name "Profile B ffmpeg"
+            Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffprobe.exe") -Name "Profile B ffprobe"
+            Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")
         }
-
-        Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe") -Name "Profile B ffmpeg"
-        Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffprobe.exe") -Name "Profile B ffprobe"
-        Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")
     }
     $preparedMediaTools = [ordered]@{
         ok = $true
@@ -3951,7 +3848,7 @@ if ($cacheEnabled) {
                 $mediaToolsCopied = @(Get-ChildItem -LiteralPath $toolsDir -File | Select-Object -ExpandProperty FullName)
             }
             $targetMetadata = Get-Content -LiteralPath (Join-Path $targetDir "sidecar-build-metadata.json") -Raw | ConvertFrom-Json
-            Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir -LogRoot $WorkRoot
+            Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir
             Invoke-ValidateBackendApplicationLayer `
                 -Root $RepoRoot `
                 -Python $PythonPath `
@@ -4272,10 +4169,7 @@ if (-not $cacheHit) {
             throw "PyInstaller completed but the frozen runtime executable was not found."
         }
         Invoke-TimedStep -Label "frozen-runtime-layer-check" -Command {
-            Invoke-FrozenBackendRuntimeLayerCheck `
-                -SidecarExe $builtRuntimeExe `
-                -SidecarDir $builtRuntimeDir `
-                -LogRoot $WorkRoot
+            Invoke-FrozenBackendRuntimeLayerCheck -SidecarExe $builtRuntimeExe -SidecarDir $builtRuntimeDir
         }
 
         Invoke-TimedStep -Label "backend-runtime-cache-save" -Command {
@@ -4327,10 +4221,7 @@ if (-not $cacheHit) {
         $cachedRuntimeExe = Join-Path $cachedRuntimeDir "scriber-backend"
     }
     Invoke-TimedStep -Label "frozen-runtime-cache-import-check" -Command {
-        Invoke-FrozenBackendRuntimeLayerCheck `
-            -SidecarExe $cachedRuntimeExe `
-            -SidecarDir $cachedRuntimeDir `
-            -LogRoot $WorkRoot
+        Invoke-FrozenBackendRuntimeLayerCheck -SidecarExe $cachedRuntimeExe -SidecarDir $cachedRuntimeDir
     }
     Invoke-TimedStep -Label "backend-runtime-stage" -Command {
         Copy-DirectoryContents `
@@ -4368,7 +4259,7 @@ Invoke-TimedStep -Label "backend-runtime-final-validation" -Command {
 }
 
 Invoke-TimedStep -Label "frozen-runtime-import-check" -Command {
-    Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir -LogRoot $WorkRoot
+    Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir
 }
 Invoke-TimedStep -Label "backend-application-post-import-validation" -Command {
     Invoke-ValidateBackendApplicationLayer `

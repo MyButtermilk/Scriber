@@ -4,14 +4,13 @@ import { cn } from "@/lib/utils";
 
 interface TransitionTextProps {
   value: string;
-  className?: string;
 }
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 }
 
-export function TransitionText({ value, className }: TransitionTextProps) {
+export function TransitionText({ value }: TransitionTextProps) {
   const [displayedValue, setDisplayedValue] = useState(value);
   const elementRef = useRef<HTMLSpanElement>(null);
   const pendingEntryRef = useRef(false);
@@ -59,7 +58,7 @@ export function TransitionText({ value, className }: TransitionTextProps) {
   }, [displayedValue]);
 
   return (
-    <span ref={elementRef} className={cn("t-text-swap", className)} aria-label={value}>
+    <span ref={elementRef} className="t-text-swap" aria-label={value}>
       {displayedValue}
     </span>
   );

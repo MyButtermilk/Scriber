@@ -54,7 +54,15 @@ _ECHO = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
 
 
 def _encoder(script=_ECHO, **options):
-    return CaptureTimeFfmpegEncoder([sys.executable, "-I", "-c", script], sample_rate=16000, channels=1, **options)
+    command = [sys.executable, "-I", "-S", "-c", script]
+    return CaptureTimeFfmpegEncoder(command, sample_rate=16000, channels=1, **options)
+
+
+def _impatient_encoder(script):
+    """For work that never ends by itself, so a wait below the product minimum proves the same."""
+    encoder = _encoder(script)
+    encoder._finish_timeout_seconds = 0.1
+    return encoder
 
 
 @pytest.mark.asyncio
@@ -129,7 +137,7 @@ async def test_failed_child_falls_back_to_the_authoritative_pcm(script):
 
 @pytest.mark.asyncio
 async def test_finish_timeout_stops_the_child():
-    encoder = _encoder("import time; time.sleep(60)", finish_timeout_seconds=1)
+    encoder = _impatient_encoder("import time; time.sleep(60)")
     assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
         await encoder.finish()
@@ -139,7 +147,7 @@ async def test_finish_timeout_stops_the_child():
 
 @pytest.mark.asyncio
 async def test_a_stalled_disk_never_holds_the_event_loop_after_the_timeout():
-    encoder = _encoder("import sys, time; print('x', flush=True); time.sleep(60)", finish_timeout_seconds=1)
+    encoder = _impatient_encoder("import sys, time; print('x', flush=True); time.sleep(60)")
     writing, release, closed = threading.Event(), threading.Event(), threading.Event()
 
     class StalledFile:
@@ -179,7 +187,7 @@ async def test_finish_timeout_includes_a_launch_that_hangs_and_reaps_the_late_ch
 
     popen = subprocess.Popen
     monkeypatch.setattr(capture_time_encoder.subprocess, "Popen", slow_launch)
-    encoder = _encoder("import time; time.sleep(60)", finish_timeout_seconds=1)
+    encoder = _impatient_encoder("import time; time.sleep(60)")
     assert encoder.offer(b"\0\0", sample_rate=16000, channels=1)
     with pytest.raises(CaptureTimeEncoderError, match="FinishTimeout"):
         await asyncio.wait_for(encoder.finish(), 5)

@@ -57,7 +57,6 @@ export interface SignGeometry {
   density: number;
   ribbons: Ribbon[];
   points: number;
-  columns: number;
 }
 
 function valueAt(profile: number | Profile, t: number): number {
@@ -78,14 +77,12 @@ export function signGeometry(sign: Sign, density = 1): SignGeometry {
   let geometry = sizes.get(density);
   if (!geometry) {
     let points = 0;
-    let columns = 0;
     const ribbons = sign.art.bands.map((band) => {
       const ribbon = buildRibbon(band, sign, points, density);
       points += ribbon.rows * ribbon.columns;
-      columns += ribbon.columns;
       return ribbon;
     });
-    geometry = { sign, density, ribbons, points, columns };
+    geometry = { sign, density, ribbons, points };
     sizes.set(density, geometry);
   }
   return geometry;

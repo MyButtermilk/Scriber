@@ -11,7 +11,6 @@ $scripts = @(
     'ffmpeg\restore_profile_b_release_artifact.ps1'
     'ci\prune_obsolete_release_caches.ps1'
     'build_tauri_backend_sidecar.ps1'
-    'measure_installer_research.ps1'
 )
 $failures = foreach ($scriptName in $scripts) {
     $path = Join-Path $root $scriptName

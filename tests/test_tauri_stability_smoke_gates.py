@@ -3,12 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+from script_cases import ScriptCase, run_script_cases
 
 from scripts.perf import runtime_attestation
 
@@ -47,7 +46,6 @@ def test_hotkey_refresh_is_serialized_and_partial_registration_is_settled() -> N
 
 def test_tray_creation_stays_off_synchronous_windows_dispatchers() -> None:
     lib = read_script("Frontend/src-tauri/src/lib.rs")
-    assert "async fn show_tray_panel(" in lib
     events = lib.split("fn request_tray_panel_from_event", 1)[1].split("fn show_tray_panel_for_app", 1)[0]
     assert "tauri::async_runtime::spawn_blocking" in events
     tray = lib.split("fn install_tray", 1)[1].split("fn show_tray_panel_for_app", 1)[0]
@@ -95,7 +93,6 @@ def test_desktop_stability_smoke_reports_idle_cpu_gate() -> None:
     script = read_script("scripts/smoke_tauri_desktop.ps1")
 
     assert "[double]$MaxIdleCpuPercent = 0" in script
-    assert "Get-ProcessTotalCpuSeconds" in script
     assert "combinedCpuMaxPercent = $combinedCpuMax" in script
     assert "combinedCpuAvgPercent = $combinedCpuAvg" in script
     assert "maxIdleCpuPercent =" in script
@@ -339,9 +336,7 @@ def test_sidecar_build_requires_and_validates_bundled_media_tools() -> None:
     assert "scripts\\prepare_gyan_ffmpeg_essentials.ps1" in sidecar
     assert "prepare-gyan-ffmpeg-essentials" in sidecar
     assert "$ValidateSlimMediaTools = $true" in sidecar
-    assert "$metadataPreparedMediaTools = $PreparedMediaTools" in sidecar
-    assert "preparedMediaTools = $metadataPreparedMediaTools" in sidecar
-    assert "[switch]$DeterministicResearchMetadata" in sidecar
+    assert "preparedMediaTools = $PreparedMediaTools" in sidecar
     assert 'Test-MediaToolExecutable -Path $copiedFfmpeg -Name "ffmpeg"' in sidecar
     assert 'Test-MediaToolExecutable -Path $copiedFfprobe -Name "ffprobe"' in sidecar
     assert "[switch]$ValidateSlimMediaTools" in sidecar
@@ -357,8 +352,7 @@ def test_sidecar_build_requires_and_validates_bundled_media_tools() -> None:
     assert "rust-diarization-sidecar-cache" in sidecar
     assert "sherpa-onnx-archive-cache" in sidecar
     assert "rust-diarization-sidecar-build" in sidecar
-    assert "$metadataRustDiarizationSidecarCopied = $RustDiarizationSidecarCopied" in sidecar
-    assert "rustDiarizationSidecarCopied = $metadataRustDiarizationSidecarCopied" in sidecar
+    assert "rustDiarizationSidecarCopied = $RustDiarizationSidecarCopied" in sidecar
     assert "function Copy-RustAudioSidecarToTauriRelease" in sidecar
     assert "cargo build --locked --release --bin scriber-audio-sidecar" in sidecar
     assert "--target-dir $cargoTargetDir" in sidecar
@@ -371,9 +365,17 @@ def test_sidecar_build_requires_and_validates_bundled_media_tools() -> None:
     assert '-Label "target-current"' in sidecar
     assert '"--meeting-only"' in sidecar
     assert 'foreach ($filter in @("adelay"' in sidecar
-    assert (
-        'Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")' in sidecar
-    )
+    # Validate either the cached tools or the new build. Repeating the probes
+    # after a successful cache hit starts eight extra processes on Windows.
+    cached, rebuild = sidecar.split("if (-not $script:PreparedProfileBMediaToolsDir) {", 1)
+    fresh = rebuild.split("\n        }", 1)[0]
+    for probe in (
+        'Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")',
+        'Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffprobe.exe")',
+        'Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")',
+    ):
+        assert probe in cached and probe in fresh
+        assert sidecar.count(probe) == 2
     assert "Ignoring stale or unusable Profile B build report" in sidecar
     assert "sidecarSha256 = Get-Sha256Hex -Path $cachedSidecarExe" in sidecar
     assert 'Get-ObjectPropertyValue -Object $rustAudio -Name "sha256"' in sidecar
@@ -1029,6 +1031,7 @@ def test_parallel_tauri_prepare_helper_keeps_compile_and_bundle_contracts_separa
 
 
 def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inputs(tmp_path: Path) -> None:
+    runs = []
     for bundle_mode in ("with-resources", "without-resources", "without-bundle"):
         case_root = tmp_path / bundle_mode
         frontend = case_root / "Frontend"
@@ -1057,34 +1060,27 @@ def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inpu
         fake_bin.mkdir()
         (fake_bin / "npm.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
         log_path = case_root / "build" / "tauri.log"
-        env = os.environ.copy()
-        env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
-
-        powershell = shutil.which("powershell") or shutil.which("pwsh")
-        assert powershell, "PowerShell is required for the Tauri compile-config regression test"
-        result = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(REPO_ROOT / "scripts" / "ci" / "prepare_tauri_app.ps1"),
-                "-Mode",
-                "BuildBinary",
-                "-RepoRoot",
-                str(case_root),
-                "-ConfigPath",
-                str(config_path),
-                "-TauriLogPath",
-                str(log_path),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-            env=env,
+        runs.append(
+            (
+                bundle_mode,
+                source,
+                config_path,
+                ScriptCase(
+                    REPO_ROOT / "scripts" / "ci" / "prepare_tauri_app.ps1",
+                    {
+                        "Mode": "BuildBinary",
+                        "RepoRoot": str(case_root),
+                        "ConfigPath": str(config_path),
+                        "TauriLogPath": str(log_path),
+                    },
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
+                ),
+            )
         )
-        assert result.returncode == 0, result.stderr
+
+    results = run_script_cases(tmp_path, [case for *_source, case in runs])
+    for (bundle_mode, source, config_path, _case), result in zip(runs, results, strict=True):
+        assert not result.failed, result.output
 
         compile_config = json.loads((config_path.parent / "tauri.compile-only.conf.json").read_text(encoding="utf-8"))
         assert compile_config["bundle"]["resources"] == []
@@ -1383,47 +1379,6 @@ def test_desktop_and_installer_smokes_can_persist_json_output_under_tmp() -> Non
     assert "desktopSmokeFailure = $desktopSmokeFailure" in installer
 
 
-def test_desktop_smoke_can_verify_os_global_hotkey_dispatch() -> None:
-    desktop = read_script("scripts/smoke_tauri_desktop.ps1")
-
-    assert "[switch]$VerifyGlobalHotkeyRegistration" in desktop
-    assert "[switch]$SimulateGlobalHotkey" in desktop
-    assert "[switch]$WaitForManualGlobalHotkey" in desktop
-    assert '[string]$GlobalHotkeySmokeHotkey = "ctrl+alt+shift+f12"' in desktop
-    assert '[string]$GlobalHotkeySmokeDefaultStt = ""' in desktop
-    assert "[switch]$GlobalHotkeySkipStopCleanup" in desktop
-    assert "[int]$GlobalHotkeyPreDispatchSettleSec = 0" in desktop
-    assert "Start-Sleep -Seconds $GlobalHotkeyPreDispatchSettleSec" in desktop
-    assert "function Test-GlobalHotkeyRegistration" in desktop
-    assert "function Invoke-GlobalHotkeyChord" in desktop
-    assert "function Test-SyntheticGlobalHotkeyDispatchSupport" in desktop
-    assert "ctrl+alt+shift+f24" in desktop
-    assert "Windows SendInput did not trigger a probe RegisterHotKey" in desktop
-    assert "function Test-GlobalHotkeyDispatch" in desktop
-    assert '[ValidateSet("synthetic", "manual")]' in desktop
-    assert 'Write-Warning "Manual global hotkey smoke: press' in desktop
-    assert "dispatchMethod = $DispatchMethod" in desktop
-    assert "function Wait-GlobalHotkeyUserReady" in desktop
-    assert "api/metrics/hot-path?limit=10&includeActive=1" in desktop
-    assert "hotkey_received_to_mic_ready_ms" in desktop
-    assert "hotkey_received_to_first_audio_frame_ms" in desktop
-    assert "userReady = $userReady" in desktop
-    assert "hotPathMetrics = if ($userReady)" in desktop
-    assert "Global hotkey registered: $Hotkey (toggle), post-processing: ctrl+shift+f, meeting: ctrl+shift+m" in desktop
-    assert '"SCRIBER_POST_PROCESSING_HOTKEY=ctrl+shift+f"' in desktop
-    assert '"SCRIBER_MEETING_HOTKEY=ctrl+shift+m"' in desktop
-    assert "SCRIBER_DEFAULT_STT=$effectiveDefaultStt" in desktop
-    assert (
-        'Assert-UnderRoot -Root (Join-Path $Root "tmp") -Path $RuntimeDataDir -Label "Global hotkey smoke DataDir"'
-        in desktop
-    )
-    assert "$env:SCRIBER_HOTKEY = $globalHotkeySmokeConfig.hotkey" in desktop
-    assert "$env:SCRIBER_DEFAULT_STT = $globalHotkeySmokeConfig.defaultStt" in desktop
-    assert "stopSkipped = $stopSkipped" in desktop
-    assert "$env:SCRIBER_HOTKEY = $oldScriberHotkey" in desktop
-    assert "globalHotkey = $globalHotkey" in desktop
-
-
 def test_installer_and_build_scripts_forward_global_hotkey_smoke() -> None:
     installer = read_script("scripts/smoke_windows_installer.ps1")
     build = read_script("scripts/build_windows.ps1")
@@ -1450,6 +1405,49 @@ def test_installer_and_build_scripts_forward_global_hotkey_smoke() -> None:
     assert '"-VerifyGlobalHotkeyRegistration"' in build
     assert '"-WaitForManualGlobalHotkey"' in build
     assert '"-GlobalHotkeySmokeHotkey", $InstallerGlobalHotkeySmokeHotkey' in build
+
+
+@pytest.mark.parametrize(
+    ("caller", "variable", "callee"),
+    [
+        ("build_windows", "installerSmokeArgs", "smoke_windows_installer"),
+        ("smoke_windows_installer", "smokeArgs", "smoke_tauri_desktop"),
+        ("build_windows", "sidecarArgs", "build_tauri_backend_sidecar"),
+    ],
+)
+def test_forwarded_script_arguments_are_declared_by_the_called_script(caller: str, variable: str, callee: str) -> None:
+    def code(name: str) -> str:
+        text = re.sub(r"<#.*?#>", "", read_script(f"scripts/{name}.ps1"), flags=re.DOTALL)
+        return re.sub(r"(?m)^\s*#.*$", "", text)
+
+    # A nested array ends at a parenthesis on its own line, a short one on its line.
+    assignments = re.findall(
+        rf"\${variable}\s*\+?=\s*(@\(\s*\n.*?^\s*\)|[^\n]+)", code(caller), flags=re.DOTALL | re.MULTILINE
+    )
+    # PowerShell itself reads the options before -File.
+    forwarded = set(re.findall(r'"-([A-Za-z]\w*)"', "\n".join(assignments))) - {"NoProfile", "ExecutionPolicy", "File"}
+    header = re.search(r"\bparam\((.*?)^\)", code(callee), flags=re.DOTALL | re.MULTILINE)
+    assert header is not None
+    accepted = set(re.findall(r"^\s*(?:\[[^\n]*\]\s*)?\$(\w+)", header.group(1), flags=re.MULTILINE))
+
+    assert len(forwarded) >= 20, forwarded
+    assert forwarded <= accepted, f"{callee}.ps1 does not accept {sorted(forwarded - accepted)}"
+
+
+def test_fast_local_installer_defaults_give_way_to_explicit_parameters() -> None:
+    build = read_script("scripts/build_windows.ps1")
+    block = build.split("\nif ($FastLocalInstaller) {\n", 1)[1].split("\n}\n", 1)[0]
+
+    assert "if (-not $NsisCompression) {" in block
+    assert '$NsisCompression = "none"' in block
+    # An uncompressed installer cannot meet the limit for compressed ones.
+    assert 'if ($NsisCompression -eq "none" -and -not $PSBoundParameters.ContainsKey("MaxInstallerSizeMB")) {' in block
+    assert "$MaxInstallerSizeMB = 0" in block
+    assert '-not $PSBoundParameters.ContainsKey("ParallelizeIndependentBuilds")) {' in block
+    assert "$ParallelizeIndependentBuilds = $true" in block
+    # Releases choose both themselves.
+    assert "$ParallelizeIndependentBuilds = $true" not in build.replace(block, "")
+    assert '$NsisCompression = "none"' not in build.replace(block, "")
 
 
 def test_desktop_installer_and_build_scripts_support_bundle_gate() -> None:

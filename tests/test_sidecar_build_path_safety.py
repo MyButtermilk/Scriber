@@ -1,22 +1,14 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, run_script_cases
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "build_tauri_backend_sidecar.ps1"
-
-
-def _powershell() -> str:
-    executable = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-    if not executable:
-        pytest.skip("PowerShell is not available on this host")
-    return executable
 
 
 def _minimal_repo(root: Path) -> None:
@@ -25,55 +17,31 @@ def _minimal_repo(root: Path) -> None:
     contract.write_text("RUNTIME_CONTRACT_REVISION = 4\n", encoding="utf-8")
 
 
-def _run_sidecar(repo: Path, dist_root: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            _powershell(),
-            "-NoProfile",
-            "-File",
-            str(SCRIPT),
-            "-RepoRoot",
-            str(repo),
-            "-PythonPath",
-            sys.executable,
-            "-DistRoot",
-            str(dist_root),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-
 @pytest.mark.skipif(os.name != "nt", reason="Windows sidecar build path semantics")
-def test_sidecar_rejects_a_repo_prefix_sibling(tmp_path: Path) -> None:
+def test_sidecar_rejects_unsafe_output_roots_before_writing(tmp_path: Path) -> None:
+    import _winapi
+
     repo = tmp_path / "Scriber"
-    escape = tmp_path / "Scriber-escape"
-    repo.mkdir()
-    _minimal_repo(repo)
-
-    completed = _run_sidecar(repo, escape / "dist")
-
-    assert completed.returncode != 0
-    assert "DistRoot" in (completed.stdout + completed.stderr)
-    assert not escape.exists()
-
-
-@pytest.mark.skipif(os.name != "nt", reason="Windows reparse-point behavior")
-def test_sidecar_rejects_a_reparse_ancestor_before_writing(tmp_path: Path, create_directory_link) -> None:
-    repo = tmp_path / "Scriber"
+    sibling = tmp_path / "Scriber-escape"
     external = tmp_path / "external"
     repo.mkdir()
     external.mkdir()
     _minimal_repo(repo)
-    create_directory_link(repo / "build-link", external)
+    _winapi.CreateJunction(str(external), str(repo / "build-link"))
 
-    completed = _run_sidecar(repo, repo / "build-link" / "dist")
+    prefix_sibling, reparse_ancestor = run_script_cases(
+        tmp_path,
+        [
+            ScriptCase(SCRIPT, {"RepoRoot": str(repo), "PythonPath": sys.executable, "DistRoot": str(root / "dist")})
+            for root in (sibling, repo / "build-link")
+        ],
+    )
 
-    assert completed.returncode != 0
-    assert "reparse point" in (completed.stdout + completed.stderr).lower()
+    assert prefix_sibling.failed
+    assert "DistRoot" in prefix_sibling.output
+    assert not sibling.exists()
+    assert reparse_ancestor.failed
+    assert "reparse point" in reparse_ancestor.output.lower()
     assert not (external / "dist").exists()
 
 

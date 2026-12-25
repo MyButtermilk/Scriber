@@ -1,5 +1,5 @@
 """
-OnnxLocalSTTService: Pipecat-compatible STT service using local ONNX models.
+OnnxLocalBufferedSTTService: Pipecat-compatible STT service using local ONNX models.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings, is_given
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
-from pipecat.services.stt_service import SegmentedSTTService, STTService
+from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 
@@ -63,7 +63,7 @@ def _language_to_code(language: Language | str | None) -> str:
 
 
 class _OnnxRecognition(STTService):
-    """Recognition shared by Pipecat's segmented and manual-buffered services."""
+    """Recognition for the manual-buffered service."""
 
     _channels = 1
 
@@ -92,10 +92,6 @@ class _OnnxRecognition(STTService):
         self._quantization = quantization or cohere.default_quantization(model_name)
         logger.info("{} initialized (model={}, quantization={})", type(self).__name__, model_name, self._quantization)
 
-    @property
-    def _local_settings(self) -> dict[str, str]:
-        return {"model": self._model_name, "language": self._language, "quantization": self._quantization}
-
     async def set_language(self, language: Language | str | None):
         self._language = _language_to_code(language)
 
@@ -121,10 +117,6 @@ class _OnnxRecognition(STTService):
         except Exception as exc:
             logger.error("{} error: {}", type(self).__name__, exc)
             yield ErrorFrame(error=f"onnx_local error: {exc}")
-
-
-class OnnxLocalSTTService(_OnnxRecognition, SegmentedSTTService):
-    """Let Pipecat segment speech before local recognition."""
 
 
 class OnnxLocalBufferedSTTService(_OnnxRecognition):

@@ -12,10 +12,8 @@ from uuid import uuid4
 
 from src.data.transcript_artifact_attempts import _TranscriptArtifactAttemptsMixin
 from src.data.transcript_artifact_models import (
-    ALLOWED_ATTEMPT_TRANSITIONS as ALLOWED_ATTEMPT_TRANSITIONS,
     CANONICAL_SEGMENTS_FTS_SCHEMA_KEY as CANONICAL_SEGMENTS_FTS_SCHEMA_KEY,
     CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION as CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION,
-    TERMINAL_ATTEMPT_STATES as TERMINAL_ATTEMPT_STATES,
     AlignmentQuality as AlignmentQuality,
     ArtifactConflict as ArtifactConflict,
     ArtifactInputDraft as ArtifactInputDraft,
@@ -27,39 +25,28 @@ from src.data.transcript_artifact_models import (
     CanonicalHead as CanonicalHead,
     CanonicalSegment as CanonicalSegment,
     CanonicalSegmentDraft as CanonicalSegmentDraft,
-    InvalidAttemptTransition as InvalidAttemptTransition,
-    NormalizedStageResult as NormalizedStageResult,
     RecoveryBundle as RecoveryBundle,
-    RouteSnapshot as RouteSnapshot,
     RouteSnapshotDraft as RouteSnapshotDraft,
     SourceAsset as SourceAsset,
     SourceAssetState as SourceAssetState,
     StageUnit as StageUnit,
-    TrackDerivationResult as TrackDerivationResult,
     TrackRecoveryBundle as TrackRecoveryBundle,
     TrackStageResult as TrackStageResult,
-    TranscriptArtifactStoreError as TranscriptArtifactStoreError,
     UnsafeSnapshotValue as UnsafeSnapshotValue,
     _alignment_quality as _alignment_quality,
-    _attempt_state as _attempt_state,
     _canonical_json as _canonical_json,
-    _json_array as _json_array,
     _json_object as _json_object,
-    _key_is_sensitive as _key_is_sensitive,
-    _normalize_text as _normalize_text,
     _now as _now,
     _now_iso as _now_iso,
-    _parse_iso as _parse_iso,
     _positive_duration_label as _positive_duration_label,
     _relative_runtime_path as _relative_runtime_path,
     _require_sha256 as _require_sha256,
     _safe_scalar as _safe_scalar,
     _sha256_text as _sha256_text,
-    _snake_key as _snake_key,
     _speaker_key as _speaker_key,
     _validate_safe_persisted_json as _validate_safe_persisted_json,
 )
-from src.data.transcript_index import sync_fts_row, transcript_fts_query, transcript_preview
+from src.data.transcript_index import sync_fts_row, transcript_preview
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
 from src.summary_html import summary_visible_text
@@ -737,49 +724,6 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
         except Exception:
             conn.rollback()
             raise
-
-    def search_canonical_segments(
-        self,
-        transcript_id: str,
-        query: str,
-        *,
-        artifact_id: str = "",
-        limit: int = 50,
-    ) -> tuple[CanonicalSegment, ...]:
-        """Search one transcript artifact while preserving stable segment ids."""
-        transcript_id = _safe_scalar(transcript_id, field_name="transcript_id")
-        expression = transcript_fts_query(query, max_terms=12)
-        if not expression or limit <= 0:
-            return ()
-        limit = min(int(limit), 200)
-        conn = self._connect()
-        selected_artifact_id = str(artifact_id or "").strip()
-        if selected_artifact_id:
-            belongs = conn.execute(
-                "SELECT 1 FROM canonical_transcript_artifacts WHERE id = ? AND transcript_id = ?",
-                (selected_artifact_id, transcript_id),
-            ).fetchone()
-            if belongs is None:
-                return ()
-        else:
-            head = self.get_head(transcript_id)
-            if head is None:
-                return ()
-            selected_artifact_id = head.artifact_id
-        rows = conn.execute(
-            """
-            SELECT s.*
-            FROM canonical_transcript_segments_fts f
-            JOIN canonical_transcript_segments s
-              ON s.artifact_id = f.artifact_id AND s.segment_id = f.segment_id
-            WHERE canonical_transcript_segments_fts MATCH ?
-              AND s.artifact_id = ?
-            ORDER BY bm25(canonical_transcript_segments_fts), s.order_index
-            LIMIT ?
-            """,
-            (expression, selected_artifact_id, limit),
-        ).fetchall()
-        return tuple(self._segment_from_row(row) for row in rows)
 
     def commit_canonical_artifact(
         self,

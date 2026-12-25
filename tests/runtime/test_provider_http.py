@@ -244,7 +244,7 @@ async def test_provider_http_never_returns_session_from_another_loop() -> None:
 
 
 async def _post_after_recording(monkeypatch, *, keep_warm: bool) -> tuple[ProviderHttpTransport, list[str]]:
-    """Record for three keep-alive periods, then send the audio request."""
+    """Record for longer than the keep-alive, then send the audio request."""
     monkeypatch.setattr(provider_http, "_keepalive_seconds_setting", lambda: 0.4)
     runner, url = await _start_server()
     transport = ProviderHttpTransport()
@@ -268,7 +268,8 @@ async def _post_after_recording(monkeypatch, *, keep_warm: bool) -> tuple[Provid
             if keep_warm
             else None
         )
-        await asyncio.sleep(1.2)
+        # One expired period is enough to show that the pool drops an idle socket.
+        await asyncio.sleep(1.2 if keep_warm else 0.6)
         recording.set_result(None)
         if keeper is not None:
             await asyncio.wait_for(keeper, 1)

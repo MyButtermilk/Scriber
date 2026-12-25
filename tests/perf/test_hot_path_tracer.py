@@ -57,7 +57,7 @@ def test_hot_path_tracer_binds_privacy_safe_tauri_callback_marker():
     }
     tracer = HotPathTracer("s-tauri", clock_ns=lambda: 1_125_000_000)
 
-    tracer.bind_tauri_hotkey_received(
+    tracer.bind_tauri_activation_received(
         {
             **marker,
             "token": "private-token-sentinel",
@@ -97,7 +97,7 @@ def test_hot_path_tracer_exposes_canonical_kpis_without_removing_legacy_pairs():
     tracer.mark("legacy_marker", timestamp_ns=1_650_000_000)
     tracer.mark("final_text_observed", timestamp_ns=1_700_000_000)
 
-    kpis = tracer.canonical_kpis(authoritative_fixture_duration_ms=350.0)
+    kpis = tracer.canonical_kpis()
 
     assert kpis == {
         "activation_received_to_final_text_observed_ms": 700.0,
@@ -105,14 +105,8 @@ def test_hot_path_tracer_exposes_canonical_kpis_without_removing_legacy_pairs():
         "stop_requested_to_final_text_observed_ms": 300.0,
         "stop_requested_to_provider_final_received_ms": 200.0,
         "provider_final_received_to_final_text_observed_ms": 100.0,
-        "non_speech_overhead_ms": 350.0,
     }
     assert tracer.report()["legacy_marker_to_final_text_observed_ms"] == 50.0
-    assert "non_speech_overhead_ms" not in tracer.canonical_kpis(authoritative_fixture_duration_ms=float("inf"))
-    assert "hotkey_received" in tracer.missing_canonical_markers()
-    assert "paste_requested" in tracer.missing_canonical_markers()
-    assert "activation_received" not in tracer.missing_canonical_markers()
-    assert "final_text_observed" not in tracer.missing_canonical_markers()
 
 
 def test_hot_path_snapshot_uses_activation_reference_for_button_path():

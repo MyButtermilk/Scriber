@@ -20,7 +20,6 @@ import { invalidatePodcastLibrary } from "@/lib/podcast-progress";
 import { isPodcastIdentifier } from "@/lib/podcast-types";
 import { podcastStart, usePodcastBookmark } from "@/hooks/use-podcast-bookmark";
 import { usePodcastFeedback } from "@/hooks/use-podcast-feedback";
-import "@/styles/podcast-reader-link.css";
 
 function withProgress(source: PodcastSource, change: EpisodeProgress): PodcastSource {
   const stamp = new Date().toISOString();

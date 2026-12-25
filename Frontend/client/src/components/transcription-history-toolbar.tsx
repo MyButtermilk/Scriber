@@ -4,7 +4,6 @@ import { LayoutGrid, LayoutList } from "lucide-react";
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
 import type { TranscriptHistoryViewMode } from "@/hooks/use-transcript-history-panel-state";
@@ -22,7 +21,6 @@ interface TranscriptionHistoryToolbarProps {
   clearSearchLabel: string;
   viewMode: TranscriptHistoryViewMode;
   onViewModeChange: (value: TranscriptHistoryViewMode) => void;
-  className?: string;
 }
 
 export function TranscriptionHistoryToolbar({
@@ -37,13 +35,12 @@ export function TranscriptionHistoryToolbar({
   clearSearchLabel,
   viewMode,
   onViewModeChange,
-  className,
 }: TranscriptionHistoryToolbarProps) {
   const { formatNumber, t } = useI18n();
   if (!showControls) return <SectionHeading title={title} />;
   const formattedTotal = total === undefined ? undefined : formatNumber(total);
   return (
-    <header className={cn("transcription-history-toolbar", className)}>
+    <header className="transcription-history-toolbar">
       <SectionHeading
         title={title}
         count={formattedTotal}

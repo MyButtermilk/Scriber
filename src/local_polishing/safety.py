@@ -9,34 +9,21 @@ from collections.abc import Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
 from operator import attrgetter
-from pathlib import Path
 
-from src.local_polishing.safety_anchors import (  # noqa: F401
-    _ACOUSTIC_FILLER_WORDS,
+from src.local_polishing.safety_anchors import (
     _AMOUNT,
-    _CLAUSE_BREAK,
     _CRITICAL_LITERAL,
-    _DIGIT_LIST_ITEM,
-    _ECLI_REFERENCE,
-    _FILLER_WORDS,
     _FORMAT_COMMAND_COPULAS,
     _FORMAT_COMMAND_LINE_GUARDS,
     _FORMAT_COMMAND_NOUN_GUARDS,
-    _GERMAN_CARDINALS,
-    _GERMAN_MONTHS,
-    _GERMAN_ORDINALS,
     _GRAMMAR_INSERTION_WORDS,
     _INLINE_TAGS,
     _LEGAL_REFERENCE,
-    _LEGAL_REFERENCE_PART,
-    _LEGAL_REFERENCE_PREFIX,
     _MARKER,
     _MODALITY,
     _NAME_ROLES,
     _NORM,
     _NUMBER,
-    _NUMERIC_OR_WORD,
-    _PAUSED_FILLER_SEQUENCES,
     _PLAIN_BOILERPLATE,
     _PLAIN_BRACKET_LABEL,
     _PLAIN_CONTROL_MARKUP,
@@ -50,46 +37,30 @@ from src.local_polishing.safety_anchors import (  # noqa: F401
     _SPELLED_INITIALISM,
     _SPOKEN_COURT_ROMAN,
     _SPOKEN_INLINE_FORMAT_COMMAND,
-    _SPOKEN_LEGAL_REFERENCE_PREFIX,
     _SPOKEN_LINE_BREAK_COMMAND,
-    _SPOKEN_LIST_ITEM,
     _SPOKEN_LIST_ITEM_VALUES,
     _SPOKEN_NAME_ROLES,
     _SPOKEN_TERMINAL_FORMAT_COMMAND,
     _STANDARD_UST_ID,
     _TAG,
     _TEXT_TAGS,
-    _UNIT,
-    _UNIT_CANONICAL,
     _UNIT_WORDS,
     _WORD,
-    _YEAR_CONTEXT_CONNECTORS,
-    _YEAR_CONTEXT_WORDS,
     ProtectedTranscript,
     SafetyError,
     _BoundSemanticAnchor,
     _break_between,
     _clause_breaks,
-    _compose_german_number_run,
-    _digit_kind,
-    _digit_list_item_ranges,
-    _digit_values,
     _explicit_filler_ranges,
     _FormatCommandAnchor,
     _german_number_value,
-    _german_ordinal_value,
     _has_clause_break,
-    _has_explicit_year_context,
     _integer_components,
     _legal_reference_anchors,
-    _legal_reference_mentions,
     _legal_reference_ranges,
-    _LegalReferenceMention,
     _LexicalMention,
     _list_item_anchors,
     _literal_number_format_bindings,
-    _literal_zero_signature,
-    _next_legal_number,
     _normalize_word,
     _NumberMention,
     _render_unambiguous_spoken_legal_references,
@@ -102,7 +73,6 @@ from src.local_polishing.safety_anchors import (  # noqa: F401
     _Spans,
     _unit_anchors,
     _unit_mentions,
-    _UnitMention,
     _valid_date_values,
     _valid_time_values,
     _without_explicit_fillers,
@@ -989,14 +959,6 @@ def parse_policy_markers_bytes(raw: bytes) -> tuple[str, ...]:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SafetyError("invalid_protection_policy") from error
     return _validate_policy_markers_value(value)
-
-
-def load_policy_markers(path: Path) -> tuple[str, ...]:
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise SafetyError("invalid_protection_policy") from error
-    return parse_policy_markers_bytes(raw)
 
 
 def _validate_policy_markers_value(value: object) -> tuple[str, ...]:

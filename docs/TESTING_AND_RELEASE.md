@@ -138,8 +138,8 @@ scripts\project-python.cmd -m ruff format --check src tests scripts
 scripts\project-python.cmd -m mypy src\api src\core src\runtime src\data
 ```
 
-The local suite launcher also runs the full Python checks in the Windows build,
-installer-size packet and meeting evidence scripts. With pytest-xdist installed
+The local suite launcher also runs the full Python checks in the Windows build
+and meeting evidence scripts. With pytest-xdist installed
 it uses `-n 4 --dist loadfile` for the whole suite or at least four paths.
 Use `--serial` to opt out. Smaller selections, explicitly enabled Windows
 hardware probes and environments without xdist default to a single process.
@@ -147,6 +147,22 @@ The launcher respects custom `PYTEST_ADDOPTS` except when serial execution
 is requested or a hardware probe is enabled. For individual tests and
 other pytest options use `scripts\project-python.cmd -m pytest <path>`.
 CI specifies its own worker count. Worker processes never invoke the launcher.
+
+The four Python jobs assign whole files using the weights in
+`scripts/ci/shard_pytest_suite.py`. Each job lists the files without importing
+the entire suite. The real-repository test in `tests/test_shard_pytest_suite.py`
+compares that list with pytest collection. Keep this check when changing test
+discovery. To run it independently, use
+`scripts\project-python.cmd -m scripts.ci.shard_pytest_suite --shard-index 1 --shard-count 4 --verify-only`.
+
+On 2026-12-25, three local comparisons with `df25226e` timed each job from
+launch through exit, one job at a time with four workers. The longest of four
+jobs took 161, 104 and 130 seconds before cleanup and 88, 68 and 81 seconds
+afterwards. Each partition covered the same 6,330 cases as the updated full
+suite, including 22 skips, with no duplicates. The original suite had 6,548
+cases, including 166 for the retired installer study. These runs include
+test discovery but exclude runner setup, the separate host-profile smoke and
+other GitHub jobs. Machine load varied substantially.
 
 For a new project environment use the official Windows x64 CPython 3.15.3
 installer and run these commands at the repository root.
@@ -344,8 +360,8 @@ signal-event injection to exercise forwarding and actual child termination.
 Those Windows controls do not establish console Ctrl+C delivery or handling
 of an uncatchable forced termination of the wrapper.
 
-Vitest 4.1.10 schedules VM-pool files individually only with two or more workers;
-a single worker batches files into one shared context. `vitest.setup.ts`
+Run the Vitest VM pool with at least two workers. A single worker batches
+files into one shared context. `vitest.setup.ts`
 therefore rejects reuse of a test file's global context. For serial debugging,
 select the ordinary `threads` pool explicitly; it retains per-file isolation
 with one worker:
@@ -843,7 +859,7 @@ scripts\project-python.cmd scripts\smoke_diarization_worker_resource.py `
   `pipecat.utils.types`, no local `pyloudnorm`); revision 5 replaced Pipecat's deprecated task/runner aliases
   with the canonical `pipecat.pipeline.worker` and `pipecat.workers.runner`
   modules and includes the `audioop-lts` PCM RMS runtime, while preserving the
-  revision-4 bounded installer-research YouTube holdout probe and revision-3
+  revision-4 bounded YouTube holdout probe and revision-3
   `pipecat.transports.base_input` boundary.
 - Runtime contract revision 11 adds the pinned `truststore` package for Podcast
   HTTPS. Both source and frozen import gates reject a missing package; the
@@ -1157,8 +1173,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1 `
 ```
 
 `-FastLocalInstaller` enables Profile B media tools, sidecar cache reuse,
-runtime dependency footprint checks, and local `lzma` NSIS compression by
-default. Build metadata records the effective compression and marks these
+runtime dependency footprint checks, `-ParallelizeIndependentBuilds` and an
+uncompressed installer by default. `-ParallelizeIndependentBuilds:$false`
+builds one step after the other.
+Without compression the installer-size limit is off unless `-MaxInstallerSizeMB`
+is passed. Build metadata records the effective compression and marks these
 artifacts as `devOnly=true`. Explicit `-NsisCompression zlib`, `bzip2`, `lzma`,
 or `none` remains available for installer builds; GitHub signed tag releases
 may set the `SCRIBER_NSIS_COMPRESSION` repository variable when a measured
@@ -1750,9 +1769,9 @@ them. Caption coverage must verify manual caption priority over automatic
 tracks, original-language preference, markup removal, audio fallback, and the
 no-audio/no-provider fast path.
 
-The focused non-protected product gate runs all six public YouTube route
-families through the candidate's frozen backend without changing the immutable
-installer-size comparison inputs:
+The focused product gate runs all six public YouTube route families through the
+candidate's frozen backend. Its cases come from
+`scripts/perf/profiles/installer-size/youtube-holdouts.json`:
 
 ```powershell
 scripts\project-python.cmd scripts\smoke_quickjs_youtube_runtime.py `
@@ -1763,8 +1782,7 @@ scripts\project-python.cmd scripts\smoke_quickjs_youtube_runtime.py `
 
 It requires a cold sequential probe, exact wrapper/engine/manifest identities,
 bounded output and deadlines, process-tree cleanup, and input immutability. Its
-evidence is intentionally redacted and is a product smoke, not a replacement
-for the protected paired AutoResearch validator.
+evidence is intentionally redacted.
 
 The standard QuickJS runtime builder downloads the exact wrapper recorded in
 `packaging/quickjs-youtube-runtime-lock-v1.json` from the dedicated

@@ -1,7 +1,6 @@
 import type { Ref } from "react";
 import { AlertCircle, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
 interface QueryErrorStateProps {
@@ -9,7 +8,6 @@ interface QueryErrorStateProps {
   title?: string;
   description?: string;
   onRetry?: () => void;
-  className?: string;
 }
 
 export function QueryErrorState({
@@ -17,11 +15,10 @@ export function QueryErrorState({
   title = "Could not load data",
   description = "Please check your connection and try again.",
   onRetry,
-  className,
 }: QueryErrorStateProps) {
   const { t } = useI18n();
   return (
-    <div ref={ref} role="alert" className={cn("query-error", className)}>
+    <div ref={ref} role="alert" className="query-error">
       <AlertCircle aria-hidden="true" />
       <div>
         <h3>{t(title)}</h3>

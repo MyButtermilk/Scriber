@@ -15,7 +15,7 @@ use super::{
     resolve_session_token, shell_ipc, shell_ipc_env_pairs, shortcut_id_for_hotkey,
     should_attach_benchmark_hotkey_marker, should_hide_window_instead_of_closing,
     should_refresh_hotkey_after_backend_ready, should_show_initializing_overlay_for_hotkey,
-    should_show_window_for_tray_click, should_wait_for_hotkey_backend, split_http_response,
+    should_show_tray_panel_for_click, should_wait_for_hotkey_backend, split_http_response,
     tray_icon_image, tray_icon_kind, tray_icon_size_for_scale_factor, tray_tooltip,
     wait_for_child_exit, youtube_deep_link_request_from_args, youtube_import_navigation_path,
     BackendAccess, BackendCommandSpec, BackendManager, BackendStatus, BackendStatusChangeTracker,
@@ -83,12 +83,11 @@ fn backend_launch_waits_for_setup_without_probing_or_spawning() {
     }
 
     assert!(!manager.is_configured());
-    for status in [manager.ensure_started(), manager.status()] {
-        assert!(!status.ready);
-        assert!(!status.running);
-        assert!(!status.managed);
-        assert!(status.message.contains("waiting for desktop setup"));
-    }
+    let status = manager.ensure_started();
+    assert!(!status.ready);
+    assert!(!status.running);
+    assert!(!status.managed);
+    assert!(status.message.contains("waiting for desktop setup"));
     assert!(manager.restart().is_err());
     {
         let mut state = super::lock_unpoisoned(&manager.state);
@@ -288,7 +287,6 @@ fn backend_termination_runs_outside_the_state_lock_without_duplicate_spawn() {
         super::status_from_state(&state, true)
     });
     let concurrent = [
-        assert_prompt("status()", || manager.status()),
         assert_prompt("ensure_started()", || manager.ensure_started()),
         assert_prompt("restart()", || {
             manager.restart().expect("coalesced restart")
@@ -2473,16 +2471,16 @@ fn tray_clipboard_rejects_a_missing_owner_without_touching_the_clipboard() {
 
 #[test]
 fn tray_click_opens_custom_panel() {
-    assert!(should_show_window_for_tray_click(
+    assert!(should_show_tray_panel_for_click(
         MouseButton::Left,
         Some(MouseButtonState::Up)
     ));
-    assert!(should_show_window_for_tray_click(MouseButton::Left, None));
-    assert!(!should_show_window_for_tray_click(
+    assert!(should_show_tray_panel_for_click(MouseButton::Left, None));
+    assert!(!should_show_tray_panel_for_click(
         MouseButton::Left,
         Some(MouseButtonState::Down)
     ));
-    assert!(should_show_window_for_tray_click(
+    assert!(should_show_tray_panel_for_click(
         MouseButton::Right,
         Some(MouseButtonState::Up)
     ));
@@ -2683,31 +2681,6 @@ fn tray_status_skips_unchanged_updates_but_preserves_each_public_transition() {
     assert_eq!(status.recording_mode, "meeting");
     assert_eq!(status.update_version.as_deref(), Some("1.2.3"));
     assert_eq!(status.update_message, "Installing");
-}
-
-#[test]
-fn tray_panel_fits_the_scaled_monitor_work_area() {
-    for scale in [1.0, 1.25, 1.5, 2.0] {
-        let width = 1920.0 / scale;
-        let height = 1040.0 / scale;
-        let (panel_width, panel_height) = super::tray_panel_size_for_work_area(width, height);
-        let (x, y) = super::tray_panel_position_for_work_area(
-            -width,
-            0.0,
-            width,
-            height,
-            panel_width,
-            panel_height,
-            super::TRAY_PANEL_MARGIN,
-        );
-        assert!(x >= -width);
-        assert!(y >= 0.0);
-        assert!(x + panel_width <= 0.0);
-        assert!(y + panel_height <= height);
-        assert!(panel_width <= super::TRAY_PANEL_WIDTH);
-        assert!(panel_height <= super::TRAY_PANEL_HEIGHT);
-    }
-    assert_eq!(super::tray_panel_size_for_work_area(0.0, 0.0), (1.0, 1.0));
 }
 
 #[test]

@@ -19,7 +19,7 @@ import { apiUrl } from "@/lib/backend";
 import { meetingsSign } from "@/signs/catalog";
 import { SoundSign } from "@/signs/SoundSign";
 import { MeetingTitle } from "./MeetingTitle";
-import { meetingExportFolderName } from "@/lib/meeting-export";
+import { meetingExportFolderName } from "@/lib/meeting-export-utils";
 import { localizeMeetingErrorMessage } from "@/lib/meeting-error-message";
 import { TranscriptionDiarizationNotice } from "@/components/transcription-diarization-notice";
 import { Button } from "@/components/ui/button";

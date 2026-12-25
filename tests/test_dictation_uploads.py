@@ -150,7 +150,7 @@ async def test_a_dictation_is_encoded_while_the_user_speaks(monkeypatch, candida
         "not_mp3": "import sys; open(sys.argv[1], 'wb').write(b'RIFF' + sys.stdin.buffer.read())",
     }.get(candidate, _FAKE_MP3)
     monkeypatch.setattr(buffered_stt, "find_media_tool", lambda _n: None if candidate == "no_ffmpeg" else "ffmpeg")
-    monkeypatch.setattr(buffered_stt, "mp3_capture_args", lambda *_a, **_k: [sys.executable, "-I", "-c", script])
+    monkeypatch.setattr(buffered_stt, "mp3_capture_args", lambda *_a, **_k: [sys.executable, "-I", "-S", "-c", script])
     after_stop = []
 
     @contextlib.asynccontextmanager
@@ -208,7 +208,9 @@ class _BrokenFile:
 @pytest.mark.parametrize("problem", ["seek", "read", "close", "launch hangs"])
 async def test_a_local_problem_with_the_early_upload_never_costs_the_text(monkeypatch, problem):
     monkeypatch.setattr(buffered_stt, "find_media_tool", lambda _name: "ffmpeg")
-    monkeypatch.setattr(buffered_stt, "mp3_capture_args", lambda *_a, **_k: [sys.executable, "-I", "-c", _FAKE_MP3])
+    monkeypatch.setattr(
+        buffered_stt, "mp3_capture_args", lambda *_a, **_k: [sys.executable, "-I", "-S", "-c", _FAKE_MP3]
+    )
     release = threading.Event()
     if problem == "launch hangs":
         monkeypatch.setattr(capture_time_encoder, "_FINISH_TIMEOUT_SECONDS", 1.0)
@@ -274,7 +276,7 @@ async def test_shutdown_still_asks_the_provider_to_delete_the_recording():
 @pytest.mark.parametrize("problem", ["exception", "overload"])
 async def test_a_recording_with_a_gap_is_never_uploaded(monkeypatch, problem):
     upload = capture_time_encoder.CaptureTimeUpload(
-        "test", lambda *_a: [sys.executable, "-I", "-c", _FAKE_MP3], suffix=".mp3"
+        "test", lambda *_a: [sys.executable, "-I", "-S", "-c", _FAKE_MP3], suffix=".mp3"
     )
     upload.offer(b"\1\0" * 100, sample_rate=16_000, channels=1)
     encoder = upload._encoder

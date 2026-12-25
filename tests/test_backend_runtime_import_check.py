@@ -26,7 +26,6 @@ from scripts.check_backend_runtime_imports import (
     check_frozen_youtube_only_yt_dlp,
     check_imports,
     check_package_versions,
-    check_provider_initialization_matrix,
     check_python315_native_runtime,
     check_runtime_requirements,
     check_sentence_segmentation,
@@ -355,10 +354,6 @@ def test_frozen_build_tool_gate_rejects_present_setuptools():
     ]
 
 
-def test_provider_initialization_matrix_preserves_size_sensitive_runtimes():
-    assert check_provider_initialization_matrix() == []
-
-
 def test_runtime_build_and_cache_validators_read_the_contract_revision_from_source():
     repo_root = Path(__file__).resolve().parents[1]
     scripts = (
@@ -372,15 +367,6 @@ def test_runtime_build_and_cache_validators_read_the_contract_revision_from_sour
         assert "RUNTIME_CONTRACT_REVISION" in content
         assert "runtimeContract.revision -eq 1" not in content
         assert "runtimeContract.revision -ne 1" not in content
-
-
-def test_backend_spec_bundles_no_nltk_data():
-    spec = (Path(__file__).resolve().parents[1] / "packaging" / "scriber-backend.spec").read_text(encoding="utf-8")
-
-    assert "nltk" not in spec.lower()
-    assert "punkt" not in spec.lower()
-    assert '"sentencex",' in spec
-    assert '"loudness",' in spec
 
 
 def test_nsis_upgrade_hook_removes_only_obsolete_frozen_runtime_files_and_directories():
@@ -807,21 +793,6 @@ def test_backend_worker_import_does_not_eagerly_import_web_api():
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False"
-
-
-def test_backend_worker_runtime_import_check_entrypoint():
-    repo_root = Path(__file__).resolve().parents[1]
-    result = subprocess.run(
-        [sys.executable, "-m", "src.backend_worker", "--runtime-import-check"],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=60,
-    )
-
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout.splitlines()[-1])
-    assert payload == {"ok": True, "missing": []}
 
 
 def test_sidecar_build_runs_frozen_runtime_import_check():

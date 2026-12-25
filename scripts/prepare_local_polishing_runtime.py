@@ -113,11 +113,37 @@ def _is_retryable_download_error(error: BaseException) -> bool:
     return isinstance(error, (urllib.error.URLError, TimeoutError, ConnectionError))
 
 
+def _shared_copy(filename: str) -> Path | None:
+    """Every worktree has its own build folder. One verified copy per user serves them all."""
+    root = os.environ.get("LOCALAPPDATA")
+    if not root or os.environ.get("GITHUB_ACTIONS"):
+        return None
+    return Path(root) / "ScriberDev" / "downloads" / filename
+
+
+def _copy_verified(source: Path, target: Path, entry: dict[str, Any], label: str) -> bool:
+    """Copy one locked file. Report a missing, foreign or unreadable source instead of failing the build."""
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, temporary)
+        _verify_locked_file(temporary, entry, label)
+        os.replace(temporary, target)
+    except OSError, RuntimePreparationError:
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        return False
+    return True
+
+
 def _download(entry: dict[str, Any], cache_dir: Path, label: str) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / entry["filename"]
     if target.exists():
         _verify_locked_file(target, entry, label)
+        return target
+    shared = _shared_copy(target.name)
+    if shared and _copy_verified(shared, target, entry, label):
         return target
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
     request = urllib.request.Request(str(entry["url"]), headers={"User-Agent": "Scriber-runtime-builder/1"})
@@ -141,6 +167,8 @@ def _download(entry: dict[str, Any], cache_dir: Path, label: str) -> Path:
                 flush=True,
             )
             time.sleep(delay)
+    if shared:
+        _copy_verified(target, shared, entry, label)
     return target
 
 

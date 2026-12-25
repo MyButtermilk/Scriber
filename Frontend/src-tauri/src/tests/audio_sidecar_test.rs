@@ -2627,46 +2627,6 @@ fn wasapi_capture_payload_can_defer_ready_for_adopted_prewarm() {
     assert_eq!(payload["resampler"]["sourceSampleRate"], 48_000);
 }
 
-#[test]
-fn adopted_prewarm_stop_payload_is_patched_after_overlap_start() {
-    let mut payload = serde_json::json!({
-        "adoptedPrewarm": {
-            "adopted": true,
-            "blocks": 12,
-            "stop": {
-                "stopped": false,
-                "reason": "pendingCaptureReady"
-            }
-        }
-    });
-
-    patch_adopted_prewarm_stop_payload(
-        &mut payload,
-        serde_json::json!({
-            "stopped": true,
-            "reason": "adoptedIntoCapture",
-            "totalBlocksObserved": 155
-        }),
-        "overlap-capture-start-before-prewarm-stop",
-    );
-
-    assert_eq!(payload["adoptedPrewarm"]["adopted"], true);
-    assert_eq!(payload["adoptedPrewarm"]["blocks"], 12);
-    assert_eq!(payload["adoptedPrewarm"]["stop"]["stopped"], true);
-    assert_eq!(
-        payload["adoptedPrewarm"]["stop"]["reason"],
-        "adoptedIntoCapture"
-    );
-    assert_eq!(
-        payload["adoptedPrewarm"]["stop"]["totalBlocksObserved"],
-        155
-    );
-    assert_eq!(
-        payload["adoptedPrewarm"]["handoffMode"],
-        "overlap-capture-start-before-prewarm-stop"
-    );
-}
-
 #[cfg(windows)]
 fn read_test_audio_frame<R: std::io::Read>(reader: &mut R) -> (AudioFrameHeader, Vec<u8>) {
     let mut header_bytes = [0_u8; AUDIO_FRAME_HEADER_LEN];

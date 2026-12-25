@@ -1,4 +1,3 @@
-import "./NavIcons.css";
 import { createLucideIcon } from "lucide-react";
 
 // One family with the ribbon signs: a strong line, one or two finer strings

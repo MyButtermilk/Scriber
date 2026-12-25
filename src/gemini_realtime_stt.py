@@ -113,8 +113,6 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
         language: Language | str | None = "auto",
         custom_vocab: str = "",
         aiohttp_session: aiohttp.ClientSession | None = None,
-        soft_rotate_seconds: float | None = None,
-        hard_rotate_seconds: float | None = None,
         final_timeout_seconds: float | None = None,
         final_quiet_seconds: float | None = None,
     ) -> None:
@@ -151,25 +149,11 @@ class GeminiTranscribeLiveSTTService(FrameProcessor):
         self._setup_failed = False
         self._error_emitted = False
         self._cleanup_tasks: AsyncTaskSupervisor | None = None
-        self._soft_rotate_seconds = float(
-            soft_rotate_seconds
-            if soft_rotate_seconds is not None
-            else env_float(
-                "SCRIBER_GEMINI_LIVE_SOFT_ROTATE_SECONDS",
-                480.0,
-                minimum=60.0,
-                maximum=570.0,
-            )
+        self._soft_rotate_seconds = env_float(
+            "SCRIBER_GEMINI_LIVE_SOFT_ROTATE_SECONDS", 480.0, minimum=60.0, maximum=570.0
         )
-        self._hard_rotate_seconds = float(
-            hard_rotate_seconds
-            if hard_rotate_seconds is not None
-            else env_float(
-                "SCRIBER_GEMINI_LIVE_HARD_ROTATE_SECONDS",
-                570.0,
-                minimum=90.0,
-                maximum=590.0,
-            )
+        self._hard_rotate_seconds = env_float(
+            "SCRIBER_GEMINI_LIVE_HARD_ROTATE_SECONDS", 570.0, minimum=90.0, maximum=590.0
         )
         self._final_timeout_seconds = float(
             final_timeout_seconds

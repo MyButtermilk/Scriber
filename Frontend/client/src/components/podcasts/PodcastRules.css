@@ -42,8 +42,7 @@
   gap: 0.375rem;
 }
 
-.podcast-rule-dialog label,
-.podcast-rule-preview h3 {
+.podcast-rule-dialog label {
   font-weight: 600;
 }
 

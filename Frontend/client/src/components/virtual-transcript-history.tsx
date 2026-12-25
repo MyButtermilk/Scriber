@@ -7,7 +7,6 @@ import {
   calculateHistoryScrollMargin,
 } from "@/lib/virtual-transcript-history-layout";
 import { forgetHistoryCard, readHistoryCard } from "@/lib/transcript-history-navigation";
-import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 
 type ViewMode = "list" | "grid";
@@ -23,15 +22,11 @@ interface VirtualTranscriptHistoryProps<TItem> {
   renderItem: (item: TItem, index: number) => ReactNode;
   getItemKey: (item: TItem, index: number) => string | number;
   getItemGroup?: (item: TItem, index: number) => TranscriptHistoryGroup;
-  renderGroupHeader?: (group: TranscriptHistoryGroup, itemCount: number) => ReactNode;
   hasMore?: boolean;
   isLoadingMore?: boolean;
   onLoadMore?: () => void | Promise<unknown>;
-  className?: string;
-  gridClassName?: string;
   estimateListRowHeight?: number;
   estimateGridRowHeight?: number;
-  estimateGroupHeaderHeight?: number;
 }
 
 type VirtualItem<TItem> = {
@@ -50,7 +45,7 @@ type VirtualRow<TItem> =
       items: VirtualItem<TItem>[];
     };
 
-function defaultGroupHeader(group: TranscriptHistoryGroup, itemCount: number) {
+function groupHeader(group: TranscriptHistoryGroup, itemCount: number) {
   return (
     <div className="flex items-baseline gap-2 px-0.5 pb-2.5 pt-1.5">
       <h3 className="font-heading text-[13px] font-semibold tracking-[-0.01em] text-foreground">{group.label}</h3>
@@ -65,15 +60,11 @@ function VirtualTranscriptHistoryView<TItem>({
   renderItem,
   getItemKey,
   getItemGroup,
-  renderGroupHeader = defaultGroupHeader,
   hasMore = false,
   isLoadingMore = false,
   onLoadMore,
-  className,
-  gridClassName,
   estimateListRowHeight = 116,
   estimateGridRowHeight = 252,
-  estimateGroupHeaderHeight = 48,
 }: VirtualTranscriptHistoryProps<TItem>) {
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -171,7 +162,7 @@ function VirtualTranscriptHistoryView<TItem>({
     getScrollElement: () => scrollElement,
     estimateSize: (index) => {
       const row = rows[index];
-      if (row?.kind === "group") return estimateGroupHeaderHeight;
+      if (row?.kind === "group") return 48;
       return viewMode === "grid" ? estimateGridRowHeight : estimateListRowHeight;
     },
     // Overscan by approximate travel distance. A grid row is 2–3 times
@@ -266,12 +257,7 @@ function VirtualTranscriptHistoryView<TItem>({
   }, [lastVirtualIndex, loadNextPage, rows.length]);
 
   return (
-    <div
-      ref={containerRef}
-      className={cn("w-full", className)}
-      data-history-virtualized="true"
-      data-history-view={viewMode}
-    >
+    <div ref={containerRef} className="w-full" data-history-virtualized="true" data-history-view={viewMode}>
       <div
         style={{
           height: `${virtualizer.getTotalSize()}px`,
@@ -296,10 +282,10 @@ function VirtualTranscriptHistoryView<TItem>({
               }}
             >
               {row.kind === "group" ? (
-                renderGroupHeader(row.group, row.itemCount)
+                groupHeader(row.group, row.itemCount)
               ) : viewMode === "grid" ? (
                 <div
-                  className={cn("grid items-stretch gap-4 pb-4", gridClassName)}
+                  className="grid items-stretch gap-4 pb-4"
                   style={{ gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))` }}
                 >
                   {row.items.map(({ item, index }) => (

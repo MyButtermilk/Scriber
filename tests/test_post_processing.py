@@ -6,10 +6,10 @@ import pytest
 import src.post_processing as post_processing
 from src.local_polishing import PolishOutcome
 from src.post_processing import (
+    _output_token_budget_for_words,
     build_post_processing_prompt,
     clean_post_processing_output,
     post_process_live_transcript,
-    post_processing_output_token_budget,
 )
 
 
@@ -42,8 +42,8 @@ def test_clean_post_processing_output(raw, expected):
 
 
 def test_post_processing_output_token_budget_is_bounded():
-    assert post_processing_output_token_budget("short text") >= 768
-    assert post_processing_output_token_budget("word " * 5000) <= 4096
+    assert _output_token_budget_for_words(2) >= 768
+    assert _output_token_budget_for_words(5000) <= 4096
 
 
 def test_post_processing_output_token_budget_tolerates_invalid_env(monkeypatch):
@@ -51,7 +51,7 @@ def test_post_processing_output_token_budget_tolerates_invalid_env(monkeypatch):
     monkeypatch.setenv("SCRIBER_POST_PROCESSING_MIN_OUTPUT_TOKENS", "invalid")
     monkeypatch.setenv("SCRIBER_POST_PROCESSING_MAX_OUTPUT_TOKENS", "-1")
 
-    assert post_processing_output_token_budget("hello world") == 768
+    assert _output_token_budget_for_words(2) == 768
 
 
 @pytest.mark.asyncio

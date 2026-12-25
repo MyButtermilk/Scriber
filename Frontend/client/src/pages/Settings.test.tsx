@@ -515,6 +515,8 @@ it("opens missing credentials without saving or rebuilding unrelated provider ch
   vi.mocked(InfoTooltip).mockClear();
   fireEvent.click(missing);
   expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  // The key list is mounted for its dialogs but does not join this panel.
+  expect(document.querySelector("[data-credential-id]")).not.toBeVisible();
   expect(settingsPuts()).toEqual([]);
   expect(routeNotes()).toHaveLength(0);
 });
@@ -1304,6 +1306,15 @@ function typeInto(field: HTMLTextAreaElement | HTMLInputElement, text: string): 
   return value;
 }
 
+/** Takes over the autosave debounce of 650 ms, so that no test waits for it. */
+function controlDebounce() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  return (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+}
+
 const localCleanup = { postProcessingEngine: "local", postProcessingEnabled: true, localPolishingVariant: "qad_q4_0" };
 const cloudCleanup = { ...localCleanup, postProcessingEngine: "cloud" };
 
@@ -1390,33 +1401,34 @@ it("typing custom vocabulary renders only its field and autosaves the final text
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
   expect(field.value).toBe("Saved");
   vi.mocked(InfoTooltip).mockClear();
+  const advance = controlDebounce();
 
   const finalValue = typeInto(field, `\n${typedPhrase}`);
 
   expect(field.value).toBe(finalValue);
   // The original page re-rendered every Settings section for each character.
   expect(vi.mocked(InfoTooltip).mock.calls.length).toBe(0);
+  await advance(649);
   expect(settingsPuts()).toEqual([]);
-  await waitFor(() => expect(settingsPuts()).toEqual([{ customVocab: finalValue }]), { timeout: 3000 });
+  await advance(1);
+  expect(settingsPuts()).toEqual([{ customVocab: finalValue }]);
 
   fireEvent.blur(field);
-  await act(async () => {
-    await new Promise((resolve) => window.setTimeout(resolve, 50));
-  });
+  await advance(900);
   expect(settingsPuts()).toEqual([{ customVocab: finalValue }]);
 });
 
 it("custom vocabulary blur saves the newest text before the debounce without a duplicate later", async () => {
   await mountLoaded({}, "cleanup");
   const field = screen.getByPlaceholderText<HTMLTextAreaElement>("Enter terms, one per line...");
+  const advance = controlDebounce();
 
   const finalValue = typeInto(field, typedPhrase);
   fireEvent.blur(field);
 
-  await waitFor(() => expect(settingsPuts()).toEqual([{ customVocab: finalValue }]));
-  await act(async () => {
-    await new Promise((resolve) => window.setTimeout(resolve, 900));
-  });
+  await advance(0);
+  expect(settingsPuts()).toEqual([{ customVocab: finalValue }]);
+  await advance(900);
   expect(settingsPuts()).toEqual([{ customVocab: finalValue }]);
 });
 

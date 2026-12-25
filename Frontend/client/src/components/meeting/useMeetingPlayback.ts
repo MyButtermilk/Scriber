@@ -2,7 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { MeetingAudioAsset } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
-import { captureMeetingPlaybackRequest, meetingTimeToAssetTimeSeconds } from "@/lib/meeting-playback";
+import { assetTimeToMeetingTimeMs, meetingTimeToAssetTimeSeconds } from "@/lib/meeting-playback";
 
 export type SampleSource = "assignments" | "names";
 export type SamplePhase = "loading" | "playing";
@@ -143,13 +143,7 @@ export function useMeetingPlayback(meetingId: string | undefined, assets: Meetin
   function handlePlaybackTimeUpdate() {
     const audio = audioRef.current;
     if (!audio) return;
-    const { meetingTimeMs } = captureMeetingPlaybackRequest(
-      audio.currentTime,
-      audio.paused,
-      audio.ended,
-      assets,
-      "mix",
-    );
+    const meetingTimeMs = assetTimeToMeetingTimeMs(audio.currentTime, assets, "mix");
     setPlaybackMeetingTimeMs(Math.round(meetingTimeMs));
     const current = owner.current;
     if (current?.kind !== "mix" || current.seekMs !== null) return;

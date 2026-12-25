@@ -342,28 +342,6 @@ class InputDeviceInventory:
         return sorted(entries.values(), key=lambda entry: entry.name.lower())
 
 
-def get_input_hostapi_priorities(
-    sd: Any,
-    devices: list[Mapping[str, Any]] | None = None,
-    *,
-    sample_rate: int = 16000,
-    channels: int = 1,
-) -> list[int]:
-    """Build the host API priority order for input devices."""
-    return InputDeviceInventory(sd, devices, sample_rate=sample_rate, channels=channels).host_priorities
-
-
-def get_primary_input_hostapi(
-    sd: Any,
-    devices: list[Mapping[str, Any]] | None = None,
-    *,
-    sample_rate: int = 16000,
-    channels: int = 1,
-) -> int | None:
-    """Pick one active host API for microphone listing."""
-    return InputDeviceInventory(sd, devices, sample_rate=sample_rate, channels=channels).primary_host()
-
-
 def rank_hostapi(hostapi_idx: int | None, priorities: list[int]) -> int:
     if hostapi_idx is None:
         return len(priorities) + 1

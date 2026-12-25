@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
+
+from scripts import smoke_media_preparation
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -26,24 +26,11 @@ def test_media_preparation_smoke_script_writes_artifact(tmp_path: Path) -> None:
         pytest.skip("ffmpeg is not available on PATH")
 
     output_path = tmp_path / "media-preparation-smoke.json"
-    cmd = [
-        sys.executable,
-        "scripts/smoke_media_preparation.py",
-        "--output",
-        str(output_path),
-    ]
+    arguments = ["--output", str(output_path)]
     if shutil.which("ffprobe"):
-        cmd.append("--require-ffprobe")
+        arguments.append("--require-ffprobe")
 
-    result = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        timeout=90,
-    )
-
-    assert result.returncode == 0, result.stderr
+    assert smoke_media_preparation.main(arguments) == 0
     assert output_path.exists()
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))

@@ -338,7 +338,7 @@ const FileIntake = memo(function FileIntake({
         </div>
       </JobStage>
       {fileRejections.length > 0 && (
-        <ErrorShake active trigger={fileRejections}>
+        <ErrorShake trigger={fileRejections}>
           <div
             className="file-upload-error mb-5 max-h-40 overflow-auto break-words rounded-xl px-4 py-3 text-xs leading-5 text-destructive"
             role="alert"

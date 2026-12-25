@@ -27,10 +27,6 @@ class AudioFrameHeader:
     channels: int
     flags: int = 0
 
-    @property
-    def expected_payload_len(self) -> int:
-        return int(self.channels) * int(self.frame_count) * 2
-
     def validate(self) -> None:
         channels = int(self.channels)
         if not (1 <= channels <= 16):
@@ -73,10 +69,6 @@ class AudioFrameHeader:
 class AudioFrameSequenceGuard:
     def __init__(self) -> None:
         self._next_sequence = 0
-
-    @property
-    def next_sequence(self) -> int:
-        return self._next_sequence
 
     def verify_and_advance(self, header: AudioFrameHeader) -> None:
         seq = header.sequence if type(header.sequence) is int else int(header.sequence)
@@ -136,12 +128,3 @@ def encode_audio_frame(header: AudioFrameHeader, payload: bytes | bytearray | me
             f"audio frame payload length mismatch: expected {header.payload_len}, got {len(payload_bytes)}"
         )
     return header.encode() + payload_bytes
-
-
-def decode_audio_frame(data: bytes | bytearray | memoryview) -> tuple[AudioFrameHeader, bytes]:
-    view = memoryview(data)
-    header = decode_audio_frame_header(view)
-    expected_len = AUDIO_FRAME_HEADER_LEN + int(header.payload_len)
-    if len(view) != expected_len:
-        raise AudioFrameProtocolError(f"audio frame payload length mismatch: expected {expected_len}, got {len(view)}")
-    return header, bytes(view[AUDIO_FRAME_HEADER_LEN:])

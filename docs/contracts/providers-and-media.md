@@ -619,7 +619,7 @@ Validate accepted authentication with a real download before reporting sign-in r
   Four bytes can mean PCM32 or IEEE float32. Decode float32 and float64,
   reject non-finite and incomplete frames, mix channels to mono, and limit
   the model input to the normalized range. Keep raw PCM16 and integer
-  WAV scaling unchanged. Cohere reads the same decoder in bounded blocks.
+  WAV scaling unchanged.
   The local decoder does not expand any cloud provider's upload formats.
 - `src/cohere_model.py` pins the public
   [ryusei-46 export](https://huggingface.co/ryusei-46/cohere-transcribe-2-ONNX/tree/e801bb77ee513e893d351fc9690a3dc60a892dfe)
@@ -641,8 +641,7 @@ Validate accepted authentication with a real download before reporting sign-in r
   pipeline, including the final flush. Reserve each preload, load and inference
   before submitting it to the executor. Release it when the worker finishes,
   even if its asyncio waiter was cancelled while the worker was still queued.
-  Cancellation signals the CPU worker between decoder calls. Discard partial
-  text and leave temporary WAV cleanup with the worker until it has stopped.
+  Cancellation signals the CPU worker between decoder calls. Discard partial text.
   For YouTube, defer checking the
   frozen audio model until captions and durable results have been ruled out.
 - New local Meeting captures and imports pin `initialOnnxModel` before

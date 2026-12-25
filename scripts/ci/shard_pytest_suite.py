@@ -1,10 +1,11 @@
 """Deterministically shard the pytest suite by whole test files.
 
-Each shard discovers the exact pytest collection for the repository, groups
-collected node IDs by their file path (preserving ``--dist loadfile`` isolation),
-balances files across ``shard_count`` buckets by test count with deterministic
-path tie-breaking, verifies that the partition is complete and pairwise disjoint,
-and runs pytest on the requested shard.
+Each shard lists the test files on disk, balances them across ``shard_count``
+buckets by measured duration with deterministic path tie-breaking, verifies that
+the partition is complete and pairwise disjoint, and runs pytest on its bucket
+(preserving ``--dist loadfile`` isolation). ``--verify-only`` additionally proves
+that the listing equals pytest's own collection. The suite runs that check once,
+so the shards do not each pay for collecting the whole repository.
 """
 
 from __future__ import annotations
@@ -18,73 +19,69 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Measured Windows hosted-runner per-file test CPU durations (seconds, from
-# Hybrid PR Checks JUnit XMLs on windows-latest, 2026-12-19) so LPT sharding
-# balances wall-clock runtime instead of raw test count.
+# Start with Windows runner JUnit seconds (runs 51597264925 and 51598125683).
+# Adjust for the shortened release tests and the local cost of FFmpeg and
+# import checks measured on 2026-12-25. These are scheduling weights, not timeouts.
 KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
-    "tests/perf/test_installer_size_autoresearch_profile.py": 56.7,
-    "tests/test_web_api_jobs.py": 54.4,
-    "tests/data/test_meeting_store.py": 53.8,
-    "tests/test_hybrid_release_readiness_runner.py": 44.7,
-    "tests/test_meeting_api.py": 44.0,
-    "tests/test_live_mic_continuation.py": 40.5,
-    "tests/test_web_api_lifecycle.py": 39.7,
-    "tests/test_windows_authenticode_gate.py": 32.7,
-    "tests/test_podcasts.py": 29.9,
-    "tests/test_backend_layered_runtime.py": 27.5,
-    "tests/test_release_version_invalidation.py": 24.9,
-    "tests/test_installer_research_inventory.py": 23.8,
-    "tests/test_tauri_stability_smoke_gates.py": 23.2,
-    "tests/test_meeting_finalizer.py": 22.2,
-    "tests/api/test_import_duplicates.py": 18.8,
-    "tests/test_dictation_insertion_races.py": 16.7,
-    "tests/api/test_duplicate_admission.py": 15.7,
-    "tests/test_local_polishing.py": 15.4,
-    "tests/test_meeting_release_matrix_runner.py": 14.8,
-    "tests/test_workspace_prune_safety.py": 13.8,
-    "tests/data/test_transcript_artifact_store.py": 12.8,
-    "tests/test_meeting_tts_puppeteer_smoke.py": 12.0,
-    "tests/test_azure_checkpoint_cancellation.py": 11.9,
-    "tests/test_openrouter_checkpoint_cancellation.py": 11.6,
-    "tests/test_podcast_discovery.py": 10.8,
-    "tests/perf/test_app_ux_evidence_contract.py": 10.7,
-    "tests/test_summary_retry_api.py": 10.6,
-    "tests/test_web_api_provider_audio.py": 10.4,
-    "tests/perf/test_windows_autoresearch_contract.py": 10.3,
-    "tests/test_media_progress.py": 10.2,
-    "tests/api/test_meeting_import_routes.py": 8.8,
-    "tests/runtime/test_sqlite_guard.py": 8.7,
-    "tests/test_database_search.py": 8.5,
-    "tests/test_release_adaptive_cache_workflow.py": 8.4,
-    "tests/data/test_meeting_import_store.py": 8.2,
-    "tests/test_outlook_calendar.py": 8.1,
-    "tests/test_validate_numpy_noblas_wheel.py": 7.8,
-    "tests/test_azure_long_file_parts.py": 7.6,
-    "tests/test_tauri_startup_failure_diagnostics.py": 7.5,
-    "tests/test_python_quality_environment.py": 7.4,
-    "tests/test_web_api_job_resume.py": 7.3,
-    "tests/test_meeting_capture.py": 7.2,
-    "tests/test_openrouter_audio_parts.py": 7.2,
-    "tests/data/test_audio_admission_store.py": 7.2,
-    "tests/test_local_polishing_web_api.py": 7.0,
-    "tests/test_web_api_security.py": 6.6,
-    "tests/test_web_api_hot_path_metrics.py": 6.1,
-    "tests/data/test_job_store.py": 6.1,
-    "tests/test_release_build_dependency_snapshot.py": 6.0,
-    "tests/test_maintenance_shutdown.py": 5.8,
-    "tests/test_podcast_tls.py": 5.4,
-    "tests/test_frozen_development_pruning.py": 5.3,
-    "tests/test_backend_runtime_import_check.py": 5.2,
-    "tests/test_recording_hot_path_comparison_runner.py": 5.0,
-    "tests/test_validate_hybrid_release_readiness.py": 4.9,
+    "tests/test_web_api_jobs.py": 76.0,
+    "tests/test_meeting_finalizer.py": 65.0,
+    "tests/data/test_meeting_store.py": 46.9,
+    "tests/test_podcasts.py": 45.6,
+    "tests/test_live_mic_continuation.py": 42.9,
+    "tests/test_meeting_api.py": 41.2,
+    "tests/test_web_api_lifecycle.py": 37.0,
+    "tests/test_tauri_stability_smoke_gates.py": 29.2,
+    "tests/test_release_version_invalidation.py": 27.3,
+    "tests/test_backend_layered_runtime.py": 27.1,
+    "tests/test_dictation_insertion_races.py": 20.2,
+    "tests/api/test_duplicate_admission.py": 17.7,
+    "tests/test_tauri_startup_failure_diagnostics.py": 13.9,
+    "tests/api/test_import_duplicates.py": 13.5,
+    "tests/test_mp3_audio_parts_manifest.py": 12.0,
+    "tests/test_database_search.py": 11.6,
+    "tests/test_local_polishing.py": 11.1,
+    "tests/test_meeting_tts_puppeteer_smoke.py": 11.1,
+    "tests/test_summary_retry_api.py": 11.1,
+    "tests/test_podcast_discovery.py": 10.5,
+    "tests/test_meeting_release_matrix_runner.py": 10.3,
+    "tests/test_openrouter_checkpoint_cancellation.py": 10.3,
+    "tests/test_python_quality_environment.py": 9.7,
+    "tests/test_windows_authenticode_gate.py": 9.6,
+    "tests/test_hybrid_release_readiness_runner.py": 10.0,
+    "tests/data/test_transcript_artifact_store.py": 8.4,
+    "tests/perf/test_windows_autoresearch_contract.py": 8.4,
+    "tests/test_openrouter_audio_parts.py": 8.0,
+    "tests/test_media_progress.py": 7.5,
+    "tests/api/test_meeting_import_routes.py": 7.3,
+    "tests/test_ffmpeg_profile_fixture_smoke.py": 7.0,
+    "tests/test_frozen_development_pruning.py": 7.0,
+    "tests/test_web_api_checkpoint_resume.py": 6.6,
+    "tests/test_pipeline_stop.py": 6.5,
+    "tests/test_outlook_calendar.py": 6.3,
+    "tests/data/test_audio_admission_store.py": 6.1,
+    "tests/runtime/test_sqlite_guard.py": 6.1,
+    "tests/test_meeting_capture.py": 6.1,
+    "tests/test_backend_runtime_import_check.py": 5.9,
+    "tests/test_azure_long_file_parts.py": 5.8,
+    "tests/test_web_api_security.py": 5.7,
+    "tests/test_mic_auto_stop_settings.py": 5.6,
+    "tests/test_validate_hybrid_release_readiness.py": 5.5,
+    "tests/data/test_job_store.py": 5.3,
+    "tests/test_release_build_dependency_snapshot.py": 5.2,
+    "tests/test_windows_python_toolcache.py": 5.1,
+    "tests/test_web_api_job_resume.py": 5.0,
+    "tests/test_shard_pytest_suite.py": 4.9,
+    "tests/data/test_meeting_import_store.py": 4.8,
+    "tests/runtime/test_capture_time_encoder.py": 4.7,
     "tests/test_python314_upgrade_acceptance.py": 4.7,
-    "tests/test_meeting_audio_retention.py": 4.5,
-    "tests/test_shard_pytest_suite.py": 4.5,
-    "tests/test_web_api_checkpoint_resume.py": 4.5,
-    "tests/test_file_job_diagnostics.py": 4.4,
+    "tests/test_recording_hot_path_comparison_runner.py": 4.7,
+    "tests/data/test_free_space.py": 4.6,
+    "tests/test_config.py": 4.5,
+    "tests/test_web_api_provider_audio.py": 4.5,
+    "tests/test_release_adaptive_cache_workflow.py": 4.0,
 }
-DEFAULT_TEST_WEIGHT_SECONDS = 0.06
-MIN_FILE_WEIGHT_SECONDS = 0.25
+# Mean duration of the files below the four-second cutoff above.
+DEFAULT_FILE_WEIGHT_SECONDS = 0.7
 # Shard 1 also runs the serial Windows host-profile smoke (~6s wall ≈ 20s 4-worker CPU).
 SHARD_1_HOST_PROFILE_OVERHEAD = 20.0
 
@@ -111,6 +108,15 @@ def parse_collected_files(output: str) -> dict[str, int]:
     return dict(counts)
 
 
+def discover_test_files(repo_root: Path = REPO_ROOT) -> list[str]:
+    """List test files by pytest's default naming rules without importing them."""
+    return sorted(
+        path.relative_to(repo_root).as_posix()
+        for pattern in ("test_*.py", "*_test.py")
+        for path in (repo_root / "tests").rglob(pattern)
+    )
+
+
 def collect_test_file_counts(python_executable: str, repo_root: Path = REPO_ROOT) -> dict[str, int]:
     """Collect the full repository pytest suite without executing tests."""
     env = os.environ.copy()
@@ -134,7 +140,7 @@ def collect_test_file_counts(python_executable: str, repo_root: Path = REPO_ROOT
 
 
 def partition_test_files(
-    file_counts: dict[str, int],
+    files: list[str],
     shard_count: int,
     *,
     duration_weights: dict[str, float] | None = None,
@@ -143,71 +149,54 @@ def partition_test_files(
     """Partition whole test files into ``shard_count`` balanced, deterministic shards."""
     if shard_count < 1:
         raise ValueError("shard_count must be >= 1")
-    if not file_counts:
-        raise ValueError("file_counts must be non-empty")
+    if not files:
+        raise ValueError("files must be non-empty")
+    weights = KNOWN_FILE_DURATION_WEIGHTS if duration_weights is None else duration_weights
+    if shard_headstarts is None:
+        shard_headstarts = (SHARD_1_HOST_PROFILE_OVERHEAD,) + (0.0,) * (shard_count - 1)
+    if len(shard_headstarts) != shard_count:
+        raise ValueError("shard_headstarts length must equal shard_count")
 
-    use_duration_weights = duration_weights is not None or any(
-        path in KNOWN_FILE_DURATION_WEIGHTS for path in file_counts
-    )
-    active_weights = KNOWN_FILE_DURATION_WEIGHTS if duration_weights is None else duration_weights
-
-    def _file_weight(file_path: str, count: int) -> float:
-        if use_duration_weights:
-            known = active_weights.get(file_path)
-            if known is not None:
-                return float(known)
-            return max(MIN_FILE_WEIGHT_SECONDS, count * DEFAULT_TEST_WEIGHT_SECONDS)
-        return float(count)
-
-    # Longest-processing-time-first heuristic using measured duration weights
-    # (or test count for synthetic/unweighted suites), with deterministic
-    # POSIX-path tie-breaking so every runner computes the exact same partition.
-    weighted_items = [(file_path, _file_weight(file_path, count)) for file_path, count in file_counts.items()]
-    ordered = sorted(weighted_items, key=lambda item: (-item[1], item[0]))
+    # Longest-processing-time-first heuristic with deterministic POSIX-path
+    # tie-breaking so every runner computes the exact same partition.
+    ordered = sorted(files, key=lambda path: (-weights.get(path, DEFAULT_FILE_WEIGHT_SECONDS), path))
     buckets: list[list[str]] = [[] for _ in range(shard_count)]
-    if shard_headstarts is not None:
-        if len(shard_headstarts) != shard_count:
-            raise ValueError("shard_headstarts length must equal shard_count")
-        loads = [float(value) for value in shard_headstarts]
-    elif use_duration_weights and shard_count > 1:
-        loads = [SHARD_1_HOST_PROFILE_OVERHEAD] + [0.0] * (shard_count - 1)
-    else:
-        loads = [0.0] * shard_count
-
-    for file_path, weight in ordered:
+    loads = list(shard_headstarts)
+    for file_path in ordered:
         target = min(range(shard_count), key=lambda idx: (loads[idx], len(buckets[idx]), idx))
         buckets[target].append(file_path)
-        loads[target] += weight
+        loads[target] += weights.get(file_path, DEFAULT_FILE_WEIGHT_SECONDS)
 
     for bucket in buckets:
         bucket.sort()
 
-    verify_partition(file_counts, buckets)
+    verify_partition(files, buckets)
     return buckets
 
 
-def verify_partition(file_counts: dict[str, int], shards: list[list[str]]) -> None:
-    """Verify every collected file appears in exactly one shard with exact test-count parity."""
+def verify_partition(files: list[str], shards: list[list[str]]) -> None:
+    """Verify every test file appears in exactly one shard."""
+    expected = set(files)
     seen: set[str] = set()
-    total_tests = 0
     for shard in shards:
         for file_path in shard:
             if file_path in seen:
                 raise RuntimeError(f"Duplicate test file in shard partition: {file_path}")
-            if file_path not in file_counts:
+            if file_path not in expected:
                 raise RuntimeError(f"Unknown test file in shard partition: {file_path}")
             seen.add(file_path)
-            total_tests += file_counts[file_path]
-
-    expected_files = set(file_counts)
-    if seen != expected_files:
-        missing = sorted(expected_files - seen)
+    if seen != expected:
+        missing = sorted(expected - seen)
         raise RuntimeError(f"Shard partition missed {len(missing)} test file(s): {missing[:5]}")
-    expected_tests = sum(file_counts.values())
-    if total_tests != expected_tests:
-        raise RuntimeError(f"Shard partition test count mismatch: {total_tests} != {expected_tests}")
-    if len(file_counts) >= len(shards) and any(not shard for shard in shards):
+    if len(files) >= len(shards) and any(not shard for shard in shards):
         raise RuntimeError("Shard partition produced an empty shard")
+
+
+def verify_discovery(files: list[str], file_counts: dict[str, int]) -> None:
+    """Require the file listing to match pytest's collection so no test can be skipped."""
+    difference = sorted(set(files) ^ set(file_counts))
+    if difference:
+        raise RuntimeError(f"Test file discovery differs from pytest collection: {difference[:5]}")
 
 
 def run_shard(
@@ -222,16 +211,11 @@ def run_shard(
 ) -> int:
     if not 1 <= shard_index <= shard_count:
         raise ValueError(f"shard_index {shard_index} must be between 1 and {shard_count}")
-    file_counts = collect_test_file_counts(python_executable, repo_root=repo_root)
-    shards = partition_test_files(file_counts, shard_count)
-    selected = shards[shard_index - 1]
-    selected_tests = sum(file_counts[path] for path in selected)
-    total_tests = sum(file_counts.values())
-    print(
-        f"Pytest shard {shard_index}/{shard_count}: "
-        f"{len(selected)}/{len(file_counts)} files, {selected_tests}/{total_tests} collected tests"
-    )
+    files = discover_test_files(repo_root)
+    selected = partition_test_files(files, shard_count)[shard_index - 1]
+    print(f"Pytest shard {shard_index}/{shard_count}: {len(selected)}/{len(files)} files", flush=True)
     if verify_only:
+        verify_discovery(files, collect_test_file_counts(python_executable, repo_root=repo_root))
         return 0
     command = [
         python_executable,
@@ -253,7 +237,7 @@ def run_shard(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", default=sys.executable, help="Python interpreter used for collection and pytest.")
+    parser.add_argument("--python", default=sys.executable, help="Python interpreter used for pytest.")
     parser.add_argument("--shard-index", type=int, required=True, help="1-based shard index.")
     parser.add_argument("--shard-count", type=int, required=True, help="Total number of shards.")
     parser.add_argument("--workers", type=int, default=4, help="pytest-xdist worker count.")
@@ -261,7 +245,7 @@ def main() -> int:
     parser.add_argument(
         "--verify-only",
         action="store_true",
-        help="Collect and verify partition completeness/disjointness without executing tests.",
+        help="Verify the partition and compare it with a full pytest collection without executing tests.",
     )
     args = parser.parse_args()
     return run_shard(

@@ -146,14 +146,6 @@ class _WebApiShutdownMixin:
                 _wa().logger.warning("Timed out waiting for settings persistence during shutdown")
             except Exception as exc:
                 _wa().logger.warning(f"Settings persistence failed during shutdown: {exc}")
-        transcript_write_pending = await self._wait_for_pending_transcript_writes(
-            max(0.0, min(2.0, float(timeout_seconds)))
-        )
-        if transcript_write_pending:
-            _wa().logger.warning(
-                "Timed out waiting for {} transcript write(s) during shutdown",
-                transcript_write_pending,
-            )
         metric_pending = await self._wait_for_pending_metric_writes(max(0.0, min(2.0, float(timeout_seconds))))
         if metric_pending:
             _wa().logger.warning(
@@ -296,7 +288,6 @@ class _WebApiShutdownMixin:
             raise RuntimeError("Graceful shutdown could not confirm native-audio cleanup") from audio_admission_error
         return (
             len(pending)
-            + transcript_write_pending
             + metric_pending
             + detached_pending
             + analyzer_cleanup_pending

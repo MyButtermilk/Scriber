@@ -2,16 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 from aiohttp import ClientSession
 
 from scripts import smoke_frontend_browser
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_layout_evidence_preserves_unicode_on_a_windows_console(
@@ -27,11 +23,11 @@ def test_layout_evidence_preserves_unicode_on_a_windows_console(
 
 
 @pytest.mark.parametrize("fast_tab_switch", [False, True])
-def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Path, fast_tab_switch: bool) -> None:
+def test_frontend_browser_smoke_validate_only_writes_requested_plan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], fast_tab_switch: bool
+) -> None:
     output_path = tmp_path / "nested" / "frontend-browser-smoke.json"
-    command = [
-        sys.executable,
-        "scripts/smoke_frontend_browser.py",
+    arguments = [
         "--validate-only",
         "--routes",
         "/,/settings",
@@ -39,19 +35,11 @@ def test_frontend_browser_smoke_validate_only_writes_requested_plan(tmp_path: Pa
         str(output_path),
     ]
     if fast_tab_switch:
-        command.append("--fast-tab-switch")
+        arguments.append("--fast-tab-switch")
 
-    result = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
+    assert smoke_frontend_browser.main(arguments) == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
-    assert json.loads(result.stdout) == payload
+    assert json.loads(capsys.readouterr().out) == payload
     assert payload["ok"] is True
     assert payload["summary"]["validateOnly"] is True
     assert payload["summary"]["routes"] == ["/", "/settings"]

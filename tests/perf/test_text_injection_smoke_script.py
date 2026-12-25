@@ -1,34 +1,26 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
+from scripts import smoke_text_injection_target
 from scripts.smoke_text_injection_target import evaluate_result
 
 
 def test_text_injection_smoke_validate_only_writes_artifact(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "text-injection-smoke.json"
 
-    result = subprocess.run(
+    exit_code = smoke_text_injection_target.main(
         [
-            sys.executable,
-            "scripts/smoke_text_injection_target.py",
             "--validate-only",
             "--text",
             "Scriber validate injection text",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["ok"] is True
     assert payload["status"] == "passed"
@@ -40,26 +32,19 @@ def test_text_injection_smoke_validate_only_writes_artifact(tmp_path: Path) -> N
 
 
 def test_text_injection_smoke_validate_only_accepts_tauri_method(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "text-injection-tauri-smoke.json"
 
-    result = subprocess.run(
+    exit_code = smoke_text_injection_target.main(
         [
-            sys.executable,
-            "scripts/smoke_text_injection_target.py",
             "--validate-only",
             "--method",
             "tauri",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["ok"] is True
     assert payload["method"] == "tauri"

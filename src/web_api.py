@@ -21,15 +21,11 @@ from loguru import logger
 from src import database as db
 from src.api.app_keys import APP_HTTP_SESSION as APP_HTTP_SESSION
 from src.api.http_security import (
-    SESSION_TOKEN_ENV,
     SESSION_TOKEN_HEADER,
-    SESSION_TOKEN_QUERY,
     attachment_content_disposition,
     configured_session_token,
-    is_loopback_bind_host,
     is_loopback_request,
     request_has_valid_session_token,
-    request_session_token,
     session_token_required,
     validate_server_bind_security,
 )
@@ -75,7 +71,6 @@ from src.local_polishing import LocalPolishing
 from src.meeting_capture import MeetingAudioRecorder, MeetingDeviceLevelProbe as MeetingDeviceLevelProbe
 from src.mic_prewarm import RustAudioPrewarmManager
 from src.native_overlay import (
-    get_overlay as get_overlay,
     hide_recording_overlay as hide_recording_overlay,
     show_error_overlay as show_error_overlay,
     show_initializing_overlay as show_initializing_overlay,
@@ -127,16 +122,11 @@ from src.web_api_helpers import (
     _arm_force_process_exit_after_shutdown as _arm_force_process_exit_after_shutdown,
     _audio_diagnostics_have_pipecat_vad_silence as _audio_diagnostics_have_pipecat_vad_silence,
     _audio_diagnostics_indicate_silence as _audio_diagnostics_indicate_silence,
-    _audio_engine_feature_flags as _audio_engine_feature_flags,
     _await_cleanup_barrier as _await_cleanup_barrier,
     _backend_loop_exception_handler as _backend_loop_exception_handler,
-    _bounded_hint_string as _bounded_hint_string,
     _build_file_upload_limits as _build_file_upload_limits,
     _capture_provider_replay_injection_target as _capture_provider_replay_injection_target,
     _configured_file_upload_provider as _configured_file_upload_provider,
-    _DocumentExportGate as _DocumentExportGate,
-    _env_flag_enabled as _env_flag_enabled,
-    _env_flag_override as _env_flag_override,
     _force_process_exit_after_shutdown_timeout_seconds as _force_process_exit_after_shutdown_timeout_seconds,
     _format_date_label as _format_date_label,
     _format_duration as _format_duration,
@@ -145,19 +135,15 @@ from src.web_api_helpers import (
     _frontend_file_for_request as _frontend_file_for_request,
     _hotkey_to_display as _hotkey_to_display,
     _input_warning_actions_for_code as _input_warning_actions_for_code,
-    _is_expected_windows_proactor_disconnect as _is_expected_windows_proactor_disconnect,
     _live_pipeline_uses_async_finalization as _live_pipeline_uses_async_finalization,
     _meeting_device_test_max_duration_ms as _meeting_device_test_max_duration_ms,
     _meeting_live_preview_enabled as _meeting_live_preview_enabled,
     _meeting_llm_model_ready as _meeting_llm_model_ready,
     _meeting_stt_cost_estimate as _meeting_stt_cost_estimate,
-    _meeting_transcription_mode as _meeting_transcription_mode,
     _MeetingArtifactDocumentRenderer as _MeetingArtifactDocumentRenderer,
-    _native_device_event_feature_flags as _native_device_event_feature_flags,
     _normalize_hotkey_for_backend as _normalize_hotkey_for_backend,
     _normalize_input_warning_actions as _normalize_input_warning_actions,
     _normalize_microphone_refresh_hint as _normalize_microphone_refresh_hint,
-    _normalize_upload_provider as _normalize_upload_provider,
     _payload_bool as _payload_bool,
     _pipeline_stop_timeout_error as _pipeline_stop_timeout_error,
     _prewarm_models_on_startup as _prewarm_models_on_startup,
@@ -177,7 +163,6 @@ from src.web_api_helpers import (
     _service_label as _service_label,
     _should_force_process_exit_after_shutdown as _should_force_process_exit_after_shutdown,
     _TranscriptDocumentRenderer as _TranscriptDocumentRenderer,
-    _TranscriptionValidationError as _TranscriptionValidationError,
     _validate_default_stt_service as _validate_default_stt_service,
     _validate_local_provider_ready as _validate_local_provider_ready,
     _validate_mode as _validate_mode,
@@ -196,35 +181,26 @@ from src.web_api_live_mic_control import _WebApiLiveMicControlMixin
 from src.web_api_live_mic_start import _WebApiLiveMicStartMixin
 from src.web_api_meeting_capture import _WebApiMeetingCaptureMixin
 from src.web_api_meeting_helpers import (
-    _MEETING_NATIVE_CAPTURE_SOURCES as _MEETING_NATIVE_CAPTURE_SOURCES,
     _adopt_meeting_live_preview as _adopt_meeting_live_preview,
     _cleanup_and_release_meeting_capture_barrier as _cleanup_and_release_meeting_capture_barrier,
     _cleanup_meeting_capture_ownership as _cleanup_meeting_capture_ownership,
     _cleanup_meeting_capture_ownership_barrier as _cleanup_meeting_capture_ownership_barrier,
     _live_mic_admission_conflict_info as _live_mic_admission_conflict_info,
     _live_mic_audio_conflict as _live_mic_audio_conflict,
-    _lossless_meeting_track_ends as _lossless_meeting_track_ends,
     _mark_meeting_capture_durable_if_owned as _mark_meeting_capture_durable_if_owned,
-    _meeting_audio_asset_is_present as _meeting_audio_asset_is_present,
     _meeting_audio_loss_handler as _meeting_audio_loss_handler,
     _meeting_capture_ownership_registry as _meeting_capture_ownership_registry,
     _meeting_live_preview_metadata as _meeting_live_preview_metadata,
     _meeting_native_stop_snapshot as _meeting_native_stop_snapshot,
-    _meeting_playback_asset_is_present as _meeting_playback_asset_is_present,
     _meeting_processing_components as _meeting_processing_components,
     _meeting_recorder_stop_failure as _meeting_recorder_stop_failure,
     _meeting_reprocessing_capabilities as _meeting_reprocessing_capabilities,
     _meeting_retranscription_audio as _meeting_retranscription_audio,
-    _meeting_smart_turn_session_evidence as _meeting_smart_turn_session_evidence,
     _MeetingCaptureCleanupIncomplete as _MeetingCaptureCleanupIncomplete,
     _MeetingCaptureOwnership as _MeetingCaptureOwnership,
-    _MeetingCaptureSetupError as _MeetingCaptureSetupError,
-    _MeetingProcessingReservation as _MeetingProcessingReservation,
     _merge_meeting_live_processing_aggregate as _merge_meeting_live_processing_aggregate,
-    _nonnegative_processing_count as _nonnegative_processing_count,
     _pipeline_native_audio_stop_confirmation as _pipeline_native_audio_stop_confirmation,
     _settle_meeting_capture_after_audio_loss as _settle_meeting_capture_after_audio_loss,
-    _speaker_library_runtime_status as _speaker_library_runtime_status,
     _start_meeting_live_preview_best_effort as _start_meeting_live_preview_best_effort,
     _validated_meeting_native_capture_payload as _validated_meeting_native_capture_payload,
     _VoiceCaptureRuntimeAdapter as _VoiceCaptureRuntimeAdapter,
@@ -234,22 +210,15 @@ from src.web_api_meeting_levels import MeetingLevels
 from src.web_api_meeting_ops import _WebApiMeetingOpsMixin
 from src.web_api_meeting_session import _WebApiMeetingSessionMixin
 from src.web_api_models import (
-    _AUDIO_ADMISSION_HEARTBEAT_SECONDS as _AUDIO_ADMISSION_HEARTBEAT_SECONDS,
-    _AUDIO_ADMISSION_TTL_SECONDS as _AUDIO_ADMISSION_TTL_SECONDS,
     _MEETING_STOP_RESPONSE_TIMEOUT_SECONDS as _MEETING_STOP_RESPONSE_TIMEOUT_SECONDS,
-    _SAFE_PERSISTED_MEETING_ANALYSIS_ERROR_CODES as _SAFE_PERSISTED_MEETING_ANALYSIS_ERROR_CODES,
-    ProviderResultReconciliationRequired as ProviderResultReconciliationRequired,
     TranscriptPersistenceError as TranscriptPersistenceError,
     TranscriptRecord as TranscriptRecord,
     _active_meeting_audio_conflict as _active_meeting_audio_conflict,
     _audio_admission_lock as _audio_admission_lock,
     _audio_admission_owner as _audio_admission_owner,
-    _BackgroundCleanupOutcome as _BackgroundCleanupOutcome,
-    _BackgroundJobEnqueueResult as _BackgroundJobEnqueueResult,
     _claim_persistent_audio as _claim_persistent_audio,
     _ControllerVoiceEnrollmentAdmission as _ControllerVoiceEnrollmentAdmission,
     _foreign_persistent_audio_claim as _foreign_persistent_audio_claim,
-    _LiveMicStartAborted as _LiveMicStartAborted,
     _meeting_analysis_failure_details as _meeting_analysis_failure_details,
     _meeting_analysis_fallback_status as _meeting_analysis_fallback_status,
     _meeting_audio_claim as _meeting_audio_claim,
@@ -270,7 +239,6 @@ from src.web_api_server import (
     _prewarm_stt_service as _prewarm_stt_service,
     _provider_replay_audio_preparation_snapshot as _provider_replay_audio_preparation_snapshot,
     _safe_meeting_audio_inventory_reason as _safe_meeting_audio_inventory_reason,
-    _unexpected_api_error_payload as _unexpected_api_error_payload,
     cors_middleware as cors_middleware,
     main as main,
     run_server as run_server,
@@ -467,8 +435,6 @@ _LIVE_MIC_TOGGLE_START_GRACE_ENV = "SCRIBER_LIVE_MIC_TOGGLE_START_GRACE_SEC"
 
 _LIVE_MIC_COLD_START_PREBUFFER_MS_ENV = "SCRIBER_LIVE_MIC_COLD_START_PREBUFFER_MS"
 
-_TAURI_HOTKEY_BENCHMARK_RUN_ID_ENV = "SCRIBER_TAURI_BENCHMARK_HOTKEY_RUN_ID"
-
 _NATIVE_DEVICE_EVENTS_ENV = "SCRIBER_NATIVE_DEVICE_EVENTS"
 
 _SETTINGS_PERSIST_DEBOUNCE_ENV = "SCRIBER_SETTINGS_PERSIST_DEBOUNCE_SEC"
@@ -482,8 +448,6 @@ _WEB_HOST_ENV = "SCRIBER_WEB_HOST"
 _WEB_PORT_ENV = "SCRIBER_WEB_PORT"
 
 _DISABLE_HOTKEYS_ENV = "SCRIBER_DISABLE_HOTKEYS"
-
-_SESSION_TOKEN_ENV = SESSION_TOKEN_ENV
 
 _FRONTEND_DIST_DIR_ENV = "SCRIBER_FRONTEND_DIST_DIR"
 
@@ -505,8 +469,6 @@ _AUDIO_DIAGNOSTIC_IMPORTS = (
 _AUDIO_DIAGNOSTIC_IMPORT_CACHE: dict[str, dict[str, Any]] | None = None
 
 _SESSION_TOKEN_HEADER = SESSION_TOKEN_HEADER
-
-_SESSION_TOKEN_QUERY = SESSION_TOKEN_QUERY
 
 _WS_SEND_TIMEOUT_SECONDS = 1.0
 
@@ -725,11 +687,7 @@ _MAX_DELETED_TRANSCRIPT_TOMBSTONES = 4096
 
 _configured_session_token = configured_session_token
 
-_is_loopback_bind_host = is_loopback_bind_host
-
 _validate_server_bind_security = validate_server_bind_security
-
-_request_session_token = request_session_token
 
 _request_has_valid_session_token = request_has_valid_session_token
 
@@ -868,7 +826,6 @@ class ScriberWebController(
         self._local_polishing_prewarm_target: str | None = None
         self._local_polishing_close_task: asyncio.Task | None = None
         self._metrics_persist_tasks: set[asyncio.Task] = set()
-        self._transcript_persist_tasks: set[asyncio.Task] = set()
         self._detached_task_supervisor = AsyncTaskSupervisor(owner="web controller")
         self._live_mic_finalizer_supervisor = AsyncTaskSupervisor(owner="live mic finalization")
         self._job_max_attempts = env_int("SCRIBER_JOB_MAX_ATTEMPTS", 3, minimum=1, maximum=20)
@@ -956,7 +913,6 @@ class ScriberWebController(
         self._live_mic_start_in_progress_generation: int | None = None
         self._live_mic_cancel_start_generation: int | None = None
         self._live_mic_start_task: asyncio.Task | None = None
-        self._last_hotkey_deferred_log = 0.0
         self._last_ptt_error_log = 0.0
         self._last_toggle_poll_error_log = 0.0
         self._last_hotkey_dispatch_at = 0.0
@@ -1066,7 +1022,6 @@ class ScriberWebController(
 
         # Overlay is initialized in background after server starts (see _prewarm_cache)
         # This avoids blocking app startup while ensuring overlay is ready for first hotkey
-        self._overlay = None
         self._overlay_lock = asyncio.Lock()
         self._overlay_tasks: set[asyncio.Task] = set()
 

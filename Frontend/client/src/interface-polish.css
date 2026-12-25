@@ -15,13 +15,8 @@
   text-underline-offset: 0.14em;
 }
 
-:where(time, [role="timer"], [data-ui-numeric="true"], .settings-page) {
+:where(time, [role="timer"], .settings-page) {
   font-variant-numeric: tabular-nums;
-}
-
-:where([data-ui-long-value="true"]) {
-  overflow-wrap: anywhere;
-  word-break: break-word;
 }
 
 .ui-pressable {

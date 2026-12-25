@@ -182,7 +182,7 @@ function transcriptStatusChanged(data: TranscriptDetailResponse, snapshot: Trans
 export default function TranscriptDetail() {
   const { id } = useParams();
   const [, setLocation] = useLocation();
-  const { formatDate, formatLegacyDate, formatNumber, localeTag, t } = useI18n();
+  const { formatDate, formatLegacyDate, formatNumber, t } = useI18n();
   const mainScrollRef = useAppScrollContainerRef();
   const summaryScrollRef = useRef<HTMLDivElement | null>(null);
   const [summaryPreviewStarted, setSummaryPreviewStarted] = useState(false);
@@ -377,15 +377,6 @@ export default function TranscriptDetail() {
                 transcriptId: id,
                 variant: format === "summary-pdf" ? "summary" : "full",
                 fallbackName: `${title}.pdf`,
-                labels: {
-                  locale: localeTag,
-                  transcript: t("Transcript"),
-                  summary: t("Summary"),
-                  date: t("Date"),
-                  duration: t("Duration"),
-                  pageOf: t("Page {{page}} of {{total}}", { page: "{page}", total: "{total}" }),
-                  speaker: (speakerNumber) => t("Speaker {{number}}", { number: formatNumber(speakerNumber) }),
-                },
               });
         if (result.status === "saved") {
           toast({
@@ -406,7 +397,7 @@ export default function TranscriptDetail() {
         setIsExporting(false);
       }
     },
-    [formatNumber, hasExportableContent, hasSummary, id, localeTag, t, transcript?.title],
+    [hasExportableContent, hasSummary, id, t, transcript?.title],
   );
 
   const home = transcriptHome(transcript.type, !!podcastEpisode);

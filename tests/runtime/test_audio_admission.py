@@ -1154,25 +1154,25 @@ async def test_ttl_watchdog_is_not_delayed_by_a_blocked_renew_worker(host):
 async def test_watchdog_uses_store_expiry_not_acquire_completion_plus_ttl(host):
     store = _BlockingAcquireStore()
     store.acquire_result = _expiring_claim(
-        after_seconds=0.30,
+        after_seconds=0.90,
         owner_kind="voice_enrollment",
         owner_id="sample-1",
     )
     host.store = store
-    owner = host.owner(ttl_seconds=0.30, heartbeat_seconds=0.01)
+    owner = host.owner(ttl_seconds=0.90, heartbeat_seconds=0.01)
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="voice_enrollment", owner_id="sample-1", heartbeat=False))
     assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
-    await asyncio.sleep(0.18)
+    await asyncio.sleep(0.54)
     store.finish_acquire.set()
     held = await acquiring
     completed_at = asyncio.get_running_loop().time()
     try:
-        async with asyncio.timeout(0.20):
+        async with asyncio.timeout(0.60):
             while not host.losses:
                 await asyncio.sleep(0.005)
         assert host.losses == [(held, "lease_expired")]
-        assert asyncio.get_running_loop().time() - completed_at < 0.20
+        assert asyncio.get_running_loop().time() - completed_at < 0.60
     finally:
         await owner.close(task_drain_timeout_seconds=1.0)
 

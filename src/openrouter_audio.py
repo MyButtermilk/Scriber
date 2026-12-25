@@ -23,7 +23,10 @@ from src.audio_prepare import (
     ProviderAudioPreparationError,
     probe_audio_input_file,
 )
-from src.core.provider_audio_formats import OPENROUTER_STT_MAX_AUDIO_BYTES, AudioInputFormat
+from src.core.provider_audio_formats import (
+    OPENROUTER_STT_MAX_AUDIO_BYTES as OPENROUTER_STT_MAX_AUDIO_BYTES,
+    AudioInputFormat,
+)
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr
 from src.runtime.media_tools import require_media_tool
@@ -721,16 +724,3 @@ async def mp3_audio_parts(
         yield iterator
     finally:
         await iterator.aclose()
-
-
-@asynccontextmanager
-async def openrouter_audio_parts(
-    source: Path, *, manifest: AudioPartsManifest | None = None
-) -> AsyncIterator[AsyncIterator[OpenRouterAudioPart]]:
-    async with mp3_audio_parts(
-        source,
-        max_audio_bytes=OPENROUTER_STT_MAX_AUDIO_BYTES,
-        target_audio_bytes=OPENROUTER_PART_TARGET_BYTES,
-        manifest=manifest,
-    ) as iterator:
-        yield iterator

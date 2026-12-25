@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import wave
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -257,56 +256,17 @@ def test_full_30_second_clip_sends_exactly_the_3000_valid_frames(model, graphs):
     assert features.shape == (1, 3_000, 128)
 
 
-def _write_wav(path, samples: np.ndarray, rate=_RATE):
-    with wave.open(str(path), "wb") as file:
-        file.setnchannels(samples.shape[1])
-        file.setsampwidth(2)
-        file.setframerate(rate)
-        file.writeframes(samples.astype("<i2").tobytes())
-
-
-def test_wav_path_resamples_stereo_across_reads_and_flushes_the_tail(tmp_path, model, graphs, monkeypatch):
+def test_long_input_resamples_across_blocks_and_flushes_the_tail(model, graphs):
     import soxr  # type: ignore[import-untyped]  # Pipecat dependency, no py.typed marker.
 
     rate = 44_100
-    path = tmp_path / "synthetic.wav"
-    pcm = np.random.default_rng(42).integers(-2_000, 2_000, size=(rate * 11 + 31, 2), dtype=np.int16)
-    _write_wav(path, pcm, rate)
-    expected = soxr.resample(pcm.astype(np.float32).mean(axis=1) / 32768, rate, _RATE)
-    consumed = []
-    readframes = wave.Wave_read.readframes
-
-    def read(wav, count):
-        assert 0 < count <= 10 * rate
-        consumed.append(count)
-        return readframes(wav, count)
-
-    monkeypatch.setattr(wave.Wave_read, "readframes", read)
-    (samples,) = cohere._chunks(path, _RATE)
-    assert sum(consumed) == len(pcm) and len(consumed) >= 2
+    audio = np.random.default_rng(42).uniform(-0.06, 0.06, rate * 11 + 31).astype(np.float32)
+    expected = soxr.resample(audio, rate, _RATE)
+    assert len(list(cohere._audio_blocks(audio, rate))) == 2
+    (samples,) = cohere._chunks(audio, rate)
     np.testing.assert_allclose(samples, expected, rtol=1e-5, atol=1e-6)
-    assert model.recognize(str(path), language="de") == "Hallo Grüße!"
+    assert model.recognize(audio, sample_rate=rate, language="de") == "Hallo Grüße!"
     assert graphs.features[0].shape == (1, len(expected) // 160, 128)
-
-
-def test_corrupt_wav_rate_cannot_start_a_zero_length_read_loop(tmp_path):
-    path = tmp_path / "damaged.wav"
-    _write_wav(path, np.ones((100, 1)))
-    raw = bytearray(path.read_bytes())
-    raw[24:28] = bytes(4)
-    path.write_bytes(raw)
-    with pytest.raises((ValueError, wave.Error)):
-        next(cohere._audio_blocks(path, _RATE))
-
-
-def test_short_read_does_not_return_a_partial_transcript_or_log_the_path(tmp_path, model, graphs):
-    path = tmp_path / "private-title.wav"
-    _write_wav(path, np.ones((400, 1)))
-    path.write_bytes(path.read_bytes()[:-2])
-    with pytest.raises(RuntimeError, match="Local Cohere") as failure:
-        model.recognize(path)
-    assert "private-title" not in str(failure.value)
-    assert not graphs.features
 
 
 def test_no_automatic_repetition_or_partial_text_if_decoder_does_not_finish(model, graphs):

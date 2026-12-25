@@ -297,19 +297,6 @@ class _WebApiRuntimeDiagnosticsMixin:
             timeout_seconds=timeout_seconds,
         )
 
-    def _get_overlay(self):
-        """Get or create the overlay instance and ensure callback is connected."""
-
-        # get_overlay will create if needed, or update callback if already exists
-        def schedule_stop() -> None:
-            self._spawn_detached(self.stop_listening(), name="overlay_stop_listening")
-
-        def on_stop() -> None:
-            self._loop.call_soon_threadsafe(schedule_stop)
-
-        self._overlay = _wa().get_overlay(on_stop=on_stop)
-        return self._overlay
-
     def _schedule_overlay_command(
         self,
         name: str,
@@ -556,16 +543,6 @@ class _WebApiRuntimeDiagnosticsMixin:
             _summary_loaded=True,
         )
 
-    def _save_transcript_to_db(self, record: TranscriptRecord) -> None:
-        """Save a transcript to the database."""
-        if record.id in self._deleted_transcript_ids:
-            _wa().logger.debug(f"Skipping persistence for deleted transcript: {record.id}")
-            return
-        try:
-            _wa().db.save_transcript(record)
-        except Exception as e:
-            _wa().logger.error(f"Failed to save transcript to database: {e}")
-
     def _transcript_persistence_lock(self, transcript_id: str) -> asyncio.Lock:
         lock = self._transcript_persistence_locks.get(transcript_id)
         if lock is None:
@@ -673,39 +650,6 @@ class _WebApiRuntimeDiagnosticsMixin:
         if require_success:
             raise TranscriptPersistenceError(message) from last_error
         return False
-
-    def _schedule_transcript_save(self, record: TranscriptRecord) -> None:
-        if self._loop.is_closed():
-            self._save_transcript_to_db(record)
-            return
-
-        def start() -> None:
-            if self._loop.is_closed():
-                self._save_transcript_to_db(record)
-                return
-            task = self._loop.create_task(
-                self._save_transcript_to_db_async(record),
-                name=f"transcript_save_{record.id[:8]}",
-            )
-            self._transcript_persist_tasks.add(task)
-            task.add_done_callback(self._transcript_persist_tasks.discard)
-
-        try:
-            self._loop.call_soon_threadsafe(start)
-        except RuntimeError:
-            self._save_transcript_to_db(record)
-
-    async def _wait_for_pending_transcript_writes(self, timeout_seconds: float = 2.0) -> int:
-        tasks = {task for task in self._transcript_persist_tasks if not task.done()}
-        if not tasks:
-            return 0
-        done, pending = await asyncio.wait(
-            tasks,
-            timeout=max(0.0, float(timeout_seconds)),
-        )
-        if done:
-            await asyncio.gather(*done, return_exceptions=True)
-        return len(pending)
 
     def _add_to_history(self, record: TranscriptRecord) -> None:
         """Insert a transcript into the bounded runtime cache and index it by ID."""

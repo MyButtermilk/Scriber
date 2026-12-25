@@ -1177,7 +1177,6 @@ export function useSettingsController() {
     handleAutoSummarizeChange,
     handleYoutubePreferCaptionsChange,
     handleVoiceprintOptInChange,
-    stopSpeakerPreview,
     toggleSpeakerPreview,
     handleDeleteVoiceprintLibrary,
     handlePostProcessingEnabledChange,
