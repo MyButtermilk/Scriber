@@ -445,6 +445,7 @@ function RuntimeShell() {
 
   useEffect(() => {
     if (!isOnline) return;
+    void preloadPrimaryRoutes();
     return preloadPrimaryTabData(queryClient);
   }, [isOnline, queryClient]);
 
@@ -506,13 +507,10 @@ function App() {
   const [location] = useLocation();
   const { localeReady } = useI18n();
 
-  // Pages can be chosen while the local service still starts. Load a chosen one
-  // at once and the remaining tabs when the window is idle.
+  // Load a chosen page even while the local service is starting.
   useEffect(() => {
     void preloadRouteChunk(location)?.catch(() => undefined);
   }, [location]);
-  useEffect(() => void preloadPrimaryRoutes(), []);
-
   useEffect(() => {
     let cancelled = false;
     void loadInitialBackendAccess().then(() => {

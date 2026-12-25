@@ -5,12 +5,13 @@ import App from "./App";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
 import { mediaProgressFor } from "@/lib/media-progress";
-import { preloadRouteChunk } from "@/lib/route-preload";
+import { loadedRoute, preloadRouteChunk } from "@/lib/route-preload";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 
 const observed = vi.hoisted(() => ({
   handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
+  localeReady: true,
   activeFileEffects: 0,
   fileShortcut: vi.fn(),
   transportRenders: 0,
@@ -47,7 +48,7 @@ vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
 vi.mock("@/i18n", () => ({
   translateNow: observed.translate,
-  useI18n: () => ({ t: observed.translate, localeReady: true }),
+  useI18n: () => ({ t: observed.translate, localeReady: observed.localeReady }),
 }));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/layout/AppLayout", async () => {
@@ -152,6 +153,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   window.history.replaceState(null, "", "/");
   observed.pageRenders = 0;
+  observed.localeReady = true;
   observed.transportRenders = 0;
   observed.checkNow = undefined;
   observed.fetch.mockReset().mockImplementation(async () => health(true));
@@ -174,8 +176,32 @@ async function visit(path: string) {
   await settle();
 }
 
-// These two come first. A page module loads once per file, and later tests let
+// These come first. A page module loads once per file, and later tests let
 // the idle preloading run.
+it("waits for the translated workspace before preloading other tabs", async () => {
+  vi.stubGlobal("requestIdleCallback", undefined);
+  observed.localeReady = false;
+  const { rerender } = render(<App />);
+  await settle();
+  expect(screen.getByText("Workspace starts")).toBeVisible();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  await settle();
+  expect(loadedRoute("/file")).toBeUndefined();
+  const service = Promise.withResolvers<Response>();
+  observed.fetch.mockReturnValueOnce(service.promise);
+  observed.localeReady = true;
+  rerender(<App />);
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  await settle();
+  expect(loadedRoute("/file")).toBeUndefined();
+  await act(async () => service.resolve(health(true)));
+  await settle();
+  expect(screen.getByText("Live Mic route")).toBeVisible();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  await settle();
+  expect(loadedRoute("/file")).toBeDefined();
+});
+
 it("keeps the current page until the code of a tab clicked too early has loaded", async () => {
   vi.stubGlobal("requestIdleCallback", vi.fn());
   render(<App />);
