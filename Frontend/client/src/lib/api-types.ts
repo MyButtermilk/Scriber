@@ -331,12 +331,6 @@ export interface MeetingProcessingComponent {
   failureCount?: number;
 }
 
-export interface MeetingTranscriptSearchResponse {
-  apiVersion: typeof REST_API_VERSION;
-  query: string;
-  items: MeetingSegment[];
-}
-
 export interface MeetingsResponse {
   apiVersion: typeof REST_API_VERSION;
   items: MeetingSummary[];
@@ -810,29 +804,6 @@ export interface FrontendPerformanceWindow {
   truncated: boolean;
 }
 
-export interface FrontendPerformanceFlushRequest {
-  apiVersion: typeof REST_API_VERSION;
-  sourceInstanceId: string;
-}
-
-export interface FrontendPerformanceFlushResponse {
-  apiVersion: typeof REST_API_VERSION;
-  accepted: boolean;
-  sourceInstanceId: string;
-  heartbeatSequence: number;
-  requestedAfterFrontendUptimeMs: number;
-  requestedAtUptimeSeconds: number;
-}
-
-export interface FrontendPerformanceResponse {
-  apiVersion: typeof REST_API_VERSION;
-  available: boolean;
-  reason: "not_reported" | "source_instance_changed" | null;
-  observerSupported: boolean | null;
-  sourceInstanceId: string | null;
-  window: FrontendPerformanceWindow | null;
-}
-
 export interface RuntimeLogEntry {
   source: string;
   line: number;
@@ -1029,15 +1000,6 @@ export interface YouTubeSearchItem {
   durationSeconds: number;
   viewCount?: number;
   likeCount?: number;
-}
-
-export interface YouTubeSearchResponse {
-  query: string;
-  nextPageToken: string;
-  prevPageToken: string;
-  totalResults: number;
-  resultsPerPage: number;
-  items: YouTubeSearchItem[];
 }
 
 export type LocalModelStatus = "ready" | "not_downloaded" | "downloading" | "error";
@@ -1250,69 +1212,4 @@ export interface DiarizationComponentStatus {
   embeddingModel: string;
   byteSize: number;
   license: string;
-}
-
-/** `GET /api/transcripts/{id}/export/document`: the WebView's PDF render input. */
-export interface TranscriptExportDocument {
-  apiVersion: "1";
-  kind: "transcript";
-  title: string;
-  date: string;
-  duration: string;
-  content: string;
-  summary: string;
-  summaryFormat: SummaryFormat;
-  filenameStem: string;
-}
-
-export interface MeetingExportDocumentEntry {
-  text: string;
-  owner: string;
-  dueDate: string;
-  /** Localized status word; empty outside the action-items section. */
-  status: string;
-  /** Untranslated state: "open", "done", "dismissed", or empty. */
-  statusKey: string;
-}
-
-export interface MeetingExportDocumentSection {
-  key: "decisions" | "action_items" | "open_questions" | "risks";
-  heading: string;
-  items: MeetingExportDocumentEntry[];
-}
-
-/** `GET /api/meetings/{id}/export/document`: the WebView's PDF render input. */
-export interface MeetingExportDocument {
-  apiVersion: "1";
-  kind: "meeting";
-  language: string;
-  title: string;
-  date: string;
-  duration: string;
-  segmentCount: number;
-  timingQuality: string;
-  labels: Record<
-    | "meeting"
-    | "unknown"
-    | "executive_summary"
-    | "notes"
-    | "owner"
-    | "due"
-    | "status"
-    | "date"
-    | "duration"
-    | "transcript"
-    | "timestamped_segments"
-    | "timing_quality"
-    | "timestamped_transcript"
-    | "estimated_timing"
-    | "summary"
-    | "page_of",
-    string
-  >;
-  executiveSummary: string;
-  sections: MeetingExportDocumentSection[];
-  notes: Array<{ at: string; body: string }>;
-  segments: Array<{ start: string; end: string; speaker: string; text: string; estimated: boolean }>;
-  filename: string;
 }

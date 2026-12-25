@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { isTauriRuntime } from "@/lib/backend";
-import type { TranscriptPdfLabels } from "@/lib/transcript-export";
 
 const invoke = vi.fn();
 const fetchWithTimeout = vi.fn();
@@ -17,16 +16,6 @@ vi.mock("@/lib/fetch-with-timeout", () => ({
 
 import { saveMeetingExport } from "./meeting-export";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "./transcript-export";
-
-const labels: TranscriptPdfLabels = {
-  locale: "de",
-  transcript: "Transkript",
-  summary: "Zusammenfassung",
-  date: "Datum",
-  duration: "Dauer",
-  pageOf: "Seite {page} von {total}",
-  speaker: (speakerNumber) => `Sprecher ${speakerNumber}`,
-};
 
 const PDF_BYTES = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
 
@@ -62,7 +51,6 @@ describe("transcript PDF export (backend renderer)", () => {
     const result = await saveTranscriptPdfExport({
       transcriptId: "t-1",
       variant: "full",
-      labels,
       fallbackName: "Weekly sync.pdf",
     });
 
@@ -85,7 +73,6 @@ describe("transcript PDF export (backend renderer)", () => {
     const result = await saveTranscriptPdfExport({
       transcriptId: "t-1",
       variant: "summary",
-      labels,
       fallbackName: "x.pdf",
     });
 
@@ -97,7 +84,7 @@ describe("transcript PDF export (backend renderer)", () => {
     fetchWithTimeout.mockResolvedValueOnce(new Response("no summary", { status: 400 }));
 
     await expect(
-      saveTranscriptPdfExport({ transcriptId: "t-1", variant: "summary", labels, fallbackName: "x.pdf" }),
+      saveTranscriptPdfExport({ transcriptId: "t-1", variant: "summary", fallbackName: "x.pdf" }),
     ).rejects.toThrow(/400/);
     expect(invoke).not.toHaveBeenCalled();
   });
@@ -109,7 +96,6 @@ describe("transcript PDF export (backend renderer)", () => {
     const result = await saveTranscriptPdfExport({
       transcriptId: "t-1",
       variant: "full",
-      labels,
       fallbackName: "Weekly sync.pdf",
     });
 
@@ -188,9 +174,7 @@ describe("export transport", () => {
       throw new Error("blocked");
     });
     fetchWithTimeout.mockResolvedValueOnce(backendPdfResponse("Report.docx"));
-    await expect(saveTranscriptExport("/api/transcripts/t-1/export/docx", "Export.docx")).rejects.toThrow(
-      /downloaded/,
-    );
+    await expect(saveTranscriptExport("/api/transcripts/t-1/export/docx", "Export.docx")).rejects.toThrow(/downloaded/);
     expect(click).toHaveBeenCalledOnce();
     expect(document.querySelector('a[download="Report.docx"]')).toBeNull();
     vi.advanceTimersByTime(1000);

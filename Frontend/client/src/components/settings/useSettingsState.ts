@@ -24,7 +24,7 @@ import type {
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useSettingsQueries } from "./useSettingsQueries";
 import {
-  initialDesktopUpdateStatus,
+  getCachedDesktopUpdateStatus,
   subscribeDesktopUpdateStatus,
   type DesktopUpdateProgress,
   type DesktopUpdateStatus,
@@ -206,7 +206,7 @@ export function useSettingsState() {
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const { activeSettingsSection, requestSettingsSection } = useSettingsNavigation(settingsLoaded);
   const [settingsError, setSettingsError] = useState("");
-  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus>(initialDesktopUpdateStatus);
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus>(getCachedDesktopUpdateStatus);
   const [desktopUpdateProgress, setDesktopUpdateProgress] = useState<DesktopUpdateProgress | null>(null);
   const [isCheckingDesktopUpdate, setIsCheckingDesktopUpdate] = useState(false);
   const [isInstallingDesktopUpdate, setIsInstallingDesktopUpdate] = useState(false);
@@ -1265,8 +1265,6 @@ export function useSettingsState() {
     credentialDialogProps,
     isCredentialReady,
     missingCredentialReason,
-    missingPostProcessingCredentialRequirement,
-    missingPostProcessingFallbackCredentialRequirement,
     selectedCustomSummarizationModel,
     selectedCustomMeetingAnalysisModel,
     selectedCustomPostProcessingModel,

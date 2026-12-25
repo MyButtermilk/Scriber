@@ -33,7 +33,6 @@ vi.mock("@/contexts/WebSocketContext", () => ({
     socket.receive = receive;
     return { isConnected: true, send: () => {} };
   },
-  useWebSocketContext: () => ({ isConnected: true }),
 }));
 const { readerSize } = vi.hoisted(() => ({ readerSize: { mobile: false } }));
 vi.mock("@/hooks/use-media-query", () => ({
@@ -882,7 +881,7 @@ describe("failed transcript", () => {
     expect(await screen.findByRole("button", { name: "Retry Summary" })).toBeEnabled();
   });
 
-  it("exports the summary of a YouTube transcript as its own PDF with localized labels", async () => {
+  it("exports the summary of a YouTube transcript as its own PDF", async () => {
     const user = userEvent.setup();
     mount("Transcript text.", "", "## Thema\n\nAbsatz.", "youtube", {
       status: "completed",
@@ -895,15 +894,9 @@ describe("failed transcript", () => {
     const request = saveTranscriptPdfExport.mock.calls[0][0] as {
       transcriptId: string;
       variant: string;
-      labels: { locale: string; summary: string; date: string; pageOf: string; speaker: (n: number) => string };
     };
     expect(request.transcriptId).toBe("failed-mic");
     expect(request.variant).toBe("summary");
-    expect(request.labels.locale).toBe("en-US");
-    expect(request.labels.summary).toBe("Summary");
-    expect(request.labels.date).toBe("Date");
-    expect(request.labels.pageOf).toBe("Page {page} of {total}");
-    expect(request.labels.speaker(2)).toBe("Speaker 2");
     expect(saveTranscriptExport).not.toHaveBeenCalled();
   });
 

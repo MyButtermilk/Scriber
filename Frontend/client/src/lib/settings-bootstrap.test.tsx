@@ -1,10 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getAutostartStatus } from "./backend";
-import {
-  invalidateSettingsBootstrap,
-  loadSettingsBootstrap,
-  loadSettingsBootstrapResources,
-} from "./settings-bootstrap";
+import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "./settings-bootstrap";
 
 vi.mock("./backend", () => ({ apiUrl: (path: string) => path, getAutostartStatus: vi.fn() }));
 const request = vi.fn<typeof fetch>();
@@ -37,7 +33,7 @@ it("shares idle and page requests but exposes settings before slow peripherals",
   request.mockImplementation(async (url) =>
     String(url).endsWith("/settings") ? Response.json({ language: "de" }) : microphone.promise,
   );
-  const preload = loadSettingsBootstrap();
+  const preload = loadSettingsBootstrapResources().complete;
   const resources = loadSettingsBootstrapResources();
   const finished = vi.fn();
   void preload.then(finished);
@@ -48,7 +44,7 @@ it("shares idle and page requests but exposes settings before slow peripherals",
   microphone.resolve(Response.json({ devices: [] }));
   autostart.resolve({ enabled: true, available: true });
   await expect(preload).resolves.toMatchObject({ settings: { language: "de" }, autostart: { enabled: true } });
-  await loadSettingsBootstrap();
+  await loadSettingsBootstrapResources().complete;
   expect(request).toHaveBeenCalledTimes(2);
 });
 
@@ -64,7 +60,7 @@ it("keeps settings and autostart usable if microphone discovery fails, and allow
   await expect(resources.microphones).rejects.toThrow("device failed");
   await expect(resources.complete).rejects.toThrow("device failed");
   request.mockImplementation(async () => Response.json({ devices: [] }));
-  await loadSettingsBootstrap();
+  await loadSettingsBootstrapResources().complete;
   expect(request).toHaveBeenCalledTimes(4);
 });
 
@@ -73,25 +69,25 @@ it.each(["invalidate", "force"])(
   async (mode) => {
     const oldSettings = deferred<Response>();
     request.mockImplementationOnce(() => oldSettings.promise);
-    const old = loadSettingsBootstrap();
+    const old = loadSettingsBootstrapResources().complete;
     if (mode === "invalidate") invalidateSettingsBootstrap();
-    const current = await loadSettingsBootstrap({ force: mode === "force" });
+    const current = await loadSettingsBootstrapResources({ force: mode === "force" }).complete;
     expect(current.settings).toEqual({ language: "en" });
     oldSettings.resolve(Response.json({ language: "stale" }));
     await old;
-    expect((await loadSettingsBootstrap()).settings).toEqual({ language: "en" });
+    expect((await loadSettingsBootstrapResources().complete).settings).toEqual({ language: "en" });
     expect(request).toHaveBeenCalledTimes(4);
   },
 );
 
 it("expires the complete snapshot and deduplicates the replacement", async () => {
   const now = vi.spyOn(Date, "now").mockReturnValue(0);
-  await loadSettingsBootstrap();
+  await loadSettingsBootstrapResources().complete;
   now.mockReturnValue(14_999);
-  await loadSettingsBootstrap();
+  await loadSettingsBootstrapResources().complete;
   expect(request).toHaveBeenCalledTimes(2);
   now.mockReturnValue(15_000);
-  await Promise.all([loadSettingsBootstrap(), loadSettingsBootstrap()]);
+  await Promise.all([loadSettingsBootstrapResources().complete, loadSettingsBootstrapResources().complete]);
   expect(request).toHaveBeenCalledTimes(4);
 });
 
