@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::audio_codec::{
     wav_pcm16_header, EncoderImplementation, EncoderPlan, SharedPcmSegment, StreamingAudioEncoder,
     VirtualWavPcm16, WavPcm16VirtualEncoder, WAV_PCM16_HEADER_LEN,

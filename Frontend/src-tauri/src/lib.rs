@@ -1,5 +1,6 @@
 mod audio_codec;
 mod audio_devices;
+#[allow(dead_code)] // The shell needs only the header constants; the audio worker uses the rest.
 mod audio_frame_pipe;
 mod audio_sidecar_client;
 mod desktop_update;

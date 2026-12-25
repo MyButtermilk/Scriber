@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use std::fmt;
 
 pub const AUDIO_FRAME_MAGIC: [u8; 4] = *b"SAF1";

@@ -605,15 +605,6 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     }
 }
 
-fn hash_sensitive_identifier(raw: &str) -> String {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in raw.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    format!("{hash:016x}")
-}
-
 #[cfg(windows)]
 fn hide_child_console_window(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);

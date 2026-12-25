@@ -892,7 +892,7 @@ fn response_line(
     format!("{response}\n")
 }
 
-fn hash_sensitive_identifier(raw: &str) -> String {
+pub(crate) fn hash_sensitive_identifier(raw: &str) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in raw.as_bytes() {
         hash ^= u64::from(*byte);
