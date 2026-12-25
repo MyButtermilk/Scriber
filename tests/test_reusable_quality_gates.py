@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import yaml
@@ -93,6 +94,12 @@ def test_rust_quality_cache_cannot_publish_from_a_pr_or_replace_tests() -> None:
         assert (
             audio_names.index(audio_restore["name"]) < audio_names.index(name) < audio_names.index(audio_save["name"])
         )
+    # Old timestamps may only hide the LocalVQE sources that the exact key hashes.
+    keep = audio_steps["Keep the unchanged LocalVQE build"]
+    assert keep["if"] == "steps.rust-audio-quality-cache.outputs.cache-hit == 'true'"
+    assert "-LiteralPath native\\scriber-localvqe -Recurse" in keep["run"]
+    assert "'native/scriber-localvqe/**'" in audio_restore["with"]["key"]
+    assert audio_names.index(audio_restore["name"]) < audio_names.index(keep["name"])
     assert (
         "scripts/stage_audio_worker.mjs --profile debug"
         in audio_steps["Build and stage the standalone audio worker"]["run"]
@@ -110,12 +117,12 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
     assert desktop["env"]["CARGO_INCREMENTAL"] == "1"
     for identity in (
         "rustc --version --verbose",
-        "node --version",
         "$env:RUNNER_OS",
         "$env:RUNNER_ARCH",
         "$env:ImageOS",
         "$env:ImageVersion",
         "$env:CARGO_INCREMENTAL",
+        "$env:CARGO_PROFILE_DEV_DEBUG",
         "$env:RUSTFLAGS",
         "$env:CARGO_ENCODED_RUSTFLAGS",
         "$env:RUSTDOCFLAGS",
@@ -127,7 +134,6 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
     assert "scriber-rust-desktop-quality-v1-" in desktop_key
     assert "steps.rust-quality-environment.outputs.identity" in desktop_key
     for path in (
-        ".node-version",
         "Frontend/src-tauri/Cargo.toml",
         "Frontend/src-tauri/crates/scriber-shell-core/Cargo.toml",
         "Frontend/src-tauri/crates/scriber-shell-core/build.rs",
@@ -160,6 +166,7 @@ def test_rust_quality_cache_binds_build_environment_and_excludes_release_or_cred
         "$env:ImageOS",
         "$env:ImageVersion",
         "$env:CARGO_INCREMENTAL",
+        "$env:CARGO_PROFILE_DEV_DEBUG",
         "$env:RUSTFLAGS",
         "$env:CARGO_ENCODED_RUSTFLAGS",
         "$env:RUSTDOCFLAGS",
@@ -203,8 +210,12 @@ def test_quality_gates_reuse_validated_frontend_node_modules_cache_and_save_only
     audio_steps = {step["name"]: step for step in workflow["jobs"]["rust-audio"]["steps"]}
     assert frontend_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
     assert frontend_steps["Set up cached frontend dependencies"]["with"] == {"publish-cache": "true"}
-    assert rust_steps["Set up cached frontend dependencies"]["uses"] == "./.github/actions/setup-frontend-deps"
-    assert rust_steps["Set up cached frontend dependencies"].get("with", {}).get("publish-cache", "false") == "false"
+    # Debug Tauri builds load devUrl and never read frontendDist.
+    tauri = json.loads((REPO_ROOT / "Frontend" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+    assert tauri["build"]["devUrl"]
+    manifest = (REPO_ROOT / "Frontend" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+    assert "custom-protocol" not in manifest
+    assert "Set up cached frontend dependencies" not in rust_steps
     assert "Set up cached frontend dependencies" not in audio_steps
 
     action = yaml.safe_load(
