@@ -1407,6 +1407,33 @@ def test_installer_and_build_scripts_forward_global_hotkey_smoke() -> None:
     assert '"-GlobalHotkeySmokeHotkey", $InstallerGlobalHotkeySmokeHotkey' in build
 
 
+@pytest.mark.parametrize(
+    ("caller", "variable", "callee"),
+    [
+        ("build_windows", "installerSmokeArgs", "smoke_windows_installer"),
+        ("smoke_windows_installer", "smokeArgs", "smoke_tauri_desktop"),
+        ("build_windows", "sidecarArgs", "build_tauri_backend_sidecar"),
+    ],
+)
+def test_forwarded_script_arguments_are_declared_by_the_called_script(caller: str, variable: str, callee: str) -> None:
+    def code(name: str) -> str:
+        text = re.sub(r"<#.*?#>", "", read_script(f"scripts/{name}.ps1"), flags=re.DOTALL)
+        return re.sub(r"(?m)^\s*#.*$", "", text)
+
+    # A nested array ends at a parenthesis on its own line, a short one on its line.
+    assignments = re.findall(
+        rf"\${variable}\s*\+?=\s*(@\(\s*\n.*?^\s*\)|[^\n]+)", code(caller), flags=re.DOTALL | re.MULTILINE
+    )
+    # PowerShell itself reads the options before -File.
+    forwarded = set(re.findall(r'"-([A-Za-z]\w*)"', "\n".join(assignments))) - {"NoProfile", "ExecutionPolicy", "File"}
+    header = re.search(r"\bparam\((.*?)^\)", code(callee), flags=re.DOTALL | re.MULTILINE)
+    assert header is not None
+    accepted = set(re.findall(r"^\s*(?:\[[^\n]*\]\s*)?\$(\w+)", header.group(1), flags=re.MULTILINE))
+
+    assert len(forwarded) >= 20, forwarded
+    assert forwarded <= accepted, f"{callee}.ps1 does not accept {sorted(forwarded - accepted)}"
+
+
 def test_desktop_installer_and_build_scripts_support_bundle_gate() -> None:
     desktop = read_script("scripts/smoke_tauri_desktop.ps1")
     installer = read_script("scripts/smoke_windows_installer.ps1")
