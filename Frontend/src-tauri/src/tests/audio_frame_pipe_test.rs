@@ -27,18 +27,6 @@ fn audio_frame_header_round_trips_with_documented_layout() {
 }
 
 #[test]
-fn audio_frame_round_trip_preserves_payload() {
-    let header = documented_header();
-    let payload = vec![7_u8; header.payload_len as usize];
-
-    let frame = encode_audio_frame(&header, &payload).unwrap();
-    let (decoded_header, decoded_payload) = decode_audio_frame(&frame).unwrap();
-
-    assert_eq!(decoded_header, header);
-    assert_eq!(decoded_payload, payload.as_slice());
-}
-
-#[test]
 fn audio_frame_decode_rejects_bad_magic() {
     let mut encoded = documented_header().encode().unwrap();
     encoded[0] = b'X';
@@ -51,28 +39,9 @@ fn audio_frame_decode_rejects_bad_magic() {
 
 #[test]
 fn audio_frame_rejects_payload_length_mismatch() {
-    let header = documented_header();
-
     assert!(matches!(
-        encode_audio_frame(&header, &[0; 12]),
+        AudioFrameHeader::new(12, 0, 0, 512, 2, 0),
         Err(AudioFrameProtocolError::PayloadLengthMismatch { .. })
-    ));
-}
-
-#[test]
-fn audio_frame_sequence_guard_rejects_out_of_order_frame() {
-    let mut guard = AudioFrameSequenceGuard::new();
-    let first = AudioFrameHeader::new(1024, 0, 1, 512, 1, 0).unwrap();
-    let skipped = AudioFrameHeader::new(1024, 2, 2, 512, 1, 0).unwrap();
-
-    guard.verify_and_advance(&first).unwrap();
-
-    assert!(matches!(
-        guard.verify_and_advance(&skipped),
-        Err(AudioFrameProtocolError::SequenceOutOfOrder {
-            expected: 1,
-            actual: 2
-        })
     ));
 }
 
@@ -80,11 +49,11 @@ fn audio_frame_sequence_guard_rejects_out_of_order_frame() {
 fn zero_length_end_of_stream_control_frame_round_trips() {
     let header =
         AudioFrameHeader::new(0, 7, 123, 0, 1, AUDIO_FRAME_FLAG_END_OF_STREAM).unwrap();
-    let frame = encode_audio_frame(&header, &[]).unwrap();
-    let (decoded, payload) = decode_audio_frame(&frame).unwrap();
 
-    assert_eq!(decoded, header);
-    assert!(payload.is_empty());
+    assert_eq!(
+        AudioFrameHeader::decode(&header.encode().unwrap()).unwrap(),
+        header
+    );
 }
 
 #[test]

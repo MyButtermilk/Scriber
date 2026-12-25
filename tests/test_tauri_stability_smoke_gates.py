@@ -46,7 +46,6 @@ def test_hotkey_refresh_is_serialized_and_partial_registration_is_settled() -> N
 
 def test_tray_creation_stays_off_synchronous_windows_dispatchers() -> None:
     lib = read_script("Frontend/src-tauri/src/lib.rs")
-    assert "async fn show_tray_panel(" in lib
     events = lib.split("fn request_tray_panel_from_event", 1)[1].split("fn show_tray_panel_for_app", 1)[0]
     assert "tauri::async_runtime::spawn_blocking" in events
     tray = lib.split("fn install_tray", 1)[1].split("fn show_tray_panel_for_app", 1)[0]

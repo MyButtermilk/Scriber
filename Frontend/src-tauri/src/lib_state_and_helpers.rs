@@ -164,12 +164,6 @@ const TRAY_ID: &str = "scriber-tray";
 const TRAY_PANEL_LABEL: &str = "tray-panel";
 const TRAY_STATUS_EVENT: &str = "scriber-tray-status";
 const TRAY_NAVIGATE_EVENT: &str = "scriber-navigate";
-#[cfg_attr(not(test), allow(dead_code))]
-const TRAY_PANEL_WIDTH: f64 = 386.0;
-#[cfg_attr(not(test), allow(dead_code))]
-const TRAY_PANEL_HEIGHT: f64 = 668.0;
-#[cfg_attr(not(test), allow(dead_code))]
-const TRAY_PANEL_MARGIN: f64 = 14.0;
 const MENU_ITEM_SHOW_WINDOW: &str = "scriber-show-window";
 const MENU_ITEM_START_LIVE: &str = "scriber-start-live";
 const MENU_ITEM_STOP_LIVE: &str = "scriber-stop-live";
@@ -953,76 +947,6 @@ impl BackendManagerInner {
 
             let new_port = select_backend_port(state.port);
             start_managed_backend(&mut state, new_port, "Managed backend process started")
-        }
-    }
-
-    fn status(&self) -> BackendStatus {
-        // Phase 1: snapshot under lock.
-        let (port, force_managed, child_pid, access) = {
-            let mut state = lock_unpoisoned(&self.state);
-            if state.launch_config.is_none() {
-                return status_from_state(&state, false);
-            }
-            if state.terminating.is_some() {
-                // The detached, still-exiting process may answer health with
-                // this shell's token; it must not be mistaken for an external
-                // backend.
-                return status_from_state(&state, false);
-            }
-            refresh_child_state(&mut state);
-            (
-                state.port,
-                force_managed_backend(),
-                state.child.as_ref().map(Child::id),
-                BackendAccess {
-                    base_url: state.base_url.clone(),
-                    session_token: state.session_token.clone(),
-                    benchmark_activation_enabled: benchmark_activation_enabled(),
-                },
-            )
-        };
-
-        // Phase 2: blocking probes outside the lock (up to a bounded local timeout).
-        let health = health_ready(port);
-        let authenticated = if health && child_pid.is_none() && !force_managed {
-            authenticated_backend_ready(&access)
-        } else {
-            true
-        };
-        let snapshot_ready =
-            backend_ready_for_snapshot(health, authenticated, child_pid.is_some(), force_managed);
-
-        // Phase 3: relock and compute status.
-        {
-            let mut state = lock_unpoisoned(&self.state);
-            if state.terminating.is_some() {
-                return status_from_state(&state, false);
-            }
-            refresh_child_state(&mut state);
-            let ready = snapshot_ready
-                && backend_snapshot_identity_matches(
-                    port,
-                    state.port,
-                    child_pid,
-                    state.child.as_ref().map(Child::id),
-                );
-            if ready {
-                state.started_at = None;
-                state.unhealthy_since = None;
-                if state.child.is_none() {
-                    state.message = "Attached to existing backend".to_string();
-                }
-            } else if !ready
-                && state.child.is_some()
-                && state.started_at.is_some()
-                && managed_backend_start_timed_out(state.started_at, Instant::now())
-            {
-                state.message = "Managed backend startup timed out".to_string();
-            } else if !ready && state.child.is_some() && state.started_at.is_none() {
-                state.unhealthy_since.get_or_insert_with(Instant::now);
-                state.message = "Managed backend is not responding; recovery pending".to_string();
-            }
-            status_from_state(&state, ready)
         }
     }
 

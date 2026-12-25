@@ -57,14 +57,6 @@ fn native_overlay_renderer_ready() -> serde_json::Value {
 }
 
 #[tauri::command]
-async fn backend_status(app: AppHandle) -> Result<BackendStatus, String> {
-    run_blocking_desktop_command("backend_status", move || {
-        app.state::<BackendManager>().status()
-    })
-    .await
-}
-
-#[tauri::command]
 async fn ensure_backend_running(app: AppHandle) -> Result<BackendStatus, String> {
     run_blocking_desktop_command("ensure_backend_running", move || {
         app.state::<BackendManager>().ensure_started()

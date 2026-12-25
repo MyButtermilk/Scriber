@@ -256,11 +256,6 @@ struct NativeDeviceObserveOnlyLogState {
 }
 
 #[tauri::command]
-async fn show_tray_panel(app: AppHandle) -> Result<(), String> {
-    show_tray_panel_for_app(&app)
-}
-
-#[tauri::command]
 fn hide_tray_panel(app: AppHandle) -> Result<(), String> {
     hide_tray_panel_for_app(&app)
 }
@@ -445,7 +440,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             get_backend_access,
             capture_benchmark_button_marker,
             native_overlay_renderer_ready,
-            backend_status,
             ensure_backend_running,
             restart_backend,
             get_desktop_autostart,
@@ -462,7 +456,6 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             desktop_update::begin_desktop_update_install,
             desktop_update::finish_desktop_update_install,
             set_tray_recording_state,
-            show_tray_panel,
             hide_tray_panel,
             tray_action,
             export_dialog::save_meeting_export,
@@ -720,29 +713,6 @@ fn hide_tray_panel_for_app<R: Runtime>(app: &AppHandle<R>) -> Result<(), String>
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn tray_panel_size_for_work_area(work_width: f64, work_height: f64) -> (f64, f64) {
-    (
-        TRAY_PANEL_WIDTH.min((work_width - 2.0 * TRAY_PANEL_MARGIN).max(1.0)),
-        TRAY_PANEL_HEIGHT.min((work_height - 2.0 * TRAY_PANEL_MARGIN).max(1.0)),
-    )
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn tray_panel_position_for_work_area(
-    work_x: f64,
-    work_y: f64,
-    work_width: f64,
-    work_height: f64,
-    panel_width: f64,
-    panel_height: f64,
-    margin: f64,
-) -> (f64, f64) {
-    let x = work_x + (work_width - panel_width - margin).max(0.0);
-    let y = work_y + (work_height - panel_height - margin).max(0.0);
-    (x.round(), y.round())
-}
-
 fn show_main_window_path<R: Runtime>(app: &AppHandle<R>, path: &str) -> Result<(), String> {
     show_main_window(app);
     let navigation = app.state::<PendingNavigationState>().queue(path);
@@ -815,14 +785,6 @@ fn should_show_tray_panel_for_click(
         && button_state
             .map(|state| state == MouseButtonState::Up)
             .unwrap_or(true)
-}
-
-#[cfg(test)]
-fn should_show_window_for_tray_click(
-    button: MouseButton,
-    button_state: Option<MouseButtonState>,
-) -> bool {
-    should_show_tray_panel_for_click(button, button_state)
 }
 
 fn status_from_state(state: &BackendState, ready: bool) -> BackendStatus {

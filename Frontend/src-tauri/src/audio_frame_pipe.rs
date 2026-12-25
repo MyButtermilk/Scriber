@@ -29,7 +29,6 @@ pub enum AudioFrameProtocolError {
     InvalidFrameCount { frame_count: u32 },
     PayloadTooLarge { payload_len: u32 },
     PayloadLengthMismatch { expected: usize, actual: usize },
-    SequenceOutOfOrder { expected: u64, actual: u64 },
 }
 
 impl fmt::Display for AudioFrameProtocolError {
@@ -60,10 +59,6 @@ impl fmt::Display for AudioFrameProtocolError {
             Self::PayloadLengthMismatch { expected, actual } => write!(
                 formatter,
                 "audio frame payload length mismatch: expected {expected}, got {actual}"
-            ),
-            Self::SequenceOutOfOrder { expected, actual } => write!(
-                formatter,
-                "audio frame sequence out of order: expected {expected}, got {actual}"
             ),
         }
     }
@@ -174,64 +169,14 @@ impl AudioFrameHeader {
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct AudioFrameSequenceGuard {
-    next_sequence: u64,
-}
-
-impl AudioFrameSequenceGuard {
-    pub fn new() -> Self {
-        Self { next_sequence: 0 }
-    }
-
-    pub fn next_sequence(&self) -> u64 {
-        self.next_sequence
-    }
-
-    pub fn verify_and_advance(
-        &mut self,
-        header: &AudioFrameHeader,
-    ) -> Result<(), AudioFrameProtocolError> {
-        if header.sequence != self.next_sequence {
-            return Err(AudioFrameProtocolError::SequenceOutOfOrder {
-                expected: self.next_sequence,
-                actual: header.sequence,
-            });
-        }
-        self.next_sequence = self.next_sequence.saturating_add(1);
-        Ok(())
-    }
-}
-
+#[cfg(test)]
 pub fn encode_audio_frame(
     header: &AudioFrameHeader,
     payload: &[u8],
 ) -> Result<Vec<u8>, AudioFrameProtocolError> {
-    header.validate()?;
-    if payload.len() != header.payload_len as usize {
-        return Err(AudioFrameProtocolError::PayloadLengthMismatch {
-            expected: header.payload_len as usize,
-            actual: payload.len(),
-        });
-    }
-    let mut frame = Vec::with_capacity(AUDIO_FRAME_HEADER_LEN + payload.len());
-    frame.extend_from_slice(&header.encode()?);
+    let mut frame = header.encode()?.to_vec();
     frame.extend_from_slice(payload);
     Ok(frame)
-}
-
-pub fn decode_audio_frame(
-    frame: &[u8],
-) -> Result<(AudioFrameHeader, &[u8]), AudioFrameProtocolError> {
-    let header = AudioFrameHeader::decode(frame)?;
-    let expected_len = AUDIO_FRAME_HEADER_LEN + header.payload_len as usize;
-    if frame.len() != expected_len {
-        return Err(AudioFrameProtocolError::PayloadLengthMismatch {
-            expected: expected_len,
-            actual: frame.len(),
-        });
-    }
-    Ok((header, &frame[AUDIO_FRAME_HEADER_LEN..]))
 }
 
 #[cfg(test)]

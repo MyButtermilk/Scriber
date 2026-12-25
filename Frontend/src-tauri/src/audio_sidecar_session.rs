@@ -749,23 +749,6 @@ impl PrewarmBuffer {
     }
 }
 
-#[cfg(test)]
-fn patch_adopted_prewarm_stop_payload(
-    payload: &mut Value,
-    stop_payload: Value,
-    handoff_mode: &str,
-) {
-    if let Value::Object(root) = payload {
-        if let Some(Value::Object(adopted)) = root.get_mut("adoptedPrewarm") {
-            adopted.insert("stop".to_string(), stop_payload);
-            adopted.insert(
-                "handoffMode".to_string(),
-                Value::String(handoff_mode.to_string()),
-            );
-        }
-    }
-}
-
 struct PrewarmSession {
     prewarm_id: String,
     source: &'static str,
