@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
+
+from script_cases import run_python_script
 
 from scripts.validate_hybrid_release_readiness import REQUIRED_TAURI_TEXT_INJECTION_MATRIX_SCENARIOS
 
@@ -85,22 +85,13 @@ def write_required_smokes(input_dir: Path, *, skip: set[str] | None = None) -> N
         )
 
 
-def run_builder(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-
 def test_build_tauri_text_injection_matrix_accepts_complete_reports(tmp_path: Path) -> None:
     input_dir = tmp_path / "reports"
     output = tmp_path / "tauri-text-injection-matrix.json"
     write_required_smokes(input_dir)
 
-    result = run_builder(
+    result = run_python_script(
+        SCRIPT,
         "--input-dir",
         str(input_dir),
         "--output",
@@ -124,7 +115,7 @@ def test_build_tauri_text_injection_matrix_fails_when_required_report_is_missing
     output = tmp_path / "tauri-text-injection-matrix.json"
     write_required_smokes(input_dir, skip={"outlook"})
 
-    result = run_builder("--input-dir", str(input_dir), "--output", str(output))
+    result = run_python_script(SCRIPT, "--input-dir", str(input_dir), "--output", str(output))
 
     assert result.returncode == 1
     payload = json.loads(output.read_text(encoding="utf-8"))
@@ -138,7 +129,8 @@ def test_build_tauri_text_injection_matrix_rejects_required_unsupported_marker(t
     output = tmp_path / "tauri-text-injection-matrix.json"
     write_required_smokes(input_dir, skip={"notepad"})
 
-    result = run_builder(
+    result = run_python_script(
+        SCRIPT,
         "--input-dir",
         str(input_dir),
         "--output",

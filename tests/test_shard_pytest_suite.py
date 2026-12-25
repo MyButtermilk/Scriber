@@ -91,8 +91,14 @@ def test_partition_test_files_balances_by_duration_weights_and_shard_headstarts(
     assert "tests/test_slow_b.py" in shards[0]
 
 
-def test_real_repository_collection_verifies_four_shard_partition() -> None:
-    repo_root = Path(__file__).resolve().parents[1]
+def test_real_pytest_collection_is_parsed_and_partitioned(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # Every CI shard collects and verifies the whole repository before it runs.
+    # This only needs the output format of the installed pytest.
+    (tmp_path / "pytest.ini").write_text("[pytest]\ntestpaths = tests\n", encoding="utf-8")
+    (tmp_path / "tests/nested").mkdir(parents=True)
+    for index, name in enumerate(("test_a", "test_b", "test_c", "nested/test_d"), start=1):
+        body = "".join(f"def test_{number}():\n    pass\n" for number in range(index))
+        (tmp_path / "tests" / f"{name}.py").write_text(body, encoding="utf-8")
     exit_code = sharder.run_shard(
         python_executable=sys.executable,
         shard_index=1,
@@ -100,6 +106,8 @@ def test_real_repository_collection_verifies_four_shard_partition() -> None:
         workers=4,
         junitxml=None,
         verify_only=True,
-        repo_root=repo_root,
+        repo_root=tmp_path,
     )
     assert exit_code == 0
+    assert "Pytest shard 1/4: 1/4 files" in (output := capsys.readouterr().out)
+    assert "/10 collected tests" in output

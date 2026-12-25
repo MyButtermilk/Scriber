@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
+
+from script_cases import run_python_script
 
 import scripts.smoke_microphone_hardware_matrix as matrix_smoke
 from scripts.smoke_microphone_hardware_matrix import (
@@ -19,19 +19,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_plan_only_outputs_manual_hardware_matrix(tmp_path: Path) -> None:
     output = tmp_path / "hardware-plan.json"
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "smoke_microphone_hardware_matrix.py"),
-            "--plan-only",
-            "--output",
-            str(output),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=True,
+    result = run_python_script(
+        REPO_ROOT / "scripts" / "smoke_microphone_hardware_matrix.py",
+        "--plan-only",
+        "--output",
+        str(output),
     )
+    assert result.returncode == 0, result.stderr
 
     payload = json.loads(result.stdout)
     written = json.loads(output.read_text(encoding="utf-8"))
@@ -58,23 +52,17 @@ def test_plan_only_outputs_manual_hardware_matrix(tmp_path: Path) -> None:
 def test_plan_only_token_placeholder_does_not_leak_real_token(tmp_path: Path) -> None:
     output = tmp_path / "hardware-plan-token.json"
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "smoke_microphone_hardware_matrix.py"),
-            "--scenario",
-            "dock-connect",
-            "--token",
-            "real-session-token",
-            "--plan-only",
-            "--output",
-            str(output),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=True,
+    result = run_python_script(
+        REPO_ROOT / "scripts" / "smoke_microphone_hardware_matrix.py",
+        "--scenario",
+        "dock-connect",
+        "--token",
+        "real-session-token",
+        "--plan-only",
+        "--output",
+        str(output),
     )
+    assert result.returncode == 0, result.stderr
 
     payload = json.loads(result.stdout)
     command = payload["plan"][0]["exampleCommand"]

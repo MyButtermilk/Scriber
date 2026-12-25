@@ -94,10 +94,9 @@ def test_validated_wheel_extracts_to_empty_overlay(tmp_path: Path) -> None:
     destination = tmp_path / "overlay"
     destination.mkdir()
 
-    summary = validator.validate(LOCK_PATH, WHEEL_PATH)
+    # test_repository_numpy_noblas_wheel_matches_lock validates this wheel.
     extracted = validator.extract_validated_wheel(WHEEL_PATH, destination)
 
-    assert summary["ok"] is True
     assert extracted == json.loads(LOCK_PATH.read_text(encoding="utf-8"))["artifact"]["entryCount"]
     assert (destination / "numpy" / "__init__.py").is_file()
     assert (destination / "numpy-2.5.5+scriber.noblas.1.dist-info" / "METADATA").is_file()
