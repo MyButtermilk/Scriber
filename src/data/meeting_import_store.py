@@ -453,7 +453,6 @@ class MeetingImportStore(ThreadLocalSQLiteStore):
         normalized_bytes: int | None = None,
         normalized_sha256: str | None = None,
         probe: dict[str, Any] | None = None,
-        metadata: dict[str, Any] | None = None,
         meeting_id: str | None = None,
         error_code: str | None = None,
         error_message: str | None = None,
@@ -491,10 +490,6 @@ class MeetingImportStore(ThreadLocalSQLiteStore):
             if not isinstance(probe, dict):
                 raise ValueError("probe must be a JSON object.")
             updates["probe_json"] = _json(probe)
-        if metadata is not None:
-            if not isinstance(metadata, dict):
-                raise ValueError("metadata must be a JSON object.")
-            updates["metadata_json"] = _json(metadata)
         if meeting_id is not None:
             clean_meeting_id = str(meeting_id).strip()
             if not _MEETING_ID_RE.fullmatch(clean_meeting_id):

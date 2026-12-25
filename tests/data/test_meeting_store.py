@@ -34,10 +34,25 @@ def create_request(**overrides):
     return MeetingCreate(**values)
 
 
+def claim_delivery(store, meeting_id, *, target, request_payload):
+    token = store.create_delivery_confirmation(meeting_id, fingerprint="a" * 64)
+    delivery, claimed = store.claim_delivery_confirmation(
+        meeting_id,
+        confirmation_token=token,
+        fingerprint="a" * 64,
+        kind="webhook",
+        target=target,
+        request_payload=request_payload,
+    )
+    assert claimed
+    return delivery
+
+
 @pytest.mark.parametrize("paused", [False, True])
 def test_capture_end_survives_processing_retries_recovery_and_reprocessing(store, monkeypatch, paused):
     now = "2026-09-25T07:04:46Z"
     monkeypatch.setattr("src.data.meeting_store._utc_now", lambda: now)
+    monkeypatch.setattr("src.data.meeting_store_schema._utc_now", lambda: now)
     meeting_id = store.create(create_request())["id"]
     store.transition(meeting_id, "recording")
     if paused:
@@ -74,6 +89,7 @@ def test_capture_end_survives_processing_retries_recovery_and_reprocessing(store
 def test_resumed_capture_reopens_end_but_keeps_original_start(store, monkeypatch):
     now = "2026-09-25T07:00:00Z"
     monkeypatch.setattr("src.data.meeting_store._utc_now", lambda: now)
+    monkeypatch.setattr("src.data.meeting_store_schema._utc_now", lambda: now)
     meeting_id = store.create(create_request())["id"]
     original = store.transition(meeting_id, "recording")
     now = "2026-09-25T08:00:00Z"
@@ -1333,7 +1349,6 @@ def test_child_reads_check_existence_without_decoding_parent_metadata(store: Mee
         store.audio_assets,
         store.audio_gaps,
         store.transcript_checkpoints,
-        store.action_items,
     ):
         assert read(meeting_id) == []
         with pytest.raises(MeetingNotFound):
@@ -1709,9 +1724,9 @@ def test_finalization_recovery_never_reopens_capture(store: MeetingStore, phase:
 
 def test_delivery_persistence_keeps_only_sanitized_request_metadata(store: MeetingStore):
     meeting = store.create(create_request())
-    delivery = store.create_delivery(
+    delivery = claim_delivery(
+        store,
         meeting["id"],
-        kind="webhook",
         target="https://example.com/hooks/meeting",
         request_payload={"previewHash": "abc", "byteSize": 42},
     )
@@ -3290,14 +3305,14 @@ def test_analysis_regeneration_keeps_immutable_superseded_version(store: Meeting
 
 def test_delivery_persists_idempotency_and_attempt_metadata(store: MeetingStore):
     meeting = store.create(create_request())
-    delivery = store.create_delivery(
+    delivery = claim_delivery(
+        store,
         meeting["id"],
-        kind="webhook",
         target="https://example.com/hook",
         request_payload={"previewHash": "abc"},
-        status="sending",
     )
-    assert delivery["idempotencyKey"] == delivery["id"]
+    assert delivery["status"] == "sending"
+    assert delivery["idempotencyKey"]
     completed = store.update_delivery(
         delivery["id"],
         status="delivered",

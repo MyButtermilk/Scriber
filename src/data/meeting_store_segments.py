@@ -7,9 +7,7 @@ import hmac
 import math
 import re
 import sqlite3
-import sys
 from collections.abc import Iterable
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -25,34 +23,8 @@ from src.data.meeting_store_models import (
     _json,
     _loads,
     _stable_meeting_speaker_id,
+    _utc_now,
 )
-
-
-def _utc_now() -> str:
-    ms = sys.modules.get("src.data.meeting_store")
-    if ms is not None and hasattr(ms, "_utc_now"):
-        return str(ms._utc_now())
-    return datetime.now(UTC).isoformat()
-
-
-def _insert_delivery(
-    conn: sqlite3.Connection,
-    meeting_id: str,
-    *,
-    kind: str,
-    target: str,
-    status: str,
-    request_payload: dict[str, Any],
-    now: str,
-    token: str | None = None,
-) -> sqlite3.Row:
-    delivery_id = uuid4().hex
-    return conn.execute(
-        """INSERT INTO meeting_deliveries
-           (id,meeting_id,kind,target,status,request_json,idempotency_key,created_at,updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?) RETURNING *""",
-        (delivery_id, meeting_id, kind, target, status, _json(request_payload), token or delivery_id, now, now),
-    ).fetchone()
 
 
 def _ensure_speaker(
@@ -225,16 +197,12 @@ class _MeetingStoreSegmentsMixin:
                 conn.commit()
                 return self._delivery(row), False
 
-            row = _insert_delivery(
-                conn,
-                meeting_id,
-                kind=kind,
-                target=target,
-                status=status,
-                request_payload=request_payload,
-                now=now,
-                token=token,
-            )
+            row = conn.execute(
+                """INSERT INTO meeting_deliveries
+                   (id,meeting_id,kind,target,status,request_json,idempotency_key,created_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?) RETURNING *""",
+                (uuid4().hex, meeting_id, kind, target, status, _json(request_payload), token, now, now),
+            ).fetchone()
             conn.execute(
                 """UPDATE meeting_delivery_confirmations
                    SET delivery_id=?,consumed_at=?
@@ -246,27 +214,6 @@ class _MeetingStoreSegmentsMixin:
             conn.rollback()
             raise
         return self._delivery(row), True
-
-    def create_delivery(
-        self,
-        meeting_id: str,
-        *,
-        kind: str,
-        target: str,
-        request_payload: dict[str, Any],
-        status: str = "pending",
-    ) -> dict[str, Any]:
-        with self._connect(meeting_id) as conn:
-            row = _insert_delivery(
-                conn,
-                meeting_id,
-                kind=kind,
-                target=target,
-                status=status,
-                request_payload=request_payload,
-                now=_utc_now(),
-            )
-        return self._delivery(row)
 
     def update_delivery(
         self,
@@ -328,9 +275,6 @@ class _MeetingStoreSegmentsMixin:
     ) -> builtins.list[dict[str, Any]]:
         rows = _action_item_rows(conn, meeting_id, item_id)
         return [_action_item(row) for row in rows]
-
-    def action_items(self, meeting_id: str, *, item_id: str | None = None) -> builtins.list[dict[str, Any]]:
-        return self._action_items_conn(self._connect(meeting_id), meeting_id, item_id=item_id)
 
     def _write_segments(
         self,

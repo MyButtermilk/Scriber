@@ -7,7 +7,6 @@ import hashlib
 import re
 import shutil
 import sqlite3
-import sys
 import wave
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
@@ -31,6 +30,7 @@ from src.data.meeting_store_models import (
     MeetingStoreError,
     _json,
     _loads,
+    _utc_now,
     valid_mix_inputs,
 )
 
@@ -58,13 +58,6 @@ _CHECKPOINT_SEGMENT_COLUMNS = (
     "alignment_quality,sequence "
     "FROM meeting_segments WHERE meeting_id=? AND revision='live' AND is_final=1"
 )
-
-
-def _utc_now() -> str:
-    ms = sys.modules.get("src.data.meeting_store")
-    if ms is not None and hasattr(ms, "_utc_now"):
-        return str(ms._utc_now())
-    return datetime.now(UTC).isoformat()
 
 
 def _checkpoint_rows(conn: sqlite3.Connection, meeting_id: str) -> list[sqlite3.Row]:

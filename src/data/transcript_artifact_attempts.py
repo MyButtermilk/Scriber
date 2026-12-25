@@ -318,7 +318,6 @@ class _TranscriptArtifactAttemptsMixin:
         transcript_id: str,
         workload: str,
         attempt_id: str | None = None,
-        expected_head_generation: int | None = None,
     ) -> AttemptRecord:
         transcript_id = _safe_scalar(transcript_id, field_name="transcript_id")
         workload = _safe_scalar(workload, field_name="workload")
@@ -330,10 +329,6 @@ class _TranscriptArtifactAttemptsMixin:
                 record = self._attempt_from_row(existing)
                 if record.transcript_id != transcript_id or record.workload != workload:
                     raise ArtifactConflict("Attempt id is already bound to different work.")
-                if expected_head_generation is not None and record.expected_head_generation != int(
-                    expected_head_generation
-                ):
-                    raise ArtifactConflict("Attempt id is already bound to a different head generation.")
                 return record
             if conn.execute("SELECT 1 FROM transcripts WHERE id = ?", (transcript_id,)).fetchone() is None:
                 raise ArtifactNotFound(f"Transcript {transcript_id!r} does not exist.")
@@ -342,11 +337,6 @@ class _TranscriptArtifactAttemptsMixin:
                 (transcript_id,),
             ).fetchone()
             current_generation = int(head["generation"]) if head else 0
-            frozen_generation = (
-                current_generation if expected_head_generation is None else int(expected_head_generation)
-            )
-            if frozen_generation < 0:
-                raise ValueError("expected_head_generation must be non-negative.")
             attempt_number = int(
                 conn.execute(
                     "SELECT COALESCE(MAX(attempt_number), 0) + 1 AS n "
@@ -368,7 +358,7 @@ class _TranscriptArtifactAttemptsMixin:
                     attempt_number,
                     workload,
                     AttemptState.QUEUED.value,
-                    frozen_generation,
+                    current_generation,
                     now,
                     now,
                 ),
@@ -1126,43 +1116,6 @@ class _TranscriptArtifactAttemptsMixin:
             raise ArtifactConflict("Recoverable attempt is missing immutable provider evidence.")
         self._verify_stage_result(stage, snapshot)
         return RecoveryBundle(attempt=attempt, route_snapshot=snapshot, stage_result=stage)
-
-    def list_recoverable_provider_results(
-        self,
-        *,
-        now: datetime | None = None,
-        limit: int = 100,
-    ) -> tuple[RecoveryBundle, ...]:
-        now = (now or _now()).astimezone(UTC)
-        limit = max(0, min(int(limit), 1000))
-        rows = (
-            self._connect()
-            .execute(
-                """
-            SELECT id FROM transcription_attempts
-            WHERE state IN (?, ?, ?, ?)
-              AND (lease_owner = '' OR lease_expires_at = '' OR lease_expires_at <= ?)
-            ORDER BY updated_at ASC, id ASC
-            LIMIT ?
-            """,
-                (
-                    AttemptState.PROVIDER_RESULT_READY.value,
-                    AttemptState.DIARIZING.value,
-                    AttemptState.CANONICALIZING.value,
-                    AttemptState.COMMITTING.value,
-                    now.isoformat(),
-                    limit,
-                ),
-            )
-            .fetchall()
-        )
-        bundles: list[RecoveryBundle] = []
-        for row in rows:
-            bundle = self.get_recovery_bundle(str(row["id"]))
-            expires = _parse_iso(bundle.attempt.lease_expires_at)
-            if not bundle.attempt.lease_owner or expires is None or expires <= now:
-                bundles.append(bundle)
-        return tuple(bundles)
 
     def latest_recoverable_for_transcript(
         self,
