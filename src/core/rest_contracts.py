@@ -855,29 +855,6 @@ def validate_frontend_performance_flush_request_payload(payload: dict[str, Any])
         raise RESTContractError(f"{contract} requires bounded opaque 'sourceInstanceId'")
 
 
-def validate_live_mic_stop_request_payload(payload: dict[str, Any]) -> None:
-    """Validate the asynchronous Live Mic stop acknowledgement contract."""
-    contract = "POST /api/live-mic/stop-request"
-    if not isinstance(payload, dict):
-        raise RESTContractError(f"{contract} payload must be a dict")
-
-    _require_api_version(payload, contract)
-    stop_accepted = _require_bool(payload, "stopAccepted", contract)
-    stop_scheduled = _require_bool(payload, "stopScheduled", contract)
-    already_finalizing = _require_bool(payload, "alreadyFinalizing", contract)
-    already_stopped = _require_bool(payload, "alreadyStopped", contract)
-    finalizing = _require_bool(payload, "finalizing", contract)
-    _require_optional_string(payload, "sessionId", contract)
-
-    disposition_count = sum((stop_scheduled, already_finalizing, already_stopped))
-    if stop_accepted and disposition_count != 1:
-        raise RESTContractError(f"{contract} requires exactly one accepted stop disposition")
-    if not stop_accepted and disposition_count != 0:
-        raise RESTContractError(f"{contract} cannot report a stop disposition when acceptance failed")
-    if finalizing != bool(stop_scheduled or already_finalizing):
-        raise RESTContractError(f"{contract} requires 'finalizing' to match scheduled/in-progress work")
-
-
 def validate_audio_diagnostics_payload(payload: dict[str, Any]) -> None:
     contract = "/api/runtime/audio-diagnostics"
     if not isinstance(payload, dict):

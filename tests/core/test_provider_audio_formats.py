@@ -15,7 +15,6 @@ from src.core.provider_audio_formats import (
     UnsupportedAudioInputFormat,
     UnsupportedProviderAudioRoute,
     coerce_audio_input_format,
-    exact_audio_input_format,
     realtime_pcm_preparation_implementation,
     resolve_batch_provider_audio_capabilities,
     resolve_provider_audio_capabilities,
@@ -31,7 +30,6 @@ def test_audio_formats_keep_container_and_codec_exact():
     assert AudioInputFormat.OGG_OPUS.codec == AudioCodec.OPUS
     assert AudioInputFormat.WEBM_VORBIS.container == AudioContainer.WEBM
     assert AudioInputFormat.WEBM_VORBIS.codec == AudioCodec.VORBIS
-    assert exact_audio_input_format(AudioContainer.OGG, AudioCodec.OPUS) == AudioInputFormat.OGG_OPUS
 
     with pytest.raises(UnsupportedAudioInputFormat):
         coerce_audio_input_format("ogg")
@@ -43,7 +41,6 @@ def test_float_wav_is_recognized_only_as_a_source_to_convert():
     source = AudioInputFormat.WAV_PCM32_FLOAT
     assert source.container == AudioContainer.WAV
     assert source.codec == AudioCodec.PCM_F32LE
-    assert exact_audio_input_format(AudioContainer.WAV, AudioCodec.PCM_F32LE) == source
     for capability in PROVIDER_AUDIO_CAPABILITY_MATRIX:
         assert source not in capability.batch_formats
         assert source not in capability.realtime_formats
