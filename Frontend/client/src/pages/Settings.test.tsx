@@ -515,6 +515,8 @@ it("opens missing credentials without saving or rebuilding unrelated provider ch
   vi.mocked(InfoTooltip).mockClear();
   fireEvent.click(missing);
   expect(await screen.findByRole("dialog")).toBeInTheDocument();
+  // The key list is mounted for its dialogs but does not join this panel.
+  expect(document.querySelector("[data-credential-id]")).not.toBeVisible();
   expect(settingsPuts()).toEqual([]);
   expect(routeNotes()).toHaveLength(0);
 });

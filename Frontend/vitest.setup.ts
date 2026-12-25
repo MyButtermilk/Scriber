@@ -1,7 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach } from "vitest";
-import { installFastComputedStyle } from "./vitest.computed-style";
 
 // The VM pool reuses workers and creates a new context for each test file only
 // while files are scheduled individually. A single-worker run batches files into
@@ -18,8 +17,6 @@ markedGlobal[fileContextMarker] = true;
 // jsdom has no canvas and reports every request for a context as an error.
 // Tests that look at a drawing install their own context.
 HTMLCanvasElement.prototype.getContext = () => null;
-
-installFastComputedStyle(window);
 
 afterEach(() => {
   cleanup();

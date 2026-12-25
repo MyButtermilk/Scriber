@@ -130,7 +130,9 @@ it("keeps a paused snapshot but closes the clear dialog across tab visits", asyn
   );
   const view = render(consoleTab("visible"));
   await screen.findByText("Event 1199");
+  expect(screen.getByLabelText("Toggle auto refresh")).not.toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Log settings" }));
+  expect(screen.getByLabelText("Toggle auto refresh")).toBeVisible();
   fireEvent.click(screen.getByLabelText("Toggle auto refresh"));
   fireEvent.click(screen.getByRole("button", { name: "Clear logs" }));
   await screen.findByRole("alertdialog");
