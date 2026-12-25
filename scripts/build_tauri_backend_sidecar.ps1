@@ -285,6 +285,38 @@ function Invoke-TimedStep {
     }
 }
 
+function Invoke-HiddenProcess {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [string]$WorkingDirectory = $RepoRoot
+    )
+
+    # Start-Process -Wait polls once a second in Windows PowerShell 5.1, so each
+    # of these short checks took at least that long. Arguments contain no spaces.
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = $Arguments -join " "
+    $startInfo.WorkingDirectory = $WorkingDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    try {
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Stdout = $stdoutTask.GetAwaiter().GetResult()
+            Stderr = $stderr
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
 function Stop-ChildProcessTree {
     param(
         [System.Diagnostics.Process]$Process,
@@ -2917,35 +2949,19 @@ function Invoke-BackendRuntimeImportCheck {
 function Invoke-FrozenBackendRuntimeLayerCheck {
     param(
         [string]$SidecarExe,
-        [string]$SidecarDir,
-        [string]$LogRoot
+        [string]$SidecarDir
     )
 
-    New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-    $stdoutPath = Join-Path $LogRoot "frozen-runtime-layer-check.out"
-    $stderrPath = Join-Path $LogRoot "frozen-runtime-layer-check.err"
-    Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-    $process = Start-Process `
-        -FilePath $SidecarExe `
-        -ArgumentList @("--runtime-layer-check") `
-        -WorkingDirectory $SidecarDir `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $stdoutPath `
-        -RedirectStandardError $stderrPath `
-        -Wait `
-        -PassThru
-    if ($process.ExitCode -ne 0) {
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-        throw "Frozen backend runtime-layer check failed with exit code $($process.ExitCode). stdout: $stdout stderr: $stderr"
+    $check = Invoke-HiddenProcess -FilePath $SidecarExe -Arguments @("--runtime-layer-check") -WorkingDirectory $SidecarDir
+    if ($check.ExitCode -ne 0) {
+        throw "Frozen backend runtime-layer check failed with exit code $($check.ExitCode). stdout: $($check.Stdout) stderr: $($check.Stderr)"
     }
 }
 
 function Invoke-FrozenBackendRuntimeImportCheck {
     param(
         [string]$SidecarExe,
-        [string]$SidecarDir,
-        [string]$LogRoot
+        [string]$SidecarDir
     )
 
     $requiredPaths = @(
@@ -2962,11 +2978,6 @@ function Invoke-FrozenBackendRuntimeImportCheck {
     if ($missingPaths.Count -gt 0) {
         throw "Frozen backend sidecar is missing runtime dependencies: $($missingPaths -join ', ')"
     }
-
-    New-Item -ItemType Directory -Force -Path $LogRoot | Out-Null
-    $stdoutPath = Join-Path $LogRoot "frozen-runtime-import-check.out"
-    $stderrPath = Join-Path $LogRoot "frozen-runtime-import-check.err"
-    Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
 
     $policyPath = Join-Path $SidecarDir "python-runtime-manifest.json"
     if (-not (Test-Path -LiteralPath $policyPath -PathType Leaf)) {
@@ -3002,15 +3013,7 @@ function Invoke-FrozenBackendRuntimeImportCheck {
         "Process"
     )
     try {
-        $process = Start-Process `
-            -FilePath $SidecarExe `
-            -ArgumentList @("--runtime-import-check") `
-            -WorkingDirectory $SidecarDir `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
+        $check = Invoke-HiddenProcess -FilePath $SidecarExe -Arguments @("--runtime-import-check") -WorkingDirectory $SidecarDir
     } finally {
         foreach ($name in $runtimeEnv) {
             [System.Environment]::SetEnvironmentVariable(
@@ -3021,10 +3024,8 @@ function Invoke-FrozenBackendRuntimeImportCheck {
         }
     }
 
-    if ($process.ExitCode -ne 0) {
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-        throw "Frozen backend runtime dependency check failed with exit code $($process.ExitCode). stdout: $stdout stderr: $stderr"
+    if ($check.ExitCode -ne 0) {
+        throw "Frozen backend runtime dependency check failed with exit code $($check.ExitCode). stdout: $($check.Stdout) stderr: $($check.Stderr)"
     }
 }
 
@@ -3195,27 +3196,9 @@ function Test-MediaToolExecutable {
         throw "$Name executable was not found: $Path"
     }
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-    $process = $null
-    try {
-        $process = Start-Process `
-            -FilePath $Path `
-            -ArgumentList $VersionArguments `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
-    } finally {
-        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-    }
-
-    if ($null -eq $process) {
-        throw "$Name executable validation did not start: $Path"
-    }
-    if ($process.ExitCode -ne 0) {
-        throw "$Name executable failed validation with exit code $($process.ExitCode): $Path"
+    $check = Invoke-HiddenProcess -FilePath $Path -Arguments $VersionArguments
+    if ($check.ExitCode -ne 0) {
+        throw "$Name executable failed validation with exit code $($check.ExitCode): $Path"
     }
 }
 
@@ -3226,33 +3209,12 @@ function Invoke-MediaToolText {
         [string]$Label
     )
 
-    $stdoutPath = [System.IO.Path]::GetTempFileName()
-    $stderrPath = [System.IO.Path]::GetTempFileName()
-    $process = $null
-    try {
-        $process = Start-Process `
-            -FilePath $Path `
-            -ArgumentList $Arguments `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath `
-            -RedirectStandardError $stderrPath `
-            -Wait `
-            -PassThru
-
-        $stdout = if (Test-Path $stdoutPath) { Get-Content -LiteralPath $stdoutPath -Raw } else { "" }
-        $stderr = if (Test-Path $stderrPath) { Get-Content -LiteralPath $stderrPath -Raw } else { "" }
-    } finally {
-        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+    $result = Invoke-HiddenProcess -FilePath $Path -Arguments $Arguments
+    if ($result.ExitCode -ne 0) {
+        throw "$Label validation failed with exit code $($result.ExitCode): $($result.Stderr)"
     }
 
-    if ($null -eq $process) {
-        throw "$Label validation did not start: $Path"
-    }
-    if ($process.ExitCode -ne 0) {
-        throw "$Label validation failed with exit code $($process.ExitCode): $stderr"
-    }
-
-    return "$stdout`n$stderr"
+    return "$($result.Stdout)`n$($result.Stderr)"
 }
 
 function Assert-MediaToolOutputContains {
@@ -3861,7 +3823,7 @@ if ($cacheEnabled) {
                 $mediaToolsCopied = @(Get-ChildItem -LiteralPath $toolsDir -File | Select-Object -ExpandProperty FullName)
             }
             $targetMetadata = Get-Content -LiteralPath (Join-Path $targetDir "sidecar-build-metadata.json") -Raw | ConvertFrom-Json
-            Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir -LogRoot $WorkRoot
+            Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir
             Invoke-ValidateBackendApplicationLayer `
                 -Root $RepoRoot `
                 -Python $PythonPath `
@@ -4182,10 +4144,7 @@ if (-not $cacheHit) {
             throw "PyInstaller completed but the frozen runtime executable was not found."
         }
         Invoke-TimedStep -Label "frozen-runtime-layer-check" -Command {
-            Invoke-FrozenBackendRuntimeLayerCheck `
-                -SidecarExe $builtRuntimeExe `
-                -SidecarDir $builtRuntimeDir `
-                -LogRoot $WorkRoot
+            Invoke-FrozenBackendRuntimeLayerCheck -SidecarExe $builtRuntimeExe -SidecarDir $builtRuntimeDir
         }
 
         Invoke-TimedStep -Label "backend-runtime-cache-save" -Command {
@@ -4237,10 +4196,7 @@ if (-not $cacheHit) {
         $cachedRuntimeExe = Join-Path $cachedRuntimeDir "scriber-backend"
     }
     Invoke-TimedStep -Label "frozen-runtime-cache-import-check" -Command {
-        Invoke-FrozenBackendRuntimeLayerCheck `
-            -SidecarExe $cachedRuntimeExe `
-            -SidecarDir $cachedRuntimeDir `
-            -LogRoot $WorkRoot
+        Invoke-FrozenBackendRuntimeLayerCheck -SidecarExe $cachedRuntimeExe -SidecarDir $cachedRuntimeDir
     }
     Invoke-TimedStep -Label "backend-runtime-stage" -Command {
         Copy-DirectoryContents `
@@ -4278,7 +4234,7 @@ Invoke-TimedStep -Label "backend-runtime-final-validation" -Command {
 }
 
 Invoke-TimedStep -Label "frozen-runtime-import-check" -Command {
-    Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir -LogRoot $WorkRoot
+    Invoke-FrozenBackendRuntimeImportCheck -SidecarExe $sidecarExe -SidecarDir $sidecarDir
 }
 Invoke-TimedStep -Label "backend-application-post-import-validation" -Command {
     Invoke-ValidateBackendApplicationLayer `
