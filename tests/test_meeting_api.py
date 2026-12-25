@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from migrated_database import migrated_database  # noqa: F401
 
 from src import database, summarization, web_api
 from src.api import voice_component_routes
@@ -27,6 +28,8 @@ from src.data.transcript_artifact_store import SourceAssetState, TranscriptArtif
 from src.meeting_finalizer import PreparedMeetingTrack
 from src.runtime import shell_ipc
 from src.speaker_enrollment import voice_reference_wav
+
+pytestmark = pytest.mark.usefixtures("migrated_database")
 
 
 def test_meeting_analysis_rejected_gemini_key_has_actionable_failure_message():
