@@ -338,3 +338,39 @@ def test_keepalive_quickjs_wrapper_verifier_validates_metadata_and_downloaded_by
 
     with pytest.raises(ValueError, match="protected identity"):
         verify_quickjs_wrapper_cache_asset(repo="MyButtermilk/Scriber", api=_FakeApi(tamper=True), lock_path=lock_path)
+
+
+def test_sidecar_builder_stages_only_locked_quickjs_wrapper_runtime() -> None:
+    source = (REPO_ROOT / "scripts" / "build_tauri_backend_sidecar.ps1").read_text(encoding="utf-8")
+    initializer = source.split("function Initialize-BackendRuntimeStableMediaTools", 1)[1].split(
+        "function Test-BackendMediaFiles", 1
+    )[0]
+    copier = source.split("function Copy-MediaTools", 1)[1].split("$RepoRoot = (Resolve-Path $RepoRoot).Path", 1)[0]
+
+    assert "Invoke-QuickJsYoutubeRuntimeBuild" in initializer
+    assert 'Join-Path $stableRoot "qjs.exe"' in initializer
+    assert 'Join-Path $stableRoot "qjs-engine.exe"' in initializer
+    assert 'Join-Path $stableRoot "LICENSE.quickjs-ng.txt"' in initializer
+    assert 'Join-Path $stableRoot "js-runtime-manifest.json"' in initializer
+    assert 'Resolve-BackendStableMediaTool -Names @("qjs.exe")' in copier
+    assert 'Resolve-BackendStableMediaTool -Names @("qjs-engine.exe")' in copier
+    assert 'Resolve-BackendStableMediaTool -Names @("js-runtime-manifest.json")' in copier
+    assert 'Resolve-BackendStableMediaTool -Names @("yt-dlp.exe", "yt-dlp")' not in copier
+    assert "Copy-Item -LiteralPath $ytDlp" not in initializer
+    assert "Copy-Item -LiteralPath $ytDlp" not in copier
+    assert "-VerifyOnly" in copier
+    assert '"packaging\\quickjs-youtube-runtime-lock-v1.json"' in source
+    assert '"scripts\\build_quickjs_youtube_runtime.py"' in source
+    assert '"native\\scriber-quickjs-wrapper\\src\\lib.rs"' in source
+
+
+def test_verify_only_power_shell_path_does_not_require_quickjs_overrides() -> None:
+    source = (REPO_ROOT / "scripts" / "build_tauri_backend_sidecar.ps1").read_text(encoding="utf-8")
+    invocation = source.split("function Invoke-QuickJsYoutubeRuntimeBuild", 1)[1].split(
+        "function Test-MediaToolExecutable", 1
+    )[0]
+
+    assert invocation.index("if ($VerifyOnly)") < invocation.index("if ($env:SCRIBER_QUICKJS_ENGINE_BIN)")
+    assert '"--verify-only"' in invocation
+    assert '"--quickjs-engine", $env:SCRIBER_QUICKJS_ENGINE_BIN' in invocation
+    assert '"--quickjs-license", $env:SCRIBER_QUICKJS_LICENSE_FILE' in invocation
