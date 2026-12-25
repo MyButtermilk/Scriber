@@ -25,26 +25,9 @@ jobs:
           publish-cache: "true"
 
       - name: Restore locked FFmpeg test runtime
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
-            -Repo MyButtermilk/Scriber `
-            -Tag ffmpeg-profile-b-n7.0-v4 `
-            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
-          $mediaTools = (Resolve-Path `
-            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
-          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
-            --media-tools-dir $mediaTools `
-            --profile B `
-            --require-lgpl `
-            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Locked FFmpeg test runtime validation failed."
-          }
-          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        uses: ./.github/actions/restore-ffmpeg-test-runtime
+        with:
+          github-token: ${{ github.token }}
 
       - name: Run Python test suite shard 1/4
         shell: pwsh
@@ -94,26 +77,9 @@ jobs:
           python-version: "3.15.3"
 
       - name: Restore locked FFmpeg test runtime
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
-            -Repo MyButtermilk/Scriber `
-            -Tag ffmpeg-profile-b-n7.0-v4 `
-            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
-          $mediaTools = (Resolve-Path `
-            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
-          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
-            --media-tools-dir $mediaTools `
-            --profile B `
-            --require-lgpl `
-            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Locked FFmpeg test runtime validation failed."
-          }
-          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        uses: ./.github/actions/restore-ffmpeg-test-runtime
+        with:
+          github-token: ${{ github.token }}
 
       - name: Run Python test suite shard 2/4
         shell: pwsh
@@ -152,26 +118,9 @@ jobs:
           python-version: "3.15.3"
 
       - name: Restore locked FFmpeg test runtime
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
-            -Repo MyButtermilk/Scriber `
-            -Tag ffmpeg-profile-b-n7.0-v4 `
-            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
-          $mediaTools = (Resolve-Path `
-            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
-          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
-            --media-tools-dir $mediaTools `
-            --profile B `
-            --require-lgpl `
-            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Locked FFmpeg test runtime validation failed."
-          }
-          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        uses: ./.github/actions/restore-ffmpeg-test-runtime
+        with:
+          github-token: ${{ github.token }}
 
       - name: Run Python test suite shard 3/4
         shell: pwsh
@@ -210,26 +159,9 @@ jobs:
           python-version: "3.15.3"
 
       - name: Restore locked FFmpeg test runtime
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
-            -Repo MyButtermilk/Scriber `
-            -Tag ffmpeg-profile-b-n7.0-v4 `
-            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
-          $mediaTools = (Resolve-Path `
-            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
-          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
-            --media-tools-dir $mediaTools `
-            --profile B `
-            --require-lgpl `
-            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Locked FFmpeg test runtime validation failed."
-          }
-          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        uses: ./.github/actions/restore-ffmpeg-test-runtime
+        with:
+          github-token: ${{ github.token }}
 
       - name: Run Python test suite shard 4/4
         shell: pwsh
@@ -274,26 +206,9 @@ jobs:
         run: .\venv\Scripts\python.exe scripts\smoke_chromium_dictation.py
 
       - name: Restore locked FFmpeg test runtime
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          & .\scripts\ffmpeg\restore_profile_b_release_artifact.ps1 `
-            -Repo MyButtermilk/Scriber `
-            -Tag ffmpeg-profile-b-n7.0-v4 `
-            -AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip
-          $mediaTools = (Resolve-Path `
-            "build\ffmpeg-profile-b-msys2\dist\scriber-ffmpeg-profile-b\bin").Path
-          & .\venv\Scripts\python.exe scripts\ffmpeg\validate_ffmpeg_profile.py `
-            --media-tools-dir $mediaTools `
-            --profile B `
-            --require-lgpl `
-            --output build\ffmpeg-profile-b-msys2\ffmpeg-profile-b-manifest.json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Locked FFmpeg test runtime validation failed."
-          }
-          "SCRIBER_MEDIA_TOOLS_DIR=$mediaTools" |
-            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        uses: ./.github/actions/restore-ffmpeg-test-runtime
+        with:
+          github-token: ${{ github.token }}
 
       - name: Run real-browser File upload against production composition
         shell: pwsh

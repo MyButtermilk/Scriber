@@ -15,13 +15,6 @@ runs:
       with:
         python-version: ${{ inputs.python-version }}
         publish-cache: ${{ inputs.publish-cache }}
-        cache: pip
-        cache-dependency-path: |
-          requirements-base.txt
-          requirements-dev.txt
-          requirements-test.txt
-          requirements-test-constraints.txt
-          requirements-release-constraints.txt
 
     - name: Identify exact test environment
       id: identity

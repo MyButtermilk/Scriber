@@ -8,6 +8,7 @@ from packaging.utils import canonicalize_name
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "python-full-suite.yml"
+FFMPEG_SETUP = REPO_ROOT / ".github" / "actions" / "restore-ffmpeg-test-runtime" / "action.yml"
 SETUP = REPO_ROOT / ".github" / "actions" / "setup-python-quality" / "action.yml"
 
 
@@ -173,14 +174,21 @@ def test_media_lanes_both_use_the_verified_locked_ffmpeg_runtime() -> None:
     ):
         steps = {step["name"]: step for step in workflow["jobs"][job_id]["steps"]}
         restore = steps["Restore locked FFmpeg test runtime"]
-        assert restore["env"] == {"GH_TOKEN": "${{ github.token }}"}
-        assert "scripts\\ffmpeg\\restore_profile_b_release_artifact.ps1" in restore["run"]
-        assert "-Tag ffmpeg-profile-b-n7.0-v4" in restore["run"]
-        assert "-AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip" in restore["run"]
-        assert "validate_ffmpeg_profile.py" in restore["run"]
-        assert "SCRIBER_MEDIA_TOOLS_DIR=" in restore["run"]
-        assert "SCRIBER_FFMPEG_PATH=" not in restore["run"]
-        assert "SCRIBER_FFPROBE_PATH=" not in restore["run"]
+        assert restore["uses"] == "./.github/actions/restore-ffmpeg-test-runtime"
+        assert restore["with"] == {"github-token": "${{ github.token }}"}
+        assert "if" not in restore
+
+    action = yaml.safe_load(FFMPEG_SETUP.read_text(encoding="utf-8"))
+    (restore,) = action["runs"]["steps"]
+    assert restore["env"] == {"GH_TOKEN": "${{ inputs.github-token }}"}
+    assert "scripts\\ffmpeg\\restore_profile_b_release_artifact.ps1" in restore["run"]
+    assert "-Tag ffmpeg-profile-b-n7.0-v4" in restore["run"]
+    assert "-AssetName scriber-ffmpeg-profile-b-n7.0-v4-Windows.zip" in restore["run"]
+    assert "validate_ffmpeg_profile.py" in restore["run"]
+    assert "throw" in restore["run"]
+    assert "SCRIBER_MEDIA_TOOLS_DIR=" in restore["run"]
+    assert "SCRIBER_FFMPEG_PATH=" not in restore["run"]
+    assert "SCRIBER_FFPROBE_PATH=" not in restore["run"]
 
 
 def test_typecheck_lane_retains_the_extended_python_tranche() -> None:
@@ -201,14 +209,8 @@ def test_quality_environment_cache_is_exact_validated_and_only_saved_from_main()
     assert setup["uses"] == "./.github/actions/setup-windows-python"
     assert setup["with"]["publish-cache"] == "${{ inputs.publish-cache }}"
     assert setup["with"]["python-version"] == "${{ inputs.python-version }}"
-    assert setup["with"]["cache"] == "pip"
-    assert setup["with"]["cache-dependency-path"].splitlines() == [
-        "requirements-base.txt",
-        "requirements-dev.txt",
-        "requirements-test.txt",
-        "requirements-test-constraints.txt",
-        "requirements-release-constraints.txt",
-    ]
+    # The validated venv is the cache. A pip store is never saved, only looked up.
+    assert "cache" not in setup["with"]
     restore = steps["Restore exact test environment"]
     save = steps["Save trusted test environment"]
     assert restore["uses"] == "actions/cache/restore@v6"
