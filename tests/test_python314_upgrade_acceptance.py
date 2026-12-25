@@ -3,11 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 from scripts.perf.runtime_attestation import SCHEMA_VERSION
 
@@ -109,23 +108,19 @@ def test_both_runners_check_the_installed_runtime_before_and_after() -> None:
         assert source.count("Assert-O0Runtime -InstallRoot") == 2
 
 
-@pytest.mark.parametrize(
-    ("case", "error"),
-    [
-        ("ok", ""),
-        ("feature", "runtime_is_not_official_o0"),
-        ("version", "runtime_is_not_official_o0"),
-        ("digest", "python315_dll_identity_mismatch"),
-        ("no-abi3t", "missing_abi3t_compatibility_dll"),
-        ("python314.dll", "obsolete_python_abi_artifact_present"),
-        ("nested/mod.CP313-WIN_AMD64.PYD", "obsolete_python_abi_artifact_present"),
-    ],
-)
-def test_installed_o0_runtime_checks(tmp_path: Path, case: str, error: str) -> None:
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
-        pytest.skip("PowerShell Core is required for installed runtime checks")
-    backend = tmp_path / "backend"
+RUNTIME_CASES = {
+    "ok": "",
+    "feature": "runtime_is_not_official_o0",
+    "version": "runtime_is_not_official_o0",
+    "digest": "python315_dll_identity_mismatch",
+    "no-abi3t": "missing_abi3t_compatibility_dll",
+    "python314.dll": "obsolete_python_abi_artifact_present",
+    "nested/mod.CP313-WIN_AMD64.PYD": "obsolete_python_abi_artifact_present",
+}
+
+
+def _write_runtime(install_root: Path, case: str) -> None:
+    backend = install_root / "backend"
     internal = backend / "_internal"
     internal.mkdir(parents=True)
     data = b"python315"
@@ -149,19 +144,28 @@ def test_installed_o0_runtime_checks(tmp_path: Path, case: str, error: str) -> N
         artifact = internal / case
         artifact.parent.mkdir(exist_ok=True)
         artifact.write_bytes(b"old")
-    check = SCRIPT.with_name("assert_python315_o0_runtime.ps1")
-    result = subprocess.run(
-        [pwsh, "-NoProfile", "-NonInteractive", "-File", str(check), "-InstallRoot", str(tmp_path)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=30,
-    )
+
+
+@pytest.fixture(scope="module")
+def runtime_checks(tmp_path_factory: pytest.TempPathFactory) -> dict[str, ScriptResult]:
+    root = tmp_path_factory.mktemp("o0-runtime")
+    cases = []
+    for index, case in enumerate(RUNTIME_CASES):
+        _write_runtime(root / str(index), case)
+        cases.append(
+            ScriptCase(SCRIPT.with_name("assert_python315_o0_runtime.ps1"), {"InstallRoot": str(root / str(index))})
+        )
+    return dict(zip(RUNTIME_CASES, run_script_cases(root, cases, shell="pwsh"), strict=True))
+
+
+@pytest.mark.parametrize(("case", "error"), RUNTIME_CASES.items())
+def test_installed_o0_runtime_checks(runtime_checks, case: str, error: str) -> None:
+    result = runtime_checks[case]
     if error:
-        assert result.returncode != 0 and error in result.stderr, result.stderr
+        assert result.failed and error in result.output, result.output
     else:
-        assert result.returncode == 0, result.stderr
-        assert "python315DllSha256" in result.stdout
+        assert not result.failed, result.output
+        assert "python315DllSha256" in result.output
 
 
 def test_gate_preserves_user_data_and_strictly_checks_uninstall_cleanup() -> None:

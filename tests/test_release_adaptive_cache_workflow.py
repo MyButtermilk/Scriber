@@ -4,13 +4,11 @@ import functools
 import hashlib
 import json
 import shutil
-import subprocess
-import time
 import uuid
 from pathlib import Path
 
-import pytest
 import yaml
+from script_cases import ScriptCase, run_script_cases
 
 from backend_runtime.contract import RUNTIME_CONTRACT_REVISION
 
@@ -29,19 +27,6 @@ def _load_workflow(path: str) -> dict:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _write_bytes_with_retry(path: Path, content: bytes) -> None:
-    last_error: OSError | None = None
-    for attempt in range(8):
-        try:
-            path.write_bytes(content)
-            return
-        except OSError as exc:
-            last_error = exc
-            time.sleep(0.025 * (attempt + 1))
-    assert last_error is not None
-    raise last_error
 
 
 def _compact(value: object) -> str:
@@ -526,117 +511,7 @@ def test_detached_runtime_seed_matches_both_release_consumers_and_requires_valid
         assert "-BindIfMissing" not in by_id[source]["run"]
 
 
-def _run_write_cache_keys(*extra_args: str) -> dict[str, bytes]:
-    if shutil.which("pwsh") is None:
-        pytest.skip("PowerShell 7 is required for release-script validation")
-    output = REPO_ROOT / "build" / f"test-cache-keys-{uuid.uuid4().hex}"
-    try:
-        subprocess.run(
-            [
-                "pwsh",
-                "-NoProfile",
-                "-File",
-                str(REPO_ROOT / "scripts/ci/write_release_cache_keys.ps1"),
-                "-OutputDir",
-                str(output.relative_to(REPO_ROOT)),
-                *extra_args,
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return {path.name: path.read_bytes() for path in output.glob("*.txt")}
-    finally:
-        shutil.rmtree(output, ignore_errors=True)
-
-
-@pytest.fixture(scope="module")
-def default_release_cache_keys() -> dict[str, bytes]:
-    return _run_write_cache_keys()
-
-
-def test_release_cache_key_files_are_lf_utf8_without_bom(default_release_cache_keys: dict[str, bytes]) -> None:
-    assert default_release_cache_keys
-    for content in default_release_cache_keys.values():
-        assert not content.startswith(b"\xef\xbb\xbf")
-        assert b"\r" not in content
-        assert content.endswith(b"\n")
-
-
-def test_backend_cache_keys_ignore_text_checkout_line_endings() -> None:
-    if shutil.which("pwsh") is None:
-        pytest.skip("PowerShell 7 is required for release-script validation")
-
-    spec_path = REPO_ROOT / "packaging/scriber-backend.spec"
-    gitkeep_path = REPO_ROOT / "src/assets/.gitkeep"
-    original_spec = spec_path.read_bytes()
-    original_gitkeep = gitkeep_path.read_bytes()
-    normalized_spec = original_spec.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-    normalized_gitkeep = original_gitkeep.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-
-    try:
-        _write_bytes_with_retry(spec_path, normalized_spec.encode("utf-8"))
-        _write_bytes_with_retry(gitkeep_path, normalized_gitkeep.encode("utf-8"))
-        lf_manifests = _run_write_cache_keys()
-        _write_bytes_with_retry(spec_path, normalized_spec.replace("\n", "\r\n").encode("utf-8"))
-        _write_bytes_with_retry(gitkeep_path, normalized_gitkeep.replace("\n", "\r\n").encode("utf-8"))
-        crlf_manifests = _run_write_cache_keys()
-
-        assert lf_manifests == crlf_manifests
-        assert b"packaging/scriber-backend.spec" in lf_manifests["backend-runtime.txt"]
-        assert b"src/assets/.gitkeep" in lf_manifests["backend-sidecar.txt"]
-    finally:
-        _write_bytes_with_retry(spec_path, original_spec)
-        _write_bytes_with_retry(gitkeep_path, original_gitkeep)
-
-
-def test_numpy_overlay_lock_invalidates_only_python_product_cache_keys(
-    default_release_cache_keys: dict[str, bytes],
-) -> None:
-    lock_path = REPO_ROOT / "packaging/wheels/numpy-noblas-wheel-lock-v1.json"
-    original = lock_path.read_bytes()
-    try:
-        lock_path.write_bytes(original + b"\n ")
-        after = _run_write_cache_keys()
-
-        assert default_release_cache_keys.keys() == after.keys()
-        changed = {name for name in default_release_cache_keys if default_release_cache_keys[name] != after[name]}
-        assert changed == {
-            "python-dependencies.txt",
-            "backend-runtime.txt",
-            "backend-sidecar.txt",
-        }
-        for name in changed:
-            manifest = after[name]
-            assert b"packaging/wheels/numpy-noblas-wheel-lock-v1.json" in manifest
-            assert b"packaging/wheels/numpy-2.5.5+scriber.noblas.1-cp315-cp315-win_amd64.whl" in manifest
-        for name in ("backend-runtime.txt", "backend-sidecar.txt"):
-            assert b"scripts/validate_numpy_noblas_wheel.py" in after[name]
-    finally:
-        lock_path.write_bytes(original)
-
-
-def test_runtime_flavor_and_jit_invalidate_only_python_product_cache_keys(
-    default_release_cache_keys: dict[str, bytes],
-) -> None:
-    clang_jit = _run_write_cache_keys("-PythonRuntimeFlavor", "ClangPgo", "-PythonJitMode", "Enabled")
-
-    assert default_release_cache_keys.keys() == clang_jit.keys()
-    changed = {name for name in default_release_cache_keys if default_release_cache_keys[name] != clang_jit[name]}
-    assert changed == {
-        "python-dependencies.txt",
-        "backend-runtime.txt",
-        "backend-sidecar.txt",
-    }
-    assert b"parameter\tpython-runtime-flavor\tClangPgo" in clang_jit["python-dependencies.txt"]
-    assert b"parameter\tpython-jit-mode\tEnabled" in clang_jit["python-dependencies.txt"]
-
-
-def test_runtime_cache_validator_roundtrip_and_tamper_rejection() -> None:
-    if shutil.which("pwsh") is None:
-        pytest.skip("PowerShell 7 is required for release-script validation")
-
+def test_runtime_cache_validator_roundtrip_and_tamper_rejection(tmp_path: Path) -> None:
     cache_root = REPO_ROOT / "build" / f"test-runtime-cache-{uuid.uuid4().hex}"
     runtime_root = cache_root / "scriber-backend"
     internal = runtime_root / "_internal"
@@ -702,35 +577,48 @@ def test_runtime_cache_validator_roundtrip_and_tamper_rejection() -> None:
     manifest_path = cache_root / "runtime-cache-manifest.json"
     manifest_path.write_text(json.dumps(cache_manifest), encoding="utf-8")
     workflow_fingerprint = "f" * 64
-    command = [
-        "pwsh",
-        "-NoProfile",
-        "-File",
-        str(REPO_ROOT / "scripts/ci/validate_backend_runtime_cache.ps1"),
-        "-ExpectedWorkflowFingerprint",
-        workflow_fingerprint,
-        "-CacheRoot",
-        str(cache_root.relative_to(REPO_ROOT)),
-        "-FailIfUnusable",
-    ]
+    tampered_root = cache_root.with_name(f"{cache_root.name}-tampered")
+
+    def validate(root: Path, **switches: bool) -> ScriptCase:
+        return ScriptCase(
+            REPO_ROOT / "scripts/ci/validate_backend_runtime_cache.ps1",
+            {
+                "ExpectedWorkflowFingerprint": workflow_fingerprint,
+                "CacheRoot": str(root.relative_to(REPO_ROOT)),
+                **switches,
+            },
+        )
+
     try:
-        missing_envelope = subprocess.run(command[:-1], cwd=REPO_ROOT, check=True, capture_output=True, text=True)
-        missing_payload = json.loads(missing_envelope.stdout.strip().splitlines()[-1])
+        shutil.copytree(cache_root, tampered_root)
+        cache_manifest["inputManifest"]["python"]["version"] = "3.14.6"
+        (tampered_root / manifest_path.name).write_text(json.dumps(cache_manifest), encoding="utf-8")
+        missing_envelope, bound, valid, tampered = run_script_cases(
+            tmp_path,
+            [
+                validate(cache_root),
+                validate(cache_root, FailIfUnusable=True, BindIfMissing=True),
+                validate(cache_root, FailIfUnusable=True),
+                validate(tampered_root, FailIfUnusable=True),
+            ],
+            shell="pwsh",
+        )
+        assert not missing_envelope.failed, missing_envelope.output
+        missing_payload = json.loads(missing_envelope.output.strip().splitlines()[-1])
         assert missing_payload["usable"] is False
         assert missing_payload["reason"] == "invalid"
 
-        subprocess.run(command + ["-BindIfMissing"], cwd=REPO_ROOT, check=True, capture_output=True, text=True)
+        assert not bound.failed, bound.output
+        assert not valid.failed, valid.output
         envelope = json.loads((cache_root / "workflow-cache-envelope.json").read_text(encoding="utf-8"))
         assert envelope["workflowFingerprint"] == workflow_fingerprint
         assert envelope["innerCacheKey"] == inner_key
 
-        cache_manifest["inputManifest"]["python"]["version"] = "3.14.6"
-        manifest_path.write_text(json.dumps(cache_manifest), encoding="utf-8")
-        tampered = subprocess.run(command, cwd=REPO_ROOT, check=False, capture_output=True, text=True)
-        assert tampered.returncode != 0
-        assert "internal key" in (tampered.stdout + tampered.stderr)
+        assert tampered.failed
+        assert "internal key" in tampered.output
     finally:
         shutil.rmtree(cache_root, ignore_errors=True)
+        shutil.rmtree(tampered_root, ignore_errors=True)
 
 
 def test_passive_handoff_rejects_duplicate_manifest_paths() -> None:

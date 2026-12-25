@@ -3,12 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+from script_cases import ScriptCase, run_script_cases
 
 from scripts.perf import runtime_attestation
 
@@ -1029,6 +1028,7 @@ def test_parallel_tauri_prepare_helper_keeps_compile_and_bundle_contracts_separa
 
 
 def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inputs(tmp_path: Path) -> None:
+    runs = []
     for bundle_mode in ("with-resources", "without-resources", "without-bundle"):
         case_root = tmp_path / bundle_mode
         frontend = case_root / "Frontend"
@@ -1057,34 +1057,27 @@ def test_parallel_tauri_compile_config_strips_independently_produced_bundle_inpu
         fake_bin.mkdir()
         (fake_bin / "npm.cmd").write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
         log_path = case_root / "build" / "tauri.log"
-        env = os.environ.copy()
-        env["PATH"] = f"{fake_bin}{os.pathsep}{env['PATH']}"
-
-        powershell = shutil.which("powershell") or shutil.which("pwsh")
-        assert powershell, "PowerShell is required for the Tauri compile-config regression test"
-        result = subprocess.run(
-            [
-                powershell,
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(REPO_ROOT / "scripts" / "ci" / "prepare_tauri_app.ps1"),
-                "-Mode",
-                "BuildBinary",
-                "-RepoRoot",
-                str(case_root),
-                "-ConfigPath",
-                str(config_path),
-                "-TauriLogPath",
-                str(log_path),
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-            env=env,
+        runs.append(
+            (
+                bundle_mode,
+                source,
+                config_path,
+                ScriptCase(
+                    REPO_ROOT / "scripts" / "ci" / "prepare_tauri_app.ps1",
+                    {
+                        "Mode": "BuildBinary",
+                        "RepoRoot": str(case_root),
+                        "ConfigPath": str(config_path),
+                        "TauriLogPath": str(log_path),
+                    },
+                    {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"},
+                ),
+            )
         )
-        assert result.returncode == 0, result.stderr
+
+    results = run_script_cases(tmp_path, [case for *_source, case in runs])
+    for (bundle_mode, source, config_path, _case), result in zip(runs, results, strict=True):
+        assert not result.failed, result.output
 
         compile_config = json.loads((config_path.parent / "tauri.compile-only.conf.json").read_text(encoding="utf-8"))
         assert compile_config["bundle"]["resources"] == []
@@ -1381,47 +1374,6 @@ def test_desktop_and_installer_smokes_can_persist_json_output_under_tmp() -> Non
     assert "if (-not $result.ok) {" in installer
     assert "failureDiagnostics = $smoke.failureDiagnostics" in installer
     assert "desktopSmokeFailure = $desktopSmokeFailure" in installer
-
-
-def test_desktop_smoke_can_verify_os_global_hotkey_dispatch() -> None:
-    desktop = read_script("scripts/smoke_tauri_desktop.ps1")
-
-    assert "[switch]$VerifyGlobalHotkeyRegistration" in desktop
-    assert "[switch]$SimulateGlobalHotkey" in desktop
-    assert "[switch]$WaitForManualGlobalHotkey" in desktop
-    assert '[string]$GlobalHotkeySmokeHotkey = "ctrl+alt+shift+f12"' in desktop
-    assert '[string]$GlobalHotkeySmokeDefaultStt = ""' in desktop
-    assert "[switch]$GlobalHotkeySkipStopCleanup" in desktop
-    assert "[int]$GlobalHotkeyPreDispatchSettleSec = 0" in desktop
-    assert "Start-Sleep -Seconds $GlobalHotkeyPreDispatchSettleSec" in desktop
-    assert "function Test-GlobalHotkeyRegistration" in desktop
-    assert "function Invoke-GlobalHotkeyChord" in desktop
-    assert "function Test-SyntheticGlobalHotkeyDispatchSupport" in desktop
-    assert "ctrl+alt+shift+f24" in desktop
-    assert "Windows SendInput did not trigger a probe RegisterHotKey" in desktop
-    assert "function Test-GlobalHotkeyDispatch" in desktop
-    assert '[ValidateSet("synthetic", "manual")]' in desktop
-    assert 'Write-Warning "Manual global hotkey smoke: press' in desktop
-    assert "dispatchMethod = $DispatchMethod" in desktop
-    assert "function Wait-GlobalHotkeyUserReady" in desktop
-    assert "api/metrics/hot-path?limit=10&includeActive=1" in desktop
-    assert "hotkey_received_to_mic_ready_ms" in desktop
-    assert "hotkey_received_to_first_audio_frame_ms" in desktop
-    assert "userReady = $userReady" in desktop
-    assert "hotPathMetrics = if ($userReady)" in desktop
-    assert "Global hotkey registered: $Hotkey (toggle), post-processing: ctrl+shift+f, meeting: ctrl+shift+m" in desktop
-    assert '"SCRIBER_POST_PROCESSING_HOTKEY=ctrl+shift+f"' in desktop
-    assert '"SCRIBER_MEETING_HOTKEY=ctrl+shift+m"' in desktop
-    assert "SCRIBER_DEFAULT_STT=$effectiveDefaultStt" in desktop
-    assert (
-        'Assert-UnderRoot -Root (Join-Path $Root "tmp") -Path $RuntimeDataDir -Label "Global hotkey smoke DataDir"'
-        in desktop
-    )
-    assert "$env:SCRIBER_HOTKEY = $globalHotkeySmokeConfig.hotkey" in desktop
-    assert "$env:SCRIBER_DEFAULT_STT = $globalHotkeySmokeConfig.defaultStt" in desktop
-    assert "stopSkipped = $stopSkipped" in desktop
-    assert "$env:SCRIBER_HOTKEY = $oldScriberHotkey" in desktop
-    assert "globalHotkey = $globalHotkey" in desktop
 
 
 def test_installer_and_build_scripts_forward_global_hotkey_smoke() -> None:

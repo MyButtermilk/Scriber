@@ -30,7 +30,7 @@ def test_packaged_sidecar_metadata_redacts_absolute_build_paths() -> None:
     assert "$metadata | ConvertTo-Json" not in writer
 
 
-def test_packaged_sidecar_metadata_accepts_path_illegal_diagnostics() -> None:
+def test_packaged_sidecar_metadata_accepts_illegal_paths_and_preserves_collection_shapes() -> None:
     powershell = shutil.which("powershell.exe")
     if powershell is None:
         pytest.skip("Windows PowerShell 5.1 is unavailable")
@@ -48,6 +48,9 @@ $payload = [ordered]@{{
     malformedAbsolute = 'C:\\Users\\Example<bad>'
     malformedRootRelative = '\\Example|bad'
     url = 'https://example.invalid/a?b=c'
+    empty = @()
+    single = @('one')
+    multiple = @('one', 'two')
 }}
 Convert-ToPathRedactedBuildMetadataValue -Value $payload |
     ConvertTo-Json -Compress -Depth 10
@@ -69,40 +72,6 @@ Convert-ToPathRedactedBuildMetadataValue -Value $payload |
         "malformedAbsolute": "<redacted-absolute-path>",
         "malformedRootRelative": "<redacted-absolute-path>",
         "url": "https://example.invalid/a?b=c",
-    }
-
-
-def test_packaged_sidecar_metadata_preserves_collection_shapes() -> None:
-    powershell = shutil.which("powershell.exe")
-    if powershell is None:
-        pytest.skip("Windows PowerShell 5.1 is unavailable")
-
-    script = (REPO_ROOT / "scripts" / "build_tauri_backend_sidecar.ps1").read_text(encoding="utf-8")
-    helper_start = script.index("function Test-IsRootedBuildMetadataPath")
-    writer_start = script.index("function Write-SidecarBuildMetadata", helper_start)
-    helper = script[helper_start:writer_start]
-    probe = f"""
-$ErrorActionPreference = 'Stop'
-{helper}
-$payload = [ordered]@{{
-    empty = @()
-    single = @('one')
-    multiple = @('one', 'two')
-}}
-Convert-ToPathRedactedBuildMetadataValue -Value $payload |
-    ConvertTo-Json -Compress -Depth 10
-"""
-    completed = subprocess.run(
-        [powershell, "-NoProfile", "-NonInteractive", "-Command", probe],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert json.loads(completed.stdout) == {
         "empty": [],
         "single": ["one"],
         "multiple": ["one", "two"],

@@ -2,20 +2,19 @@ from __future__ import annotations
 
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "prune_local_dev_workspace.ps1"
-
-
-def _powershell() -> str:
-    executable = shutil.which("powershell.exe") or shutil.which("pwsh")
-    if not executable:
-        pytest.skip("PowerShell is required for the Windows workspace-prune contract")
-    return executable
+MODEL = "sherpa-onnx-parakeet-primeline-de-int8/encoder.int8.onnx"
+EXACT_FILES = {
+    "build/obsolete-runtime/payload.bin": b"selected",
+    "build/current-runtime/payload.bin": b"preserved",
+    "tmp/must-stay.bin": b"also-preserved",
+}
 
 
 def _fake_scriber_workspace(root: Path) -> Path:
@@ -31,170 +30,128 @@ def _fake_scriber_workspace(root: Path) -> Path:
     return fixture_script
 
 
-def _run_dry_run(script: Path, *additional_arguments: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [
-            _powershell(),
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            *additional_arguments,
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+@pytest.fixture(scope="module")
+def prune(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, ScriptResult]]:
+    """Run every independent workspace in one PowerShell process."""
+    _winapi = pytest.importorskip("_winapi")
+    root = tmp_path_factory.mktemp("prune")
+    arguments: dict[str, dict[str, object]] = {
+        "default": {},
+        "model-default": {},
+        "model-opted-in": {"IncludeUnusedLocalModels": True},
+        "exact": {"ExactRelativePath": r"build\obsolete-runtime"},
+        "exact-execute": {"ExactRelativePath": r"build\obsolete-runtime", "Execute": True},
+        "traversal": {"ExactRelativePath": r"..\outside"},
+        "self": {"ExactRelativePath": "."},
+        "absolute": {"ExactRelativePath": r"C:\outside"},
+        "nested-link": {},
+        "linked-root": {},
+    }
+    files = {
+        "default": {"tmp/nested/payload.bin": b"rebuildable"},
+        "model-default": {MODEL: b"reproducible-model-fixture"},
+        "model-opted-in": {MODEL: b"reproducible-model-fixture"},
+        "exact": EXACT_FILES,
+        "exact-execute": EXACT_FILES,
+        "nested-link": {"tmp/local.bin": b"local"},
+    }
+    links = {"nested-link": "tmp/outside-link", "linked-root": "build"}
+    cases = []
+    for name, parameters in arguments.items():
+        workspace = root / name / "Scriber"
+        cases.append(ScriptCase(_fake_scriber_workspace(workspace), parameters))
+        for relative, content in files.get(name, {}).items():
+            path = workspace / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        if link := links.get(name):
+            outside = root / name / "outside"
+            outside.mkdir()
+            (outside / "payload.bin").write_bytes(b"outside-payload")
+            # Junctions need neither privileges nor a mklink process.
+            _winapi.CreateJunction(str(outside), str(workspace / link))
+    results = run_script_cases(root, cases)
+    return {name: (root / name / "Scriber", result) for name, result in zip(arguments, results, strict=True)}
 
 
-def test_workspace_prune_is_dry_run_by_default(tmp_path: Path) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    payload = workspace / "tmp" / "nested" / "payload.bin"
-    payload.parent.mkdir(parents=True)
-    payload.write_bytes(b"rebuildable")
+def test_workspace_prune_is_dry_run_by_default(prune) -> None:
+    workspace, result = prune["default"]
 
-    result = _run_dry_run(script)
-
-    assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
+    assert not result.failed, result.output
+    report = json.loads(result.output)
     assert report["mode"] == "dry_run"
     assert report["bytesRemoved"] == 0
     assert report["targetCount"] == 1
     assert report["targets"][0]["bytes"] == len(b"rebuildable")
     assert report["targets"][0]["action"] == "would_remove"
-    assert payload.read_bytes() == b"rebuildable"
+    assert (workspace / "tmp/nested/payload.bin").read_bytes() == b"rebuildable"
 
 
-def test_workspace_prune_dry_run_never_follows_nested_reparse_points(tmp_path: Path, create_directory_link) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    local_payload = workspace / "tmp" / "local.bin"
-    local_payload.parent.mkdir(parents=True)
-    local_payload.write_bytes(b"local")
-    external = tmp_path / "outside"
-    external.mkdir()
-    external_payload = external / "must-not-be-counted.bin"
-    external_payload.write_bytes(b"outside-payload")
-    link = workspace / "tmp" / "outside-link"
-    create_directory_link(link, external)
+def test_workspace_prune_dry_run_never_follows_nested_reparse_points(prune) -> None:
+    workspace, result = prune["nested-link"]
 
-    result = _run_dry_run(script)
-
-    assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
+    assert not result.failed, result.output
+    report = json.loads(result.output)
     assert report["targets"][0]["bytes"] == len(b"local")
-    assert external_payload.read_bytes() == b"outside-payload"
-    assert link.exists()
+    assert (workspace.parent / "outside/payload.bin").read_bytes() == b"outside-payload"
+    assert (workspace / "tmp/outside-link").is_junction()
 
 
-def test_workspace_prune_refuses_a_reparse_point_build_root(tmp_path: Path, create_directory_link) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    external_build = tmp_path / "outside-build"
-    external_build.mkdir()
-    external_payload = external_build / "must-not-be-targeted.bin"
-    external_payload.write_bytes(b"outside")
-    create_directory_link(workspace / "build", external_build)
+def test_workspace_prune_refuses_a_reparse_point_build_root(prune) -> None:
+    workspace, result = prune["linked-root"]
 
-    result = _run_dry_run(script)
-
-    assert result.returncode != 0
-    assert "Refusing to traverse a reparse point" in (result.stderr + result.stdout)
-    assert external_payload.read_bytes() == b"outside"
+    assert result.failed
+    assert "Refusing to traverse a reparse point" in result.output
+    assert (workspace.parent / "outside/payload.bin").read_bytes() == b"outside-payload"
 
 
-def test_unused_repository_local_model_is_explicitly_opt_in(tmp_path: Path) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    model = workspace / "sherpa-onnx-parakeet-primeline-de-int8" / "encoder.int8.onnx"
-    model.parent.mkdir()
-    model.write_bytes(b"reproducible-model-fixture")
+def test_unused_repository_local_model_is_explicitly_opt_in(prune) -> None:
+    _workspace, default_result = prune["model-default"]
+    workspace, opted_in_result = prune["model-opted-in"]
 
-    default_result = _run_dry_run(script)
-    opted_in_result = _run_dry_run(script, "-IncludeUnusedLocalModels")
-
-    assert default_result.returncode == 0, default_result.stderr
-    assert json.loads(default_result.stdout)["targetCount"] == 0
-    assert opted_in_result.returncode == 0, opted_in_result.stderr
-    opted_in_report = json.loads(opted_in_result.stdout)
+    assert not default_result.failed, default_result.output
+    assert json.loads(default_result.output)["targetCount"] == 0
+    assert not opted_in_result.failed, opted_in_result.output
+    opted_in_report = json.loads(opted_in_result.output)
     assert opted_in_report["includeUnusedLocalModels"] is True
     assert opted_in_report["targetCount"] == 1
     assert opted_in_report["targets"][0]["bytes"] == len(b"reproducible-model-fixture")
-    assert model.read_bytes() == b"reproducible-model-fixture"
+    assert (workspace / MODEL).read_bytes() == b"reproducible-model-fixture"
 
 
-def test_exact_mode_selects_only_requested_workspace_roots(tmp_path: Path) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    selected = workspace / "build" / "obsolete-runtime" / "payload.bin"
-    selected.parent.mkdir(parents=True)
-    selected.write_bytes(b"selected")
-    neighbor = workspace / "build" / "current-runtime" / "payload.bin"
-    neighbor.parent.mkdir(parents=True)
-    neighbor.write_bytes(b"preserved")
-    tmp_payload = workspace / "tmp" / "must-stay.bin"
-    tmp_payload.parent.mkdir(parents=True)
-    tmp_payload.write_bytes(b"also-preserved")
+def test_exact_mode_selects_only_requested_workspace_roots(prune) -> None:
+    workspace, result = prune["exact"]
 
-    result = _run_dry_run(
-        script,
-        "-ExactRelativePath",
-        r"build\obsolete-runtime",
-    )
-
-    assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
+    assert not result.failed, result.output
+    report = json.loads(result.output)
     assert report["exactMode"] is True
     assert report["targetCount"] == 1
-    assert Path(report["targets"][0]["path"]) == selected.parent
+    assert Path(report["targets"][0]["path"]) == workspace / "build/obsolete-runtime"
     assert report["targets"][0]["bytes"] == len(b"selected")
-    assert selected.read_bytes() == b"selected"
-    assert neighbor.read_bytes() == b"preserved"
-    assert tmp_payload.read_bytes() == b"also-preserved"
+    for relative, content in EXACT_FILES.items():
+        assert (workspace / relative).read_bytes() == content
 
 
-@pytest.mark.parametrize("unsafe_path", [r"..\outside", ".", str(Path("C:/outside"))])
-def test_exact_mode_rejects_absolute_and_traversal_paths(
-    tmp_path: Path,
-    unsafe_path: str,
-) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
+@pytest.mark.parametrize("case", ["traversal", "self", "absolute"])
+def test_exact_mode_rejects_absolute_and_traversal_paths(prune, case: str) -> None:
+    _workspace, result = prune[case]
 
-    result = _run_dry_run(script, "-ExactRelativePath", unsafe_path)
-
-    assert result.returncode != 0
-    assert "Exact prune paths" in (result.stdout + result.stderr)
+    assert result.failed
+    assert "Exact prune paths" in result.output
 
 
-def test_exact_execute_removes_only_the_selected_root(tmp_path: Path) -> None:
-    workspace = tmp_path / "Scriber"
-    script = _fake_scriber_workspace(workspace)
-    selected = workspace / "build" / "obsolete-runtime" / "payload.bin"
-    selected.parent.mkdir(parents=True)
-    selected.write_bytes(b"selected")
-    neighbor = workspace / "build" / "current-runtime" / "payload.bin"
-    neighbor.parent.mkdir(parents=True)
-    neighbor.write_bytes(b"preserved")
+def test_exact_execute_removes_only_the_selected_root(prune) -> None:
+    workspace, result = prune["exact-execute"]
 
-    result = _run_dry_run(
-        script,
-        "-ExactRelativePath",
-        r"build\obsolete-runtime",
-        "-Execute",
-    )
-
-    assert result.returncode == 0, result.stderr
-    report = json.loads(result.stdout)
+    assert not result.failed, result.output
+    report = json.loads(result.output)
     assert report["mode"] == "execute"
     assert report["exactMode"] is True
     assert report["targetCount"] == 1
     assert report["bytesRemoved"] == len(b"selected")
-    assert not selected.parent.exists()
-    assert neighbor.read_bytes() == b"preserved"
+    assert not (workspace / "build/obsolete-runtime").exists()
+    assert (workspace / "build/current-runtime/payload.bin").read_bytes() == b"preserved"
+    assert (workspace / "tmp/must-stay.bin").read_bytes() == b"also-preserved"
 
 
 def test_workspace_prune_has_no_recursive_delete_primitive() -> None:

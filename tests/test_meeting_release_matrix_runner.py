@@ -1,55 +1,50 @@
 from __future__ import annotations
 
+import hashlib
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
+from scripts import new_meeting_release_evidence
 from src.version import __version__
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RUNNER = REPO_ROOT / "scripts" / "run_meeting_release_matrix.ps1"
+STALE_DRAFT = "meeting-release-draft-automated-regression-suite.json"
+OLD_INSTALLER_SHA256 = hashlib.sha256(b"first installer fixture").hexdigest()
 
 
-def _powershell() -> str:
-    for candidate in ("powershell", "pwsh"):
-        try:
-            subprocess.run(
-                [candidate, "-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"],
-                capture_output=True,
-                check=True,
-                text=True,
-            )
-            return candidate
-        except FileNotFoundError, subprocess.CalledProcessError:
-            continue
-    pytest.skip("PowerShell is unavailable")
-
-
-def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, ScriptResult, ScriptResult]:
+    """Initializing starts Python once per profile, so plan and initialize only once."""
+    root = tmp_path_factory.mktemp("release-matrix")
+    installer = root / "Scriber_0.4.35_x64-setup.exe"
+    installer.write_bytes(b"synthetic installer fixture")
+    output = root / "matrix"
+    stale = output / STALE_DRAFT
+    arguments = ["--profile", "automated-regression-suite", "--app-version", __version__]
+    arguments += ["--installer-sha256", OLD_INSTALLER_SHA256, "--output", str(stale)]
+    assert new_meeting_release_evidence.main(arguments) == 0
+    draft = json.loads(stale.read_text(encoding="utf-8"))
+    draft["notes"] = "operator work in progress"
+    stale.write_text(json.dumps(draft), encoding="utf-8")
+    plan, initialize = run_script_cases(
+        root,
         [
-            _powershell(),
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(RUNNER),
-            *args,
+            ScriptCase(RUNNER, {"PlanOnly": True, "OutputDir": str(root / "plan")}),
+            ScriptCase(RUNNER, {"InitializeDrafts": True, "OutputDir": str(output), "InstallerPath": str(installer)}),
         ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
     )
+    return output, plan, initialize
 
 
-def test_plan_only_lists_all_real_release_profiles(tmp_path: Path) -> None:
-    result = _run("-PlanOnly", "-OutputDir", str(tmp_path))
+def test_plan_only_lists_all_real_release_profiles(runs) -> None:
+    _output, result, _initialize = runs
 
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert not result.failed, result.output
+    payload = json.loads(result.output.strip().splitlines()[-1])
     assert payload["planOnly"] is True
     assert payload["appVersion"] == __version__
     assert payload["readyForDraftInitialization"] is False
@@ -70,20 +65,10 @@ def test_plan_only_lists_all_real_release_profiles(tmp_path: Path) -> None:
     assert "validate_meeting_release_matrix.py" in payload["validationCommand"]
 
 
-def test_initialize_creates_non_passing_sha_bound_drafts(tmp_path: Path) -> None:
-    installer = tmp_path / "Scriber_0.4.35_x64-setup.exe"
-    installer.write_bytes(b"synthetic installer fixture")
-    output = tmp_path / "matrix"
+def test_initialize_creates_non_passing_sha_bound_drafts(runs) -> None:
+    output, _plan, result = runs
 
-    result = _run(
-        "-InitializeDrafts",
-        "-OutputDir",
-        str(output),
-        "-InstallerPath",
-        str(installer),
-    )
-
-    assert result.returncode == 0, result.stderr
+    assert not result.failed, result.output
     drafts = sorted(output.glob("meeting-release-draft-*.json"))
     assert len(drafts) == 19
     payload = json.loads(drafts[0].read_text(encoding="utf-8"))
@@ -106,35 +91,15 @@ def test_runner_source_keeps_drafts_separate_from_accepted_evidence() -> None:
     assert "Do not store audio, transcript text, tokens" in source
 
 
-def test_reinitialize_archives_drafts_bound_to_an_old_installer(tmp_path: Path) -> None:
-    installer = tmp_path / "Scriber_0.4.35_x64-setup.exe"
-    installer.write_bytes(b"first installer fixture")
-    output = tmp_path / "matrix"
-    first = _run(
-        "-InitializeDrafts",
-        "-OutputDir",
-        str(output),
-        "-InstallerPath",
-        str(installer),
-    )
-    assert first.returncode == 0, first.stderr
-    draft = output / "meeting-release-draft-automated-regression-suite.json"
-    original = json.loads(draft.read_text(encoding="utf-8"))
-    original["notes"] = "operator work in progress"
-    draft.write_text(json.dumps(original), encoding="utf-8")
+def test_reinitialize_archives_drafts_bound_to_an_old_installer(runs) -> None:
+    output, _plan, result = runs
 
-    installer.write_bytes(b"second installer fixture")
-    second = _run(
-        "-InitializeDrafts",
-        "-OutputDir",
-        str(output),
-        "-InstallerPath",
-        str(installer),
-    )
-
-    assert second.returncode == 0, second.stderr
-    current = json.loads(draft.read_text(encoding="utf-8"))
-    assert current["build"]["installerSha256"] != original["build"]["installerSha256"]
-    archived = list((output / "stale-drafts").glob("meeting-release-draft-automated-regression-suite-*.json"))
+    assert not result.failed, result.output
+    current = json.loads((output / STALE_DRAFT).read_text(encoding="utf-8"))
+    assert current["build"]["installerSha256"] == hashlib.sha256(b"synthetic installer fixture").hexdigest()
+    archived = list((output / "stale-drafts").glob("*.json"))
     assert len(archived) == 1
-    assert json.loads(archived[0].read_text(encoding="utf-8"))["notes"] == ("operator work in progress")
+    assert archived[0].name.startswith("meeting-release-draft-automated-regression-suite-")
+    stale = json.loads(archived[0].read_text(encoding="utf-8"))
+    assert stale["build"]["installerSha256"] == OLD_INSTALLER_SHA256
+    assert stale["notes"] == "operator work in progress"
