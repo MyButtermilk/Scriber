@@ -1909,12 +1909,19 @@ Data and frontend:
   and operation-appropriate deadlines so wedged workers do not leave permanent
   loading states.
 - Production frontend build uses manual vendor chunks.
-- Only the tab that opens first loads before the first frame; the other primary
-  tabs load while the app is idle right after it. Debug Console and transcript
-  detail follow, and not-found loads on demand. This cut the JS and CSS loaded
-  before the first frame on Live Mic in German from 1,932 to 955 kB
-  (2026-12-25, production build), and the tray and overlay windows from about
-  1,940 to 544 and 548 kB. Paint times were too noisy to show a difference.
+- The main window imports the selected tab immediately. Idle imports for
+  other primary tabs start after the catalog loads and the backend is online.
+  Debug Console and transcript detail also preload. Not-found loads on demand.
+  On 2026-12-25, compared with `df25226e`, German Live Mic requested 955 kB
+  of JS and CSS by the first React commit (previously 1,932 kB). The full
+  catalog brought this to 1,189 kB by the time the page appeared. After idle
+  imports both versions loaded about 2.18 MB. These are decoded resource sizes,
+  excluding fonts and images. The tray and overlay fell from about 1,940 kB
+  each to 544 and 548 kB at first commit.
+  In 30 alternating production-browser visits per build and cache state,
+  median time to the German Live Mic page went from 239 to 250 ms cold and
+  211 to 214 ms warm. This measures a synthetic backend and browser cache,
+  not installed app startup. It does not show a speedup.
   The shared layout no longer creates a nested Wouter router or keyed page
   remount on tab changes. A 2026-07-09 real-browser smoke measured zero blank
   and zero loading samples across seven primary-tab transitions; the slowest
@@ -2448,6 +2455,15 @@ packaged backend.
 
 Fast local installer:
 
+The 2026-12-25 local comparison with empty project build caches took 398 s
+on `df25226e` and 406 s after cleanup. Checking the cached Profile B tools
+once per preparation reduced that phase from 16.5 s to 8.3 s. Copied tools
+still undergo separate validation. An earlier incremental build with a
+verified sidecar cache hit took 107 s. All runs used existing Profile B tools
+and `-FastLocalInstaller -SkipChecks -SkipSmoke`. The builds exercised staged
+resources and media preparation. They did not install the application or
+measure signed release time.
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1 `
   -FastLocalInstaller `
@@ -2462,8 +2478,8 @@ What it does:
 - Reuses sidecar when backend/runtime inputs are unchanged; frontend asset
   changes are handled by Tauri and do not rebuild the Python sidecar.
 - Reuses the Rust audio sidecar when Rust audio inputs are unchanged.
-- Builds Tauri/NSIS. `-FastLocalInstaller` defaults NSIS compression to `lzma`
-  so local installer sizes match GitHub release builds; it records
+- Builds Tauri/NSIS. `-FastLocalInstaller` defaults NSIS compression to `bzip2`.
+  The build records
   `buildMode.devOnly=true` plus `buildMode.nsisCompression` in
   `build-timing.json`. Signed tag release builds can also set
   `-NsisCompression` through the `SCRIBER_NSIS_COMPRESSION` GitHub variable;

@@ -370,10 +370,10 @@
   and host access to `http://127.0.0.1:8765`. Preserve the injected action
   across YouTube SPA navigation and keep the toolbar popup fallback.
   See [YouTube session handling](providers-and-media.md#youtube-session-handling).
-- `Frontend/client/src/App.tsx`: routes; the six primary user tabs are eager,
-  while Debug Console, transcript detail, and not-found surfaces remain lazy.
-  `lib/route-preload.ts` keeps the first two and the command palette once loaded,
-  so they open without a loading screen.
+- `Frontend/client/src/App.tsx` requests the selected route immediately.
+  Once translations and the backend are ready, the other primary tabs load
+  during idle periods. `lib/route-preload.ts` caches loaded pages and the
+  command palette. Keep the current page visible while a requested tab loads.
 - `StartingWorkspace` in `components/layout/AppLayout.tsx` shows the real sidebar
   until the first health and session check succeeds. Pages can be chosen, search
   is disabled. It must not request data, open the socket or mount a page.
@@ -482,8 +482,9 @@
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count/search/list-grid toolbar for Live Mic, YouTube, and File history.
 - `Frontend/client/src/index.css`: Tailwind v4 CSS-first design system entry
-  point importing modular domain stylesheets under `Frontend/client/src/styles/`
-  (with Debug Console styles lazy-loaded in `DebugConsole.tsx`). The six primary tabs
+  point for shared styles. `Frontend/client/src/app.css` fixes the cascade
+  order of the main window styles regardless of which tab opens first.
+  Debug Console loads its own styles in `DebugConsole.tsx`. The six primary tabs
   and the lazy Debug Console share the `app-page-shell` 1320 px desktop frame and expose a
   stable `data-page-shell` hook; do not introduce per-tab maximum widths.
   At desktop widths, center the first row of each `PageIntro` on the sidebar

@@ -148,6 +148,22 @@ is requested or a hardware probe is enabled. For individual tests and
 other pytest options use `scripts\project-python.cmd -m pytest <path>`.
 CI specifies its own worker count. Worker processes never invoke the launcher.
 
+The four Python jobs assign whole files using the weights in
+`scripts/ci/shard_pytest_suite.py`. Each job lists the files without importing
+the entire suite. The real-repository test in `tests/test_shard_pytest_suite.py`
+compares that list with pytest collection. Keep this check when changing test
+discovery. To run it independently, use
+`scripts\project-python.cmd -m scripts.ci.shard_pytest_suite --shard-index 1 --shard-count 4 --verify-only`.
+
+On 2026-12-25, three local comparisons with `df25226e` timed each job from
+launch through exit, one job at a time with four workers. The longest of four
+jobs took 161, 104 and 130 seconds before cleanup and 88, 68 and 81 seconds
+afterwards. Each partition covered the same 6,330 cases as the updated full
+suite, including 22 skips, with no duplicates. The original suite had 6,548
+cases, including 166 for the retired installer study. These runs include
+test discovery but exclude runner setup, the separate host-profile smoke and
+other GitHub jobs. Machine load varied substantially.
+
 For a new project environment use the official Windows x64 CPython 3.15.3
 installer and run these commands at the repository root.
 
@@ -344,8 +360,8 @@ signal-event injection to exercise forwarding and actual child termination.
 Those Windows controls do not establish console Ctrl+C delivery or handling
 of an uncatchable forced termination of the wrapper.
 
-Vitest 4.1.10 schedules VM-pool files individually only with two or more workers;
-a single worker batches files into one shared context. `vitest.setup.ts`
+Run the Vitest VM pool with at least two workers. A single worker batches
+files into one shared context. `vitest.setup.ts`
 therefore rejects reuse of a test file's global context. For serial debugging,
 select the ordinary `threads` pool explicitly; it retains per-file isolation
 with one worker:
@@ -1157,7 +1173,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build_windows.ps1 `
 ```
 
 `-FastLocalInstaller` enables Profile B media tools, sidecar cache reuse,
-runtime dependency footprint checks, and local `lzma` NSIS compression by
+runtime dependency footprint checks, and local `bzip2` NSIS compression by
 default. Build metadata records the effective compression and marks these
 artifacts as `devOnly=true`. Explicit `-NsisCompression zlib`, `bzip2`, `lzma`,
 or `none` remains available for installer builds; GitHub signed tag releases

@@ -1541,8 +1541,8 @@ Key modules:
 
 - `Frontend/client/src/App.tsx` loads the primary Wouter route that opens
   first, then the other tabs (Live Mic, Meetings, YouTube, File, Podcasts,
-  Settings) while the app is idle after the first frame. Debug Console and
-  transcript detail follow, not-found loads on demand.
+  Settings) during idle periods once translations and the backend are ready.
+  Debug Console and transcript detail follow. The not-found page loads on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI on the shared stage,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.
@@ -2378,7 +2378,7 @@ earlier audio from long files or dictations when the buffer limit is reached.
 
 The optional `cohere-transcribe-2` entry uses its own Q4 decoder through the
 same `onnx_local` provider. `src/cohere_model.py` maintains the revision and
-digests. `src/cohere_transcribe.py` streams WAV blocks, extracts features
+digests. `src/cohere_transcribe.py` resamples audio in blocks, extracts features
 with the packaged ONNX frontend and generates text locally. It splits long
 buffers again into clips up to 30 seconds. File jobs use the model recorded
 in their frozen route, so changing the live selection cannot redirect a
