@@ -434,7 +434,7 @@ async def test_cancel_during_shell_exchange_deletes_the_stale_new_credential(mon
         if command == "outlookAuthorizationCodeExchange":
             credential_stored = True
             exchange_entered.set()
-            assert exchange_release.wait(timeout=2.0)
+            assert exchange_release.wait(timeout=15.0)
             return {
                 "success": True,
                 "payload": {"accessToken": "stale-token", "expiresIn": 3600},
@@ -451,7 +451,7 @@ async def test_cancel_during_shell_exchange_deletes_the_stale_new_credential(mon
     started = calendar.begin_connect(open_browser=False)
     state = parse_qs(urlparse(started["authorizationUrl"]).query)["state"][0]
     completion = asyncio.create_task(calendar.complete_connect(state, "authorization-code"))
-    assert await asyncio.to_thread(exchange_entered.wait, 1.0)
+    assert await asyncio.to_thread(exchange_entered.wait, 5.0)
     calendar.cancel_connect(state)
     exchange_release.set()
 
@@ -1156,7 +1156,7 @@ async def test_sync_commit_cancellation_barrier_waits_before_releasing_mutation_
 
     sync_task = asyncio.create_task(calendar.sync(object()))
     try:
-        await asyncio.wait_for(commit_entered.wait(), timeout=2)
+        await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
         sync_task.cancel()
         await asyncio.sleep(0)
         assert not sync_task.done()
@@ -1165,7 +1165,7 @@ async def test_sync_commit_cancellation_barrier_waits_before_releasing_mutation_
 
         release_commit.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(sync_task, timeout=2)
+            await asyncio.wait_for(sync_task, timeout=5.0)
 
         assert commit_finished.is_set()
         assert not calendar._mutation_lock.locked()

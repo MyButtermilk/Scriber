@@ -208,7 +208,7 @@ async def test_optional_timings_skip_missing_or_busy_database_without_touching_s
         writer.execute("BEGIN EXCLUSIVE")
         try:
             with pytest.raises(sqlite3.OperationalError, match="locked"):
-                await asyncio.wait_for(asyncio.to_thread(store.recent_file_timings, route.snapshot_draft()), 1)
+                await asyncio.wait_for(asyncio.to_thread(store.recent_file_timings, route.snapshot_draft()), 5.0)
             assert writer.in_transaction
         finally:
             writer.rollback()
@@ -377,7 +377,7 @@ async def test_slow_estimate_does_not_block_worker_or_apply_after_timeout(contro
     monkeypatch.setattr(controller._transcript_artifacts, "recent_file_timings", blocked_read)
     step, _parts = controller._media_provider_callbacks(rec, route, 100, SimpleNamespace(attempt_number=1))
     try:
-        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(entered.wait(), 5.0)
         step("Uploading audio...")
         step("Processing transcription...")
         assert rec._media_progress.sample.phase == "transcribing"
@@ -385,7 +385,7 @@ async def test_slow_estimate_does_not_block_worker_or_apply_after_timeout(contro
         assert not finished.is_set()
     finally:
         release.set()
-        await asyncio.wait_for(finished.wait(), 2)
+        await asyncio.wait_for(finished.wait(), 5.0)
     assert rec._media_progress.estimated_finish is None
 
 

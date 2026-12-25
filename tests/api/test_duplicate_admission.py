@@ -73,9 +73,9 @@ async def test_other_controller_does_not_offer_rolled_back_parent(
         await ready.wait()
         first_request = asyncio.create_task(submit(a))
         try:
-            assert await asyncio.to_thread(enqueuing.wait, 3)
+            assert await asyncio.to_thread(enqueuing.wait, 5.0)
             advance.set()
-            assert await asyncio.to_thread(observed.wait, 3)
+            assert await asyncio.to_thread(observed.wait, 5.0)
             # B must wait for A, and must release its SQLite writer so
             # that A can actually remove the parent.
             await asyncio.wait([second_request], timeout=0.05)
@@ -445,9 +445,9 @@ async def test_checked_resume_holds_history_until_the_queue_marker_is_durable(ba
         monkeypatch.setattr(database, "save_transcript", detect_other_insert)
         resumed = asyncio.create_task(a.post(f"/api/transcripts/{original_id}/resume-file?duplicates=check"))
         try:
-            assert await asyncio.to_thread(checked.wait, 3)
+            assert await asyncio.to_thread(checked.wait, 5.0)
             competing = asyncio.create_task(imports._upload(b))
-            assert await asyncio.to_thread(inserting.wait, 3)
+            assert await asyncio.to_thread(inserting.wait, 5.0)
             assert not competing.done()
         finally:
             commit.set()

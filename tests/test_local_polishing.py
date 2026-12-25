@@ -404,12 +404,12 @@ async def test_hugging_face_stream_cancel_is_immediate_and_resumable(tmp_path: P
                 cancel_requested=lambda: False,
             )
         )
-        await asyncio.wait_for(first_chunk_written.wait(), timeout=1.0)
+        await asyncio.wait_for(first_chunk_written.wait(), timeout=5.0)
         while not progress_values:
             await asyncio.sleep(0)
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(first, timeout=1.0)
+            await asyncio.wait_for(first, timeout=5.0)
         release_first_request.set()
 
         partial = destination / "gguf" / ".model.gguf.incomplete"

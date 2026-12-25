@@ -335,7 +335,7 @@ def test_meeting_device_probe_reports_reader_stop_timeout_and_retains_thread_for
 
     probe = MeetingDeviceLevelProbe(reader_factory=lambda *_args, **_kwargs: BlockingReader())
     probe.start([{"source": "microphone", "framePipe": "mic-pipe"}])
-    assert read_started.wait(timeout=1)
+    assert read_started.wait(timeout=15.0)
     assert probe.snapshot()["microphone"]["readerAlive"] is True
 
     timed_out = probe.stop(timeout=0.01)

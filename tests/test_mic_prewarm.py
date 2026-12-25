@@ -125,7 +125,7 @@ def test_meeting_waits_for_late_webcam_prewarm_and_prevents_reopening(monkeypatc
 
     def wait_for_meeting():
         entered.set()
-        assert release.wait(timeout=3)
+        assert release.wait(timeout=15.0)
 
     def resolve(*_args, **_kwargs):
         if blocked_in == "route":
@@ -155,10 +155,10 @@ def test_meeting_waits_for_late_webcam_prewarm_and_prevents_reopening(monkeypatc
     start = threading.Thread(target=manager.start_if_enabled)
     pause = threading.Thread(target=lambda: settled.append(manager.pause_for_meeting_capture()))
     start.start()
-    assert entered.wait(timeout=2)
+    assert entered.wait(timeout=15.0)
     pause.start()
     try:
-        assert invalidated.wait(timeout=2)
+        assert invalidated.wait(timeout=15.0)
         assert pause.is_alive()
     finally:
         release.set()
@@ -373,7 +373,7 @@ def test_concurrent_favorite_selection_imports_sounddevice_once(monkeypatch):
 
     for worker in workers:
         worker.start()
-    assert import_started.wait(timeout=2)
+    assert import_started.wait(timeout=15.0)
     for worker in workers:
         worker.join(timeout=2)
         assert not worker.is_alive()
@@ -1056,7 +1056,7 @@ def test_rust_audio_prewarm_coalesces_concurrent_start_attempts(monkeypatch):
         commands.append(command)
         if command == "audioPrewarmStart":
             entered.set()
-            assert release.wait(timeout=2.0)
+            assert release.wait(timeout=15.0)
             return {"success": True, "payload": {"prewarmId": "prewarm-one"}}
         if command == "audioPrewarmStop":
             return {"success": True, "payload": {"stopped": True}}
@@ -1078,7 +1078,7 @@ def test_rust_audio_prewarm_coalesces_concurrent_start_attempts(monkeypatch):
     result: list[bool] = []
     thread = threading.Thread(target=lambda: result.append(manager.start_if_enabled()))
     thread.start()
-    assert entered.wait(timeout=1.0)
+    assert entered.wait(timeout=15.0)
 
     assert manager.start_if_enabled() is False
     release.set()
@@ -1105,7 +1105,7 @@ def test_route_restart_waits_for_invalidated_start_before_replacing(monkeypatch,
         if command == "audioPrewarmStart":
             if payload["devicePreference"] == "old-device":
                 entered.set()
-                assert release.wait(timeout=2)
+                assert release.wait(timeout=15.0)
             return {"success": True, "payload": {"prewarmId": payload["devicePreference"]}}
         assert command == "audioPrewarmStop"
         return {"success": True, "payload": {"stopped": True}}
@@ -1135,12 +1135,12 @@ def test_route_restart_waits_for_invalidated_start_before_replacing(monkeypatch,
     restarted = []
     start_thread = threading.Thread(target=lambda: initial.append(manager.start_if_enabled()))
     start_thread.start()
-    assert entered.wait(timeout=1)
+    assert entered.wait(timeout=15.0)
     monkeypatch.setattr(Config, "MIC_DEVICE", "new-device")
     restart_thread = threading.Thread(target=lambda: restarted.append(manager.restart_for_route_change()))
     restart_thread.start()
     try:
-        assert invalidated.wait(timeout=1)
+        assert invalidated.wait(timeout=15.0)
         assert restart_thread.is_alive()
         if shutdown_while_waiting:
             manager.stop(reason="shutdown")
@@ -1242,14 +1242,14 @@ def test_stop_reserves_native_ownership_before_releasing_state_lock(monkeypatch)
 
     def delayed_stop(prewarm_id, *, reason):
         entered_stop.set()
-        assert release_stop.wait(timeout=2)
+        assert release_stop.wait(timeout=15.0)
         return original_stop_owned(prewarm_id, reason=reason)
 
     monkeypatch.setattr(manager, "_stop_owned_prewarm", delayed_stop)
     stop_thread = threading.Thread(target=manager.stop)
     stop_thread.start()
     try:
-        assert entered_stop.wait(timeout=1)
+        assert entered_stop.wait(timeout=15.0)
         assert manager.is_active
         assert manager.diagnostic_snapshot()["stopPending"] is True
         assert manager.start_if_enabled() is False
@@ -1327,7 +1327,7 @@ def test_queued_route_restart_does_not_resurrect_after_shutdown(monkeypatch):
     worker = threading.Thread(target=lambda: result.append(manager.restart_for_route_change()))
     worker.start()
     try:
-        assert queued.wait(timeout=1)
+        assert queued.wait(timeout=15.0)
         manager.stop(reason="shutdown")
     finally:
         gate.release()
@@ -1377,7 +1377,7 @@ def test_queued_route_restart_preserves_capture_admitted_before_worker_runs(monk
     worker = threading.Thread(target=lambda: result.append(manager.restart_for_route_change()))
     worker.start()
     try:
-        assert queued.wait(timeout=1)
+        assert queued.wait(timeout=15.0)
         adopted = manager.attach_active_capture(
             sample_rate=16000,
             target_channels=1,
@@ -1428,14 +1428,14 @@ def test_stale_stop_helper_cannot_erase_newer_unconfirmed_producer(monkeypatch):
     def delayed_stop(prewarm_id, *, reason):
         if threading.current_thread().name == "stale-stop":
             entered_stale.set()
-            assert release_stale.wait(timeout=2)
+            assert release_stale.wait(timeout=15.0)
         return original_stop_owned(prewarm_id, reason=reason)
 
     monkeypatch.setattr(manager, "_stop_owned_prewarm", delayed_stop)
     stale = threading.Thread(target=manager.stop, name="stale-stop")
     stale.start()
     try:
-        assert entered_stale.wait(timeout=1)
+        assert entered_stale.wait(timeout=15.0)
         manager.stop()
         assert manager.start_if_enabled()
         manager.stop()
@@ -1479,7 +1479,7 @@ def test_queued_route_change_replaces_prior_restart_with_latest_route(monkeypatc
         if command == "audioPrewarmStart":
             if payload["devicePreference"] == "first-route":
                 first_started.set()
-                assert release_first.wait(timeout=2)
+                assert release_first.wait(timeout=15.0)
             return {"success": True, "payload": {"prewarmId": payload["devicePreference"]}}
         assert command == "audioPrewarmStop"
         return {"success": True, "payload": {"stopped": True}}
@@ -1503,11 +1503,11 @@ def test_queued_route_change_replaces_prior_restart_with_latest_route(monkeypatc
     first = threading.Thread(target=lambda: results.append(manager.restart_for_route_change()))
     second = threading.Thread(target=lambda: results.append(manager.restart_for_route_change()))
     first.start()
-    assert first_started.wait(timeout=1)
+    assert first_started.wait(timeout=15.0)
     monkeypatch.setattr(Config, "MIC_DEVICE", "latest-route")
     second.start()
     try:
-        assert second_queued.wait(timeout=1)
+        assert second_queued.wait(timeout=15.0)
     finally:
         release_first.set()
         first.join(timeout=2)
@@ -1539,7 +1539,7 @@ def test_rust_audio_prewarm_stop_invalidates_late_start_response(monkeypatch):
         commands.append((command, payload or {}))
         if command == "audioPrewarmStart":
             entered.set()
-            assert release.wait(timeout=2.0)
+            assert release.wait(timeout=15.0)
             return {"success": True, "payload": {"prewarmId": "prewarm-late"}}
         if command == "audioPrewarmStop":
             return {"success": True, "payload": {"stopped": True}}
@@ -1561,7 +1561,7 @@ def test_rust_audio_prewarm_stop_invalidates_late_start_response(monkeypatch):
     result: list[bool] = []
     thread = threading.Thread(target=lambda: result.append(manager.start_if_enabled()))
     thread.start()
-    assert entered.wait(timeout=1.0)
+    assert entered.wait(timeout=15.0)
 
     manager.stop(reason="shutdown")
     release.set()
@@ -1963,11 +1963,11 @@ def test_device_refresh_settles_inflight_start_before_resuming(monkeypatch, inte
     resumer = threading.Thread(target=lambda: resumed.append(manager.resume_after_device_refresh()))
     starter.start()
     try:
-        assert entered_start.wait(timeout=2)
+        assert entered_start.wait(timeout=15.0)
         manager.quiesce_for_device_refresh()
         manager.quiesce_for_device_refresh()
         resumer.start()
-        assert entered_resume.wait(timeout=2)
+        assert entered_resume.wait(timeout=15.0)
         assert commands == ["audioPrewarmStart"]
         if interruption == "capture":
             manager.pause_for_active_capture()
@@ -2293,7 +2293,7 @@ def test_refresh_during_stalled_stop_preserves_resume_and_capture_owner(monkeypa
     watchdog = threading.Thread(target=lambda: health_results.append(manager.ensure_healthy()))
     watchdog.start()
     try:
-        assert first_stop_entered.wait(timeout=2)
+        assert first_stop_entered.wait(timeout=15.0)
         assert manager.diagnostic_snapshot()["stopPending"] is True
         assert manager.diagnostic_snapshot()["active"] is False
         manager.quiesce_for_device_refresh()

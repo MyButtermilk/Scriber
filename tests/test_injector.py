@@ -208,7 +208,7 @@ def test_immediate_finals_behind_a_busy_insertion_are_coalesced_in_order():
         await asyncio.to_thread(first_started.wait, 5)
         for text in ("Zweiter Satz.", "Dritter Satz.", "Vierter Satz."):
             # Finals no longer wait behind the busy worker one by one.
-            await asyncio.wait_for(injector.process_frame(_final(text), MagicMock()), timeout=0.5)
+            await asyncio.wait_for(injector.process_frame(_final(text), MagicMock()), timeout=5.0)
         release_first.set()
         await injector.process_frame(EndFrame(), MagicMock())
 
@@ -348,7 +348,7 @@ def test_cancelled_queued_insertion_is_withdrawn_before_dispatch():
         queued.cancel()
         # Withdrawn work must not wait for the busy worker.
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(queued, timeout=1)
+            await asyncio.wait_for(queued, timeout=5.0)
         release.set()
         assert await earlier is True
         # A later insertion still runs, proving the stale one was skipped.

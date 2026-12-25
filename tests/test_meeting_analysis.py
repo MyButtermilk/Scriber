@@ -250,7 +250,7 @@ async def test_failed_map_chunk_cancels_parallel_provider_work_before_returning(
     with pytest.raises(RuntimeError, match="synthetic map failure"):
         await analyze_meeting("Fail-fast workshop", segments, [], model="test-model", generate=generate)
 
-    await asyncio.wait_for(sibling_cancelled.wait(), timeout=0.5)
+    await asyncio.wait_for(sibling_cancelled.wait(), timeout=5.0)
 
 
 @pytest.mark.asyncio

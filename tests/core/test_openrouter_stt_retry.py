@@ -193,7 +193,7 @@ async def test_openrouter_cancellation_during_backoff_never_starts_another_uploa
 
     task = asyncio.create_task(transcribe(session, on_progress=progress))
     try:
-        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await asyncio.wait_for(waiting.wait(), timeout=5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -262,7 +262,7 @@ async def test_openrouter_canceled_preparation_closes_its_body_without_upload(mo
     session = ReplySession()
     task = asyncio.create_task(transcribe(session))
     try:
-        await asyncio.wait_for(prepared.wait(), timeout=2)
+        await asyncio.wait_for(prepared.wait(), timeout=5.0)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

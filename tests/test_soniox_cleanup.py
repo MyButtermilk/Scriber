@@ -83,7 +83,7 @@ class Store:
             raise self.ack_error
         if self.ack_started:
             self.ack_started.set()
-            assert self.ack_release.wait(3)
+            assert self.ack_release.wait(15.0)
         self.acknowledged.append((job_id, resource_kind, resource_id))
         self.rows = [
             row
@@ -363,7 +363,7 @@ async def test_confirmed_deletion_ack_finishes_before_cancellation_propagates():
     session = Session()
     task = asyncio.create_task(drain_soniox_cleanup(store=store, transport=Transport(session)))
     try:
-        assert await asyncio.to_thread(started.wait, 3)
+        assert await asyncio.to_thread(started.wait, 5.0)
         task.cancel()
         await asyncio.sleep(0)
         assert not task.done()

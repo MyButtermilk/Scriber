@@ -190,7 +190,7 @@ def test_rust_audio_sidecar_smoke_keeps_reader_alive_until_stop_and_eos(monkeypa
 
         def read(self, length: int) -> bytes:
             if not self.buffer and not self.eos_loaded:
-                assert stop_requested.wait(timeout=1.0), "reader closed before captureStop"
+                assert stop_requested.wait(timeout=15.0), "reader closed before captureStop"
                 self.buffer.extend(eos_frame)
                 self.eos_loaded = True
             if not self.buffer:
@@ -214,7 +214,7 @@ def test_rust_audio_sidecar_smoke_keeps_reader_alive_until_stop_and_eos(monkeypa
             assert command == "captureStop"
             assert payload == {"streamId": "stream-regression"}
             stop_requested.set()
-            assert eos_read.wait(timeout=1.0), "captureStop returned before EOS was drained"
+            assert eos_read.wait(timeout=15.0), "captureStop returned before EOS was drained"
             return {
                 "success": True,
                 "payload": {

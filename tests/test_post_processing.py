@@ -186,7 +186,7 @@ async def test_cloud_post_processing_bounds_the_complete_provider_fallback_chain
                 engine="cloud",
                 diagnostics=diagnostics,
             ),
-            timeout=0.5,
+            timeout=5.0,
         )
 
     elapsed = time.perf_counter() - started

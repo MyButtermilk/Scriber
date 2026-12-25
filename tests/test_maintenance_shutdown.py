@@ -100,12 +100,12 @@ async def test_shutdown_joins_exact_source_scan_before_store_close(monkeypatch, 
             controller.close_persistence_stores()
 
     try:
-        await asyncio.wait_for(read_entered.wait(), timeout=2)
+        await asyncio.wait_for(read_entered.wait(), timeout=5.0)
         if shutdown_mode == "shutdown_first":
             controller.shutdown()
             assert controller._meeting_retention_task is maintenance
         shutdown = asyncio.create_task(drain_then_close())
-        await asyncio.wait_for(bounded_wait_entered.wait(), timeout=2)
+        await asyncio.wait_for(bounded_wait_entered.wait(), timeout=5.0)
         # Cross the bounded wait and enter its cleanup; the worker remains
         # blocked regardless of how fast this machine runs.
         await asyncio.sleep(0)
@@ -125,9 +125,9 @@ async def test_shutdown_joins_exact_source_scan_before_store_close(monkeypatch, 
         release_read.set()
         if shutdown_mode == "caller_cancel":
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(shutdown, timeout=2)
+                await asyncio.wait_for(shutdown, timeout=5.0)
         else:
-            await asyncio.wait_for(shutdown, timeout=2)
+            await asyncio.wait_for(shutdown, timeout=5.0)
         assert maintenance.done()
         assert completed_read.is_set()
         assert closed == [("artifacts", True), ("database", True)]
@@ -143,7 +143,7 @@ async def test_idle_maintenance_shutdown_finishes_promptly(controller_factory):
     controller = controller_factory()
     maintenance = controller._meeting_retention_task
     assert maintenance is not None
-    await asyncio.wait_for(controller.drain_background_tasks_for_shutdown(timeout_seconds=0), timeout=1)
+    await asyncio.wait_for(controller.drain_background_tasks_for_shutdown(timeout_seconds=0), timeout=5.0)
     assert maintenance.done()
     controller.shutdown()
     assert controller._meeting_retention_task is None

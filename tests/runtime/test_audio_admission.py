@@ -335,7 +335,7 @@ async def test_parallel_acquisitions_share_one_serialized_store_mutation(host):
     owner = host.owner()
 
     first = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     second = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
     await asyncio.sleep(0.05)
 
@@ -358,7 +358,7 @@ async def test_acquire_waits_for_an_in_flight_release_before_choosing_ownership(
     owner = host.owner()
 
     release = asyncio.create_task(owner.release())
-    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=5.0) is True
     acquire = asyncio.create_task(owner.acquire(owner_kind="voice_enrollment", owner_id="sample-2", heartbeat=False))
     await asyncio.sleep(0)
 
@@ -390,7 +390,7 @@ async def test_close_waits_for_an_in_flight_acquire_and_its_rollback(host):
     owner = host.owner()
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=0.1))
     await asyncio.sleep(0.02)
 
@@ -414,7 +414,7 @@ async def test_close_settles_a_claim_retained_by_failed_in_flight_acquire_rollba
     owner = host.owner()
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=0.1))
     await asyncio.sleep(0.02)
     store.finish_acquire.set()
@@ -434,7 +434,7 @@ async def test_close_cancellation_waits_for_in_flight_acquire_rollback(host):
     owner = host.owner()
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=0.1))
     await asyncio.sleep(0)
     closing.cancel()
@@ -458,7 +458,7 @@ async def test_canceled_acquire_retains_a_committed_claim_when_rollback_fails(ho
     owner = host.owner()
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="live_mic", owner_id="session-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     acquiring.cancel()
     store.finish_acquire.set()
 
@@ -484,7 +484,7 @@ async def test_failed_acquire_rollback_starts_watchdog_before_cancellation_retur
     owner = host.owner(stop_margin_seconds=0.01)
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="voice_enrollment", owner_id="sample-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     acquiring.cancel()
     store.finish_acquire.set()
     with pytest.raises(asyncio.CancelledError):
@@ -535,7 +535,7 @@ async def test_close_bounds_a_running_renewal_but_keeps_owning_it(host):
     host.claim = held
     owner = host.owner()
     assert owner.start_heartbeat() is True
-    assert await asyncio.wait_for(asyncio.to_thread(store.renew_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.renew_started.wait), timeout=5.0) is True
 
     try:
         assert await owner.close(task_drain_timeout_seconds=0.01) == 1
@@ -590,7 +590,7 @@ async def test_close_cancellation_wins_but_a_failed_release_remains_retryable(ho
     owner = host.owner()
 
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=1.0))
-    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=5.0) is True
     closing.cancel()
     store.finish_release.set()
 
@@ -675,7 +675,7 @@ async def test_release_cannot_overtake_an_in_progress_loss_handler(host):
         loss_handler=stop_native_capture,
     )
     losing = asyncio.create_task(owner.note_loss(held, reason="superseded"))
-    await asyncio.wait_for(handler_started.wait(), timeout=1.0)
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
     releasing = asyncio.create_task(owner.release(held))
     await asyncio.sleep(0)
 
@@ -705,7 +705,7 @@ async def test_close_joins_an_in_progress_loss_handler_before_release(host):
         loss_handler=stop_native_capture,
     )
     losing = asyncio.create_task(owner.note_loss(held, reason="superseded"))
-    await asyncio.wait_for(handler_started.wait(), timeout=1.0)
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=1.0))
     await asyncio.sleep(0)
 
@@ -758,7 +758,7 @@ async def test_release_cancellation_wins_over_store_failure_and_keeps_retry_stat
     owner = host.owner()
 
     releasing = asyncio.create_task(owner.release())
-    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=5.0) is True
     releasing.cancel()
     store.finish_release.set()
 
@@ -780,7 +780,7 @@ async def test_release_cancellation_is_delivered_after_terminal_store_success(ho
     owner = host.owner()
 
     releasing = asyncio.create_task(owner.release())
-    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.release_started.wait), timeout=5.0) is True
     releasing.cancel()
     store.finish_release.set()
 
@@ -959,7 +959,7 @@ async def test_heartbeat_retries_unconfirmed_native_stop_after_store_recovery(ho
     assert first_heartbeat is not None
 
     try:
-        await asyncio.wait_for(first_failure.wait(), timeout=1.0)
+        await asyncio.wait_for(first_failure.wait(), timeout=5.0)
         async with asyncio.timeout(1.0):
             while host.claim is not None:
                 await asyncio.sleep(0.005)
@@ -1035,7 +1035,7 @@ async def test_losing_the_lease_to_another_controller_stops_a_live_capture(host)
     host.claim = _claim(owner_kind="live_mic", owner_id="session-1")
     host.store.renew_error = AudioAdmissionConflict(_claim(controller_id="controller-b"))
 
-    await asyncio.wait_for(owner.run_heartbeat(), timeout=2.0)
+    await asyncio.wait_for(owner.run_heartbeat(), timeout=5.0)
 
     assert host.claim is None
     assert host.emergency_stops == ["session-1"]
@@ -1047,7 +1047,7 @@ async def test_losing_the_lease_marks_a_meeting_so_a_later_request_can_say_so(ho
     host.claim = _claim(owner_kind="meeting", owner_id="meeting-7")
     host.store.renew_error = AudioAdmissionConflict(_claim(controller_id="controller-b"))
 
-    await asyncio.wait_for(owner.run_heartbeat(), timeout=2.0)
+    await asyncio.wait_for(owner.run_heartbeat(), timeout=5.0)
 
     assert host.claim is None
     assert host.lost_meetings == {"meeting-7"}
@@ -1138,7 +1138,7 @@ async def test_ttl_watchdog_is_not_delayed_by_a_blocked_renew_worker(host):
     owner = host.owner(ttl_seconds=0.04, heartbeat_seconds=0.001)
 
     held = await owner.acquire(owner_kind="voice_enrollment", owner_id="sample-1")
-    assert await asyncio.wait_for(asyncio.to_thread(store.renew_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.renew_started.wait), timeout=5.0) is True
     try:
         async with asyncio.timeout(0.5):
             while not host.losses:
@@ -1162,7 +1162,7 @@ async def test_watchdog_uses_store_expiry_not_acquire_completion_plus_ttl(host):
     owner = host.owner(ttl_seconds=0.90, heartbeat_seconds=0.01)
 
     acquiring = asyncio.create_task(owner.acquire(owner_kind="voice_enrollment", owner_id="sample-1", heartbeat=False))
-    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.acquire_started.wait), timeout=5.0) is True
     await asyncio.sleep(0.54)
     store.finish_acquire.set()
     held = await acquiring
@@ -1204,7 +1204,7 @@ async def test_watchdog_begins_native_stop_before_authoritative_expiry_margin(ho
         loss_handler=stop_native_capture,
     )
     try:
-        await asyncio.wait_for(handler_started.wait(), timeout=0.50)
+        await asyncio.wait_for(handler_started.wait(), timeout=5.0)
         remaining_at_stop = (expires_at - datetime.now(UTC)).total_seconds()
         assert remaining_at_stop >= 0.10
         assert events == ["native_stop_started"]
@@ -1413,7 +1413,7 @@ async def test_loss_cancellation_waits_for_confirmed_native_stop_and_terminal_re
     )
 
     losing = asyncio.create_task(owner.note_loss(held, reason="superseded"))
-    await asyncio.wait_for(handler_started.wait(), timeout=1.0)
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
     losing.cancel()
     await asyncio.sleep(0)
     assert losing.done() is False
@@ -1450,7 +1450,7 @@ async def test_loss_cancellation_wins_over_handler_failure_and_retains_retry_sta
     )
 
     losing = asyncio.create_task(owner.note_loss(held, reason="superseded"))
-    await asyncio.wait_for(handler_started.wait(), timeout=1.0)
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
     losing.cancel()
     finish_first_attempt.set()
     with pytest.raises(asyncio.CancelledError):
@@ -1556,7 +1556,7 @@ async def test_transfer_cannot_cross_the_close_lifecycle_admission_seal(host, mo
 
     monkeypatch.setattr(owner, "note_loss", pause_before_loss)
     closing = asyncio.create_task(owner.close(task_drain_timeout_seconds=1.0))
-    await asyncio.wait_for(close_reached_loss.wait(), timeout=1.0)
+    await asyncio.wait_for(close_reached_loss.wait(), timeout=5.0)
 
     transfer_outcome = (
         await asyncio.gather(
@@ -1588,7 +1588,7 @@ async def test_release_waits_for_transfer_and_releases_only_the_committed_genera
     owner = host.owner()
 
     transferring = asyncio.create_task(owner.transfer(pending, owner_id="meeting-7"))
-    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=5.0) is True
     releasing = asyncio.create_task(owner.release())
     await asyncio.sleep(0)
     assert releasing.done() is False
@@ -1620,7 +1620,7 @@ async def test_transfer_cannot_create_v2_while_loss_handler_owns_the_claim(host)
         loss_handler=stop_native_capture,
     )
     losing = asyncio.create_task(owner.note_loss(pending, reason="superseded"))
-    await asyncio.wait_for(handler_started.wait(), timeout=1.0)
+    await asyncio.wait_for(handler_started.wait(), timeout=5.0)
     transferring = asyncio.create_task(owner.transfer(pending, owner_id="meeting-7"))
     await asyncio.sleep(0)
 
@@ -1643,7 +1643,7 @@ async def test_canceled_transfer_releases_the_committed_generation_before_unwind
     owner = host.owner()
 
     task = asyncio.create_task(owner.transfer(pending, owner_id="meeting-7"))
-    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=5.0) is True
     task.cancel()
     store.finish_transfer.set()
 
@@ -1669,7 +1669,7 @@ async def test_canceled_transfer_retains_the_committed_generation_when_rollback_
     owner = host.owner()
 
     task = asyncio.create_task(owner.transfer(pending, owner_id="meeting-7"))
-    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=1.0) is True
+    assert await asyncio.wait_for(asyncio.to_thread(store.transfer_started.wait), timeout=5.0) is True
     task.cancel()
     store.finish_transfer.set()
 

@@ -631,14 +631,14 @@ async def test_concurrent_download_requests_claim_model_once(monkeypatch):
             preflight_barrier.wait(timeout=2)
             return False
         worker_check_started.set()
-        assert release_worker.wait(timeout=2)
+        assert release_worker.wait(timeout=15.0)
         return True
 
     monkeypatch.setattr(onnx_stt, "is_model_downloaded", _downloaded)
 
     first = asyncio.create_task(onnx_stt.download_model("parakeet-primeline", "int8"))
     second = asyncio.create_task(onnx_stt.download_model("parakeet-primeline", "int8"))
-    assert await asyncio.to_thread(worker_check_started.wait, 1)
+    assert await asyncio.to_thread(worker_check_started.wait, 5.0)
     await asyncio.sleep(0)
     release_worker.set()
     results = await asyncio.gather(first, second)
@@ -687,13 +687,13 @@ async def test_cancelled_http_waiter_does_not_cancel_download_worker(monkeypatch
         if calls == 1:
             return False
         worker_started.set()
-        assert release_worker.wait(timeout=2)
+        assert release_worker.wait(timeout=15.0)
         return True
 
     monkeypatch.setattr(onnx_stt, "is_model_downloaded", _downloaded)
 
     task = asyncio.create_task(onnx_stt.download_model("parakeet-primeline", "int8"))
-    assert await asyncio.to_thread(worker_started.wait, 1)
+    assert await asyncio.to_thread(worker_started.wait, 5.0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

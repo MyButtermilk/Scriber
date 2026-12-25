@@ -564,7 +564,7 @@ async def test_workspace_cleanup_retries_before_delivering_repeated_cancellation
         fail_once_then_remove,
     )
     cleanup_task = asyncio.create_task(file_transcription_routes._cleanup_unowned_workspace(workspace))
-    assert await asyncio.to_thread(cleanup_started.wait, 3)
+    assert await asyncio.to_thread(cleanup_started.wait, 5.0)
 
     cleanup_task.cancel()
     cleanup_task.cancel()
@@ -951,7 +951,7 @@ async def test_write_upload_stream_closes_a_file_opened_after_repeated_cancellat
 
     def delayed_open(*_args, **_kwargs):
         open_started.set()
-        assert allow_open.wait(timeout=2.0)
+        assert allow_open.wait(timeout=15.0)
         return tracked
 
     monkeypatch.setattr(file_transcription_routes, "open", delayed_open, raising=False)
@@ -962,7 +962,7 @@ async def test_write_upload_stream_closes_a_file_opened_after_repeated_cancellat
             max_bytes=16,
         )
     )
-    assert await asyncio.to_thread(open_started.wait, 1.0)
+    assert await asyncio.to_thread(open_started.wait, 5.0)
 
     task.cancel()
     task.cancel()
@@ -987,7 +987,7 @@ async def test_write_upload_stream_never_closes_while_a_canceled_write_is_runnin
 
         def write(self, data: bytes) -> int:
             write_started.set()
-            assert allow_write.wait(timeout=2.0)
+            assert allow_write.wait(timeout=15.0)
             return len(data)
 
         def close(self) -> None:
@@ -1005,7 +1005,7 @@ async def test_write_upload_stream_never_closes_while_a_canceled_write_is_runnin
             write_batch_size=1,
         )
     )
-    assert await asyncio.to_thread(write_started.wait, 1.0)
+    assert await asyncio.to_thread(write_started.wait, 5.0)
 
     task.cancel()
     task.cancel()

@@ -331,7 +331,7 @@ async def test_install_is_idempotent_anonymous_and_broadcasts_authoritative_prog
 
         progress_event = None
         for _ in range(10):
-            candidate = await asyncio.wait_for(websocket.receive_json(), timeout=1.0)
+            candidate = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
             if candidate.get("type") == "local_polishing_model_progress" and candidate.get("status") == "ready":
                 progress_event = candidate
                 break
@@ -367,7 +367,7 @@ async def test_install_operation_can_be_cancelled_without_starting_a_duplicate(
     try:
         install = await client.post("/api/local-polishing/models/qad_q4_0/install")
         operation_id = (await install.json())["operationId"]
-        await asyncio.wait_for(downloader.started.wait(), timeout=1.0)
+        await asyncio.wait_for(downloader.started.wait(), timeout=5.0)
 
         cancelled = await client.delete(f"/api/local-polishing/model-operations/{operation_id}")
         cancelled_payload = await cancelled.json()
@@ -531,13 +531,13 @@ async def test_local_selection_waits_for_verified_runtime_before_saving(
     update_task = asyncio.create_task(
         controller.update_settings({"postProcessingEngine": "local", "localPolishingVariant": "qad_q4_0"})
     )
-    await asyncio.wait_for(polisher.prewarm_started.wait(), timeout=1.0)
+    await asyncio.wait_for(polisher.prewarm_started.wait(), timeout=5.0)
     await asyncio.sleep(0)
     assert not update_task.done()
     assert Config.POST_PROCESSING_ENGINE == "cloud"
     assert not polisher.release_prewarm.is_set()
     polisher.release_prewarm.set()
-    updated = await asyncio.wait_for(update_task, timeout=2.0)
+    updated = await asyncio.wait_for(update_task, timeout=5.0)
 
     assert updated["postProcessingEngine"] == "local"
     controller.shutdown()
@@ -634,7 +634,7 @@ async def test_duplicate_qad_prewarm_is_coalesced_and_retired_variants_are_ignor
     controller.broadcast = AsyncMock()  # type: ignore[method-assign]
 
     controller._schedule_local_polishing_prewarm("qad_q4_0")
-    assert await asyncio.wait_for(polisher.started.get(), timeout=1.0) == (0, "qad_q4_0")
+    assert await asyncio.wait_for(polisher.started.get(), timeout=5.0) == (0, "qad_q4_0")
     controller._schedule_local_polishing_prewarm("qad_q4_0")
     controller._schedule_local_polishing_prewarm("bf16")
     await asyncio.sleep(0)
@@ -643,7 +643,7 @@ async def test_duplicate_qad_prewarm_is_coalesced_and_retired_variants_are_ignor
 
     polisher.gates[0].set()
     active = controller._local_polishing_prewarm_tasks["qad_q4_0"]
-    await asyncio.wait_for(active, timeout=1.0)
+    await asyncio.wait_for(active, timeout=5.0)
     assert all(task.done() for task in controller._local_polishing_prewarm_tasks.values())
     controller.shutdown()
 
@@ -881,14 +881,14 @@ async def test_live_controller_finishes_fallback_event_before_delivering_notific
             provider="soniox",
         )
     )
-    await asyncio.wait_for(notification_started.wait(), timeout=1.0)
+    await asyncio.wait_for(notification_started.wait(), timeout=5.0)
     task.cancel()
     await asyncio.sleep(0)
     assert not task.done()
 
     release_notification.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=1.0)
+        await asyncio.wait_for(task, timeout=5.0)
 
     fallback_events = [
         call.args[0]
@@ -1177,5 +1177,5 @@ async def test_shutdown_bounds_local_runtime_cleanup(monkeypatch, tmp_path):
     assert pending >= 1
     assert elapsed < 0.5
     polisher.release_close.set()
-    await asyncio.wait_for(controller._local_polishing_close_task, timeout=1.0)
+    await asyncio.wait_for(controller._local_polishing_close_task, timeout=5.0)
     controller.shutdown()

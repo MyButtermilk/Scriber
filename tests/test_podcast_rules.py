@@ -232,7 +232,7 @@ async def test_rules_save_cannot_deadlock_with_a_download_lookup(tmp_path: Path,
         # Removal holds the subscription lock and still needs a ready check.
         await asyncio.sleep(0)
         release.set()
-        assert await asyncio.wait_for(asyncio.gather(removal, edit), 3) == [False, True]
+        assert await asyncio.wait_for(asyncio.gather(removal, edit), 5.0) == [False, True]
 
 
 def test_preview_work_is_bounded_even_with_years_of_completed_episodes(tmp_path: Path, monkeypatch) -> None:

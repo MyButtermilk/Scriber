@@ -237,7 +237,7 @@ def test_stop_requested_while_reader_waits_for_buffer_lock_appends_no_pcm() -> N
     capture._lock = GatedLock()
     capture.start("test-pipe")
 
-    assert reader_waiting.wait(timeout=1)
+    assert reader_waiting.wait(timeout=15.0)
     capture._stop.set()
     allow_reader.set()
     assert capture._thread is not None

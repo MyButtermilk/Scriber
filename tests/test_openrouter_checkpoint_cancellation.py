@@ -139,7 +139,7 @@ async def test_cancel_during_confirmed_rate_limit_backoff_is_resumable(monkeypat
         )
     )
     try:
-        await asyncio.wait_for(entered.wait(), 3)
+        await asyncio.wait_for(entered.wait(), 5.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

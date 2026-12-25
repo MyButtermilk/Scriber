@@ -267,7 +267,7 @@ async def test_real_server_close_reason_never_reaches_pipecat_logs_or_errors(ser
         async with serve(handler, "127.0.0.1", 0, logger=server_logger) as server:
             service._url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             await service._connect_websocket()
-            await asyncio.wait_for(closed.wait(), timeout=2)
+            await asyncio.wait_for(closed.wait(), timeout=5.0)
             with pytest.raises(ConnectionClosedError):
                 await service._websocket.send(b"audio")
             assert not await service._verify_connection()

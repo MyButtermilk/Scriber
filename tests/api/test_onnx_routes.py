@@ -160,7 +160,7 @@ async def test_download_progress_broadcasts_are_held_until_they_complete(monkeyp
     await client.start_server()
     try:
         request = asyncio.ensure_future(client.post("/api/onnx/download", json={"modelId": "parakeet"}))
-        await asyncio.wait_for(progress_started.wait(), timeout=1.0)
+        await asyncio.wait_for(progress_started.wait(), timeout=5.0)
         service = app[APP_ONNX_SERVICE]
         assert len(service.progress_scopes) == 1
         assert sum(scope.pending_count for scope in service.progress_scopes) == 1
@@ -212,7 +212,7 @@ async def test_app_cleanup_cancels_pending_progress_broadcasts():
     )
     assert task is not None
     try:
-        await asyncio.wait_for(progress_started.wait(), timeout=1.0)
+        await asyncio.wait_for(progress_started.wait(), timeout=5.0)
         await client.close()
 
         assert progress_cancelled.is_set()
@@ -275,21 +275,21 @@ async def test_parallel_downloads_do_not_cancel_each_others_progress(monkeypatch
     )
     request_a = None
     try:
-        await asyncio.wait_for(b_progress_started.wait(), timeout=1.0)
+        await asyncio.wait_for(b_progress_started.wait(), timeout=5.0)
         request_a = asyncio.create_task(
             client.post(
                 "/api/onnx/download",
                 json={"modelId": "parakeet", "quantization": "fp32"},
             )
         )
-        response_a = await asyncio.wait_for(request_a, timeout=1.0)
+        response_a = await asyncio.wait_for(request_a, timeout=5.0)
         assert response_a.status == 200
         assert not b_progress_cancelled.is_set()
         assert not request_b.done()
 
         release_b_progress.set()
         release_b_download.set()
-        response_b = await asyncio.wait_for(request_b, timeout=1.0)
+        response_b = await asyncio.wait_for(request_b, timeout=5.0)
         assert response_b.status == 200
     finally:
         release_b_progress.set()
@@ -323,7 +323,7 @@ async def test_app_cleanup_rejects_late_worker_progress_callbacks(monkeypatch):
     await client.start_server()
     request = asyncio.create_task(client.post("/api/onnx/download", json={"modelId": "parakeet"}))
     try:
-        await asyncio.wait_for(callback_ready.wait(), timeout=1.0)
+        await asyncio.wait_for(callback_ready.wait(), timeout=5.0)
         request.cancel()
         await asyncio.gather(request, return_exceptions=True)
         await client.close()

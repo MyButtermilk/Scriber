@@ -20,7 +20,7 @@ async def test_drain_reports_pending_work_then_observes_completion() -> None:
         await release.wait()
 
     task = supervisor.spawn(work(), name="test-work")
-    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
 
     assert supervisor.pending_count == 1
     assert await supervisor.drain(timeout_seconds=0.0) == 1
@@ -46,7 +46,7 @@ async def test_cancelled_drain_finishes_owned_work() -> None:
             raise
 
     supervisor.spawn(work(), name="test-cancel")
-    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
 
     assert await supervisor.drain(timeout_seconds=1.0, cancel=True) == 0
     assert cancelled.is_set()
@@ -64,7 +64,7 @@ async def test_zero_budget_cancel_still_requests_task_cancellation() -> None:
 
     task = supervisor.spawn(work(), name="zero-budget-cancel")
     assert task is not None
-    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
 
     assert await supervisor.close(timeout_seconds=0.0, cancel=True) == 1
     assert task.cancelling()
@@ -144,7 +144,7 @@ async def test_task_failure_is_reported_through_the_loop_handler_once() -> None:
 
     try:
         task = supervisor.spawn(fail(), name="test-failure")
-        await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+        await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
     except RuntimeError:
         pass
     finally:

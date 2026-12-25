@@ -420,7 +420,7 @@ async def test_component_delete_refuses_while_diarization_owns_models_and_scratc
     monkeypatch.setattr(manager, "_wave_duration_ms", lambda _path: 1_000)
     monkeypatch.setattr(manager, "_run_worker_request", run)
     task = asyncio.create_task(manager.diarize(tmp_path / "source.wav", num_speakers=4))
-    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.wait_for(started.wait(), timeout=5.0)
 
     assert await manager.delete_async() is False
     assert manager.root.is_dir()

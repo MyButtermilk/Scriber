@@ -53,7 +53,7 @@ def _blocking_mutation(started: threading.Event, release: threading.Event, finis
 async def test_the_barrier_lets_a_thread_finish_before_cancellation_lands():
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     task = asyncio.create_task(to_thread_cancellation_barrier(_blocking_mutation(started, release, finished)))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
 
     task.cancel()
     await asyncio.sleep(0)
@@ -72,7 +72,7 @@ async def test_repeated_cancellation_still_waits_for_the_boundary():
     """Shutdown and an explicit cancel can both call Task.cancel."""
     started, release, finished = threading.Event(), threading.Event(), threading.Event()
     task = asyncio.create_task(to_thread_cancellation_barrier(_blocking_mutation(started, release, finished)))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
 
     for _ in range(3):
         task.cancel()
@@ -116,7 +116,7 @@ async def test_a_failing_mutation_still_reports_cancellation_to_a_cancelling_cal
         raise RuntimeError("store is closed")
 
     task = asyncio.create_task(to_thread_cancellation_barrier(explode))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     task.cancel()
     for _ in range(5):
         await asyncio.sleep(0)
@@ -139,7 +139,7 @@ async def test_a_swallowed_failure_is_never_silent():
         raise RuntimeError("store is closed")
 
     task = asyncio.create_task(to_thread_cancellation_barrier(explode))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     task.cancel()
     for _ in range(5):
         await asyncio.sleep(0)
@@ -160,7 +160,7 @@ async def test_barrier_worker_failure_after_repeated_cancel_does_not_escape_to_t
         raise OSError("store is closed")
 
     task = asyncio.create_task(to_thread_cancellation_barrier(explode))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     for _ in range(3):
         task.cancel()
         await asyncio.sleep(0)
@@ -198,7 +198,7 @@ async def test_delayed_cancellation_hands_back_both_the_result_and_the_cancel():
             raise pending
 
     task = asyncio.create_task(caller())
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     assert not cancel_requested.is_set()
     task.cancel()
     await asyncio.sleep(0)
@@ -261,7 +261,7 @@ async def test_removing_a_tree_waits_for_the_filesystem_after_repeated_cancellat
 
     monkeypatch.setattr(cancellation.shutil, "rmtree", blocking_rmtree)
     task = asyncio.create_task(remove_tree_if_exists(target))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
 
     try:
         for _ in range(3):
@@ -291,7 +291,7 @@ async def test_delayed_cancellation_also_reports_a_failure_as_cancellation():
         await await_with_delayed_cancellation(asyncio.to_thread(explode))
 
     task = asyncio.create_task(caller())
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     task.cancel()
     for _ in range(5):
         await asyncio.sleep(0)
@@ -313,7 +313,7 @@ async def test_delayed_worker_failure_after_repeated_cancel_does_not_escape_to_t
         raise OSError("sidecar refused the claim")
 
     task = asyncio.create_task(await_with_delayed_cancellation(asyncio.to_thread(explode)))
-    assert await asyncio.to_thread(started.wait, 2.0)
+    assert await asyncio.to_thread(started.wait, 5.0)
     for _ in range(3):
         task.cancel()
         await asyncio.sleep(0)

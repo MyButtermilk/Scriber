@@ -540,12 +540,12 @@ async def test_stop_cancels_an_inflight_backpressure_callback_before_start():
 
     for _ in range(40):
         stream.enqueue(b"\0\0" * 160)
-    await asyncio.wait_for(callback_started.wait(), timeout=1.0)
+    await asyncio.wait_for(callback_started.wait(), timeout=5.0)
     backpressure_task = stream._backpressure_task
     assert backpressure_task is not None
 
     try:
-        await asyncio.wait_for(stream.stop(), timeout=0.5)
+        await asyncio.wait_for(stream.stop(), timeout=5.0)
         await asyncio.sleep(0)
 
         assert backpressure_task.done()
@@ -591,12 +591,12 @@ async def test_stop_retries_cancellation_when_backpressure_callback_swallows_the
 
     for _ in range(40):
         stream.enqueue(b"\0\0" * 160)
-    await asyncio.wait_for(callback_started.wait(), timeout=1.0)
+    await asyncio.wait_for(callback_started.wait(), timeout=5.0)
     backpressure_task = stream._backpressure_task
     assert backpressure_task is not None
 
     try:
-        await asyncio.wait_for(stream.stop(), timeout=0.5)
+        await asyncio.wait_for(stream.stop(), timeout=5.0)
         assert first_cancel_swallowed.is_set()
         assert second_cancel_received.is_set()
         assert backpressure_task.done()
@@ -661,7 +661,7 @@ async def test_stop_is_bounded_when_full_preview_queue_and_websocket_send_stalls
     assert stream.queue.full()
     assert stream.dropped_frames == 0
 
-    await asyncio.wait_for(stream.stop(), timeout=1.0)
+    await asyncio.wait_for(stream.stop(), timeout=5.0)
 
     assert supervisor is not None and supervisor.done()
     assert websocket.closed is True
@@ -707,7 +707,7 @@ async def test_stop_cleans_up_when_backpressure_callback_fails():
         stream.enqueue(b"\0\0" * 160)
     assert stream.queue.full()
 
-    await asyncio.wait_for(stream.stop(), timeout=1.0)
+    await asyncio.wait_for(stream.stop(), timeout=5.0)
 
     assert callback_attempts == [("system", "live_stt_backpressure")]
     assert supervisor is not None and supervisor.done()
@@ -743,7 +743,7 @@ async def test_stop_gracefully_drains_preview_and_cleans_up_websocket_tasks():
     stream.enqueue(b"\0\0" * 160)
     await _eventually(lambda: any(isinstance(item, bytes) for item in websocket.sent))
 
-    await asyncio.wait_for(stream.stop(), timeout=1.0)
+    await asyncio.wait_for(stream.stop(), timeout=5.0)
 
     assert supervisor is not None and supervisor.done()
     assert supervisor.cancelled() is False

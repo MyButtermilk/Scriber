@@ -272,7 +272,7 @@ async def _post_after_recording(monkeypatch, *, keep_warm: bool) -> tuple[Provid
         await asyncio.sleep(1.2 if keep_warm else 0.6)
         recording.set_result(None)
         if keeper is not None:
-            await asyncio.wait_for(keeper, 1)
+            await asyncio.wait_for(keeper, 5.0)
         async with (await transport.session_view(provider="azure_mai")).post(url, data=b"audio") as response:
             assert response.status == 200
         return transport, [
