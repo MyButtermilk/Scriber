@@ -3,7 +3,6 @@ import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { Search, X } from "lucide-react";
 
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
 
 interface TranscriptHistorySearchProps {
   value: string;
@@ -11,7 +10,6 @@ interface TranscriptHistorySearchProps {
   placeholder: string;
   ariaLabel: string;
   clearLabel: string;
-  className?: string;
   shortcutEnabled?: boolean;
   inputRef?: RefObject<HTMLInputElement | null>;
 }
@@ -22,7 +20,6 @@ export function TranscriptHistorySearch({
   placeholder,
   ariaLabel,
   clearLabel,
-  className,
   shortcutEnabled = true,
   inputRef: externalRef,
 }: TranscriptHistorySearchProps) {
@@ -43,7 +40,7 @@ export function TranscriptHistorySearch({
   }
 
   return (
-    <div className={cn("transcript-history-search neu-search-inset group relative min-w-0 flex-1", className)}>
+    <div className="transcript-history-search neu-search-inset group relative min-w-0 flex-1">
       <Search
         className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-colors group-focus-within:text-foreground"
         aria-hidden="true"

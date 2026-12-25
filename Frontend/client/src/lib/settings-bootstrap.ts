@@ -24,10 +24,6 @@ let bootstrapGeneration = 0;
 
 const SETTINGS_BOOTSTRAP_TTL_MS = 15_000;
 
-export function loadSettingsBootstrap(options: { force?: boolean } = {}): Promise<SettingsBootstrapData> {
-  return loadSettingsBootstrapResources(options).complete;
-}
-
 // Share requests with idle preloading, while allowing the page to show settings
 // before device discovery or the native autostart query finishes.
 export function loadSettingsBootstrapResources({

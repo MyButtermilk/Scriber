@@ -1284,11 +1284,6 @@ export function findPreparedTranscriptMatches(index: readonly FoldedText[], quer
   return matches;
 }
 
-/** Non-overlapping matches of `query` in reading order across all blocks. */
-export function findTranscriptMatches(blocks: readonly TranscriptBlock[], query: string): TranscriptMatch[] {
-  return findPreparedTranscriptMatches(prepareTranscriptSearchIndex(blocks), query);
-}
-
 /** Resolve all keys pressed since the last query edit against its actual result count. */
 export function wrappedMatchIndex(steps: number, total: number): number {
   return total > 0 ? ((steps % total) + total) % total : -1;

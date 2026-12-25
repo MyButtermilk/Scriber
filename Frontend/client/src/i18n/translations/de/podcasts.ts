@@ -81,9 +81,6 @@ export const podcastTranslations: TranslationCatalog = {
   Listen: "Anhören",
   "Episode options": "Optionen zur Folge",
   "Remove download": "Download entfernen",
-  "A listening library that reads itself": "Deine Hörbibliothek zum Nachlesen",
-  "Follow the conversations you care about. New episodes become searchable transcripts and concise summaries.":
-    "Abonniere Gespräche, die dich interessieren. Neue Folgen werden zu durchsuchbaren Transkripten und kompakten Zusammenfassungen.",
   "Check for episodes": "Neue Folgen suchen",
   "Find a podcast": "Podcast finden",
   "Transcribe new episodes automatically": "Neue Folgen automatisch transkribieren",
@@ -196,13 +193,11 @@ export const podcastTranslations: TranslationCatalog = {
   "Mark as read": "Als gelesen markieren",
   "Mark as unread": "Als ungelesen markieren",
   "Mark all as read": "Alle als gelesen markieren",
-  "{{count}} unread": "{{count}} ungelesen",
   "{{count}} new": "{{count}} neu",
   "1 new episode": "1 neue Folge",
   "{{count}} new episodes": "{{count}} neue Folgen",
   "Episode filter": "Folgenfilter",
   "All episodes": "Alle Folgen",
-  "Unread ({{count}})": "Ungelesen ({{count}})",
   "You're all caught up. Every ready episode has been read or played.":
     "Alles erledigt. Jede fertige Folge wurde gelesen oder angehört.",
   "1 new or unread podcast episode": "1 neue oder ungelesene Podcast-Folge",

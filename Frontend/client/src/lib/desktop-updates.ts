@@ -95,10 +95,6 @@ const NOT_CHECKED_STATUS: DesktopUpdateStatus = {
   message: "Updates have not been checked yet.",
 };
 
-export function initialDesktopUpdateStatus(): DesktopUpdateStatus {
-  return getCachedDesktopUpdateStatus();
-}
-
 export function getCachedDesktopUpdateStatus(): DesktopUpdateStatus {
   if (updateInstallInFlight && liveUpdateInstallStatus) {
     return liveUpdateInstallStatus;

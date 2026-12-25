@@ -4,10 +4,9 @@ interface PageIntroProps {
   title: string;
   titleAccessory?: ReactNode;
   actions?: ReactNode;
-  bottomContent?: ReactNode;
 }
 
-export function PageIntro({ title, titleAccessory, actions, bottomContent }: PageIntroProps) {
+export function PageIntro({ title, titleAccessory, actions }: PageIntroProps) {
   return (
     <header data-page-intro="true" className="page-intro">
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-3">
@@ -17,7 +16,6 @@ export function PageIntro({ title, titleAccessory, actions, bottomContent }: Pag
         </div>
         {actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
       </div>
-      {bottomContent && <div className="page-intro__bottom">{bottomContent}</div>}
     </header>
   );
 }

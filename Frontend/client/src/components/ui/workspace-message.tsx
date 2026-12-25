@@ -57,11 +57,7 @@ export function WorkspaceMessage({ title, description, icon: Icon, alert, childr
               </g>
             ))}
           </svg>
-          {Icon ? (
-            <Icon strokeWidth={1.7} className="workspace-state-icon" />
-          ) : (
-            <BrandMark decorative className="size-16" />
-          )}
+          {Icon ? <Icon strokeWidth={1.7} className="workspace-state-icon" /> : <BrandMark className="size-16" />}
         </div>
         <h1 id={titleId} ref={heading} tabIndex={-1}>
           {title}

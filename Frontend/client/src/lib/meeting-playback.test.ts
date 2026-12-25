@@ -4,7 +4,7 @@ import test from "node:test";
 import type { MeetingAudioAsset, MeetingAudioTrackSource } from "./api-types";
 import {
   calculateMeetingElapsedMs,
-  captureMeetingPlaybackRequest,
+  assetTimeToMeetingTimeMs,
   formatMeetingOffset,
   meetingCheckpointFreshness,
   meetingPlaybackOriginMs,
@@ -105,14 +105,13 @@ test("nonzero manifests resolve the exact playback track and legacy assets fall 
   assert.equal(meetingPlaybackOriginMs([{ ...assets[0], trackManifest: undefined }], "microphone"), 0);
 });
 
-test("source toggle preserves Meeting time and play/pause intent across different origins", () => {
-  const playing = captureMeetingPlaybackRequest(2.3, false, false, assets, "system");
-  assert.deepEqual(playing, { meetingTimeMs: 2_300, shouldPlay: true });
-  assert.equal(meetingTimeToAssetTimeSeconds(playing.meetingTimeMs, assets, "microphone"), 2.3);
-  assert.equal(meetingTimeToAssetTimeSeconds(playing.meetingTimeMs, assets, "mix"), 1.8);
+test("source toggle preserves Meeting time across different origins", () => {
+  const playing = assetTimeToMeetingTimeMs(2.3, assets, "system");
+  assert.equal(playing, 2_300);
+  assert.equal(meetingTimeToAssetTimeSeconds(playing, assets, "microphone"), 2.3);
+  assert.equal(meetingTimeToAssetTimeSeconds(playing, assets, "mix"), 1.8);
 
-  const paused = captureMeetingPlaybackRequest(1.3, true, false, assets, "microphone");
-  assert.deepEqual(paused, { meetingTimeMs: 1_300, shouldPlay: false });
+  assert.equal(assetTimeToMeetingTimeMs(1.3, assets, "microphone"), 1_300);
 });
 
 test("full-mix segment clicks seek in asset-local time with a negative clamp", () => {

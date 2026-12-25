@@ -4,16 +4,6 @@ import { meetingExportNativeCommandError } from "@/lib/meeting-export-utils";
 
 export type TranscriptPdfVariant = "full" | "summary";
 
-export interface TranscriptPdfLabels {
-  locale: string;
-  transcript: string;
-  summary: string;
-  date: string;
-  duration: string;
-  pageOf: string;
-  speaker: (speakerNumber: number) => string;
-}
-
 export type TranscriptExportResult = { status: "saved"; desktop: boolean; filename: string } | { status: "cancelled" };
 
 export async function saveTranscriptExport(path: string, fallbackName: string): Promise<TranscriptExportResult> {
@@ -31,7 +21,6 @@ export interface TranscriptPdfExportRequest {
   transcriptId: string;
   /** The whole transcript with its summary, or the summary on its own. */
   variant: TranscriptPdfVariant;
-  labels: TranscriptPdfLabels;
   fallbackName: string;
 }
 

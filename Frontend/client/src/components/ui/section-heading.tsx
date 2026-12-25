@@ -7,17 +7,13 @@ interface CountBadgeProps {
   value: string;
   /** Accessible label, e.g. "5,317 recordings". */
   label?: string;
-  className?: string;
 }
 
 /** The one count chip used next to section titles across the app. */
-export function CountBadge({ value, label, className }: CountBadgeProps) {
+export function CountBadge({ value, label }: CountBadgeProps) {
   return (
     <span
-      className={cn(
-        "section-count-badge inline-flex h-6 min-w-6 items-center justify-center rounded-full px-2 text-[11px] font-semibold tabular-nums text-muted-foreground",
-        className,
-      )}
+      className="section-count-badge inline-flex h-6 min-w-6 items-center justify-center rounded-full px-2 text-[11px] font-semibold tabular-nums text-muted-foreground"
       aria-label={label}
     >
       {value}
@@ -31,8 +27,6 @@ interface SectionHeadingProps {
   count?: string;
   countLabel?: string;
   description?: ReactNode;
-  /** Controls aligned to the end of the heading row (search, filters…). */
-  actions?: ReactNode;
   /** "page" for main-column sections, "rail" for side columns and lists. */
   size?: "page" | "rail";
   as?: "h2" | "h3";
@@ -42,28 +36,21 @@ interface SectionHeadingProps {
 
 /**
  * Shared heading for content sections ("Recent recordings", "Your shows",
- * "Saved meetings"): title + count chip, optional one-line description and
- * trailing actions. Keeps type scale and spacing identical everywhere.
+ * "Saved meetings"): title + count chip and optional one-line
+ * description. Keeps type scale and spacing identical everywhere.
  */
 export function SectionHeading({
   title,
   count,
   countLabel,
   description,
-  actions,
   size = "page",
   as: Heading = "h2",
   id,
   className,
 }: SectionHeadingProps) {
   return (
-    <div
-      className={cn(
-        "section-heading flex min-w-0 flex-col gap-3",
-        actions && "lg:flex-row lg:items-end lg:justify-between",
-        className,
-      )}
-    >
+    <div className={cn("section-heading flex min-w-0 flex-col gap-3", className)}>
       <div className="min-w-0">
         <div className="flex flex-wrap items-center gap-2.5">
           <Heading
@@ -88,7 +75,6 @@ export function SectionHeading({
           </p>
         ) : null}
       </div>
-      {actions}
     </div>
   );
 }

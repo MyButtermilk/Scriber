@@ -2,17 +2,11 @@ import { cn } from "@/lib/utils";
 
 interface BrandMarkProps {
   className?: string;
-  decorative?: boolean;
 }
 
-export function BrandMark({ className, decorative = false }: BrandMarkProps) {
+export function BrandMark({ className }: BrandMarkProps) {
   return (
-    <span
-      className={cn("inline-flex shrink-0 items-center justify-center", className)}
-      aria-hidden={decorative || undefined}
-      aria-label={decorative ? undefined : "Scriber"}
-      role={decorative ? undefined : "img"}
-    >
+    <span className={cn("inline-flex shrink-0 items-center justify-center", className)} aria-hidden="true">
       <img
         src="/favicon.svg"
         alt=""

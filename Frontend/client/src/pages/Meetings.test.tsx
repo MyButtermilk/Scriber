@@ -62,7 +62,6 @@ vi.mock("@/i18n", async (importOriginal) => {
 });
 vi.mock("@/contexts/WebSocketContext", () => ({
   useSocketConnected: () => observed.connected,
-  useWebSocketContext: () => ({ isConnected: observed.connected }),
   useSharedWebSocket: (receive: (message: ScriberWebSocketMessage) => void, stream: string) => {
     observed.workspaceRenders++;
     observed.receive = receive;

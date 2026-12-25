@@ -13,27 +13,19 @@ type DeleteActionButtonProps = {
   disabled?: boolean;
   loading?: boolean;
   title?: string;
-  label?: string;
   ariaLabel: string;
-  size?: "md" | "sm";
-  className?: string;
-  /**
-   * Require an inline second click before `onClick` runs. The first click
-   * only arms the button; Escape, blur, or the timeout disarm it again.
-   */
-  requireConfirm?: boolean;
 };
 
+/**
+ * Needs an inline second click before `onClick` runs. The first click only
+ * arms the button; Escape, blur, or the timeout disarm it again.
+ */
 export function DeleteActionButton({
   onClick,
   disabled = false,
   loading = false,
   title,
-  label = "Delete",
   ariaLabel,
-  size = "md",
-  className,
-  requireConfirm = true,
 }: DeleteActionButtonProps) {
   const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
@@ -51,17 +43,17 @@ export function DeleteActionButton({
     setConfirming(false);
   }, [clearResetTimer]);
 
-  // A busy, disabled, or no-longer-confirming button must never stay armed.
+  // A busy or disabled button must never stay armed.
   useEffect(() => {
-    if (disabled || loading || !requireConfirm) disarm();
-  }, [disabled, loading, requireConfirm, disarm]);
+    if (disabled || loading) disarm();
+  }, [disabled, loading, disarm]);
 
   useEffect(() => clearResetTimer, [clearResetTimer]);
 
   const handleClick = useCallback(
     (event: MouseEvent<HTMLButtonElement>) => {
       if (disabled || loading) return;
-      if (requireConfirm && !confirming) {
+      if (!confirming) {
         // Arm only: keep the click from reaching row/card navigation handlers.
         event.preventDefault();
         event.stopPropagation();
@@ -76,7 +68,7 @@ export function DeleteActionButton({
       disarm();
       onClick(event);
     },
-    [clearResetTimer, confirming, disabled, disarm, loading, onClick, requireConfirm],
+    [clearResetTimer, confirming, disabled, disarm, loading, onClick],
   );
 
   const handleKeyDown = useCallback(
@@ -95,17 +87,12 @@ export function DeleteActionButton({
   return (
     <button
       type="button"
-      className={cn(
-        "delete-pill ui-pressable ui-hit-target",
-        size === "sm" && "delete-pill--sm",
-        isConfirming && "is-confirming",
-        className,
-      )}
+      className={cn("delete-pill ui-pressable ui-hit-target", isConfirming && "is-confirming")}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
       onBlur={confirming ? disarm : undefined}
       disabled={disabled}
-      data-label={isConfirming ? t("Confirm?") : t(label)}
+      data-label={isConfirming ? t("Confirm?") : t("Delete")}
       data-confirming={isConfirming ? "true" : undefined}
       title={isConfirming ? t("Confirm deletion") : title}
       aria-label={isConfirming ? `${t("Confirm deletion")}: ${ariaLabel}` : ariaLabel}

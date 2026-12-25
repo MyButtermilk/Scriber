@@ -2,7 +2,7 @@ import { act, render, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useSharedWebSocket, useSocketConnected, useWebSocketContext, WebSocketProvider } from "./WebSocketContext";
+import { useSharedWebSocket, useSocketConnected, WebSocketProvider } from "./WebSocketContext";
 
 const backend = vi.hoisted(() => ({ token: "", required: false, ready: vi.fn(async () => {}) }));
 vi.mock("@/lib/backend", () => ({
@@ -89,25 +89,24 @@ describe("shared backend connection", () => {
     view.unmount();
   });
 
-  it("only sends high-rate meter samples to interested views and keeps direct subscribers compatible", () => {
+  it("only sends high-rate meter samples to interested views and sends every stream to a subscriber to all", () => {
     const page = vi.fn();
     const mic = vi.fn();
     const meeting = vi.fn();
     const progress = vi.fn();
     const summary = vi.fn();
     const all = vi.fn();
-    const { result, unmount } = renderHook(
-      () => {
+    const { result, rerender, unmount } = renderHook(
+      ({ subscription }: { subscription: "all" | "events" }) => {
         useSharedWebSocket(page);
         useSharedWebSocket(progress, "transcript_progress");
         useSharedWebSocket(summary, "summary_preview");
         useSharedWebSocket(mic, "audio_level");
         useSharedWebSocket(meeting, "meeting_audio_level");
-        return useWebSocketContext();
+        return useSharedWebSocket(all, subscription);
       },
-      { wrapper: Wrapper },
+      { wrapper: Wrapper, initialProps: { subscription: "all" } },
     );
-    const unsubscribe = result.current.subscribe(all);
     const [ws] = Socket.instances;
     act(() => ws.open());
     expect(result.current.isConnected).toBe(true);
@@ -127,11 +126,9 @@ describe("shared backend connection", () => {
     expect(mic).toHaveBeenCalledTimes(61);
     expect(meeting).toHaveBeenCalledTimes(61);
     expect(all).toHaveBeenCalledTimes(241);
-    unsubscribe();
-    ws.emit("status");
+    rerender({ subscription: "events" });
+    ws.emit("audio_level");
     expect(all).toHaveBeenCalledTimes(241);
-    result.current.send({ type: "ping" });
-    expect(ws.send).toHaveBeenCalledWith('{"type":"ping"}');
     unmount();
     expect(ws.close).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
@@ -145,13 +142,23 @@ describe("shared backend connection", () => {
     };
     const pill = vi.fn();
     const meter = vi.fn();
-    const { result, unmount } = renderHook(useWebSocketContext, { wrapper: Wrapper });
+    const Listener = (props: { onMessage: () => void; stream: "meeting_audio_presence" | "meeting_audio_level" }) => {
+      useSharedWebSocket(props.onMessage, props.stream);
+      return null;
+    };
+    const views = (showPill: boolean, showMeter: boolean) => (
+      <Wrapper>
+        {showPill && <Listener onMessage={pill} stream="meeting_audio_presence" />}
+        {showMeter && <Listener onMessage={meter} stream="meeting_audio_level" />}
+      </Wrapper>
+    );
+    const { rerender, unmount } = render(views(false, false));
     try {
       const first = Socket.instances[0];
       act(() => first.open());
-      const removePill = result.current.subscribe(pill, "meeting_audio_presence");
+      rerender(views(true, false));
       first.emit("meeting_audio_level");
-      const removeMeter = result.current.subscribe(meter, "meeting_audio_level");
+      rerender(views(true, true));
       first.emit("meeting_audio_level");
       expect(pill).toHaveBeenCalledTimes(2);
       expect(meter).toHaveBeenCalledOnce();
@@ -160,7 +167,7 @@ describe("shared backend connection", () => {
       first.emit("meeting_state");
       expect(pill).toHaveBeenCalledTimes(3);
       show("visible");
-      removeMeter();
+      rerender(views(true, false));
       expect(first.send.mock.calls.flat()).toEqual([
         "meeting_levels:off",
         "meeting_levels:presence",
@@ -173,7 +180,7 @@ describe("shared backend connection", () => {
       act(() => vi.advanceTimersByTime(1000));
       const second = Socket.instances[1];
       act(() => second.open());
-      removePill();
+      rerender(views(false, false));
       expect(second.send.mock.calls.flat()).toEqual(["meeting_levels:presence", "meeting_levels:off"]);
       unmount();
       show("hidden");
@@ -214,7 +221,7 @@ describe("shared backend connection", () => {
   });
 
   it("bounds reconnect attempts, restarts on fresh credentials and clears outstanding timers", () => {
-    const { result, unmount } = renderHook(useWebSocketContext, { wrapper: Wrapper });
+    const { unmount } = renderHook(useSocketConnected, { wrapper: Wrapper });
     const diagnostic = vi.spyOn(console, "debug").mockImplementation(() => {});
     try {
       act(() => Socket.instances[0].onerror?.({ url: "private-websocket-url" }));
@@ -223,7 +230,6 @@ describe("shared backend connection", () => {
     } finally {
       diagnostic.mockRestore();
     }
-    expect(result.current.reconnectCount).toBe(1);
     act(() => vi.advanceTimersByTime(1000));
     act(() => Socket.instances[1].close());
     act(() => vi.advanceTimersByTime(1499));
@@ -236,13 +242,14 @@ describe("shared backend connection", () => {
       window.dispatchEvent(new Event("test-backend-access"));
     });
     act(() => Socket.instances[3].close());
-    expect(result.current.reconnectCount).toBe(1);
+    // Fresh credentials renewed the retry budget.
+    expect(vi.getTimerCount()).toBe(1);
     unmount();
     act(() => vi.advanceTimersByTime(60000));
     expect(Socket.instances).toHaveLength(4);
   });
 
-  it("useSocketConnected ignores reconnectCount retries and only rerenders when connectivity flips", () => {
+  it("useSocketConnected ignores failed retries and only rerenders when connectivity flips", () => {
     const renders = vi.fn();
     function ConnectionBadge() {
       const connected = useSocketConnected();

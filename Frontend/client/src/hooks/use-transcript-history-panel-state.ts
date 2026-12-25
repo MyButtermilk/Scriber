@@ -33,13 +33,9 @@ function readStoredViewMode(fallback: TranscriptHistoryViewMode): TranscriptHist
 
 interface UseTranscriptHistoryPanelStateOptions {
   defaultViewMode: TranscriptHistoryViewMode;
-  debounceMs?: number;
 }
 
-export function useTranscriptHistoryPanelState({
-  defaultViewMode,
-  debounceMs = 200,
-}: UseTranscriptHistoryPanelStateOptions) {
+export function useTranscriptHistoryPanelState({ defaultViewMode }: UseTranscriptHistoryPanelStateOptions) {
   const [viewMode, setViewMode] = useUrlQueryState<TranscriptHistoryViewMode>("view", defaultViewMode, {
     // Another history tab can change the shared preference while this list is hidden.
     parse: (raw) => parseTranscriptHistoryViewMode(raw, readStoredViewMode(defaultViewMode)),
@@ -59,9 +55,9 @@ export function useTranscriptHistoryPanelState({
       setDebouncedSearch("");
       return;
     }
-    const timer = window.setTimeout(() => setDebouncedSearch(search), debounceMs);
+    const timer = window.setTimeout(() => setDebouncedSearch(search), 200);
     return () => window.clearTimeout(timer);
-  }, [debounceMs, search, debouncedSearch]);
+  }, [search, debouncedSearch]);
 
   useEffect(() => {
     try {

@@ -38,9 +38,6 @@ export function dismiss(id = current?.id) {
 export function toast(props: Toast) {
   const id = String(++nextId);
   const close = () => dismiss(id);
-  const update = (patch: Partial<ToasterToast>) => {
-    if (current?.id === id) publish({ ...current, ...patch, id });
-  };
 
   publish({
     ...props,
@@ -50,10 +47,10 @@ export function toast(props: Toast) {
       if (!open) close();
     },
   });
-  return { id, dismiss: close, update };
+  return { id, dismiss: close };
 }
 
 export function useToast() {
   const item = useSyncExternalStore(subscribe, () => current);
-  return { toasts: item ? [item] : [], toast, dismiss };
+  return { toasts: item ? [item] : [] };
 }
