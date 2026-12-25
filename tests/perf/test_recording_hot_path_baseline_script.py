@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
+from scripts import measure_recording_hot_path_baseline
 from scripts.measure_recording_hot_path_baseline import (
     BackendClient,
     build_summary,
@@ -59,13 +58,10 @@ def test_baseline_never_forwards_a_target_to_an_unauthenticated_or_remote_backen
 
 
 def test_recording_hot_path_baseline_script_validate_only_writes_artifact(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "recording-hot-path-baseline.json"
 
-    result = subprocess.run(
+    exit_code = measure_recording_hot_path_baseline.main(
         [
-            sys.executable,
-            "scripts/measure_recording_hot_path_baseline.py",
             "--validate-only",
             "--text-target-file",
             str(tmp_path / "target.txt"),
@@ -73,14 +69,10 @@ def test_recording_hot_path_baseline_script_validate_only_writes_artifact(tmp_pa
             "Scriber validation prompt",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     assert output_path.exists()
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))
@@ -97,27 +89,20 @@ def test_recording_hot_path_baseline_script_validate_only_writes_artifact(tmp_pa
 
 
 def test_recording_hot_path_baseline_validate_only_can_require_text_target(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "recording-hot-path-baseline-strict-target.json"
 
-    result = subprocess.run(
+    exit_code = measure_recording_hot_path_baseline.main(
         [
-            sys.executable,
-            "scripts/measure_recording_hot_path_baseline.py",
             "--validate-only",
             "--require-text-target",
             "--text-target-file",
             str(tmp_path / "target.txt"),
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     target_requirement = payload["summary"]["requirements"]["text_target_persistence"]
     assert payload["ok"] is True
@@ -127,26 +112,19 @@ def test_recording_hot_path_baseline_validate_only_can_require_text_target(tmp_p
 
 
 def test_recording_hot_path_validate_only_can_require_provider_and_rust_audio(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "recording-hot-path-baseline-strict-rust.json"
 
-    result = subprocess.run(
+    exit_code = measure_recording_hot_path_baseline.main(
         [
-            sys.executable,
-            "scripts/measure_recording_hot_path_baseline.py",
             "--validate-only",
             "--require-provider-transcript",
             "--require-rust-audio-engine",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     provider_requirement = payload["summary"]["requirements"]["provider_transcript"]
     rust_requirement = payload["summary"]["requirements"]["rust_audio_engine"]

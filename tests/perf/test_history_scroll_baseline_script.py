@@ -6,10 +6,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scripts import measure_history_scroll_baseline as browser_tools
+
 
 def test_browser_startup_can_write_more_than_a_pipe_buffer(monkeypatch, tmp_path):
-    from scripts import measure_history_scroll_baseline as browser_tools
-
     popen = subprocess.Popen
 
     def noisy_browser(_args, **kwargs):
@@ -27,8 +27,6 @@ def test_browser_startup_can_write_more_than_a_pipe_buffer(monkeypatch, tmp_path
 
 
 def test_history_scroll_does_not_count_prefetched_tabs(monkeypatch):
-    from scripts import measure_history_scroll_baseline as browser_tools
-
     backend = browser_tools.MockBackend(port=0, item_count=200)
 
     class Page:
@@ -60,13 +58,10 @@ def test_history_scroll_does_not_count_prefetched_tabs(monkeypatch):
 
 
 def test_history_scroll_baseline_script_validate_only_writes_artifact(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "history-scroll-baseline.json"
 
-    result = subprocess.run(
+    exit_code = browser_tools.main(
         [
-            sys.executable,
-            "scripts/measure_history_scroll_baseline.py",
             "--validate-only",
             "--items",
             "20",
@@ -76,14 +71,10 @@ def test_history_scroll_baseline_script_validate_only_writes_artifact(tmp_path: 
             "list",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     assert output_path.exists()
 
     payload = json.loads(output_path.read_text(encoding="utf-8"))

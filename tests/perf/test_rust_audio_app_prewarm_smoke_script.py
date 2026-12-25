@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
-from scripts.smoke_rust_audio_app_prewarm import matches_favorite_route, validate_smoke
+import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+from scripts import smoke_rust_audio_app_prewarm
+from scripts.smoke_rust_audio_app_prewarm import matches_favorite_route, validate_smoke
 
 
 def _manager_health_snapshot(
@@ -76,23 +75,20 @@ def test_favorite_route_requires_matching_label_and_selected_endpoint() -> None:
         assert not matches_favorite_route(mismatched, "Mic (Insta360 Link)")
 
 
-def test_rust_audio_app_prewarm_smoke_plan_only_writes_artifact(tmp_path: Path) -> None:
+def test_rust_audio_app_prewarm_smoke_plan_only_writes_artifact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     output = tmp_path / "rust-audio-app-prewarm-plan.json"
-    result = subprocess.run(
+    exit_code = smoke_rust_audio_app_prewarm.main(
         [
-            sys.executable,
-            "scripts/smoke_rust_audio_app_prewarm.py",
             "--plan-only",
             "--output",
             str(output),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=True,
+        ]
     )
 
-    stdout_payload = json.loads(result.stdout)
+    assert exit_code == 0
+    stdout_payload = json.loads(capsys.readouterr().out)
     written_payload = json.loads(output.read_text(encoding="utf-8"))
 
     assert stdout_payload == written_payload

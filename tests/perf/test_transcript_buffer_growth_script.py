@@ -1,19 +1,16 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
+
+from scripts import check_transcript_buffer_growth
 
 
 def test_transcript_buffer_growth_script_guards_long_session_shape(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[2]
     output_path = tmp_path / "transcript-buffer-growth.json"
 
-    result = subprocess.run(
+    exit_code = check_transcript_buffer_growth.main(
         [
-            sys.executable,
-            "scripts/check_transcript_buffer_growth.py",
             "--segments",
             "120",
             "--segment-chars",
@@ -22,14 +19,10 @@ def test_transcript_buffer_growth_script_guards_long_session_shape(tmp_path: Pat
             "7",
             "--output",
             str(output_path),
-        ],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        timeout=30,
+        ]
     )
 
-    assert result.returncode == 0, result.stderr
+    assert exit_code == 0
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["ok"] is True
     assert payload["segments"] == 120

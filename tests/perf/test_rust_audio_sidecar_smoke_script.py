@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import threading
 import types
 from pathlib import Path
+
+import pytest
 
 import scripts.smoke_rust_audio_sidecar as smoke
 from scripts.smoke_rust_audio_sidecar import (
@@ -20,26 +20,19 @@ from src.runtime.audio_frame_pipe import (
     encode_audio_frame,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 
-
-def test_rust_audio_sidecar_smoke_plan_only_writes_artifact(tmp_path: Path) -> None:
+def test_rust_audio_sidecar_smoke_plan_only_writes_artifact(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     output = tmp_path / "rust-audio-sidecar-plan.json"
-    result = subprocess.run(
+    exit_code = smoke.main(
         [
-            sys.executable,
-            "scripts/smoke_rust_audio_sidecar.py",
             "--plan-only",
             "--output",
             str(output),
-        ],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-        check=True,
+        ]
     )
 
-    stdout_payload = json.loads(result.stdout)
+    assert exit_code == 0
+    stdout_payload = json.loads(capsys.readouterr().out)
     written_payload = json.loads(output.read_text(encoding="utf-8"))
 
     assert stdout_payload == written_payload
