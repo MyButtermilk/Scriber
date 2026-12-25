@@ -1353,5 +1353,4 @@ from src.cloud_async_processors import (  # noqa: E402, F401
     OpenAIAsyncProcessor,
     OpenRouterSTTProcessor,
     SpeechmaticsAsyncProcessor,
-    _BufferedAsyncProcessor,
 )

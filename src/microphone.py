@@ -24,14 +24,8 @@ from src.microphone_rust_source import (
     RustCaptureWavArtifact as RustCaptureWavArtifact,
     RustPrototypeFrameSource as RustPrototypeFrameSource,
     _hash_private_hint as _hash_private_hint,
-    _provider_replay_capture_fixture_metadata as _provider_replay_capture_fixture_metadata,
-    _read_exact as _read_exact,
-    _release_invalid_capture_artifact_payload as _release_invalid_capture_artifact_payload,
-    _RustPrototypeStreamHandle as _RustPrototypeStreamHandle,
 )
 from src.runtime.audio_frame_pipe import (
-    AUDIO_FRAME_FLAG_END_OF_STREAM as AUDIO_FRAME_FLAG_END_OF_STREAM,
-    AUDIO_FRAME_FLAG_PREBUFFER as AUDIO_FRAME_FLAG_PREBUFFER,
     AUDIO_FRAME_HEADER_LEN as AUDIO_FRAME_HEADER_LEN,
     AUDIO_FRAME_VERSION as AUDIO_FRAME_VERSION,
 )
