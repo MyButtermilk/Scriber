@@ -106,7 +106,7 @@ def test_history_and_command_requests_are_abortable_and_deadlined() -> None:
 
     assert "fetchJsonWithTimeout<TranscriptHistoryPage<TItem>>(" in history_source
     assert "queryFn: ({ pageParam, signal })" in history_source
-    assert "offset: pageParam, pageSize, signal" in history_source
+    assert "offset: pageParam, signal" in history_source
     assert "signal?: AbortSignal" in history_source
     assert command_source.count("fetchJsonWithTimeout<") >= 2
     assert "fetchAndReadWithTimeout(" in live_mic_control_source

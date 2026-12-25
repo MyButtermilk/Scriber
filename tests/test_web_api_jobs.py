@@ -4047,8 +4047,8 @@ async def test_startup_history_does_not_materialize_all_database_metadata(monkey
     ctl = ScriberWebController(asyncio.get_running_loop())
     monkeypatch.setattr(
         web_api.db,
-        "load_transcript_metadata",
-        lambda: (_ for _ in ()).throw(AssertionError("full history load used")),
+        "load_transcript_metadata_page",
+        lambda **_: (_ for _ in ()).throw(AssertionError("history loaded at startup")),
     )
 
     ctl._load_transcripts_from_db()

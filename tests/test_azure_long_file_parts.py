@@ -416,7 +416,7 @@ async def test_azure_frozen_non_mp3_rejects_invalid_duration_evidence_before_htt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change_phase", ["after_preparation", "after_plan"])
-@pytest.mark.parametrize("frozen_prepared_recording", [AudioInputFormat.WAV_PCM16], indirect=True)
+@pytest.mark.parametrize("encoded_frozen_recording", [AudioInputFormat.WAV_PCM16], indirect=True)
 async def test_azure_frozen_wav_duration_evidence_rejects_same_size_header_drift(
     monkeypatch, frozen_prepared_recording, change_phase
 ):
