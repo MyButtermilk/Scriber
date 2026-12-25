@@ -72,10 +72,6 @@ def _pl() -> Any:
     return sys.modules["src.pipeline"]
 
 
-async def _raise_soniox_status(response: Any, operation: str) -> None:
-    await _pl()._raise_soniox_status(response, operation)
-
-
 def _soniox_transcription_request(
     file_id: str, model: str, custom_vocab: str, *, diarize: bool | None
 ) -> dict[str, Any]:
@@ -608,7 +604,7 @@ class SonioxAsyncProcessor(FrameProcessor):
                     f"{self.base_url}/files", data=data, headers=headers, timeout=aiohttp.ClientTimeout(total=120)
                 ) as response:
                     if response.status not in (200, 201):
-                        await _raise_soniox_status(response, "upload")
+                        await _pl()._raise_soniox_status(response, "upload")
                         raise provider_transport_error(
                             "soniox", "upload", status=response.status, code="unexpected_status"
                         )
@@ -627,7 +623,7 @@ class SonioxAsyncProcessor(FrameProcessor):
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=60),
             ) as resp2:
-                await _raise_soniox_status(resp2, "transcription_create")
+                await _pl()._raise_soniox_status(resp2, "transcription_create")
                 transcription_id = (await _pl().read_response_json_limited(resp2, 64 * 1024 * 1024))["id"]
 
             # Release the create response before polling, even on a single-connection session.
@@ -644,7 +640,7 @@ class SonioxAsyncProcessor(FrameProcessor):
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=15),
                 ) as r:
-                    await _raise_soniox_status(r, "transcription_poll")
+                    await _pl()._raise_soniox_status(r, "transcription_poll")
                     status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
                     status = (status_payload.get("status") or "").lower()
                     if status in done_statuses:
@@ -678,7 +674,7 @@ class SonioxAsyncProcessor(FrameProcessor):
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=60),
             ) as r3:
-                await _raise_soniox_status(r3, "transcript_fetch")
+                await _pl()._raise_soniox_status(r3, "transcript_fetch")
                 transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
                 tokens = transcript_payload.get("tokens")
                 text = ""

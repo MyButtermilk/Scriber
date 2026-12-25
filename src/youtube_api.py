@@ -54,7 +54,7 @@ def parse_iso8601_duration(value: str) -> int:
     return hours * 3600 + minutes * 60 + seconds
 
 
-def format_duration(seconds: int) -> str:
+def format_duration(seconds: float) -> str:
     total = max(0, int(seconds))
     hours, remainder = divmod(total, 3600)
     minutes, secs = divmod(remainder, 60)

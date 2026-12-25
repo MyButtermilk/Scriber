@@ -29,6 +29,7 @@ from src.runtime.provider_replay import ProviderReplayConflict
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.soniox_region import normalize_soniox_region
 from src.transcript_artifacts import duration_label_to_ms
+from src.youtube_api import format_duration as _format_duration
 
 
 def _wa() -> Any:
@@ -831,15 +832,6 @@ class _TranscriptDocumentRenderer:
             date=command.date,
             duration=command.duration,
         )
-
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, int(seconds))
-    hours, remainder = divmod(total, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours:
-        return f"{hours:d}:{minutes:02d}:{secs:02d}"
-    return f"{minutes:02d}:{secs:02d}"
 
 
 def _resolved_media_duration_seconds(
