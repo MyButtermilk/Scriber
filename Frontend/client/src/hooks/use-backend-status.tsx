@@ -16,9 +16,7 @@ interface BackendStatus {
   isChecking: boolean;
   hasConnected: boolean;
   backendStarting: boolean;
-  backendMessage: string | null;
   checkCount: number;
-  lastChecked: Date | null;
   error: string | null;
   checkNow: () => Promise<boolean>;
 }
@@ -68,9 +66,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
   const [isChecking, setIsChecking] = useState(false);
   const [hasConnected, setHasConnected] = useState(false);
   const [backendStarting, setBackendStarting] = useState(false);
-  const [backendMessage, setBackendMessage] = useState<string | null>(null);
   const [checkCount, setCheckCount] = useState(0);
-  const [lastChecked, setLastChecked] = useState<Date | null>(null);
   const [error, setError] = useState<string | null>(null);
   const checkInFlightRef = useRef<Promise<boolean> | null>(null);
   const recheckRequestedRef = useRef(false);
@@ -99,12 +95,10 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
           if (status.baseUrl) {
             setBackendBaseUrl(status.baseUrl);
           }
-          setBackendMessage(status.message || null);
           if (!status.ready) {
             setBackendStarting(isManagedBackendStarting(status));
             setIsOnline(false);
             setError(status.message || (status.running ? "Backend is starting" : "Backend is not running"));
-            setLastChecked(new Date());
             return false;
           }
 
@@ -112,7 +106,6 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
           setIsOnline(true);
           setHasConnected(true);
           setError(null);
-          setLastChecked(new Date());
           void reportFrontendReady().catch((readyError) => {
             console.debug("Frontend readiness beacon failed.", readyError);
           });
@@ -138,7 +131,6 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
       const online = compatible && health?.ok === true && health.ready === true;
       const starting = compatible && health?.ok === true && !health.ready;
       setBackendStarting(starting);
-      setBackendMessage(null);
       if (online) {
         if (!isTauriRuntime() && !backendSessionToken) {
           const authController = new AbortController();
@@ -152,7 +144,6 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
               setBackendSessionTokenRequired(true);
               setIsOnline(false);
               setError(DESKTOP_SESSION_REQUIRED);
-              setLastChecked(new Date());
               return false;
             }
             setBackendSessionTokenRequired(false);
@@ -176,11 +167,9 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
       else if (!res.ok) setError(`Server returned ${res.status}`);
       else if (!compatible) setError("Incompatible service version");
       else setError(starting ? "Backend is starting" : "Connection failed");
-      setLastChecked(new Date());
       return online;
     } catch (err) {
       setBackendStarting(false);
-      setBackendMessage(null);
       setIsOnline(false);
       if (err instanceof Error || err instanceof DOMException) {
         if (err.name === "AbortError") {
@@ -193,7 +182,6 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
       } else {
         setError("Connection failed");
       }
-      setLastChecked(new Date());
       return false;
     } finally {
       setCheckCount((count) => count + 1);
@@ -312,9 +300,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
             isChecking,
             hasConnected,
             backendStarting,
-            backendMessage,
             checkCount,
-            lastChecked,
             error,
             checkNow: checkHealth,
           }}

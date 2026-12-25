@@ -239,18 +239,11 @@ export function isScriberWebSocketMessage(data: unknown): data is ScriberWebSock
 interface WebSocketContextValue {
   /** Current connection status */
   isConnected: boolean;
-  /** Number of reconnection attempts */
-  reconnectCount: number;
   /** Subscribe to messages with a handler - returns unsubscribe function */
   subscribe: (handler: MessageHandler, subscription?: Subscription) => () => void;
-  /** Send a message through the shared connection */
-  send: (data: unknown) => void;
 }
 
-// Most views subscribe to connection edges and messages. A failed retry
-// changes neither, so only consumers of the retry counter should rerender.
-const WebSocketContext = createContext<Omit<WebSocketContextValue, "reconnectCount"> | null>(null);
-const ReconnectCountContext = createContext(0);
+const WebSocketContext = createContext<WebSocketContextValue | null>(null);
 
 interface WebSocketProviderProps {
   children: React.ReactNode;
@@ -286,7 +279,6 @@ export function useBackendSocket({
   const wsRef = useRef<WebSocket | null>(null);
   const meetingLevels = useRef<MeetingLevels>("off");
   const [isConnected, setIsConnected] = useState(false);
-  const [reconnectCount, setReconnectCount] = useState(0);
   const receive = useEffectEvent(onMessage);
   const opened = useEffectEvent(onOpen);
 
@@ -305,7 +297,7 @@ export function useBackendSocket({
     function retry() {
       if (!autoReconnect || attempts >= maxReconnectAttempts) return;
       const delay = Math.min(reconnectDelay * 1.5 ** attempts, maxReconnectDelay);
-      setReconnectCount(++attempts);
+      attempts++;
       timer = window.setTimeout(connect, delay);
     }
 
@@ -326,7 +318,6 @@ export function useBackendSocket({
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
         attempts = 0;
-        setReconnectCount(0);
         setIsConnected(true);
         ws.send(`meeting_levels:${meetingLevels.current}`);
         opened(openedOnce);
@@ -359,7 +350,6 @@ export function useBackendSocket({
 
     function restart() {
       attempts = 0;
-      setReconnectCount(0);
       connect();
     }
     restart();
@@ -370,20 +360,12 @@ export function useBackendSocket({
     };
   }, [enabled, path, autoReconnect, maxReconnectAttempts, reconnectDelay, maxReconnectDelay]);
 
-  const send = useCallback((data: unknown) => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(typeof data === "string" ? data : JSON.stringify(data));
-    }
+  const setMeetingLevels = useCallback((mode: MeetingLevels) => {
+    if (meetingLevels.current === mode) return;
+    meetingLevels.current = mode;
+    if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(`meeting_levels:${mode}`);
   }, []);
-  const setMeetingLevels = useCallback(
-    (mode: MeetingLevels) => {
-      if (meetingLevels.current === mode) return;
-      meetingLevels.current = mode;
-      send(`meeting_levels:${mode}`);
-    },
-    [send],
-  );
-  return { isConnected, reconnectCount, send, setMeetingLevels };
+  return { isConnected, setMeetingLevels };
 }
 
 export function WebSocketProvider({ children, ...options }: WebSocketProviderProps) {
@@ -396,7 +378,7 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     // The status pill only needs proof that each source is still arriving.
     meters: new Set<MessageHandler>(),
   }));
-  const { isConnected, reconnectCount, send, setMeetingLevels } = useBackendSocket({
+  const { isConnected, setMeetingLevels } = useBackendSocket({
     ...options,
     onOpen() {
       void reportFrontendReady({ force: true }).catch(() => console.debug("Frontend readiness beacon failed."));
@@ -446,18 +428,14 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
     },
     [listeners, updateMeetingLevels],
   );
-  const value = useMemo(() => ({ isConnected, subscribe, send }), [isConnected, subscribe, send]);
-  return (
-    <WebSocketContext.Provider value={value}>
-      <ReconnectCountContext.Provider value={reconnectCount}>{children}</ReconnectCountContext.Provider>
-    </WebSocketContext.Provider>
-  );
+  const value = useMemo(() => ({ isConnected, subscribe }), [isConnected, subscribe]);
+  return <WebSocketContext.Provider value={value}>{children}</WebSocketContext.Provider>;
 }
 
 function useSocketConnection() {
   const context = useContext(WebSocketContext);
   if (!context) {
-    throw new Error("useWebSocketContext must be used within WebSocketProvider");
+    throw new Error("The backend socket must be used within WebSocketProvider");
   }
   return context;
 }
@@ -466,16 +444,10 @@ export function useSocketConnected(): boolean {
   return useSocketConnection().isConnected;
 }
 
-export function useWebSocketContext(): WebSocketContextValue {
-  const connection = useSocketConnection();
-  const reconnectCount = useContext(ReconnectCountContext);
-  return useMemo(() => ({ ...connection, reconnectCount }), [connection, reconnectCount]);
-}
-
 /** Only subscribe to high-rate samples when the consumer needs that stream. */
 export function useSharedWebSocket(onMessage: MessageHandler, subscription: Subscription = "events") {
-  const { isConnected, subscribe, send } = useSocketConnection();
+  const { isConnected, subscribe } = useSocketConnection();
   const receive = useEffectEvent(onMessage);
   useEffect(() => subscribe((message) => receive(message), subscription), [subscribe, subscription]);
-  return { isConnected, send };
+  return { isConnected };
 }
