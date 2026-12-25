@@ -327,7 +327,7 @@ Local transcript polishing:
 
 Meetings:
 
-- The eager Meetings tab now owns a durable capture-to-analysis state machine,
+- The Meetings tab now owns a durable capture-to-analysis state machine,
   recovery, canonical/live revisions, notes, editable action items, cited chat,
   exports, playback, retention, and webhook delivery surfaces.
 - Meeting delivery was the first domain extracted from `create_app`; Runtime,

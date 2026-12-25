@@ -5779,6 +5779,7 @@ async def test_transcript_artifact_phases_run_off_event_loop_and_commit_is_obser
     rec = _completed_record(transcript_type="file", tmp_path=tmp_path)
     loop_thread = threading.get_ident()
     phase_threads: dict[str, int] = {}
+    loop_ticked = threading.Event()
     attempt = SimpleNamespace(id="attempt-off-loop")
 
     def begin(_rec, _route):
@@ -5794,7 +5795,8 @@ async def test_transcript_artifact_phases_run_off_event_loop_and_commit_is_obser
         # Approximate a large canonical projection while the loop must remain live.
         payload = [{"text": f"segment-{index}", "startMs": index * 10} for index in range(5_000)]
         assert len(web_api.json.dumps(payload)) > 100_000
-        time.sleep(0.05)
+        # A blocked loop never ticks, so this wait can only succeed off the loop.
+        assert loop_ticked.wait(timeout=5.0)
         return "[0:00] Durable transcript"
 
     monkeypatch.setattr(ctl, "_begin_transcript_artifact", begin)
@@ -5803,13 +5805,14 @@ async def test_transcript_artifact_phases_run_off_event_loop_and_commit_is_obser
 
     await ctl._begin_transcript_artifact_async(rec, SimpleNamespace())
     await ctl._persist_provider_stage_before_local_diarization_async()
-    heartbeat_ticks = 0
     stop = asyncio.Event()
 
     async def heartbeat():
-        nonlocal heartbeat_ticks
+        ticks = 0
         while not stop.is_set():
-            heartbeat_ticks += 1
+            ticks += "commit" in phase_threads
+            if ticks >= 5:
+                loop_ticked.set()
             await asyncio.sleep(0.002)
 
     heartbeat_task = asyncio.create_task(heartbeat())
@@ -5823,7 +5826,6 @@ async def test_transcript_artifact_phases_run_off_event_loop_and_commit_is_obser
     assert rec.content == rendered
     assert set(phase_threads) == {"begin", "stage", "commit"}
     assert all(thread_id != loop_thread for thread_id in phase_threads.values())
-    assert heartbeat_ticks >= 5
 
 
 @pytest.mark.asyncio

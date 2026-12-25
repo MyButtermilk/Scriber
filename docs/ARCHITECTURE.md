@@ -258,7 +258,7 @@ File:
 
 Meetings:
 
-1. The eager **Meetings** tab creates a durable meeting row with a frozen
+1. The **Meetings** tab creates a durable meeting row with a frozen
    transcription mode and provider snapshot before capture. Only one meeting
    may own capture at a time. The mode is selected in Settings, not on the
    start surface: `live_final` adds best-effort live text and then a canonical
@@ -1539,9 +1539,10 @@ tests.
 
 Key modules:
 
-- `Frontend/client/src/App.tsx` loads the primary Wouter routes for Live Mic,
-  Meetings, YouTube, File, Podcasts and Settings eagerly. Debug Console,
-  transcript detail and not-found load on demand.
+- `Frontend/client/src/App.tsx` loads the primary Wouter route that opens
+  first, then the other tabs (Live Mic, Meetings, YouTube, File, Podcasts,
+  Settings) while the app is idle after the first frame. Debug Console and
+  transcript detail follow, not-found loads on demand.
 - `Frontend/client/src/pages/LiveMic.tsx`: live recording UI on the shared stage,
   durable elapsed-time presentation, retained last-transcript preview, and
   transcript-excerpt history cards.

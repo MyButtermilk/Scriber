@@ -2,7 +2,13 @@ import { expect, it } from "vitest";
 import { installFastComputedStyle } from "../../../vitest.computed-style";
 
 const tags = "a button col dialog details div embed input li noscript script span summary tbody td tr".split(" ");
-const parents = ["<div>", "<div hidden>", '<div style="visibility:hidden">', '<div style="display:none">', "<tr hidden>"];
+const parents = [
+  "<div>",
+  "<div hidden>",
+  '<div style="visibility:hidden">',
+  '<div style="display:none">',
+  "<tr hidden>",
+];
 const attributes = [
   "",
   "hidden",

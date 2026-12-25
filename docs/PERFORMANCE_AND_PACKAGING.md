@@ -1909,8 +1909,12 @@ Data and frontend:
   and operation-appropriate deadlines so wedged workers do not leave permanent
   loading states.
 - Production frontend build uses manual vendor chunks.
-- Live Mic, YouTube, File, and Settings are eager primary-tab modules in the
-  local WebView. Debug Console, transcript detail, and not-found remain lazy.
+- Only the tab that opens first loads before the first frame; the other primary
+  tabs load while the app is idle right after it. Debug Console and transcript
+  detail follow, and not-found loads on demand. This cut the JS and CSS loaded
+  before the first frame on Live Mic in German from 1,932 to 955 kB
+  (2026-12-25, production build), and the tray and overlay windows from about
+  1,940 to 544 and 548 kB. Paint times were too noisy to show a difference.
   The shared layout no longer creates a nested Wouter router or keyed page
   remount on tab changes. A 2026-07-09 real-browser smoke measured zero blank
   and zero loading samples across seven primary-tab transitions; the slowest
@@ -2883,7 +2887,7 @@ Priority order:
 | `PERF-MTG-09` | P1 | Reuse buffers in the Rust Mic/System/AEC relay | Sidecar CPU, allocator churn, and jitter |
 | `PERF-MTG-10` | P1 | Replace five-ms WASAPI polling with event-driven capture | Idle wakeups and prewarm CPU |
 | `PERF-MTG-11` | P1 | Gate relay deadlines and Meeting resource slopes | Detect stalls, leaks, and false-positive soaks |
-| `PERF-UI-01` | P2 | Keep eager tab shells but idle-load heavy subtrees | Startup parse/execute time |
+| `PERF-UI-01` | P2 | Idle-load heavy subtrees inside the tabs | Startup parse/execute time |
 | `PERF-BUILD-01` | P3 | Overlap hot-cache typecheck and sidecar-current proof | Repeated release-build wall time |
 
 Implementation update (2026-07-12): the broadly useful portions of
@@ -3356,19 +3360,17 @@ on a small laptop or a parallel dictation is not measured.
   Add deliberate stall, CPU, and leak fixtures; all three must fail validation
   while stable physical evidence remains green.
 
-### `PERF-UI-01` - Eager shells with idle-loaded heavy subtrees
+### `PERF-UI-01` - Idle-loaded heavy subtrees
 
 **Evidence**
 
-- Primary tabs are intentionally eager to prevent blank WebView navigation.
-  Current source size is nevertheless concentrated in Settings and Meetings,
-  and heavy dialogs/sections are parsed even when the user opens another tab.
-  The current build's main App chunk is about 313 KiB and total JS assets about
-  1.2 MiB; this is not proof that parse/execute is the startup bottleneck.
+- Since 2026-12-25 only the first tab loads before the first frame and the others
+  follow while the app is idle. Heavy dialogs and sections are still parsed with
+  their tab. No measurement shows that parse/execute is the startup bottleneck.
 
 **Implementation boundary**
 
-- Preserve a real eager shell for every primary page: heading, navigation,
+- Preserve a real shell for every primary page: heading, navigation,
   latest data, and stable skeleton. Locally split heavy Settings sections,
   Meeting detail/import/email dialogs, and File dropzone only if an installed
   startup trace assigns material time to them.

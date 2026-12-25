@@ -278,9 +278,13 @@ Already implemented and should not be regressed:
   parts without spawning per-part ffprobe or throwaway copies, failing closed
   to FFmpeg/ffprobe near limits or on any non-standard frame.
 - CORS origin decision cache.
-- Primary-tab code for Live Mic, Meetings, YouTube, File, Podcasts and Settings loads eagerly
-  in the local WebView. Do not restore route-level Suspense blanks for these
-  tabs. `AppLayout` must use the existing Wouter router and must not wrap routed
+- Only the tab that opens first loads before the first frame. The other primary
+  tabs (Live Mic, Meetings, YouTube, File, Podcasts and Settings) load right after
+  it, one per idle period (`preloadPrimaryRoutes()`). A click on a tab that is
+  still loading keeps the current page on screen until the new one is ready, so
+  do not restore route-level Suspense blanks. `vite.config.ts` fails the build
+  when the startup code of the main app, tray or overlay exceeds its size budget.
+  `AppLayout` must use the existing Wouter router and must not wrap routed
   children in a second keyed Router that remounts the page on every tab change.
 - Render an already loaded module directly instead of through `React.lazy`, which
   suspends once more and then keeps its fallback for 300 ms. This applies to the
@@ -368,7 +372,7 @@ Already implemented and should not be regressed:
   `Frontend\node_modules` first, then restore the explicitly keyed npm package
   store only when that stronger cache misses. `actions/setup-node` must not
   eagerly restore the same package store on a hot `node_modules` path. Quality
-  Gates (`frontend`, `rust`, and `python-real-browser`) share the composite
+  Gates (`frontend` and `python-real-browser`) share the composite
   action `.github/actions/setup-frontend-deps` with a version-normalized
   `scriber-frontend-quality-node-modules-v1-*` cache (published only on
   canonical `main` pushes by `frontend`, validated via
@@ -380,11 +384,13 @@ Already implemented and should not be regressed:
   shards (`Python full suite (1/4)`–`(4/4)`) via
   `scripts/ci/shard_pytest_suite.py` (balancing by measured per-file durations
   with a Shard 1 headstart for its serial Windows host-profile smoke),
-  verifying partition completeness and disjointness before invoking
-  `pytest -n 4 --dist loadfile`. Rust quality checks run as two parallel jobs
+  planning from the file list and verifying partition completeness and
+  disjointness before invoking `pytest -n 4 --dist loadfile`. The suite compares
+  that list with pytest's own collection once. Rust quality checks run as two parallel jobs
   with independent compilation caches: `Rust desktop fmt, clippy, and tests`
   (`scriber-rust-desktop-quality-v1-*`, using a placeholder externalBin path so
-  it never compiles the standalone audio worker) and
+  it never compiles the standalone audio worker, and no frontend setup, because
+  debug Tauri builds embed no assets) and
   `Rust audio and LocalVQE fmt, clippy, and tests`
   (`scriber-rust-audio-quality-v1-*`, with no frontend dependency setup, running
   real `stage_audio_worker.mjs --profile debug` self-tests plus `scriber-localvqe`).
