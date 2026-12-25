@@ -2,11 +2,6 @@ import type { MeetingAudioAsset, MeetingAudioTrackManifestEntry } from "./api-ty
 
 export type MeetingPlaybackSource = "mix" | "microphone" | "system";
 
-export interface MeetingPlaybackRequest {
-  meetingTimeMs: number;
-  shouldPlay: boolean;
-}
-
 export const MEETING_SPEAKER_SAMPLE_MIN_MS = 5_000;
 export const MEETING_SPEAKER_SAMPLE_MAX_MS = 8_000;
 
@@ -170,17 +165,11 @@ export function meetingTimeToAssetTimeSeconds(
   return Math.max(0, meetingClockMs - meetingPlaybackOriginMs(audioAssets, source)) / 1_000;
 }
 
-/** Capture one player's position on the canonical Meeting clock before a source swap. */
-export function captureMeetingPlaybackRequest(
+/** Convert HTMLAudioElement.currentTime to the canonical Meeting clock. */
+export function assetTimeToMeetingTimeMs(
   assetCurrentTimeSeconds: number,
-  paused: boolean,
-  ended: boolean,
   audioAssets: readonly MeetingAudioAsset[] | null | undefined,
   source: MeetingPlaybackSource,
-): MeetingPlaybackRequest {
-  const localMs = safeNonNegative(assetCurrentTimeSeconds) * 1_000;
-  return {
-    meetingTimeMs: meetingPlaybackOriginMs(audioAssets, source) + localMs,
-    shouldPlay: !paused && !ended,
-  };
+): number {
+  return meetingPlaybackOriginMs(audioAssets, source) + safeNonNegative(assetCurrentTimeSeconds) * 1_000;
 }
