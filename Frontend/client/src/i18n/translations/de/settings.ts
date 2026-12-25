@@ -23,10 +23,6 @@ export const settingsTranslations = {
   "Alternative: private sign-in window or sign-in file": "Alternativen: privates Anmeldefenster oder Anmeldedatei",
   "Without the browser add-on you can try a private browser window or import a YouTube sign-in file. Note: Google may reject direct sign-in in isolated browser windows.":
     "Ohne Browser-Add-on kannst du ein privates Browserfenster oder den Import einer Anmeldedatei versuchen. Hinweis: Google lehnt die direkte Anmeldung in isolierten Browserfenstern häufig ab.",
-  "Confirm the installation in Chrome, then allow YouTube sign-in in the add-on when sending a video.":
-    "Bestätige die Installation in Chrome. Gib anschließend beim Übertragen eines Videos im Add-on deine YouTube-Anmeldung frei.",
-  "Sign in to YouTube in a private browser window. No add-on is required. Scriber uses only your YouTube sign-in, for up to two hours or until Scriber closes.":
-    "Melde dich in einem privaten Browserfenster bei YouTube an. Dafür ist kein Add-on nötig. Scriber verwendet nur deine YouTube-Anmeldung, höchstens zwei Stunden oder bis Scriber geschlossen wird.",
   "Sign in to YouTube": "Bei YouTube anmelden",
   "Cancel sign-in": "Anmeldung abbrechen",
   "Complete sign-in in the browser. This video will then restart automatically.":
@@ -42,27 +38,19 @@ export const settingsTranslations = {
   "Sign-in took too long. Please try again.": "Die Anmeldung hat zu lange gedauert. Bitte versuche es erneut.",
   "The sign-in window was closed or could not connect. Please try again.":
     "Das Anmeldefenster wurde geschlossen oder konnte keine Verbindung herstellen. Bitte versuche es erneut.",
-  "Optional: the Scriber browser add-on can reuse your YouTube sign-in when you send a video, reducing repeated sign-in prompts.":
-    "Optional: Mit dem Scriber-Browser-Add-on wird deine YouTube-Anmeldung beim Übertragen eines Videos übernommen. So musst du dich seltener erneut anmelden.",
   "YouTube requires sign-in. Connect your YouTube account below to continue.":
     "YouTube verlangt eine Anmeldung. Verbinde unten dein YouTube-Konto, um fortzufahren.",
   "YouTube rejected playback extraction. Connect a fresh YouTube sign-in below to try again.":
     "YouTube hat das Laden abgelehnt. Melde dich unten erneut bei YouTube an, um es noch einmal zu versuchen.",
-  "Start the video with the Scriber browser extension. Allow YouTube sign-in once in its toolbar popup; future videos use it automatically. The session stays on this computer for up to two hours or until Scriber closes.":
-    "Starte das Video über die Scriber-Browsererweiterung. Gib im Erweiterungssymbol einmal deine YouTube-Anmeldung frei; weitere Videos verwenden sie automatisch. Die Sitzung bleibt auf diesem Computer, höchstens zwei Stunden oder bis Scriber geschlossen wird.",
-  "Advanced: import a sign-in file": "Erweitert: Anmeldedatei importieren",
   "YouTube requires sign-in. Start this video with the Scriber browser extension and allow YouTube sign-in once.":
     "YouTube verlangt eine Anmeldung. Starte dieses Video über die Scriber-Browsererweiterung und gib dort einmal deine YouTube-Anmeldung frei.",
   "YouTube rejected playback extraction. Open the video in your browser and start it again with the Scriber extension.":
     "YouTube hat das Laden abgelehnt. Öffne das Video im Browser und starte es erneut über die Scriber-Erweiterung.",
   "YouTube rejected playback extraction. Try a fresh YouTube sign-in. If it still fails, an upstream YouTube fix is needed.":
     "YouTube hat das Laden des Videos abgelehnt. Versuche eine frisch exportierte YouTube-Anmeldung. Scheitert es weiterhin, ist eine Korrektur bei yt-dlp oder YouTube erforderlich.",
-  "How to export YouTube sign-in": "Anleitung: YouTube-Anmeldung exportieren",
   "YouTube requires sign-in. Import your YouTube sign-in in Settings, then retry this video.":
     "YouTube verlangt eine Anmeldung. Importiere deine YouTube-Anmeldung in den Einstellungen und wiederhole das Video.",
   "YouTube sign-in": "YouTube-Anmeldung",
-  "If YouTube asks you to sign in, import an exported YouTube cookies.txt file, then retry the video. Only YouTube cookies are used, for up to two hours or until Scriber closes.":
-    "Wenn YouTube eine Anmeldung verlangt, importiere eine exportierte YouTube-cookies.txt-Datei und wiederhole das Video. Verwendet werden nur YouTube-Cookies, höchstens zwei Stunden oder bis Scriber geschlossen wird.",
   "YouTube sign-in loaded": "YouTube-Anmeldung geladen",
   "No YouTube sign-in loaded": "Keine YouTube-Anmeldung geladen",
   "YouTube sign-in status is unavailable.": "Der Status der YouTube-Anmeldung ist nicht verfügbar.",
@@ -175,10 +163,8 @@ export const settingsTranslations = {
   "Gemini 3.5 Transcribe Live": "Gemini 3.5 Transcribe Live",
   "Interim and final text · smart transcription": "Zwischen- und Endergebnisse · intelligente Transkription",
   "Speaker diarization and word timestamps · final text": "Sprechertrennung und Wortzeitstempel · finaler Text",
-  "$0.00 / meeting hour": "0,00 $ / Meetingstunde",
   "{{price}} / meeting hour": "{{price}} / Meetingstunde",
   "~{{price}} / meeting hour": "~{{price}} / Meetingstunde",
-  "~${{price}} / meeting hour": "~{{price}} $ / Meetingstunde",
   "{{label}} logo": "{{label}}-Logo",
   "Add API Key": "API-Schlüssel hinzufügen",
   "Get key": "Schlüssel abrufen",
@@ -270,10 +256,8 @@ export const settingsTranslations = {
   "Microphones unavailable ({{status}})": "Mikrofone nicht verfügbar ({{status}})",
   "Meeting transcription options unavailable ({{status}})":
     "Optionen für die Meeting-Transkription nicht verfügbar ({{status}})",
-  "Speaker model unavailable ({{status}})": "Sprechermodell nicht verfügbar ({{status}})",
   "Outlook status unavailable ({{status}})": "Outlook-Status nicht verfügbar ({{status}})",
   "Saved speaker deleted": "Gespeicherter Sprecher gelöscht",
-  "Speaker name saved": "Sprechername gespeichert",
   "Saved speaker could not be updated": "Gespeicherter Sprecher konnte nicht aktualisiert werden",
   "Voice recognition ready": "Stimmerkennung ist bereit",
   "Scriber can now recognize familiar speakers in new meetings.":
@@ -384,7 +368,6 @@ export const settingsTranslations = {
     "Die Stimmenbibliothek erkennt wiederkehrende Sprecher in neuen Meetings, sobald ihr lokales Modell installiert ist.",
   "Scriber will not learn new voices. Existing saved speakers remain until you delete them.":
     "Scriber lernt keine neuen Stimmen. Bereits gespeicherte Sprecher bleiben erhalten, bis du sie löschst.",
-  "Delete failed ({{status}})": "Löschen fehlgeschlagen ({{status}})",
   "Voice data deleted": "Stimmdaten gelöscht",
   "All saved speakers and the local download were removed.":
     "Alle gespeicherten Sprecher und der lokale Download wurden entfernt.",
@@ -398,8 +381,6 @@ export const settingsTranslations = {
   "Meeting settings saved": "Meeting-Einstellungen gespeichert",
   "New meetings will use these choices.": "Neue Meetings verwenden diese Auswahl.",
   "Meeting settings could not be saved": "Meeting-Einstellungen konnten nicht gespeichert werden",
-  "Component status failed ({{status}})": "Komponentenstatus konnte nicht geladen werden ({{status}})",
-  "Install failed ({{status}})": "Installation fehlgeschlagen ({{status}})",
   "Local speaker separation installed": "Lokale Sprechertrennung installiert",
   "Local speaker separation is ready to use.": "Die lokale Sprechertrennung ist einsatzbereit.",
   "Local speaker separation could not be installed": "Lokale Sprechertrennung konnte nicht installiert werden",
@@ -423,15 +404,10 @@ export const settingsTranslations = {
   "Silero voice detection enabled.": "Silero-Spracherkennung aktiviert.",
   "Silero voice detection disabled.": "Silero-Spracherkennung deaktiviert.",
   "Silero voice detection could not be saved.": "Die Silero-Spracherkennung konnte nicht gespeichert werden.",
-  "Mikrofon getrennt": "Mikrofon getrennt",
-  "Das ausgewahlte Mikrofon ist nicht mehr verfugbar. Es wurde auf Default zuruckgestellt.":
-    "Das ausgewählte Mikrofon ist nicht mehr verfügbar. Es wurde auf das Standardgerät zurückgesetzt.",
   "Microphone disconnected": "Mikrofon getrennt",
   "The selected microphone is no longer available. Scriber switched back to the Windows default.":
     "Das ausgewählte Mikrofon ist nicht mehr verfügbar. Scriber hat auf das Windows-Standardmikrofon zurückgeschaltet.",
   "Favorite mic restored": "Favorisiertes Mikrofon wiederhergestellt",
-  "Favorite microphone '{{microphone}}' is available again.":
-    "Das favorisierte Mikrofon „{{microphone}}“ ist wieder verfügbar.",
   "Favorite microphone '{{name}}' is available again.": "Das favorisierte Mikrofon „{{name}}“ ist wieder verfügbar.",
 
   // Local model and desktop-update statuses.
@@ -516,8 +492,6 @@ export const settingsTranslations = {
     "Wird über OpenRouter verwendet, wenn ein direkt angebundenes primäres Cloud-Modell die Bereinigung nicht abschließen kann.",
   "Select fallback model": "Fallback-Modell auswählen",
   "Live cleanup prompt": "Prompt für die Live-Bereinigung",
-  "Use {{placeholder}} where the raw transcript should be inserted.":
-    "Verwende {{placeholder}} an der Stelle, an der das Rohtranskript eingefügt werden soll.",
   Use: "Verwende",
   "where the raw transcript should be inserted.": "an der Stelle, an der das Rohtranskript eingefügt werden soll.",
   "Reset prompt": "Prompt zurücksetzen",
@@ -572,7 +546,6 @@ export const settingsTranslations = {
   "Choose the primary transcription provider.": "Wähle den primären Transkriptionsanbieter.",
   "Current provider": "Aktueller Anbieter",
   "Model Name": "Modellname",
-  "Mistral Segmented (Voxtral)": "Mistral segmentiert (Voxtral)",
   "Mistral Segmented": "Mistral segmentiert",
   "Groq Segmented": "Groq segmentiert",
   "Creates the final transcript with speaker names and word-level timing after the meeting.":
@@ -581,8 +554,6 @@ export const settingsTranslations = {
 
   // Page shell and primary transcription controls.
   "Workspace controls": "Arbeitsbereich-Steuerung",
-  "Configure capture, transcription providers, AI processing, credentials, updates, and language behavior.":
-    "Konfiguriere Aufnahme, Transkriptionsanbieter, KI-Verarbeitung, Anmeldedaten, Updates und Spracheinstellungen.",
   "Settings sections": "Einstellungsbereiche",
   "Search settings": "Einstellungen suchen",
   "No matching settings.": "Keine passenden Einstellungen gefunden.",
@@ -604,22 +575,15 @@ export const settingsTranslations = {
   "Control how audio is captured and how the recording hotkey behaves.":
     "Lege fest, wie Audio aufgenommen wird und wie sich der Aufnahme-Hotkey verhält.",
   Startup: "Startverhalten",
-  "Control whether Scriber is ready after Windows login.":
-    "Lege fest, ob Scriber nach der Windows-Anmeldung bereitsteht.",
   "Start with Windows": "Mit Windows starten",
   "Launch Scriber when you log in.": "Scriber bei der Anmeldung starten.",
   "Microphone input": "Mikrofoneingang",
-  "Choose the active device and keep capture warm when low latency matters.":
-    "Wähle das aktive Gerät und halte die Aufnahme für minimale Latenz bereit.",
   "Input device": "Eingabegerät",
   "Default microphone": "Standardmikrofon",
-  "Select the active microphone.": "Wähle das aktive Mikrofon.",
   "Select input device": "Eingabegerät auswählen",
   "Select microphone {{microphone}}": "Mikrofon {{microphone}} auswählen",
   "Remove {{microphone}} from favorites": "{{microphone}} aus den Favoriten entfernen",
   "Set {{microphone}} as favorite": "{{microphone}} als Favorit festlegen",
-  "Remove from favorites": "Aus Favoriten entfernen",
-  "Set as favorite": "Als Favorit festlegen",
   "Favorite microphone is used automatically when connected.":
     "Das favorisierte Mikrofon wird automatisch verwendet, sobald es verbunden ist.",
   "Mic always on": "Mikrofon immer aktiv",
@@ -672,8 +636,6 @@ export const settingsTranslations = {
     "Schätzung für eine typische Meetingstunde mit getrennten Mikrofon- und Systemaudiospuren. Anbieterpreise können sich ändern.",
   "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes.":
     "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Die tatsächliche Abrechnung kann je nach Sprachanteil, Token-Ausgabe, Tarif, Steuern, Wiederholungsversuchen und Anbieteränderungen abweichen.",
-  "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes. Deepgram uses the conservative multilingual Nova-3 rate; a fixed monolingual language can cost less.":
-    "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Die tatsächliche Abrechnung kann je nach Sprachanteil, Token-Ausgabe, Tarif, Steuern, Wiederholungsversuchen und Anbieteränderungen abweichen. Für Deepgram wird vorsichtshalber der mehrsprachige Nova-3-Tarif angesetzt; eine feste einsprachige Auswahl kann günstiger sein.",
   "Live text": "Live-Text",
   "Shows words from your microphone and speakers as people talk.":
     "Zeigt während des Gesprächs Wörter aus Mikrofon und Lautsprechern an.",
@@ -684,7 +646,6 @@ export const settingsTranslations = {
   "Choose the service that creates the accurate transcript and speaker names after the meeting.":
     "Wähle den Dienst, der nach dem Meeting das genaue Transkript und die Sprechernamen erstellt.",
   "Final meeting transcription model": "Modell für die finale Meeting-Transkription",
-  "Recommended: {{provider}}": "Empfohlen: {{provider}}",
   "Recommended: ": "Empfohlen: ",
   Recommended: "Empfohlen",
   "Ready for 5 hours": "Für 5 Stunden geeignet",
@@ -693,8 +654,6 @@ export const settingsTranslations = {
   "Scriber can add speaker names on this device.": "Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Works with meetings up to 5 hours.": "Funktioniert mit Meetings bis zu 5 Stunden.",
   "Choose a 5-hour option for very long meetings.": "Wähle für sehr lange Meetings eine Option für 5 Stunden.",
-  "Remote voices coming through your speakers are separated. People sharing the selected microphone currently appear together as You.":
-    "Entfernte Stimmen aus deinen Lautsprechern werden getrennt. Personen, die dasselbe ausgewählte Mikrofon verwenden, erscheinen derzeit gemeinsam als „Du“.",
   "Remote voices coming through your speakers are separated. People sharing the selected microphone currently appear together as":
     "Entfernte Stimmen aus deinen Lautsprechern werden getrennt. Personen, die dasselbe ausgewählte Mikrofon verwenden, erscheinen derzeit gemeinsam als",
   "Remote voices and people sharing the selected microphone are separated when speaker detection is available. A single detected microphone speaker appears as You.":
@@ -704,7 +663,6 @@ export const settingsTranslations = {
   "After meeting": "Nach dem Meeting",
   "Estimated total": "Geschätzte Gesamtkosten",
   "Prices checked {{date}}": "Preise geprüft am {{date}}",
-  "Prices checked": "Preise geprüft",
   "Add speaker names locally": "Sprechernamen lokal hinzufügen",
   "When the chosen service cannot identify speakers, Scriber can do it on this device for File, YouTube, and Meetings.":
     "Wenn der ausgewählte Dienst Sprecher nicht erkennen kann, kann Scriber dies auf diesem Gerät für Datei-, YouTube- und Meeting-Transkriptionen übernehmen.",
@@ -718,7 +676,6 @@ export const settingsTranslations = {
   "Install speaker tool": "Sprecherwerkzeug installieren",
   "v{{version}} · {{size}} MB installed locally": "v{{version}} · {{size}} MB lokal installiert",
   v: "v",
-  "MB installed locally": "MB lokal installiert",
   "This version of Scriber does not include local speaker separation. Update Scriber or choose a service that includes speaker names.":
     "Diese Scriber-Version enthält keine lokale Sprechertrennung. Aktualisiere Scriber oder wähle einen Dienst, der Sprechernamen unterstützt.",
   "Keep live sentences together": "Live-Sätze zusammenhalten",
@@ -795,7 +752,6 @@ export const settingsTranslations = {
   "No saved speakers yet. Add a named voice sample, or let Scriber learn familiar voices from future meetings.":
     "Noch keine Sprecher gespeichert. Füge eine benannte Stimmprobe hinzu oder lasse Scriber vertraute Stimmen aus künftigen Meetings lernen.",
   "Name saved speaker {{name}}": "Gespeicherten Sprecher {{name}} benennen",
-  "Rename saved speaker": "Gespeicherten Sprecher umbenennen",
   "Named voice sample saved. {{count}} sample total.": "Benannte Stimmprobe gespeichert. Insgesamt {{count}} Probe.",
   "Named voice sample saved. {{count}} samples total.": "Benannte Stimmprobe gespeichert. Insgesamt {{count}} Proben.",
   sample: "Probe",
@@ -806,15 +762,8 @@ export const settingsTranslations = {
   "{{count}} meeting matches. Choose a name.": "{{count}} Meeting-Treffer. Namen auswählen.",
   match: "Treffer",
   matches: "Treffer",
-  "Name saved.": "Name gespeichert.",
-  "Choose a name.": "Namen auswählen.",
   "Delete saved speaker {{name}}": "Gespeicherten Sprecher {{name}} löschen",
-  "Merge duplicate speakers": "Doppelte Sprecher zusammenführen",
-  "Keep the correct speaker and merge the duplicate into it.":
-    "Behalte den richtigen Sprecher und führe das Duplikat mit ihm zusammen.",
-  "Saved speaker to keep": "Zu behaltender Sprecher",
   "Keep speaker…": "Behalten …",
-  "Duplicate saved speaker": "Doppelter gespeicherter Sprecher",
   "Merge duplicate…": "Duplikat wählen …",
   "Merge speakers": "Sprecher zusammenführen",
   "Play voice sample for {{name}}": "Stimmprobe von {{name}} abspielen",
@@ -903,8 +852,6 @@ export const settingsTranslations = {
   "Connect Outlook": "Outlook verbinden",
 
   // API keys and summarization.
-  "Manage provider credentials without expanding the whole page.":
-    "Verwalte Anmeldedaten der Anbieter, ohne die gesamte Seite aufzuklappen.",
   "Credential required before model selection.": "Vor der Modellauswahl sind Anmeldedaten erforderlich.",
   "Key missing": "Schlüssel fehlt",
   "below, or choose a model that already has credentials.":
@@ -929,7 +876,6 @@ export const settingsTranslations = {
   "One key enables multilingual realtime and batch transcription. Scriber requests final transcript text only and leaves enrichment signals off.":
     "Ein Schlüssel aktiviert mehrsprachige Echtzeit- und Stapeltranskription. Scriber fordert nur den finalen Transkripttext an und lässt Anreicherungssignale deaktiviert.",
   "Enter Modulate.AI API key": "Modulate.AI-API-Schlüssel eingeben",
-  "C:\\\\path\\\\to\\\\service-account.json": "C:\\\\path\\\\to\\\\service-account.json",
   northeurope: "northeurope",
   "MAI-Transcribe-2.5": "MAI-Transcribe-2.5",
   "Google Cloud STT uses Cloud credentials, not the Gemini API key. Enter the service account JSON path for the speech.googleapis.com project.":
@@ -979,7 +925,6 @@ export const settingsTranslations = {
     "Dieser Name erscheint neben passenden Transkriptabschnitten.",
   Microphone: "Mikrofon",
   "Windows default microphone": "Windows-Standardmikrofon",
-  "(currently default)": "(derzeit Standard)",
   " (currently default)": " (derzeit Standard)",
   "Looking for microphones": "Mikrofone werden gesucht",
   "Microphone choices could not be loaded. Windows default can still be used.":
@@ -1036,6 +981,4 @@ export const settingsTranslations = {
   "Record diagnostic logs": "Diagnoseprotokolle aufzeichnen",
   "When disabled, Scriber stops recording diagnostic logs in the app and backend. Existing logs are kept. You can turn logging back on whenever you need to investigate a problem.":
     "Wenn ausgeschaltet, zeichnet Scriber keine Diagnoseprotokolle mehr in der App und im Hintergrunddienst auf. Vorhandene Protokolle bleiben erhalten. Für die Fehlersuche kannst du die Aufzeichnung jederzeit wieder einschalten.",
-  "Session sharing requires add-on version 0.2.1 or later. You can sign in above at any time.":
-    "Die Übernahme der Anmeldung benötigt Add-on-Version 0.2.1 oder neuer. Du kannst dich jederzeit oben direkt anmelden.",
 } satisfies TranslationCatalog;
