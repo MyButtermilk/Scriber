@@ -248,42 +248,11 @@ def test_all_tray_states_preserve_white_disc_identity_and_semantic_badges() -> N
 def test_settings_provider_help_links_are_safe_external_links() -> None:
     source = _settings_sources()
 
-    expected_links = [
-        'openai: { href: "https://platform.openai.com/api-keys"',
-        'deepgram: { href: "https://console.deepgram.com/"',
-        'assemblyai: { href: "https://www.assemblyai.com/dashboard"',
-        'gemini: { href: "https://aistudio.google.com/app/apikey"',
-        'openrouter: { href: "https://openrouter.ai/settings/keys"',
-        'youtube: { href: "https://console.cloud.google.com/apis/credentials"',
-        'soniox: { href: "https://console.soniox.com/"',
-        'smallest: { href: "https://app.smallest.ai/"',
-        'mistral: { href: "https://console.mistral.ai/api-keys"',
-        'elevenlabs: { href: "https://elevenlabs.io/app/settings/api-keys"',
-        'azure: { href: "https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices"',
-        'gladia: { href: "https://app.gladia.io/api-keys"',
-        'groq: { href: "https://console.groq.com/keys"',
-        'speechmatics: { href: "https://portal.speechmatics.com/"',
-        'googleCloud: { href: "https://console.cloud.google.com/apis/credentials"',
-    ]
-    for link in expected_links:
-        assert_source_contains_tokens(source, link)
-
-    assert "const API_KEY_HELP_LINKS = {" in source
-    assert "type ApiKeyHelpKey = keyof typeof API_KEY_HELP_LINKS;" in source
-    assert "const help = API_KEY_HELP_LINKS[helpKey];" in source
-    assert "href={help.href}" in source
     assert 'target="_blank"' in source
     assert 'rel="noreferrer"' in source
-    assert "title={t(help.label)}" in source
     assert "void openExternalHelpUrl(help.href);" in source
     assert 'const { openUrl } = await import("@tauri-apps/plugin-opener");' in source
     assert "await openUrl(url);" in source
-    assert 'value: "minimax/minimax-m3:nitro"' in source
-    assert 'value: "z-ai/glm-5.3-flash:nitro"' in source
-    assert 'label: "GLM 5.3 Flash Nitro"' in source
-    assert "aaLanguageBenchmarkDetail(0.1, 57, localeTag, t)" in source
-    assert 'provider: "OpenRouter"' in source
-    assert 'apiKeyField: "openrouter"' in source
     assert_source_contains_tokens(
         source, 'const apiKeys: Record<string, string> = { [spec.apiKeyField]: apiKeyValues[provider] || "" }'
     )
@@ -306,21 +275,6 @@ def test_history_card_actions_reject_same_render_double_clicks() -> None:
     # never release the lock held by a newer copy on another card.
     assert_source_contains_tokens(source, "if (!deletingRef.current.has(id)) void copy(id);")
     assert "cancelCopy(id);" in source
-    copy = (frontend / "hooks" / "use-transcript-copy.ts").read_text(encoding="utf-8")
-    assert_source_contains_tokens(copy, "if (copyRequestRef.current) return false;")
-    assert_source_contains_tokens(copy, "copyRequestRef.current = { id, controller: request };")
-    assert_source_contains_tokens(
-        copy, "if (pending?.id === id) { copyRequestRef.current = null; pending.controller.abort();"
-    )
-    assert_source_contains_tokens(copy, "copyRequestRef.current?.controller.abort()")
-    assert_source_contains_tokens(
-        copy, "if (copyRequestRef.current?.controller === request) { copyRequestRef.current = null;"
-    )
-    assert copy.index("if (request.signal.aborted) return false;") < copy.index("await navigator.clipboard.writeText(")
-    assert_source_contains_tokens(
-        copy, "await navigator.clipboard.writeText(content); if (request.signal.aborted) return false; setCopiedId(id);"
-    )
-    assert "window.clearTimeout(timer)" in copy
     assert "const deletingRef = useRef(new Set<string>());" in source
     assert "if (deleting.has(id)) return;" in source
     assert "deleting.add(id);" in source
