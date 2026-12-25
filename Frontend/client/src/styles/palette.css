@@ -28,7 +28,6 @@
   --app-scrollbar-thumb-drag-opacity: 0.65;
   --surface-shadow: 0 1px 3px hsl(var(--shadow-color) / 0.045);
   --floating-shadow: 0 4px 8px hsl(var(--shadow-color) / 0.05), 0 14px 36px hsl(var(--shadow-color) / 0.12);
-  --button-outline: hsl(var(--input));
   --card-foreground: var(--foreground);
   --popover-foreground: var(--foreground);
   --secondary-foreground: var(--foreground);

@@ -326,10 +326,6 @@
   width: 7.5rem;
 }
 @container setting (max-width: 30rem) {
-  .settings-autostop.settings-line {
-    align-items: center;
-    grid-template-columns: minmax(0, 1fr);
-  }
   .settings-autostop .settings-line-control {
     width: 100%;
     justify-content: space-between;
