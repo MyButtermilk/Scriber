@@ -7,7 +7,6 @@ from src.runtime.audio_frame_pipe import (
     AudioFrameHeader,
     AudioFrameProtocolError,
     AudioFrameSequenceGuard,
-    decode_audio_frame,
     decode_audio_frame_header,
     encode_audio_frame,
 )
@@ -49,10 +48,8 @@ def test_audio_frame_round_trip_preserves_payload():
     payload = bytes([7]) * header.payload_len
 
     encoded = encode_audio_frame(header, payload)
-    decoded_header, decoded_payload = decode_audio_frame(encoded)
-
-    assert decoded_header == header
-    assert decoded_payload == payload
+    assert decode_audio_frame_header(encoded) == header
+    assert encoded[AUDIO_FRAME_HEADER_LEN:] == payload
 
 
 def test_audio_frame_decode_rejects_bad_magic():
@@ -103,10 +100,10 @@ def test_zero_length_end_of_stream_control_frame_round_trips():
         flags=AUDIO_FRAME_FLAG_END_OF_STREAM,
     )
 
-    decoded_header, decoded_payload = decode_audio_frame(encode_audio_frame(header, b""))
+    encoded = encode_audio_frame(header, b"")
 
-    assert decoded_header == header
-    assert decoded_payload == b""
+    assert len(encoded) == AUDIO_FRAME_HEADER_LEN
+    assert decode_audio_frame_header(encoded) == header
 
 
 def test_zero_length_non_eos_frame_is_rejected():

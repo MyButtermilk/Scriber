@@ -296,7 +296,7 @@ def _validate_safe_persisted_json(value: Any, *, field_name: str) -> Any:
     return json.loads(_canonical_json(value))
 
 
-def _relative_runtime_path(value: str, *, allow_empty: bool = False) -> str:
+def _relative_runtime_path(value: str) -> str:
     raw = str(value or "").strip()
     if "\x00" in raw:
         raise ValueError("Asset paths must not contain NUL bytes.")
@@ -305,8 +305,6 @@ def _relative_runtime_path(value: str, *, allow_empty: bool = False) -> str:
     if _URI_RE.match(raw):
         raise ValueError("Asset paths must be local paths relative to SCRIBER_DATA_DIR.")
     text = raw.replace("\\", "/")
-    if not text and allow_empty:
-        return ""
     if not text or text.startswith(("/", "//")) or _WINDOWS_ABSOLUTE_RE.match(text):
         raise ValueError("Asset paths must be relative to SCRIBER_DATA_DIR.")
     path = PurePosixPath(text)

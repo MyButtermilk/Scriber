@@ -48,7 +48,6 @@ class _Offer:
     revision: int | None = None
     connected: bool = False
     connect_id: str | None = None
-    connect_attempt: int | None = None
 
 
 class BrowserSessionHandoff:
@@ -145,7 +144,6 @@ class BrowserSessionHandoff:
                 accepted=True,
                 revision=pending.revision,
                 connect_id=connect_id,
-                connect_attempt=pending.attempt,
             )
             return True
         if not isinstance(video, str) or not _VIDEO.fullmatch(video):

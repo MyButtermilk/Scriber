@@ -1,39 +1,8 @@
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Callable
 from typing import Any
-
-# Issue #18 names are deliberately centralized here.  ``mark`` remains open to
-# the older diagnostic markers because persisted hot-path reports and support
-# tooling still consume their all-pairs segments.
-CANONICAL_HOT_PATH_MARKERS = (
-    "activation_received",
-    "hotkey_received",
-    "button_received",
-    "start_request_dispatched",
-    "recording_state_visible",
-    "mic_ready",
-    "first_audio_frame",
-    "first_audible_audio_frame",
-    "stop_requested",
-    "last_audio_frame_captured",
-    "last_chunk_sent_to_pipeline",
-    "capture_stopped",
-    "encoder_tail_started",
-    "encoder_tail_completed",
-    "request_started",
-    "first_request_chunk_sent",
-    "last_request_chunk_sent",
-    "provider_final_received",
-    "transcript_parsed",
-    "post_processing_completed",
-    "injection_target_validated",
-    "clipboard_set",
-    "paste_requested",
-    "final_text_observed",
-)
 
 CANONICAL_HOT_PATH_KPI_PAIRS = {
     "activation_received_to_final_text_observed_ms": (
@@ -72,11 +41,6 @@ class HotPathTracer:
         self._marks: dict[str, int] = {}
         self._tauri_hotkey_received: dict[str, Any] | None = None
         self._tauri_activation_received: dict[str, Any] | None = None
-
-    def bind_tauri_hotkey_received(self, marker: dict[str, Any]) -> None:
-        """Seed the trace from one prevalidated, request-bound Tauri callback."""
-
-        self.bind_tauri_activation_received(marker)
 
     def bind_tauri_activation_received(self, marker: dict[str, Any]) -> None:
         """Seed a trace from an authoritative native hotkey/button boundary."""
@@ -135,17 +99,8 @@ class HotPathTracer:
                 result[f"{source_name}_to_{target_name}_ms"] = (target_ts - source_ts) / 1_000_000
         return result
 
-    def canonical_kpis(
-        self,
-        *,
-        authoritative_fixture_duration_ms: float | None = None,
-    ) -> dict[str, float]:
-        """Return only complete, non-negative Issue #18 KPI segments.
-
-        Fixture duration is accepted only as explicit benchmark metadata.  It
-        is never inferred from microphone or transcript content and is not
-        clamped, so a broken clock/fixture contract remains visible.
-        """
+    def canonical_kpis(self) -> dict[str, float]:
+        """Return only complete, non-negative Issue #18 KPI segments."""
 
         result: dict[str, float] = {}
         for name, (source, target) in CANONICAL_HOT_PATH_KPI_PAIRS.items():
@@ -154,18 +109,7 @@ class HotPathTracer:
             if source_ts is None or target_ts is None or target_ts < source_ts:
                 continue
             result[name] = (target_ts - source_ts) / 1_000_000
-
-        primary = result.get("activation_received_to_final_text_observed_ms")
-        if primary is not None and authoritative_fixture_duration_ms is not None:
-            duration = float(authoritative_fixture_duration_ms)
-            if math.isfinite(duration) and duration >= 0:
-                result["non_speech_overhead_ms"] = primary - duration
         return result
-
-    def missing_canonical_markers(self) -> list[str]:
-        """List canonical markers absent from this trace, in contract order."""
-
-        return [name for name in CANONICAL_HOT_PATH_MARKERS if name not in self._marks]
 
     def snapshot(self) -> dict[str, Any]:
         ordered = sorted(self._marks.items(), key=lambda item: item[1])

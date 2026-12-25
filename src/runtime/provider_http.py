@@ -160,11 +160,10 @@ def _origin_hash(url: Any) -> str:
 class ProviderHttpTransport:
     """Own one reusable, bounded :class:`aiohttp.ClientSession` per app loop."""
 
-    def __init__(self, *, trace_limit: int = _TRACE_LIMIT) -> None:
+    def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._session: aiohttp.ClientSession | None = None
-        self._trace_limit = min(512, max(8, int(trace_limit)))
-        self._completed: deque[dict[str, Any]] = deque(maxlen=self._trace_limit)
+        self._completed: deque[dict[str, Any]] = deque(maxlen=_TRACE_LIMIT)
         self._active: dict[str, SimpleNamespace] = {}
         self._diagnostics_lock = threading.Lock()
         self._borrow_count = 0
@@ -175,16 +174,6 @@ class ProviderHttpTransport:
     @property
     def is_open(self) -> bool:
         return self._session is not None and not self._session.closed
-
-    def clear_dns_cache(self, host: str | None = None, port: int | None = None) -> None:
-        """Invalidate cached DNS entries on the owned TCP connector."""
-        session = self._session
-        if session is None or session.closed:
-            return
-        connector = getattr(session, "connector", None)
-        clear = getattr(connector, "clear_dns_cache", None)
-        if callable(clear):
-            clear(host, port)
 
     @staticmethod
     def trace_request_context(
@@ -480,7 +469,6 @@ class ProviderHttpTransport:
                     request_chunk_count=0,
                     response_headers_ns=0,
                     first_response_chunk_ns=0,
-                    last_response_chunk_ns=0,
                     response_chunk_count=0,
                     completed_item=None,
                     outcome="active",
@@ -541,7 +529,6 @@ class ProviderHttpTransport:
         async def response_chunk(_session: Any, ctx: SimpleNamespace, _params: Any) -> None:
             now = time.perf_counter_ns()
             ctx.response_chunk_count += 1
-            ctx.last_response_chunk_ns = now
             if not ctx.first_response_chunk_ns:
                 ctx.first_response_chunk_ns = now
                 self._emit_marker(ctx, "first_response_chunk_received", now)

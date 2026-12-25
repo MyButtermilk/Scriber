@@ -866,7 +866,6 @@ def install_soniox_replay_receive_observer(
     # Keep the real service instance and parser. Only the async receive iterator
     # is decorated, so all provider messages still traverse Pipecat unchanged.
     service._get_websocket = _observed_websocket
-    service._scriber_soniox_replay = True
 
 
 class LocalSonioxReplayServer:

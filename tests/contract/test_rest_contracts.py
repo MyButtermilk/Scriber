@@ -15,7 +15,6 @@ from src.core.rest_contracts import (
     validate_frontend_ready_payload,
     validate_frontend_ready_request_payload,
     validate_health_payload,
-    validate_live_mic_stop_request_payload,
     validate_runtime_payload,
     validate_tauri_activation_marker_request_payload,
     validate_tauri_hotkey_marker_request_payload,
@@ -475,57 +474,6 @@ def test_frontend_performance_drop_and_sequence_gap_counters_are_cumulative(
     assert replay["window"]["sequenceGaps"] == 1
     assert second["window"]["droppedEntries"] == 1
     assert second["window"]["sequenceGaps"] == 2
-
-
-@pytest.mark.parametrize(
-    ("stop_scheduled", "already_finalizing", "already_stopped", "finalizing"),
-    (
-        (True, False, False, True),
-        (False, True, False, True),
-        (False, False, True, False),
-    ),
-)
-def test_live_mic_stop_request_contract_accepts_each_idempotent_disposition(
-    stop_scheduled: bool,
-    already_finalizing: bool,
-    already_stopped: bool,
-    finalizing: bool,
-) -> None:
-    validate_live_mic_stop_request_payload(
-        {
-            "apiVersion": REST_API_VERSION,
-            "stopAccepted": True,
-            "stopScheduled": stop_scheduled,
-            "alreadyFinalizing": already_finalizing,
-            "alreadyStopped": already_stopped,
-            "finalizing": finalizing,
-            "sessionId": "session-1" if finalizing else None,
-        }
-    )
-
-
-def test_live_mic_stop_request_contract_rejects_conflicting_dispositions() -> None:
-    conflicting = {
-        "apiVersion": REST_API_VERSION,
-        "stopAccepted": True,
-        "stopScheduled": True,
-        "alreadyFinalizing": True,
-        "alreadyStopped": False,
-        "finalizing": True,
-        "sessionId": "session-1",
-    }
-    with pytest.raises(RESTContractError):
-        validate_live_mic_stop_request_payload(conflicting)
-
-    false_completion = {
-        **conflicting,
-        "stopScheduled": False,
-        "alreadyFinalizing": False,
-        "alreadyStopped": True,
-        "finalizing": True,
-    }
-    with pytest.raises(RESTContractError):
-        validate_live_mic_stop_request_payload(false_completion)
 
 
 def test_audio_diagnostics_contract_rejects_incompatible_payload() -> None:

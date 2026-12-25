@@ -7,7 +7,7 @@ from contextlib import suppress
 from typing import Any
 
 
-def hidden_subprocess_kwargs(*, creationflags: int = 0) -> dict[str, Any]:
+def hidden_subprocess_kwargs() -> dict[str, Any]:
     """Return subprocess kwargs that keep child console windows hidden on Windows."""
     if sys.platform != "win32":
         return {}
@@ -20,7 +20,7 @@ def hidden_subprocess_kwargs(*, creationflags: int = 0) -> dict[str, Any]:
         startupinfo.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
         kwargs["startupinfo"] = startupinfo
 
-    flags = creationflags | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     if flags:
         kwargs["creationflags"] = flags
 

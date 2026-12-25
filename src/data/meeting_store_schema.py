@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-import sys
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from src import database as db
@@ -21,14 +19,8 @@ from src.data.meeting_store_models import (
     _json,
     _loads,
     _stable_meeting_speaker_id,
+    _utc_now,
 )
-
-
-def _utc_now() -> str:
-    ms = sys.modules.get("src.data.meeting_store")
-    if ms is not None and hasattr(ms, "_utc_now"):
-        return str(ms._utc_now())
-    return datetime.now(UTC).isoformat()
 
 
 class _MeetingStoreSchemaMixin:

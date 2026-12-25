@@ -17,11 +17,6 @@ from loguru import logger
 from src.runtime.log_io import open_log_appender
 from src.runtime.paths import logs_dir
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-PRETTY_LOG_PATH = PROJECT_ROOT / "latest.log"
-STRUCTURED_LOG_PATH = PROJECT_ROOT / "latest.structured.jsonl"
-
-
 _CONFIGURED = False
 _LOGGING_ENABLED = True
 _LAST_COMPONENT = "app"
