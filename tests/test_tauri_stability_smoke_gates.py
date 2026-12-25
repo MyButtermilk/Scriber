@@ -365,9 +365,17 @@ def test_sidecar_build_requires_and_validates_bundled_media_tools() -> None:
     assert '-Label "target-current"' in sidecar
     assert '"--meeting-only"' in sidecar
     assert 'foreach ($filter in @("adelay"' in sidecar
-    assert (
-        'Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")' in sidecar
-    )
+    # Validate either the cached tools or the new build. Repeating the probes
+    # after a successful cache hit starts eight extra processes on Windows.
+    cached, rebuild = sidecar.split("if (-not $script:PreparedProfileBMediaToolsDir) {", 1)
+    fresh = rebuild.split("\n        }", 1)[0]
+    for probe in (
+        'Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")',
+        'Test-MediaToolExecutable -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffprobe.exe")',
+        'Test-ScriberFfmpegCapabilities -Path (Join-Path $script:PreparedProfileBMediaToolsDir "ffmpeg.exe")',
+    ):
+        assert probe in cached and probe in fresh
+        assert sidecar.count(probe) == 2
     assert "Ignoring stale or unusable Profile B build report" in sidecar
     assert "sidecarSha256 = Get-Sha256Hex -Path $cachedSidecarExe" in sidecar
     assert 'Get-ObjectPropertyValue -Object $rustAudio -Name "sha256"' in sidecar
