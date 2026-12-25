@@ -505,7 +505,6 @@ function LocaleLoadNotice() {
 function App() {
   const [backendBaseReady, setBackendBaseReady] = useState(isInitialBackendAccessReady);
   const [location] = useLocation();
-  const { localeReady } = useI18n();
 
   // Load a chosen page even while the local service is starting.
   useEffect(() => {
@@ -521,9 +520,7 @@ function App() {
     };
   }, []);
 
-  // Until the full translation catalog is there, only the strings of this first
-  // frame are translated.
-  if (!backendBaseReady || !localeReady) {
+  if (!backendBaseReady) {
     return (
       <ThemeProvider defaultTheme="system" storageKey="scriber-theme">
         <AppWindowFrame>

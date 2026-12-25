@@ -15,6 +15,7 @@ export const podcastTranslations: TranslationCatalog = {
   "Invalid podcast audio range.": "Ungültiger Audiobereich für die Podcast-Wiedergabe.",
   "The podcast host returned unsupported compressed data.":
     "Der Podcast-Anbieter hat nicht unterstützte komprimierte Daten geliefert.",
+  Podcasts: "Podcasts",
   "Add podcast": "Podcast hinzufügen",
   "Back to subscriptions": "Zurück zu den Abos",
   "Search all subscriptions": "Alle Abos durchsuchen",
@@ -185,6 +186,8 @@ export const podcastTranslations: TranslationCatalog = {
   "Show {{count}} open episodes": "{{count}} offene Folgen anzeigen",
   "Open episodes are ready to read or listen to. Viewing the list does not mark them as read.":
     "Offene Folgen sind zum Lesen oder Anhören bereit. Das Öffnen der Liste markiert sie nicht als gelesen.",
+  "{{newCount}} new · {{unreadCount}} not read or listened":
+    "{{newCount}} neu · {{unreadCount}} noch nicht gelesen oder angehört",
   Read: "Gelesen",
   Listened: "Angehört",
   "Mark as read": "Als gelesen markieren",
@@ -197,6 +200,8 @@ export const podcastTranslations: TranslationCatalog = {
   "All episodes": "Alle Folgen",
   "You're all caught up. Every ready episode has been read or played.":
     "Alles erledigt. Jede fertige Folge wurde gelesen oder angehört.",
+  "1 new or unread podcast episode": "1 neue oder ungelesene Podcast-Folge",
+  "{{count}} new or unread podcast episodes": "{{count}} neue oder ungelesene Podcast-Folgen",
   "Episode ready to read": "Folge fertig zum Lesen",
   "Read episode": "Folge lesen",
   "Read now": "Jetzt lesen",

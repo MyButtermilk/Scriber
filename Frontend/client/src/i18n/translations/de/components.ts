@@ -59,6 +59,7 @@ export const componentTranslations = {
   "Check for Updates": "Nach Updates suchen",
   "Checking GitHub": "GitHub wird geprüft",
   "Close notification": "Benachrichtigung schließen",
+  "Close window": "Fenster schließen",
   "Connection failed": "Verbindung fehlgeschlagen",
   "Connection timed out": "Zeitüberschreitung bei der Verbindung",
   "Connection was blocked by browser security settings. Please check your backend URL and CORS settings.":
@@ -82,6 +83,7 @@ export const componentTranslations = {
   "Creating a new summary": "Neue Zusammenfassung wird erstellt",
   Ctrl: "Strg",
   Dark: "Dunkel",
+  "Dark mode": "Dunkler Modus",
   "Desktop updates are available in the installed Windows app.":
     "Desktop-Updates sind in der installierten Windows-App verfügbar.",
   "Desktop update check": "Desktop-Update-Prüfung",
@@ -130,9 +132,11 @@ export const componentTranslations = {
   "Managed backend startup timed out; restarting":
     "Zeitüberschreitung beim Start des verwalteten Backends; es wird neu gestartet",
   "Managed backend exited with {{status}}": "Das verwaltete Backend wurde mit Status {{status}} beendet",
+  "Maximize window": "Fenster maximieren",
   Mic: "Mikrofon",
   "Microphone ready": "Mikrofon bereit",
   Milestone: "Meilenstein",
+  "Minimize window": "Fenster minimieren",
   Mode: "Modus",
   More: "Mehr",
   "Navigate to a section or run a Scriber command.": "Zu einem Bereich wechseln oder einen Scriber-Befehl ausführen.",
@@ -179,6 +183,8 @@ export const componentTranslations = {
   "Request timed out": "Zeitüberschreitung bei der Anfrage",
   "Restart Application": "Scriber neu starten",
   "Restart Backend": "Lokalen Dienst neu starten",
+  Retry: "Wiederholen",
+  "Retry Connection": "Erneut verbinden",
   "Retry summary": "Zusammenfassung erneut erstellen",
   "Service unavailable": "Dienst nicht erreichbar",
   "Retry summary for {{title}}": "Zusammenfassung für {{title}} erneut erstellen",
@@ -194,12 +200,26 @@ export const componentTranslations = {
   "Start dictation": "Diktat starten",
   "Dictation after meeting": "Diktat nach dem Meeting",
   "Dictation is available after the meeting.": "Nach dem Meeting kannst du wieder diktieren.",
+  "Starting Scriber": "Scriber wird gestartet",
+  "Connecting to the local transcription service…": "Verbindung zum lokalen Transkriptionsdienst wird hergestellt …",
+  "Local service unavailable": "Lokaler Dienst nicht erreichbar",
+  "Scriber will keep trying to connect. If this continues, restart the local service from the tray menu.":
+    "Scriber versucht es automatisch erneut. Bleibt die Verbindung unterbrochen, starte den lokalen Dienst über das Scriber-Symbol in der Taskleiste neu.",
+  "Open Scriber on your desktop": "Scriber auf dem Desktop öffnen",
+  "Incompatible service version": "Die Versionen passen nicht zusammen",
+  "Close and reopen the desktop app so Scriber and its local service use the same version.":
+    "Schließe die Desktop-App und öffne sie erneut, damit Scriber und der lokale Dienst dieselbe Version verwenden.",
+  "Scriber is taking longer than usual": "Der Start dauert länger als üblich",
+  "The local service is still starting. Scriber will reconnect automatically when it is ready.":
+    "Der lokale Dienst startet noch. Scriber verbindet sich automatisch, sobald er bereit ist.",
   "Startup timings": "Startzeiten",
   Stage: "Phase",
   "Stop dictation": "Diktat stoppen",
   "Retry stop": "Stopp wiederholen",
   "Summary failed. Try again": "Zusammenfassung fehlgeschlagen. Erneut versuchen",
   "Summary retry failed": "Erneutes Erstellen der Zusammenfassung fehlgeschlagen",
+  "Switch to dark mode": "Zum dunklen Modus wechseln",
+  "Switch to light mode": "Zum hellen Modus wechseln",
   System: "System",
   "Tauri backend access": "Tauri-Backend-Zugriff",
   "Tauri backend access lookup": "Abfrage des Tauri-Backend-Zugriffs",
@@ -211,6 +231,8 @@ export const componentTranslations = {
   "The backend rejected the request (invalid argument). Please ensure the backend is running and retry.":
     "Das Backend hat die Anfrage wegen eines ungültigen Arguments abgelehnt. Stelle sicher, dass das Backend läuft, und versuche es erneut.",
   "Theme mode options": "Optionen für den Darstellungsmodus",
+  "This backend requires a Scriber desktop session token. Open Scriber from the installed desktop app.":
+    "Für den Zugriff ist eine Desktop-Sitzung erforderlich. Öffne die installierte Scriber-App über das Windows-Startmenü.",
   "This summary did not contain displayable safe HTML.":
     "Diese Zusammenfassung enthielt kein darstellbares, sicheres HTML.",
   "Time unavailable": "Zeit nicht verfügbar",
@@ -235,6 +257,7 @@ export const componentTranslations = {
   "Update installed. Scriber is restarting.": "Update installiert. Scriber wird neu gestartet.",
   "Updates have not been checked yet.": "Es wurde noch nicht nach Updates gesucht.",
   "Uploading {{file}}...": "{{file}} wird hochgeladen ...",
+  "Window controls": "Fenstersteuerung",
   Workflow: "Arbeitsablauf",
   Yes: "Ja",
   "YouTube Transcription": "YouTube-Transkription",

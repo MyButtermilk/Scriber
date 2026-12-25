@@ -68,17 +68,36 @@ function startupChunks() {
     },
     generateBundle(_options, bundle) {
       const chunks = Object.values(bundle).filter((file) => file.type === "chunk");
-      for (const [name, budget] of Object.entries(STARTUP_BUDGET_KB) as [keyof typeof STARTUP_BUDGET_KB, number][]) {
-        const id = `${SOURCE}/${windows[name]}`;
-        const files = new Set(chunks.filter((chunk) => chunk.isEntry || chunk.moduleIds.includes(id)));
+      const loadedWith = (...sources: string[]) => {
+        const files = new Set(chunks.filter((chunk) => chunk.isEntry));
+        for (const source of sources) {
+          const owner = chunks.find((chunk) => chunk.moduleIds.includes(`${SOURCE}/${source}`));
+          if (!owner) this.error(`${source} has no code of its own. Update the startup budget check.`);
+          files.add(owner);
+        }
         for (const file of files) {
           for (const imported of chunks) if (file.imports.includes(imported.fileName)) files.add(imported);
         }
-        const size = [...files].reduce((sum, file) => sum + Buffer.byteLength(file.code), 0) / 1000;
-        if (size > budget) {
-          this.error(`The ${name} window loads ${Math.round(size)} kB of code at startup. Its budget is ${budget} kB.`);
+        return [...files];
+      };
+      const check = (subject: string, size: number, budget: number) => {
+        if (size > budget * 1000) {
+          this.error(`${subject} loads ${Math.ceil(size / 1000)} kB. Its budget is ${budget} kB.`);
         }
+      };
+      const codeSize = (files: typeof chunks) => files.reduce((sum, file) => sum + Buffer.byteLength(file.code), 0);
+
+      for (const name of ["main", "tray", "overlay"] as const) {
+        check(`The code of the ${name} window`, codeSize(loadedWith(windows[name])), STARTUP_BUDGET_KB[name]);
       }
+
+      const page = loadedWith(windows.main, "pages/LiveMic.tsx", "i18n/translations/de/index.ts");
+      const styles = new Set(page.flatMap((chunk) => [...(chunk.viteMetadata?.importedCss ?? [])]));
+      const styleSize = [...styles].reduce((sum, name) => {
+        const file = bundle[name];
+        return sum + (file?.type === "asset" ? Buffer.byteLength(file.source) : 0);
+      }, 0);
+      check("The German Live Mic page", codeSize(page) + styleSize, STARTUP_BUDGET_KB.germanLiveMic);
     },
     writeBundle(_options, bundle) {
       // The code lists the files to request with each window. A minifier that
@@ -107,9 +126,11 @@ function startupChunks() {
   };
 }
 
-// Minified code of a window without its page and translations. Lower a budget
-// when the code shrinks. Raise it only for code that the first frame needs.
-const STARTUP_BUDGET_KB = { main: 625, tray: 410, overlay: 415 };
+// main, tray and overlay: minified code of the window without its page and
+// translations. germanLiveMic: all code and styles until the German Live Mic
+// page is visible. Lower a budget when the code shrinks. Raise it only for code
+// that the first frame needs.
+const STARTUP_BUDGET_KB = { main: 625, tray: 410, overlay: 415, germanLiveMic: 1190 };
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, import.meta.dirname, "");

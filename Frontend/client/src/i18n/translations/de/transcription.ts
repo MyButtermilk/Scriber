@@ -169,6 +169,7 @@ export const transcriptionTranslations = {
   "Preparing microphone...": "Mikrofon wird vorbereitet …",
   Ready: "Bereit",
   "Recent recordings": "Letzte Aufnahmen",
+  "Reconnecting to Scriber": "Verbindung zu Scriber wird wiederhergestellt",
   "Recording audio level": "Aufnahmepegel",
   "Recording started.": "Aufnahme gestartet.",
   "Recording stopped.": "Aufnahme beendet.",

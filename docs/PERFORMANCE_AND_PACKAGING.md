@@ -1910,18 +1910,22 @@ Data and frontend:
   loading states.
 - Production frontend build uses manual vendor chunks.
 - The main window imports the selected tab immediately. Idle imports for
-  other primary tabs start after the catalog loads and the backend is online.
+  other primary tabs start once the backend is online.
   Debug Console and transcript detail also preload. Not-found loads on demand.
-  On 2026-12-25, compared with `df25226e`, German Live Mic requested 955 kB
-  of JS and CSS by the first React commit (previously 1,932 kB). The full
-  catalog brought this to 1,189 kB by the time the page appeared. After idle
-  imports both versions loaded about 2.18 MB. These are decoded resource sizes,
-  excluding fonts and images. The tray and overlay fell from about 1,940 kB
-  each to 544 and 548 kB at first commit.
-  In 30 alternating production-browser visits per build and cache state,
-  median time to the German Live Mic page went from 239 to 250 ms cold and
-  211 to 214 ms warm. This measures a synthetic backend and browser cache,
-  not installed app startup. It does not show a speedup.
+  On 2026-12-25, compared with `df25226e`, the German Live Mic page needed
+  1,188 kB of JS and CSS until it was visible (previously 1,932 kB, 38.5%
+  less). After idle imports both versions loaded about 2.18 MB. These are
+  decoded resource sizes, excluding fonts and images. The tray and overlay fell
+  from about 1,940 kB each to 544 and 548 kB at first commit.
+  `Frontend/vite.config.ts` fails the build when a window or the German Live
+  Mic page outgrows its budget.
+  In 10 alternating production-browser visits per build and cache state,
+  median time to that page was 189 and 190 ms cold and 143 and 151 ms warm.
+  This measures a synthetic backend and browser cache, not installed app
+  startup. It does not show a speedup.
+  A small catalog for the first frame followed by the full one was measured
+  and rejected: it delayed the page by 16 to 21 ms, and by about 110 ms with
+  the processor slowed to a quarter.
   The shared layout no longer creates a nested Wouter router or keyed page
   remount on tab changes. A 2026-07-09 real-browser smoke measured zero blank
   and zero loading samples across seven primary-tab transitions; the slowest

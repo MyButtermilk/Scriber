@@ -11,7 +11,6 @@ import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 const observed = vi.hoisted(() => ({
   handlers: new Set<(message: ScriberWebSocketMessage) => void>(),
   pageRenders: 0,
-  localeReady: true,
   activeFileEffects: 0,
   fileShortcut: vi.fn(),
   transportRenders: 0,
@@ -46,10 +45,7 @@ vi.mock("@/lib/frontend-performance", () => ({
 }));
 vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
-vi.mock("@/i18n", () => ({
-  translateNow: observed.translate,
-  useI18n: () => ({ t: observed.translate, localeReady: observed.localeReady }),
-}));
+vi.mock("@/i18n", () => ({ translateNow: observed.translate, useI18n: () => ({ t: observed.translate }) }));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/layout/AppLayout", async () => {
   const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
@@ -153,7 +149,6 @@ beforeEach(() => {
   vi.useFakeTimers();
   window.history.replaceState(null, "", "/");
   observed.pageRenders = 0;
-  observed.localeReady = true;
   observed.transportRenders = 0;
   observed.checkNow = undefined;
   observed.fetch.mockReset().mockImplementation(async () => health(true));
@@ -178,19 +173,12 @@ async function visit(path: string) {
 
 // These come first. A page module loads once per file, and later tests let
 // the idle preloading run.
-it("waits for the translated workspace before preloading other tabs", async () => {
+it("waits for the local service before preloading other tabs", async () => {
   vi.stubGlobal("requestIdleCallback", undefined);
-  observed.localeReady = false;
-  const { rerender } = render(<App />);
-  await settle();
-  expect(screen.getByText("Workspace starts")).toBeVisible();
-  await act(async () => vi.advanceTimersByTimeAsync(1));
-  await settle();
-  expect(loadedRoute("/file")).toBeUndefined();
   const service = Promise.withResolvers<Response>();
   observed.fetch.mockReturnValueOnce(service.promise);
-  observed.localeReady = true;
-  rerender(<App />);
+  render(<App />);
+  await settle();
   await act(async () => vi.advanceTimersByTimeAsync(1));
   await settle();
   expect(loadedRoute("/file")).toBeUndefined();

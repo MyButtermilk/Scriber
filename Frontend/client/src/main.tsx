@@ -45,9 +45,8 @@ const windowModules = {
 };
 
 async function renderApplication(): Promise<void> {
-  const localeReady = (
-    isTrayWindow || isOverlayWindow ? initializeLocaleCatalog("shell") : initializeLocaleCatalog("full", "start")
-  ).catch((error) => {
+  const localeScope = isTrayWindow || isOverlayWindow ? "shell" : "full";
+  const localeReady = initializeLocaleCatalog(localeScope).catch((error) => {
     console.debug("Initial interface translation catalog could not be loaded.", error);
   });
   if (!isOverlayWindow) void loadInitialBackendAccess();
