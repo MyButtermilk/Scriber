@@ -41,10 +41,6 @@ class ValidatedWebhookTarget:
     port: int
     addresses: tuple[ResolvedWebhookAddress, ...]
 
-    @property
-    def allowed_ips(self) -> frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-        return frozenset(ipaddress.ip_address(item.host) for item in self.addresses)
-
 
 @dataclass(frozen=True)
 class MeetingDeliveryService:

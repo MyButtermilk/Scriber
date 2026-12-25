@@ -419,10 +419,6 @@ class WindowsClipboardLease:
         self.restored_sequence: int | None = None
         self.status = "starting"
 
-    @property
-    def mutated(self) -> bool:
-        return self._mutated
-
     def _wake_host(self) -> None:
         host = self._host
         if host is not None:

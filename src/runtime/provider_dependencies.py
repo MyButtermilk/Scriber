@@ -131,15 +131,3 @@ def import_provider_runtime_module(
                 cause=exc,
             ) from exc
         raise
-
-
-def require_provider_runtime(
-    provider: str,
-    *,
-    import_module: Callable[[str], ModuleType] = importlib.import_module,
-) -> None:
-    normalized = _normalize_provider(provider)
-    dependency = _PROVIDER_DEPENDENCIES.get(normalized)
-    if dependency:
-        module, _, _ = dependency
-        import_provider_runtime_module(normalized, module, import_module=import_module)

@@ -65,9 +65,6 @@ class GuardedCursor(sqlite3.Cursor):
         super().__init__(connection)
         self._usage_lock = cast(GuardedConnection, connection).usage_lock
 
-    def _usage(self) -> threading.RLock:
-        return self._usage_lock
-
     def execute(self, sql: str, parameters: Any = (), /) -> GuardedCursor:
         with self._usage_lock:
             super().execute(sql, parameters)
