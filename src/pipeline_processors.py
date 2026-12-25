@@ -355,7 +355,6 @@ def direct_file_workflow_timeout_seconds(
     expected_duration_seconds: float | None,
     *,
     minimum_seconds: float = 600.0,
-    maximum_seconds: float = 21_600.0,
 ) -> float:
     """Bound the outer file workflow while allowing long local inference.
 
@@ -376,13 +375,7 @@ def direct_file_workflow_timeout_seconds(
         minimum = 600.0
     if not math.isfinite(minimum):
         minimum = 600.0
-    try:
-        maximum = max(minimum, float(maximum_seconds))
-    except TypeError, ValueError:
-        maximum = max(minimum, 21_600.0)
-    if not math.isfinite(maximum):
-        maximum = max(minimum, 21_600.0)
-    return min(maximum, max(minimum, 300.0 + duration * 1.1))
+    return min(max(minimum, 21_600.0), max(minimum, 300.0 + duration * 1.1))
 
 
 def _word_value(word: Any, key: str) -> Any:

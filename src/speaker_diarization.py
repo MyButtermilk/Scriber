@@ -1042,16 +1042,12 @@ class SherpaOnnxDiarizer:
         self,
         audio_path: Path,
         *,
-        cluster_threshold: float = 0.9,
         num_speakers: int | None = None,
     ) -> list[DiarizationTurn]:
         if num_speakers is not None and (
             isinstance(num_speakers, bool) or not isinstance(num_speakers, int) or not 1 <= num_speakers <= 64
         ):
             raise ValueError("Known speaker count must be between 1 and 64.")
-        threshold = float(cluster_threshold)
-        if not math.isfinite(threshold) or not 0.1 <= threshold <= 1.0:
-            raise ValueError("Clustering threshold must be between 0.1 and 1.0.")
         await self._enter_job()
         try:
             status = await self.status_async()
@@ -1079,7 +1075,7 @@ class SherpaOnnxDiarizer:
                     "embeddingModelPath": str(self.embedding_model.resolve()),
                     "clustering": {
                         "numSpeakers": int(num_speakers) if num_speakers is not None else None,
-                        "threshold": threshold,
+                        "threshold": 0.9,
                     },
                     "limits": {
                         "maxDurationMs": MAX_DURATION_MS,

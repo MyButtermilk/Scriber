@@ -413,9 +413,7 @@ def build_meeting_transcript_text(detail: dict[str, Any], *, fallback_language: 
     return "\n\n".join(paragraphs)
 
 
-def build_meeting_markdown(
-    detail: dict[str, Any], *, include_transcript: bool = True, fallback_language: str = "en"
-) -> str:
+def build_meeting_markdown(detail: dict[str, Any], *, fallback_language: str = "en") -> str:
     labels = meeting_export_labels(detail, fallback_language=fallback_language)
     segments = detail.get("segments", [])
     estimated_count = sum(1 for segment in segments if segment.get("alignmentQuality") == "estimated")
@@ -436,20 +434,19 @@ def build_meeting_markdown(
     if summary_markdown:
         lines.extend([summary_markdown, ""])
 
-    if include_transcript:
-        lines.extend([f"## {labels['timestamped_transcript']}", ""])
-        for segment in segments:
-            start_ms, end_ms = int(segment.get("startMs", 0)), int(segment.get("endMs", 0))
-            speaker = segment.get("speakerLabel") or segment.get("source") or labels["meeting"]
-            timing_note = f" · {labels['estimated_timing']}" if segment.get("alignmentQuality") == "estimated" else ""
-            lines.extend(
-                [
-                    f"### {format_offset(start_ms)} → {format_offset(end_ms)} · {speaker}{timing_note}",
-                    "",
-                    str(segment.get("text", "")).strip(),
-                    "",
-                ]
-            )
+    lines.extend([f"## {labels['timestamped_transcript']}", ""])
+    for segment in segments:
+        start_ms, end_ms = int(segment.get("startMs", 0)), int(segment.get("endMs", 0))
+        speaker = segment.get("speakerLabel") or segment.get("source") or labels["meeting"]
+        timing_note = f" · {labels['estimated_timing']}" if segment.get("alignmentQuality") == "estimated" else ""
+        lines.extend(
+            [
+                f"### {format_offset(start_ms)} → {format_offset(end_ms)} · {speaker}{timing_note}",
+                "",
+                str(segment.get("text", "")).strip(),
+                "",
+            ]
+        )
     return "\n".join(lines).strip() + "\n"
 
 

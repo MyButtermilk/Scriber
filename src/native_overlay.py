@@ -97,14 +97,12 @@ def _overlay_state_matches(
 _last_synced_visualizer_settings: tuple[str, int] | None = None
 
 
-def _configured_overlay_visualizer_settings(style_override: str | None = None) -> tuple[str, int]:
+def _configured_overlay_visualizer_settings() -> tuple[str, int]:
     from src.config import Config
 
-    style = (style_override or "").strip().lower()
+    style = str(Config.OVERLAY_VISUALIZER_STYLE).strip().lower()
     if style not in Config.OVERLAY_VISUALIZER_STYLES:
-        style = str(Config.OVERLAY_VISUALIZER_STYLE).strip().lower()
-        if style not in Config.OVERLAY_VISUALIZER_STYLES:
-            style = "bars"
+        style = "bars"
     try:
         bar_count = max(16, min(128, int(getattr(Config, "VISUALIZER_BAR_COUNT", 60))))
     except TypeError, ValueError:
@@ -144,27 +142,22 @@ def _show_overlay_mode(
     return _call_overlay_response("overlayShow", payload)
 
 
-def sync_overlay_visualizer_settings(
-    *,
-    style: str | None = None,
-    bar_count: int | None = None,
-) -> dict[str, Any] | None:
+def sync_overlay_visualizer_settings() -> dict[str, Any] | None:
     """Push the active overlay visualizer style and bar count to the native shell."""
     global _last_synced_visualizer_settings
     if not _tauri_overlay_enabled():
         return None
-    resolved_style, default_count = _configured_overlay_visualizer_settings(style)
-    resolved_count = max(16, min(128, int(bar_count))) if bar_count is not None else default_count
+    style, bar_count = _configured_overlay_visualizer_settings()
     response = _call_overlay_response(
         "overlayPrepare",
         {
             "mode": "initializing",
-            "visualizerStyle": resolved_style,
-            "visualizerBarCount": resolved_count,
+            "visualizerStyle": style,
+            "visualizerBarCount": bar_count,
         },
     )
     if response.get("success") is True:
-        _last_synced_visualizer_settings = (resolved_style, resolved_count)
+        _last_synced_visualizer_settings = (style, bar_count)
     return response
 
 

@@ -759,9 +759,8 @@ class _WebApiJobsRecoveryMixin:
         pipeline: Any,
         *,
         env_key: str,
-        default_seconds: float = 600.0,
     ) -> float:
-        configured = self._timeout_seconds(env_key, default_seconds)
+        configured = self._timeout_seconds(env_key, 600.0)
         # Keep an explicit operator/test timeout exact. Duration scaling is the
         # safe default when no override is supplied.
         raw_override = _wa().os.getenv(env_key, "").strip()

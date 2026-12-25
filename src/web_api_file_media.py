@@ -240,12 +240,10 @@ class _WebApiFileMediaMixin:
         route: FrozenTranscriptionRoute,
         *,
         recovery_attempt_id: str | None = None,
-        allow_unbound_recovery: bool | None = None,
     ) -> tuple[AttemptRecord, str, RecoveryBundle | None]:
         """Claim persisted evidence or create one fully frozen provider attempt."""
         owner = f"web-{_wa().os.getpid()}-{uuid4().hex}"
-        if allow_unbound_recovery is None:
-            allow_unbound_recovery = rec.id not in self._job_ids_by_transcript
+        allow_unbound_recovery = rec.id not in self._job_ids_by_transcript
         recovered = (
             self._transcript_artifacts.get_recovery_bundle(recovery_attempt_id)
             if recovery_attempt_id
