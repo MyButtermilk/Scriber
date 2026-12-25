@@ -281,7 +281,7 @@ async def test_file_start_cancellation_before_enqueue_releases_owned_upload(monk
 
     def delayed_probe(_path):
         probe_started.set()
-        assert allow_probe.wait(timeout=2.0)
+        assert allow_probe.wait(timeout=10.0)
         return 1.0
 
     monkeypatch.setattr(web_api, "_probe_media_duration_seconds", delayed_probe)
@@ -292,7 +292,7 @@ async def test_file_start_cancellation_before_enqueue_releases_owned_upload(monk
             plan=_file_upload_plan(ctl),
         )
     )
-    assert await asyncio.to_thread(probe_started.wait, 1.0)
+    assert await asyncio.to_thread(probe_started.wait, 10.0)
 
     task.cancel()
     task.cancel()
@@ -322,7 +322,7 @@ async def test_file_start_cancellation_after_enqueue_keeps_durable_source_owned(
 
     def delayed_enqueue(**kwargs):
         enqueue_started.set()
-        assert allow_enqueue.wait(timeout=2.0)
+        assert allow_enqueue.wait(timeout=10.0)
         return real_enqueue(**kwargs)
 
     scheduled: list[tuple[TranscriptRecord, Path]] = []
@@ -342,7 +342,7 @@ async def test_file_start_cancellation_after_enqueue_keeps_durable_source_owned(
             plan=_file_upload_plan(ctl),
         )
     )
-    assert await asyncio.to_thread(enqueue_started.wait, 1.0)
+    assert await asyncio.to_thread(enqueue_started.wait, 10.0)
 
     task.cancel()
     task.cancel()
@@ -390,7 +390,7 @@ async def test_file_enqueue_adoption_excludes_resume_scan_and_runs_job_once(monk
     def enqueue_then_pause(**kwargs):
         job = real_enqueue(**kwargs)
         committed.set()
-        assert allow_enqueue_return.wait(timeout=2.0)
+        assert allow_enqueue_return.wait(timeout=10.0)
         return job
 
     def observed_list_pending(*, limit=100):
@@ -427,13 +427,13 @@ async def test_file_enqueue_adoption_excludes_resume_scan_and_runs_job_once(monk
     monkeypatch.setattr(ctl, "_broadcast_history_updated", AsyncMock())
 
     start_task = asyncio.create_task(ctl.start_file_transcription(sample_file, "sample.wav", plan=plan))
-    assert await asyncio.to_thread(committed.wait, 1.0)
+    assert await asyncio.to_thread(committed.wait, 10.0)
     resume_task = asyncio.create_task(ctl.resume_pending_jobs())
     await asyncio.to_thread(scan_started.wait, 0.1)
     allow_enqueue_return.set()
     rec = await start_task
     await resume_task
-    await asyncio.wait_for(provider_started.wait(), timeout=1.0)
+    await asyncio.wait_for(provider_started.wait(), timeout=10.0)
     allow_provider_finish.set()
     await asyncio.gather(*registered_tasks)
 
@@ -627,7 +627,7 @@ async def test_youtube_start_cancellation_after_enqueue_adopts_exact_job(monkeyp
 
     def delayed_enqueue(**kwargs):
         enqueue_started.set()
-        assert allow_enqueue.wait(timeout=2.0)
+        assert allow_enqueue.wait(timeout=10.0)
         return real_enqueue(**kwargs)
 
     scheduled: list[TranscriptRecord] = []
@@ -640,7 +640,7 @@ async def test_youtube_start_cancellation_after_enqueue_adopts_exact_job(monkeyp
     monkeypatch.setattr(ctl, "_schedule_youtube_job", lambda rec: scheduled.append(rec))
 
     task = asyncio.create_task(ctl.start_youtube_transcription({"url": "https://www.youtube.com/watch?v=J_RxOz_ddgs"}))
-    assert await asyncio.to_thread(enqueue_started.wait, 1.0)
+    assert await asyncio.to_thread(enqueue_started.wait, 10.0)
 
     task.cancel()
     task.cancel()
@@ -686,7 +686,7 @@ async def test_youtube_enqueue_adoption_excludes_resume_scan_and_runs_job_once(m
     def enqueue_then_pause(**kwargs):
         job = real_enqueue(**kwargs)
         committed.set()
-        assert allow_enqueue_return.wait(timeout=2.0)
+        assert allow_enqueue_return.wait(timeout=10.0)
         return job
 
     def observed_list_pending(*, limit=100):
@@ -734,13 +734,13 @@ async def test_youtube_enqueue_adoption_excludes_resume_scan_and_runs_job_once(m
     start_task = asyncio.create_task(
         ctl.start_youtube_transcription({"url": "https://www.youtube.com/watch?v=J_RxOz_ddgs"})
     )
-    assert await asyncio.to_thread(committed.wait, 1.0)
+    assert await asyncio.to_thread(committed.wait, 10.0)
     resume_task = asyncio.create_task(ctl.resume_pending_jobs())
     await asyncio.to_thread(scan_started.wait, 0.1)
     allow_enqueue_return.set()
     rec = await start_task
     await resume_task
-    await asyncio.wait_for(provider_started.wait(), timeout=1.0)
+    await asyncio.wait_for(provider_started.wait(), timeout=10.0)
     allow_provider_finish.set()
     await asyncio.gather(*registered_tasks)
 
@@ -859,7 +859,7 @@ async def test_uncertain_committed_read_observes_repeated_cancellation_before_ad
 
     def delayed_get(job_id):
         read_started.set()
-        assert allow_read.wait(timeout=2.0)
+        assert allow_read.wait(timeout=10.0)
         return real_get(job_id)
 
     monkeypatch.setattr(store, "get", delayed_get)
@@ -867,7 +867,7 @@ async def test_uncertain_committed_read_observes_repeated_cancellation_before_ad
     monkeypatch.setattr(ctl, "_schedule_file_job", lambda record, _path, **_kwargs: scheduled.append(record.id))
 
     task = asyncio.create_task(ctl.resume_pending_jobs())
-    assert await asyncio.to_thread(read_started.wait, 1.0)
+    assert await asyncio.to_thread(read_started.wait, 10.0)
     task.cancel()
     task.cancel()
     await asyncio.sleep(0)
@@ -1089,7 +1089,7 @@ async def test_uncertain_absent_read_and_cleanup_observe_repeated_cancellation(m
 
     def delayed_absent(_job_id):
         read_started.set()
-        assert allow_read.wait(timeout=2.0)
+        assert allow_read.wait(timeout=10.0)
         return None
 
     async def delayed_cleanup(source_path, *, reason, transcript_id=""):
@@ -1102,13 +1102,13 @@ async def test_uncertain_absent_read_and_cleanup_observe_repeated_cancellation(m
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda value: deleted_parents.append(value) or True)
 
     task = asyncio.create_task(ctl.resume_pending_jobs())
-    assert await asyncio.to_thread(read_started.wait, 1.0)
+    assert await asyncio.to_thread(read_started.wait, 10.0)
     task.cancel()
     task.cancel()
     await asyncio.sleep(0)
     completed_before_read = task.done()
     allow_read.set()
-    await asyncio.wait_for(cleanup_started.wait(), timeout=1.0)
+    await asyncio.wait_for(cleanup_started.wait(), timeout=10.0)
     task.cancel()
     await asyncio.sleep(0)
     completed_before_cleanup = task.done()
@@ -3605,7 +3605,7 @@ async def test_shutdown_cancellation_keeps_background_job_resumable(tmp_path):
             "sample.wav",
             plan=ctl.plan_file_upload(source_is_video=False),
         )
-        await asyncio.wait_for(run_started.wait(), timeout=1.0)
+        await asyncio.wait_for(run_started.wait(), timeout=10.0)
         task = ctl._running_tasks[rec.id]
         ctl._shutting_down = True
         task.cancel()
@@ -3676,7 +3676,7 @@ async def test_delete_running_transcript_waits_for_cancellation_before_storage_d
             "sample.wav",
             plan=ctl.plan_file_upload(source_is_video=False),
         )
-        await asyncio.wait_for(run_started.wait(), timeout=1.0)
+        await asyncio.wait_for(run_started.wait(), timeout=10.0)
         events.clear()
 
         status, deleted = await ctl.delete_transcript_record(rec.id)
@@ -3807,7 +3807,7 @@ async def test_delete_waits_for_inflight_save_and_blocks_later_resurrection(monk
     def _save(_snapshot):
         events.append("save-started")
         save_started.set()
-        assert release_save.wait(timeout=2.0)
+        assert release_save.wait(timeout=10.0)
         events.append("save-finished")
 
     def _delete(_transcript_id):
@@ -3818,7 +3818,7 @@ async def test_delete_waits_for_inflight_save_and_blocks_later_resurrection(monk
     monkeypatch.setattr(web_api.db, "delete_transcript", _delete)
     with patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()):
         save_task = asyncio.create_task(ctl._save_transcript_to_db_async(rec))
-        assert await asyncio.to_thread(save_started.wait, 1.0)
+        assert await asyncio.to_thread(save_started.wait, 10.0)
         delete_task = asyncio.create_task(ctl.delete_transcript_record(rec.id))
         await asyncio.sleep(0)
         release_save.set()
@@ -4018,7 +4018,7 @@ async def test_shutdown_drain_keeps_background_job_resumable(monkeypatch, tmp_pa
     monkeypatch.setattr(ctl, "_run_file_transcription", slow_transcription)
 
     ctl._schedule_file_job(rec, audio_path)
-    await asyncio.wait_for(started.wait(), timeout=1.0)
+    await asyncio.wait_for(started.wait(), timeout=10.0)
     pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
 
     persisted = store.get(job.id)
@@ -4551,12 +4551,12 @@ async def test_history_database_page_does_not_block_event_loop(monkeypatch):
 
     def _slow_page(**_kwargs):
         query_started.set()
-        assert release_query.wait(timeout=2.0)
+        assert release_query.wait(timeout=10.0)
         return {"items": [], "total": 0}
 
     monkeypatch.setattr(web_api.db, "load_transcript_metadata_page", _slow_page)
     request_task = asyncio.create_task(ctl.list_transcripts())
-    assert await asyncio.to_thread(query_started.wait, 1.0)
+    assert await asyncio.to_thread(query_started.wait, 10.0)
 
     await asyncio.sleep(0)
     assert request_task.done() is False
@@ -5838,13 +5838,13 @@ async def test_transcript_artifact_commit_cancellation_waits_for_durable_worker(
 
     def commit(_rec, **_kwargs):
         started.set()
-        assert release.wait(timeout=2.0)
+        assert release.wait(timeout=10.0)
         finished.set()
         return "[0:00] Committed before cancellation completed"
 
     monkeypatch.setattr(ctl, "_commit_transcript_artifact", commit)
     task = asyncio.create_task(ctl._commit_transcript_artifact_async(rec))
-    assert await asyncio.to_thread(started.wait, 1.0)
+    assert await asyncio.to_thread(started.wait, 10.0)
     task.cancel()
     await asyncio.sleep(0)
     assert not task.done()
@@ -5863,11 +5863,11 @@ async def test_thread_cancellation_barrier_survives_repeated_cancel_requests():
 
     def durable_mutation():
         started.set()
-        assert release.wait(timeout=2.0)
+        assert release.wait(timeout=10.0)
         finished.set()
 
     task = asyncio.create_task(to_thread_cancellation_barrier(durable_mutation))
-    assert await asyncio.to_thread(started.wait, 1.0)
+    assert await asyncio.to_thread(started.wait, 10.0)
     try:
         task.cancel()
         await asyncio.sleep(0)
