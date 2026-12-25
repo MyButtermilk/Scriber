@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -446,45 +445,41 @@ def test_meeting_speech_smoke_owns_and_cleans_only_its_process_tree() -> None:
     assert success_output > main_finally
 
 
-def test_powershell_preparation_failure_retains_debug_data_but_removes_pcm(
-    tmp_path: Path,
-) -> None:
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
-        pytest.skip("PowerShell 7 is required for the Windows Meeting harness")
+@pytest.fixture(scope="module")
+def injected_failures(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Path, ScriptResult]]:
+    root = tmp_path_factory.mktemp("meeting-failures")
+    logs = {"PREPARATION": "vite.stderr.log", "CLEANUP": "tauri.stderr.log"}
+    cases = []
+    for name, log in logs.items():
+        artifact_dir = root / name
+        (artifact_dir / "runtime-data").mkdir(parents=True)
+        (artifact_dir / "runtime-data/probe.txt").write_text("synthetic-local-state", encoding="utf-8")
+        (artifact_dir / log).write_text("synthetic-log", encoding="utf-8")
+        (artifact_dir / "meeting-mic.pcm").write_bytes(b"synthetic-pcm")
+        cases.append(
+            ScriptCase(
+                REPO_ROOT / "scripts" / "smoke_meeting_tts_puppeteer.ps1",
+                {"ArtifactDir": str(artifact_dir)},
+                {f"SCRIBER_MEETING_E2E_TEST_{name}_FAILURE": "1"},
+            )
+        )
+    results = run_script_cases(root, cases, shell="pwsh")
+    return {name: (root / name, result) for name, result in zip(logs, results, strict=True)}
 
-    artifact_dir = tmp_path / "meeting-failure"
-    runtime_dir = artifact_dir / "runtime-data"
-    runtime_dir.mkdir(parents=True)
-    (runtime_dir / "probe.txt").write_text("synthetic-local-state", encoding="utf-8")
-    (artifact_dir / "vite.stderr.log").write_text("synthetic-log", encoding="utf-8")
-    (artifact_dir / "meeting-mic.pcm").write_bytes(b"synthetic-pcm")
-    env = os.environ.copy()
-    env["SCRIBER_MEETING_E2E_TEST_PREPARATION_FAILURE"] = "1"
 
-    completed = subprocess.run(
-        [
-            pwsh,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(REPO_ROOT / "scripts" / "smoke_meeting_tts_puppeteer.ps1"),
-            "-ArtifactDir",
-            str(artifact_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode != 0
-    assert '"ok":true' not in completed.stdout.replace(" ", "").lower()
+def _failure_report(run: tuple[Path, ScriptResult]) -> dict:
+    artifact_dir, result = run
+    assert result.failed
+    assert '"ok":true' not in result.output.replace(" ", "").lower()
     report = json.loads((artifact_dir / "failure-debug.json").read_text(encoding="utf-8"))
     assert report["ok"] is False
+    return report
+
+
+def test_powershell_preparation_failure_retains_debug_data_but_removes_pcm(injected_failures) -> None:
+    artifact_dir, _result = injected_failures["PREPARATION"]
+    runtime_dir = artifact_dir / "runtime-data"
+    report = _failure_report(injected_failures["PREPARATION"])
     assert report["failureLayer"] == "orchestrator"
     assert report["failurePhase"] == "prepare-harness"
     assert report["errorCode"] == "meeting_e2e_prepare_harness_failed"
@@ -517,45 +512,10 @@ def test_powershell_preparation_failure_retains_debug_data_but_removes_pcm(
     assert not (artifact_dir / "meeting-mic.pcm").exists()
 
 
-def test_powershell_cleanup_failure_cannot_emit_success(
-    tmp_path: Path,
-) -> None:
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
-        pytest.skip("PowerShell 7 is required for the Windows Meeting harness")
-
-    artifact_dir = tmp_path / "meeting-cleanup-failure"
+def test_powershell_cleanup_failure_cannot_emit_success(injected_failures) -> None:
+    artifact_dir, _result = injected_failures["CLEANUP"]
     runtime_dir = artifact_dir / "runtime-data"
-    runtime_dir.mkdir(parents=True)
-    (runtime_dir / "probe.txt").write_text("synthetic-local-state", encoding="utf-8")
-    (artifact_dir / "tauri.stderr.log").write_text("synthetic-log", encoding="utf-8")
-    (artifact_dir / "meeting-mic.pcm").write_bytes(b"synthetic-pcm")
-    env = os.environ.copy()
-    env["SCRIBER_MEETING_E2E_TEST_CLEANUP_FAILURE"] = "1"
-
-    completed = subprocess.run(
-        [
-            pwsh,
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(REPO_ROOT / "scripts" / "smoke_meeting_tts_puppeteer.ps1"),
-            "-ArtifactDir",
-            str(artifact_dir),
-        ],
-        cwd=REPO_ROOT,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode != 0
-    assert '"ok":true' not in completed.stdout.replace(" ", "").lower()
-    report = json.loads((artifact_dir / "failure-debug.json").read_text(encoding="utf-8"))
-    assert report["ok"] is False
+    report = _failure_report(injected_failures["CLEANUP"])
     assert report["failureLayer"] == "orchestrator"
     assert report["failurePhase"] == "verify-owned-process-cleanup"
     assert report["errorCode"] == "meeting_e2e_verify_owned_process_cleanup_failed"

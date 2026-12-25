@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from script_cases import ScriptCase, ScriptResult, run_script_cases
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AUTHENTICODE_SCRIPT = REPO_ROOT / "scripts" / "validate_windows_authenticode.ps1"
@@ -42,9 +43,9 @@ def run_powershell(*args: str, env: dict[str, str] | None = None) -> subprocess.
     )
 
 
-def test_release_powershell_scripts_parse() -> None:
-    result = run_powershell("-NoProfile", "-NonInteractive", "-File", "tests/fixtures/check_release_syntax.ps1")
-    assert result.returncode == 0, result.stderr
+def test_release_powershell_scripts_parse(gates) -> None:
+    result = gates["syntax"]
+    assert not result.failed, result.output
 
 
 def test_release_cache_restore_treats_missing_artifact_as_cache_miss(tmp_path: Path) -> None:
@@ -236,36 +237,15 @@ def test_ffmpeg_cache_publisher_never_clobbers_the_immutable_locked_asset() -> N
 
 
 @pytest.mark.parametrize(
-    ("script", "extra_args", "expected"),
+    ("case", "expected"),
     [
-        (
-            PUBLISH_RELEASE_CACHE_SCRIPT,
-            ["-SourcePath", "missing-cache-source", "-Title", "Invalid"],
-            "Refusing cache publication for non-cache release tag",
-        ),
-        (
-            PUBLISH_FFMPEG_PROFILE_SCRIPT,
-            ["-BuildRoot", "missing-ffmpeg-cache"],
-            "Refusing FFmpeg cache publication for non-cache release tag",
-        ),
+        ("release-cache-app-tag", "Refusing cache publication for non-cache release tag"),
+        ("ffmpeg-app-tag", "Refusing FFmpeg cache publication for non-cache release tag"),
     ],
 )
-def test_cache_publishers_refuse_public_app_release_tags(script: Path, extra_args: list[str], expected: str) -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-File",
-        str(script),
-        "-Repo",
-        "MyButtermilk/Scriber",
-        "-Tag",
-        "v0.5.13",
-        "-AssetName",
-        "must-never-upload.zip",
-        *extra_args,
-    )
-
-    assert result.returncode != 0
-    assert expected in (result.stdout + result.stderr)
+def test_cache_publishers_refuse_public_app_release_tags(gates, case: str, expected: str) -> None:
+    assert gates[case].failed
+    assert expected in gates[case].output
 
 
 def test_authenticode_gate_rejects_unsigned_artifact(tmp_path: Path) -> None:
@@ -345,6 +325,65 @@ def test_release_workflow_exposes_authenticode_gate_switches() -> None:
     assert "-RequireAuthenticodeTimestamp" in workflow
 
 
+SIGNED_AUTHENTICODE = {
+    "SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE": "1",
+    "SCRIBER_AUTHENTICODE_PUBLISHER": "Trusted Publisher",
+    "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP": "1",
+    "SCRIBER_AUTHENTICODE_TIMESTAMP_URL": "https://timestamp.example.test",
+    "SCRIBER_WINDOWS_CERTIFICATE_BASE64": "BASE64_PFX_MUST_NOT_BE_LOGGED",
+    "SCRIBER_WINDOWS_CERTIFICATE_PASSWORD": "PFX_PASSWORD_MUST_NOT_BE_LOGGED",
+}
+SIGNED_UPDATER = {
+    "SCRIBER_TAURI_UPDATER_PUBLIC_KEY": "PUBLIC_KEY_MUST_NOT_BE_LOGGED",
+    "TAURI_SIGNING_PRIVATE_KEY": "PRIVATE_KEY_MUST_NOT_BE_LOGGED",
+}
+# Each entry: configuration, whether the release is accepted, expected message.
+PREFLIGHTS: dict[str, tuple[dict[str, str], bool, str]] = {
+    "fully-signed": (
+        {
+            **SIGNED_UPDATER,
+            **SIGNED_AUTHENTICODE,
+            "SCRIBER_TAURI_UPDATER_ENDPOINT": (
+                "https://github.com/MyButtermilk/Scriber/releases/latest/download/latest.json"
+            ),
+        },
+        True,
+        "Tag release preflight passed: updater signing, Authenticode signing",
+    ),
+    "updater-signed-only": (SIGNED_UPDATER, True, "Authenticode is not enabled"),
+    "missing-updater-signing": (
+        SIGNED_AUTHENTICODE,
+        False,
+        "Official releases require SCRIBER_TAURI_UPDATER_PUBLIC_KEY",
+    ),
+    "unsigned-override": (
+        {"SCRIBER_ALLOW_UNSIGNED_TAG_RELEASE": "1"},
+        False,
+        "Official releases require SCRIBER_TAURI_UPDATER_PUBLIC_KEY",
+    ),
+    "incomplete-authenticode": (
+        {**SIGNED_UPDATER, "SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE": "1"},
+        False,
+        "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP=1",
+    ),
+    "plain-http-endpoint": (
+        {**SIGNED_UPDATER, **SIGNED_AUTHENTICODE, "SCRIBER_TAURI_UPDATER_ENDPOINT": "http://example.test/latest.json"},
+        False,
+        "must be an absolute HTTPS URL",
+    ),
+    "timestamp-without-signature": (
+        {**SIGNED_UPDATER, "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP": "1"},
+        False,
+        "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP=1 requires",
+    ),
+    "publisher-without-signature": (
+        {**SIGNED_UPDATER, "SCRIBER_AUTHENTICODE_PUBLISHER": "Unused Publisher"},
+        False,
+        "SCRIBER_AUTHENTICODE_PUBLISHER is only valid",
+    ),
+}
+
+
 def tag_release_preflight_env(**overrides: str) -> dict[str, str]:
     values = {
         "SCRIBER_TAURI_UPDATER_PUBLIC_KEY": "",
@@ -363,163 +402,29 @@ def tag_release_preflight_env(**overrides: str) -> dict[str, str]:
     return values
 
 
-def test_tag_release_preflight_accepts_signed_updater_without_logging_keys() -> None:
-    public_key = "PUBLIC_KEY_MUST_NOT_BE_LOGGED"
-    private_key = "PRIVATE_KEY_MUST_NOT_BE_LOGGED"
-    certificate = "BASE64_PFX_MUST_NOT_BE_LOGGED"
-    certificate_password = "PFX_PASSWORD_MUST_NOT_BE_LOGGED"
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(
-            SCRIBER_TAURI_UPDATER_PUBLIC_KEY=public_key,
-            TAURI_SIGNING_PRIVATE_KEY=private_key,
-            SCRIBER_TAURI_UPDATER_ENDPOINT=(
-                "https://github.com/MyButtermilk/Scriber/releases/latest/download/latest.json"
-            ),
-            SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE="1",
-            SCRIBER_AUTHENTICODE_PUBLISHER="Trusted Publisher",
-            SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP="1",
-            SCRIBER_AUTHENTICODE_TIMESTAMP_URL="https://timestamp.example.test",
-            SCRIBER_WINDOWS_CERTIFICATE_BASE64=certificate,
-            SCRIBER_WINDOWS_CERTIFICATE_PASSWORD=certificate_password,
+@pytest.fixture(scope="module")
+def gates(tmp_path_factory: pytest.TempPathFactory) -> dict[str, ScriptResult]:
+    refused = {"Repo": "MyButtermilk/Scriber", "Tag": "v0.5.13", "AssetName": "must-never-upload.zip"}
+    cases = {
+        "syntax": ScriptCase(REPO_ROOT / "tests/fixtures/check_release_syntax.ps1"),
+        "release-cache-app-tag": ScriptCase(
+            PUBLISH_RELEASE_CACHE_SCRIPT, {**refused, "SourcePath": "missing-cache-source", "Title": "Invalid"}
         ),
-    )
-
-    combined_output = result.stdout + result.stderr
-    assert result.returncode == 0, combined_output
-    assert "Tag release preflight passed" in result.stdout
-    assert public_key not in combined_output
-    assert private_key not in combined_output
-    assert certificate not in combined_output
-    assert certificate_password not in combined_output
-
-
-def test_tag_release_preflight_rejects_missing_updater_signing() -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(
-            SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE="1",
-            SCRIBER_AUTHENTICODE_PUBLISHER="Trusted Publisher",
-            SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP="1",
-            SCRIBER_AUTHENTICODE_TIMESTAMP_URL="https://timestamp.example.test",
-            SCRIBER_WINDOWS_CERTIFICATE_BASE64="BASE64_PFX",
-            SCRIBER_WINDOWS_CERTIFICATE_PASSWORD="PFX_PASSWORD",
-        ),
-    )
-
-    assert result.returncode == 1
-    assert "Official releases require SCRIBER_TAURI_UPDATER_PUBLIC_KEY" in result.stderr
-
-
-def test_tag_release_preflight_rejects_unsigned_override() -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(SCRIBER_ALLOW_UNSIGNED_TAG_RELEASE="1"),
-    )
-
-    assert result.returncode == 1
-    assert "Official releases require SCRIBER_TAURI_UPDATER_PUBLIC_KEY" in result.stderr
-
-
-def test_tag_release_preflight_accepts_updater_signed_release_without_authenticode() -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(
-            SCRIBER_TAURI_UPDATER_PUBLIC_KEY="PUBLIC_KEY",
-            TAURI_SIGNING_PRIVATE_KEY="PRIVATE_KEY",
-        ),
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "updater signing and HTTPS publication are configured" in result.stdout
-    assert "Authenticode is not enabled" in result.stdout
-
-
-def test_tag_release_preflight_requires_complete_authenticode_configuration_when_enabled() -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(
-            SCRIBER_TAURI_UPDATER_PUBLIC_KEY="PUBLIC_KEY",
-            TAURI_SIGNING_PRIVATE_KEY="PRIVATE_KEY",
-            SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE="1",
-        ),
-    )
-
-    assert result.returncode == 1
-    assert "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP=1" in result.stderr
-
-
-def test_tag_release_preflight_rejects_non_https_updater_endpoint() -> None:
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(
-            SCRIBER_TAURI_UPDATER_PUBLIC_KEY="PUBLIC_KEY",
-            TAURI_SIGNING_PRIVATE_KEY="PRIVATE_KEY",
-            SCRIBER_TAURI_UPDATER_ENDPOINT="http://example.test/latest.json",
-            SCRIBER_REQUIRE_AUTHENTICODE_SIGNATURE="1",
-            SCRIBER_AUTHENTICODE_PUBLISHER="Trusted Publisher",
-            SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP="1",
-            SCRIBER_AUTHENTICODE_TIMESTAMP_URL="https://timestamp.example.test",
-            SCRIBER_WINDOWS_CERTIFICATE_BASE64="BASE64_PFX",
-            SCRIBER_WINDOWS_CERTIFICATE_PASSWORD="PFX_PASSWORD",
-        ),
-    )
-
-    assert result.returncode == 1
-    assert "must be an absolute HTTPS URL" in result.stderr
-
-
-@pytest.mark.parametrize(
-    ("overrides", "expected_error"),
-    [
-        (
-            {"SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP": "1"},
-            "SCRIBER_REQUIRE_AUTHENTICODE_TIMESTAMP=1 requires",
-        ),
-        (
-            {"SCRIBER_AUTHENTICODE_PUBLISHER": "Unused Publisher"},
-            "SCRIBER_AUTHENTICODE_PUBLISHER is only valid",
-        ),
-    ],
-)
-def test_tag_release_preflight_rejects_inconsistent_policy(overrides: dict[str, str], expected_error: str) -> None:
-    policy = {
-        "SCRIBER_TAURI_UPDATER_PUBLIC_KEY": "PUBLIC_KEY",
-        "TAURI_SIGNING_PRIVATE_KEY": "PRIVATE_KEY",
+        "ffmpeg-app-tag": ScriptCase(PUBLISH_FFMPEG_PROFILE_SCRIPT, {**refused, "BuildRoot": "missing-ffmpeg-cache"}),
     }
-    policy.update(overrides)
-    result = run_powershell(
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(TAG_RELEASE_PREFLIGHT_SCRIPT),
-        env=tag_release_preflight_env(**policy),
-    )
+    for name, (configuration, _accepted, _message) in PREFLIGHTS.items():
+        cases[name] = ScriptCase(TAG_RELEASE_PREFLIGHT_SCRIPT, environment=tag_release_preflight_env(**configuration))
+    results = run_script_cases(tmp_path_factory.mktemp("release-gates"), list(cases.values()))
+    return dict(zip(cases, results, strict=True))
 
-    assert result.returncode == 1
-    assert expected_error in result.stderr
+
+@pytest.mark.parametrize("case", PREFLIGHTS)
+def test_tag_release_preflight_decides_without_logging_secrets(gates, case: str) -> None:
+    configuration, accepted, message = PREFLIGHTS[case]
+    result = gates[case]
+
+    assert result.failed is not accepted, result.output
+    assert message in " ".join(result.output.split())
+    for value in configuration.values():
+        if value.endswith("MUST_NOT_BE_LOGGED"):
+            assert value not in result.output
