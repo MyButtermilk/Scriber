@@ -149,6 +149,8 @@ async def test_hotkey_toggle_burst_stress_end_to_end(monkeypatch, tmp_path):
         # The burst may leave a start queued behind a running stop. The app's own
         # stop command drops it.
         assert (await ctl.stop_live_mic()).status == 200
+        # An earlier stop from the burst may still be saving its transcript.
+        await asyncio.wait_for(asyncio.gather(*ctl._live_mic_finalizer_tasks), 5.0)
         await asyncio.sleep(0.05)
 
     _assert_controller_clean(ctl)
