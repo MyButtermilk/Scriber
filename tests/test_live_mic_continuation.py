@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from unittest.mock import AsyncMock, MagicMock
@@ -680,6 +681,40 @@ async def test_failed_stop_retries_exact_native_owner_without_republishing_trans
     assert ctl._persistent_audio_claim.owner_id == second_record.id
     assert await ctl._emergency_stop_pipeline(session_id=first_record.id) is False
     assert ctl._persistent_audio_claim.owner_id == second_record.id
+
+
+@pytest.mark.asyncio
+async def test_second_stop_during_admission_release_is_not_a_failed_cleanup(continuation, monkeypatch):
+    ctl = continuation.controller
+    first, _first_record = await continuation.start("Erster Gedanke.")
+    store = web_api._audio_admission_owner(ctl).store
+    original_release = store.release
+    release_started = threading.Event()
+    release_gate = threading.Event()
+
+    def slow_release(claim):
+        release_started.set()
+        assert release_gate.wait(15.0)
+        return original_release(claim)
+
+    monkeypatch.setattr(store, "release", slow_release)
+    # Without an early capture receipt the finalizer itself releases admission.
+    first.callbacks["on_capture_stopped"] = AsyncMock()
+    first.provider_gate.set()
+    first_stop = continuation.stop()
+    try:
+        assert await asyncio.to_thread(release_started.wait, 5.0)
+        assert ctl._pending_live_mic_native_cleanup is not None
+        # The running stop still owns this cleanup. It has not failed.
+        second_stop = await asyncio.wait_for(ctl.stop_live_mic(), 5.0)
+    finally:
+        release_gate.set()
+    await asyncio.wait_for(first_stop, 5.0)
+
+    assert second_stop.status == 200
+    assert ctl._persistent_audio_claim is None
+    assert ctl.get_state()["nativeCleanupPending"] is False
+    assert continuation.injected == ["Erster Gedanke."]
 
 
 @pytest.mark.asyncio
@@ -1529,8 +1564,6 @@ async def test_hotkey_pressed_during_an_emergency_stop_records_or_is_dropped(con
 
 @pytest.mark.asyncio
 async def test_emergency_stop_orders_real_injector_drain_before_successor_and_shutdown(continuation, monkeypatch):
-    import threading
-
     from pipecat.frames.frames import TranscriptionFrame
 
     from src.injector import TextInjector

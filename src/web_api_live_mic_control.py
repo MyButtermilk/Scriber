@@ -700,7 +700,9 @@ class _WebApiLiveMicControlMixin:
     ) -> ProviderUserError | None:
         if expected_session_id is not None and expected_session_id != self._session_id:
             return None
-        if self._pending_live_mic_native_cleanup is not None:
+        # A stop that is still releasing its capture also holds this marker.
+        # Only cleanup that no stop owns any more has failed and needs a retry.
+        if self._pending_live_mic_native_cleanup is not None and self._live_mic_stop_owner is None:
             if await self._retry_live_mic_native_cleanup():
                 return None
             claim = _wa()._audio_admission_owner(self).current
