@@ -4029,42 +4029,6 @@ async def test_shutdown_drain_keeps_background_job_resumable(monkeypatch, tmp_pa
     assert rec.id not in ctl._running_tasks
 
 
-@pytest.mark.asyncio
-async def test_shutdown_drain_waits_for_scheduled_transcript_write(monkeypatch):
-    ctl = ScriberWebController(asyncio.get_running_loop())
-    rec = TranscriptRecord(
-        id="shutdown-persist",
-        title="Persist before exit",
-        date="Today",
-        duration="00:01",
-        status="completed",
-        type="mic",
-        language="de",
-        content="Last transcript",
-    )
-    write_started = threading.Event()
-    release_write = threading.Event()
-    saved_ids: list[str] = []
-
-    def _save(snapshot):
-        write_started.set()
-        assert release_write.wait(timeout=2.0)
-        saved_ids.append(snapshot["id"])
-
-    monkeypatch.setattr(web_api.db, "save_transcript", _save)
-    ctl._schedule_transcript_save(rec)
-    assert await asyncio.to_thread(write_started.wait, 1.0)
-
-    drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0))
-    await asyncio.sleep(0)
-    assert drain_task.done() is False
-    release_write.set()
-
-    assert await drain_task == 0
-    assert saved_ids == [rec.id]
-    assert not ctl._transcript_persist_tasks
-
-
 def test_deleted_transcript_tombstones_are_bounded():
     ctl = ScriberWebController(asyncio.new_event_loop())
     try:

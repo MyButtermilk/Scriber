@@ -111,7 +111,7 @@ def test_microphone_watchdog_restarts_inactive_direct_stream():
     assert stream.active is True
     assert mic.diagnostic_snapshot()["streamActive"] is True
 
-    mic.force_stop_from_external_error(reason="test_cleanup")
+    mic._release_active_stream()
 
 
 @pytest.mark.skipif(not microphone.HAS_SOUNDDEVICE, reason="sounddevice unavailable")
@@ -130,7 +130,7 @@ def test_microphone_watchdog_restarts_stale_direct_stream(monkeypatch):
     assert stream.start_calls == 1
     assert stream.active is True
 
-    mic.force_stop_from_external_error(reason="test_cleanup")
+    mic._release_active_stream()
 
 
 @pytest.mark.skipif(not microphone.HAS_SOUNDDEVICE, reason="sounddevice unavailable")
@@ -150,7 +150,7 @@ def test_microphone_watchdog_restarts_direct_stream_when_callbacks_never_arrive(
     assert stream.start_calls == 1
     assert stream.active is True
 
-    mic.force_stop_from_external_error(reason="test_cleanup")
+    mic._release_active_stream()
 
 
 @pytest.mark.skipif(not microphone.HAS_SOUNDDEVICE, reason="sounddevice unavailable")
@@ -184,7 +184,7 @@ def test_microphone_watchdog_reports_stale_stream_when_restart_is_throttled(monk
     assert snapshot["lastHealthRestartThrottledReason"] == "test:staleCallbacks"
     assert snapshot["lastHealthRestartThrottleRemainingSeconds"] == pytest.approx(14.0)
 
-    mic.force_stop_from_external_error(reason="test_cleanup")
+    mic._release_active_stream()
 
 
 @pytest.mark.skipif(not microphone.HAS_SOUNDDEVICE, reason="sounddevice unavailable")
@@ -277,44 +277,42 @@ def test_microphone_watchdog_opens_rust_fallback_circuit_for_next_session(monkey
                 "midSessionFailureReason": self.mid_session_failure_reason,
             }
 
-    microphone._reset_rust_audio_fallback_circuit()
+    monkeypatch.setattr(microphone, "_RUST_AUDIO_FALLBACK_UNTIL", 0.0)
+    monkeypatch.setattr(microphone, "_RUST_AUDIO_FALLBACK_REASON", "")
     monkeypatch.setenv("SCRIBER_RUST_AUDIO_FAILURE_COOLDOWN_SEC", "30")
     monkeypatch.setenv("SCRIBER_AUDIO_ENGINE", "rust-wasapi")
     monkeypatch.setattr(microphone.time, "monotonic", lambda: 100.0)
 
-    try:
-        mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
-        source = _FakeRustFrameSource()
-        mic._frame_source = source
-        mic.stream = source.stream
-        mic._audio_engine = source.engine
-        mic._frame_source_name = source.name
-        mic._running = True
+    mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
+    source = _FakeRustFrameSource()
+    mic._frame_source = source
+    mic.stream = source.stream
+    mic._audio_engine = source.engine
+    mic._frame_source_name = source.name
+    mic._running = True
 
-        assert (
-            mic.ensure_stream_health(
-                reason="watchdog",
-                max_callback_gap_seconds=10.0,
-                min_restart_interval_seconds=0.0,
-            )
-            is True
+    assert (
+        mic.ensure_stream_health(
+            reason="watchdog",
+            max_callback_gap_seconds=10.0,
+            min_restart_interval_seconds=0.0,
         )
+        is True
+    )
 
-        snapshot = mic.diagnostic_snapshot()
-        assert source.stop_calls == [False]
-        assert source.start_calls == 1
-        assert snapshot["lastRustAudioMidSessionFailureReason"] == "pipeClosed"
-        assert snapshot["engineFallbackReason"] == "rustWasapiMidSessionFailure:pipeClosed"
-        assert snapshot["rustAudioFallbackCircuitOpen"] is True
-        assert snapshot["rustAudioFallbackCircuitReason"] == "pipeClosed"
-        assert snapshot["rustAudioFallbackCircuitRemainingSeconds"] == pytest.approx(30.0)
+    snapshot = mic.diagnostic_snapshot()
+    assert source.stop_calls == [False]
+    assert source.start_calls == 1
+    assert snapshot["lastRustAudioMidSessionFailureReason"] == "pipeClosed"
+    assert snapshot["engineFallbackReason"] == "rustWasapiMidSessionFailure:pipeClosed"
+    assert snapshot["rustAudioFallbackCircuitOpen"] is True
+    assert snapshot["rustAudioFallbackCircuitReason"] == "pipeClosed"
+    assert snapshot["rustAudioFallbackCircuitRemainingSeconds"] == pytest.approx(30.0)
 
-        next_mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
-        with pytest.raises(RuntimeError, match="fallback circuit is open"):
-            next_mic._create_frame_source()
-        assert next_mic._audio_engine_fallback_reason == "rustCircuitOpen:pipeClosed"
-    finally:
-        microphone._reset_rust_audio_fallback_circuit()
+    next_mic = microphone.MicrophoneInput(sample_rate=16000, channels=1, block_size=512)
+    with pytest.raises(RuntimeError, match="fallback circuit is open"):
+        next_mic._create_frame_source()
+    assert next_mic._audio_engine_fallback_reason == "rustCircuitOpen:pipeClosed"
 
 
 @pytest.mark.skipif(not microphone.HAS_SOUNDDEVICE, reason="sounddevice unavailable")

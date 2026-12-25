@@ -1,6 +1,6 @@
 import numpy as np
 
-from src.microphone import _determine_capture_channels, _select_best_mono_channel
+from src.microphone import _select_best_mono_channel
 
 
 def test_select_best_mono_channel_prefers_stronger_channel() -> None:
@@ -45,14 +45,6 @@ def test_select_best_mono_channel_noop_for_single_channel() -> None:
     assert chosen == 0
     assert mono.shape == (3, 1)
     assert np.array_equal(mono, indata)
-
-
-def test_determine_capture_channels_uses_up_to_eight_channels_for_mono() -> None:
-    assert _determine_capture_channels(1, 1) == 1
-    assert _determine_capture_channels(1, 2) == 2
-    assert _determine_capture_channels(1, 4) == 4
-    assert _determine_capture_channels(1, 8) == 8
-    assert _determine_capture_channels(1, 12) == 8
 
 
 def test_select_best_mono_channel_handles_four_channel_arrays() -> None:

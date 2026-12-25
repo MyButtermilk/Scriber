@@ -74,24 +74,17 @@ def _live_service(max_buffer_secs: int = 300):
     )
 
 
-def test_onnx_services_initialize_complete_pipecat_1_5_settings(monkeypatch):
+def test_onnx_service_initializes_complete_pipecat_1_5_settings(monkeypatch):
     monkeypatch.setattr(onnx_local_service, "is_onnx_available", lambda: True)
 
-    segmented = onnx_local_service.OnnxLocalSTTService(
-        model_name="test-model",
-        language="auto",
-    )
     buffered = onnx_local_service.OnnxLocalBufferedSTTService(
         model_name="test-model",
         language="de",
     )
 
-    assert segmented._settings.model == "test-model"
-    assert segmented._settings.language is None
     assert buffered._settings.model == "test-model"
     assert buffered._settings.language == "de"
     assert buffered._ttfs_p99_latency == DEFAULT_TTFS_P99
-    assert segmented._ttfs_p99_latency == DEFAULT_TTFS_P99
     custom = onnx_local_service.OnnxLocalBufferedSTTService(model_name="test-model", ttfs_p99_latency=0.4)
     assert custom.service_metadata_frame().ttfs_p99_latency == 0.4
 
@@ -114,13 +107,7 @@ async def test_buffered_onnx_service_consumes_pipecat_1_5_settings_delta(monkeyp
 
     service._update_settings.assert_awaited_once_with(delta)
     service.push_frame.assert_not_awaited()
-    assert service._model_name == "replacement-model"
-    assert service._language == "de"
-    assert service._local_settings == {
-        "model": "replacement-model",
-        "language": "de",
-        "quantization": "int8",
-    }
+    assert (service._model_name, service._language, service._quantization) == ("replacement-model", "de", "int8")
 
 
 @pytest.mark.asyncio
@@ -245,7 +232,7 @@ def test_frozen_local_file_model_keeps_a_compatible_format(monkeypatch, selected
     monkeypatch.setattr(Config, "ONNX_QUANTIZATION", format_name)
     pipeline = ScriberPipeline(service_name="onnx_local", execution_route={"model": frozen, "language": "de"})
     service = pipeline._create_stt_service(object(), for_file=True)
-    assert service._local_settings == {"model": frozen, "language": "de", "quantization": expected}
+    assert (service._model_name, service._language, service._quantization) == (frozen, "de", expected)
     assert not service._one_result
     assert service._max_buffer_secs == 30
     live = ScriberPipeline(service_name="onnx_local")._create_stt_service(object())

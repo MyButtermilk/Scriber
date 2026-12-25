@@ -9,7 +9,6 @@ from collections.abc import Sequence
 from difflib import SequenceMatcher
 from itertools import pairwise
 from operator import attrgetter
-from pathlib import Path
 
 from src.local_polishing.safety_anchors import (
     _AMOUNT,
@@ -960,14 +959,6 @@ def parse_policy_markers_bytes(raw: bytes) -> tuple[str, ...]:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise SafetyError("invalid_protection_policy") from error
     return _validate_policy_markers_value(value)
-
-
-def load_policy_markers(path: Path) -> tuple[str, ...]:
-    try:
-        raw = path.read_bytes()
-    except OSError as error:
-        raise SafetyError("invalid_protection_policy") from error
-    return parse_policy_markers_bytes(raw)
 
 
 def _validate_policy_markers_value(value: object) -> tuple[str, ...]:

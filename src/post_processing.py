@@ -38,10 +38,6 @@ def clean_post_processing_output(text: str) -> str:
     return cleaned.strip().strip("`").strip()
 
 
-def post_processing_output_token_budget(raw_text: str) -> int:
-    return _output_token_budget_for_words(len((raw_text or "").split()))
-
-
 def _output_token_budget_for_words(word_count: int) -> int:
     words = max(1, word_count)
     multiplier = env_float(

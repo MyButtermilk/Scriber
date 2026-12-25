@@ -390,7 +390,6 @@ async def test_stalled_runner_neither_blocks_successor_nor_injects_late_words(re
     release.set()
     await asyncio.wait_for(asyncio.gather(runner, return_exceptions=True), 2)
     assert await ctl._wait_for_detached_tasks() == 0
-    await ctl._wait_for_pending_transcript_writes()
     assert old.id not in ctl._live_mic_finalizing_records
     assert not ctl._live_mic_finalization_done
     assert not ctl._live_mic_finalizer_owners

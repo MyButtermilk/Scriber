@@ -71,7 +71,6 @@ from src.local_polishing import LocalPolishing
 from src.meeting_capture import MeetingAudioRecorder, MeetingDeviceLevelProbe as MeetingDeviceLevelProbe
 from src.mic_prewarm import RustAudioPrewarmManager
 from src.native_overlay import (
-    get_overlay as get_overlay,
     hide_recording_overlay as hide_recording_overlay,
     show_error_overlay as show_error_overlay,
     show_initializing_overlay as show_initializing_overlay,
@@ -827,7 +826,6 @@ class ScriberWebController(
         self._local_polishing_prewarm_target: str | None = None
         self._local_polishing_close_task: asyncio.Task | None = None
         self._metrics_persist_tasks: set[asyncio.Task] = set()
-        self._transcript_persist_tasks: set[asyncio.Task] = set()
         self._detached_task_supervisor = AsyncTaskSupervisor(owner="web controller")
         self._live_mic_finalizer_supervisor = AsyncTaskSupervisor(owner="live mic finalization")
         self._job_max_attempts = env_int("SCRIBER_JOB_MAX_ATTEMPTS", 3, minimum=1, maximum=20)
@@ -915,7 +913,6 @@ class ScriberWebController(
         self._live_mic_start_in_progress_generation: int | None = None
         self._live_mic_cancel_start_generation: int | None = None
         self._live_mic_start_task: asyncio.Task | None = None
-        self._last_hotkey_deferred_log = 0.0
         self._last_ptt_error_log = 0.0
         self._last_toggle_poll_error_log = 0.0
         self._last_hotkey_dispatch_at = 0.0
@@ -1025,7 +1022,6 @@ class ScriberWebController(
 
         # Overlay is initialized in background after server starts (see _prewarm_cache)
         # This avoids blocking app startup while ensuring overlay is ready for first hotkey
-        self._overlay = None
         self._overlay_lock = asyncio.Lock()
         self._overlay_tasks: set[asyncio.Task] = set()
 

@@ -130,7 +130,6 @@ async def test_hotkey_toggle_burst_stress_end_to_end(monkeypatch, tmp_path):
 
     with (
         patch("src.web_api.ScriberPipeline", _StressFakePipeline),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
         patch("src.web_api.show_transcribing_overlay"),
@@ -143,7 +142,7 @@ async def test_hotkey_toggle_burst_stress_end_to_end(monkeypatch, tmp_path):
     ):
         burst = []
         for _ in range(40):
-            burst.append(asyncio.create_task(ctl.toggle_listening()))
+            burst.append(asyncio.create_task(ctl._handle_hotkey_toggle()))
             await asyncio.sleep(0.001)
         await asyncio.gather(*burst)
 
@@ -188,7 +187,6 @@ async def test_tauri_hotkey_start_spam_during_initializing_creates_single_record
     with (
         patch("src.web_api.ScriberPipeline", _StressFakePipeline),
         patch.object(ctl, "_pause_idle_mic_prewarm_for_capture", side_effect=slow_prewarm_pause),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
         patch("src.web_api.show_transcribing_overlay"),
@@ -252,7 +250,6 @@ async def test_hotkey_ptt_press_release_burst_stress_end_to_end(monkeypatch, tmp
 
     with (
         patch("src.web_api.ScriberPipeline", _StressFakePipeline),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
         patch("src.web_api.show_transcribing_overlay"),
@@ -314,7 +311,6 @@ async def test_cancelling_ptt_poller_does_not_cancel_active_finalization(
 
     with (
         patch("src.web_api.ScriberPipeline", _SlowStopPipeline),
-        patch.object(ctl, "_get_overlay", return_value=None),
         patch("src.web_api.show_initializing_overlay"),
         patch("src.web_api.show_recording_overlay"),
         patch("src.web_api.show_transcribing_overlay"),

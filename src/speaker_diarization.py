@@ -335,7 +335,6 @@ class SherpaOnnxDiarizer:
     ) -> None:
         self.root = root or data_dir() / "models" / f"sherpa-onnx-diarization-{SHERPA_VERSION}"
         self.model_dir = self.root / "models"
-        self.license_dir = self.root / "licenses"
         self.segmentation_model = self.model_dir / "pyannote-segmentation-3.0.int8.onnx"
         self.embedding_model = self.model_dir / EMBEDDING_FILE
         self.manifest_path = self.root / "component.json"

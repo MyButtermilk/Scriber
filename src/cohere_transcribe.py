@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import threading
-import wave
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -102,20 +101,7 @@ class _Tokenizer:
         return b"".join(self._pieces[index] for index in tokens).decode("utf-8", errors="replace").strip()
 
 
-def _audio_blocks(audio: str | Path | np.ndarray, sample_rate: int) -> Iterator[tuple[np.ndarray, int]]:
-    if isinstance(audio, (str, Path)):
-        from src.onnx_stt import _read_wav_mono
-
-        with wave.open(str(audio), "rb") as wav:
-            rate, channels = wav.getframerate(), wav.getnchannels()
-            if rate <= 0:
-                raise ValueError("Invalid WAV sample rate")
-            remaining = wav.getnframes()
-            while remaining:
-                frames = min(remaining, 10 * rate, 1_000_000 // channels)
-                yield _read_wav_mono(wav, frames), rate
-                remaining -= frames
-        return
+def _audio_blocks(audio: np.ndarray, sample_rate: int) -> Iterator[tuple[np.ndarray, int]]:
     if sample_rate <= 0 or audio.ndim != 1 or audio.dtype.kind != "f":
         raise ValueError("Expected normalized mono audio")
     size = min(10 * sample_rate, 1_000_000)
@@ -123,7 +109,7 @@ def _audio_blocks(audio: str | Path | np.ndarray, sample_rate: int) -> Iterator[
         yield np.ascontiguousarray(audio[start : start + size], dtype=np.float32), sample_rate
 
 
-def _resampled_blocks(audio: str | Path | np.ndarray, sample_rate: int) -> Iterator[np.ndarray]:
+def _resampled_blocks(audio: np.ndarray, sample_rate: int) -> Iterator[np.ndarray]:
     stream = None
     for samples, rate in _audio_blocks(audio, sample_rate):
         if not np.isfinite(samples).all():
@@ -140,7 +126,7 @@ def _resampled_blocks(audio: str | Path | np.ndarray, sample_rate: int) -> Itera
         yield stream.resample_chunk(np.empty(0, dtype=np.float32), last=True)
 
 
-def _chunks(audio: str | Path | np.ndarray, sample_rate: int) -> Iterator[np.ndarray]:
+def _chunks(audio: np.ndarray, sample_rate: int) -> Iterator[np.ndarray]:
     """Use every sample once, cutting inside the quietest 100 ms of the last 10 s."""
     blocks = []
     length = 0
@@ -186,7 +172,7 @@ class CohereTranscribe:
 
     def recognize(
         self,
-        audio: str | Path | np.ndarray,
+        audio: np.ndarray,
         *,
         sample_rate: int = _RATE,
         language: str | None = None,

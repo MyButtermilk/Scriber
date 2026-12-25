@@ -703,7 +703,6 @@ class LlamaServerRuntime:
         self._session: ClientSession | None = None
         self._stderr_task: asyncio.Task[bytes] | None = None
         self._runtime_snapshot: _RuntimeSnapshot | None = None
-        self._listener_verified = False
 
     def _release_port_reservation(self) -> None:
         reservation = self._port_reservation
@@ -785,7 +784,6 @@ class LlamaServerRuntime:
                 if not await asyncio.to_thread(_process_owns_loopback_listener, pid, self._port):
                     await self.close()
                     raise LlamaRuntimeError("llama-server listener ownership verification failed")
-                self._listener_verified = True
                 return
             await asyncio.sleep(0.05)
         await self.close()
@@ -902,7 +900,6 @@ class LlamaServerRuntime:
 
     async def close(self) -> None:
         self._release_port_reservation()
-        self._listener_verified = False
         if self._session is not None:
             await self._session.close()
             self._session = None

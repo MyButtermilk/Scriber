@@ -17,7 +17,6 @@ import json
 import os
 import shutil
 import stat
-import tempfile
 import threading
 import time
 import wave
@@ -34,10 +33,7 @@ from loguru import logger
 
 from src import cohere_model as cohere
 from src.onnx_catalog import DEFAULT_MODEL, ONNX_MODELS, ModelBusyError, model_metadata
-from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, wav_pcm_transcode_args
-from src.runtime.media_tools import require_media_tool
 from src.runtime.onnx_import import load_onnxruntime
-from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
 
 # Lazy imports to avoid startup delay if onnx-asr not installed
 _onnx_asr = None
@@ -205,18 +201,6 @@ def _notify_download_progress(
         on_progress(progress, message)
     except Exception as exc:
         logger.debug(f"ONNX download progress callback failed: {exc}")
-
-
-def _notify_transcription_progress(
-    on_progress: Callable[[str], None] | None,
-    message: str,
-) -> None:
-    if not on_progress:
-        return
-    try:
-        on_progress(message)
-    except Exception as exc:
-        logger.debug("ONNX transcription progress callback failed: {}", type(exc).__name__)
 
 
 def _normalize_quantization(quantization: str | None, model_name: str) -> tuple[str | None, str]:
@@ -1065,18 +1049,19 @@ def _audio_bytes_to_float32(audio_bytes: bytes, sample_rate: int, channels: int 
     """Decode raw PCM16 or a self-describing WAV into normalized mono model input."""
     if audio_bytes.startswith(b"RIFF") and audio_bytes[8:12] == b"WAVE":
         with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
-            return _read_wav_mono(wav, wav.getnframes()), wav.getframerate()
+            return _read_wav_mono(wav), wav.getframerate()
     return _pcm_to_float32(audio_bytes, 2, channels), sample_rate
 
 
-def _read_wav_mono(wav: wave.Wave_read, frames: int) -> Any:
-    """Decode one complete block. Both PCM32 and IEEE float32 use four bytes."""
+def _read_wav_mono(wav: wave.Wave_read) -> Any:
+    """Decode a complete WAV. Both PCM32 and IEEE float32 use four bytes."""
     import numpy as np
 
     width, channels = wav.getsampwidth(), wav.getnchannels()
     floating = wav.getformat() == wave.WAVE_FORMAT_IEEE_FLOAT
     if width not in ((4, 8) if floating else (1, 2, 3, 4)) or wav.getframerate() <= 0:
         raise ValueError("Invalid WAV sample width or rate")
+    frames = wav.getnframes()
     raw = wav.readframes(frames)
     if len(raw) != frames * width * channels:
         raise ValueError("Incomplete WAV audio")
@@ -1114,133 +1099,6 @@ def _pcm_to_float32(audio_bytes: bytes, width: int, channels: int) -> Any:
     return audio
 
 
-def _is_riff_wave_file(path: Path) -> bool:
-    try:
-        with path.open("rb") as source:
-            header = source.read(12)
-    except OSError:
-        return False
-    return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WAVE"
-
-
-async def _prepare_onnx_audio_path(audio_path: str | Path) -> tuple[Path, Path | None]:
-    """Return a WAV-compatible path and an optional temporary path to remove."""
-    source_path = Path(audio_path).expanduser().resolve()
-    if not source_path.is_file():
-        raise FileNotFoundError(f"Audio file not found: {source_path}")
-    if await asyncio.to_thread(_is_riff_wave_file, source_path):
-        return source_path, None
-
-    ffmpeg = require_media_tool("ffmpeg")
-    with tempfile.NamedTemporaryFile(prefix="scriber-onnx-", suffix=".wav", delete=False) as handle:
-        prepared_path = Path(handle.name)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *wav_pcm_transcode_args(ffmpeg, source_path, prepared_path),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            **hidden_subprocess_kwargs(),
-        )
-        _stdout, stderr = await communicate_or_kill_on_cancel(
-            proc,
-            max_stdout_bytes=64 * 1024,
-            max_stderr_bytes=1024 * 1024,
-        )
-        if proc.returncode != 0:
-            detail = (stderr or b"").decode("utf-8", errors="replace").strip()
-            friendly = classify_ffmpeg_stderr(detail)
-            raise RuntimeError(f"FFmpeg ONNX audio preparation failed: {friendly or f'exit code {proc.returncode}'}")
-        if not prepared_path.is_file() or prepared_path.stat().st_size <= 44:
-            raise RuntimeError("FFmpeg ONNX audio preparation produced an empty WAV file.")
-        return prepared_path, prepared_path
-    except BaseException:
-        with contextlib.suppress(OSError):
-            prepared_path.unlink(missing_ok=True)
-        raise
-
-
-async def _recognize(
-    source: Path | bytes,
-    model_name: str,
-    language: str,
-    quantization: str | None,
-    use_vad: bool,
-    *,
-    sample_rate: int = 16000,
-    channels: int = 1,
-    cleanup_path: Path | None = None,
-    on_progress: Callable[[str], None] | None = None,
-) -> str:
-    """Share recognition, cancellation and ownership of any temporary WAV."""
-    cancelled = threading.Event() if model_name == cohere.MODEL_ID else None
-    future: asyncio.Future | None = None
-    worker_owns_file = False
-
-    def cleanup():
-        if cleanup_path is not None:
-            with contextlib.suppress(OSError):
-                cleanup_path.unlink(missing_ok=True)
-
-    def recognize():
-        try:
-            if isinstance(source, Path) and model_name == cohere.MODEL_ID:
-                # Cohere reads long recordings in bounded blocks.
-                result = model.recognize(str(source), **options)
-            else:
-                if isinstance(source, Path):
-                    # onnx-asr's filename reader assumes signed integers for 4/8-byte samples.
-                    with wave.open(str(source), "rb") as wav:
-                        audio, rate = _read_wav_mono(wav, wav.getnframes()), wav.getframerate()
-                else:
-                    audio, rate = _audio_bytes_to_float32(source, sample_rate, channels)
-                result = model.recognize(audio, sample_rate=rate, **options)
-            return _recognition_result_to_text(result)
-        finally:
-            cleanup()
-
-    try:
-        _notify_transcription_progress(on_progress, "Loading model...")
-        future = _submit_model_work(model_name, load_model, model_name, quantization, use_vad)
-        model = await asyncio.shield(future)
-        accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
-        options: dict[str, Any] = {"language": language if accepts_language and language != "auto" else None}
-        if cancelled is not None:
-            options["cancelled"] = cancelled
-
-        _notify_transcription_progress(on_progress, "Transcribing...")
-        future = _submit_model_work(model_name, recognize)
-        worker_owns_file = True
-        text = await asyncio.shield(future)
-        _notify_transcription_progress(on_progress, "Complete")
-        return text
-    except asyncio.CancelledError:
-        if cancelled is not None:
-            cancelled.set()
-        if future is not None:
-            # A late worker exception has no remaining asyncio waiter.
-            future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        raise
-    finally:
-        if not worker_owns_file:
-            cleanup()
-
-
-async def transcribe_audio(
-    audio_path: str,
-    model_name: str = DEFAULT_MODEL,
-    language: str = "auto",
-    quantization: str | None = None,
-    use_vad: bool = True,
-    on_progress: Callable[[str], None] | None = None,
-) -> str:
-    """Recognize local audio, converting unsupported containers to a temporary WAV."""
-    _notify_transcription_progress(on_progress, "Preparing audio...")
-    prepared, temporary = await _prepare_onnx_audio_path(audio_path)
-    return await _recognize(
-        prepared, model_name, language, quantization, use_vad, cleanup_path=temporary, on_progress=on_progress
-    )
-
-
 async def transcribe_audio_bytes(
     audio_bytes: bytes,
     sample_rate: int = 16000,
@@ -1251,9 +1109,30 @@ async def transcribe_audio_bytes(
     channels: int = 1,
 ) -> str:
     """Recognize raw interleaved PCM16 or an integer or IEEE float WAV."""
-    return await _recognize(
-        audio_bytes, model_name, language, quantization, use_vad, sample_rate=sample_rate, channels=channels
-    )
+    cancelled = threading.Event() if model_name == cohere.MODEL_ID else None
+    future: asyncio.Future | None = None
+
+    def recognize():
+        audio, rate = _audio_bytes_to_float32(audio_bytes, sample_rate, channels)
+        return _recognition_result_to_text(model.recognize(audio, sample_rate=rate, **options))
+
+    try:
+        future = _submit_model_work(model_name, load_model, model_name, quantization, use_vad)
+        model = await asyncio.shield(future)
+        accepts_language = ONNX_MODELS.get(model_name, {}).get("supports_language_param")
+        options: dict[str, Any] = {"language": language if accepts_language and language != "auto" else None}
+        if cancelled is not None:
+            options["cancelled"] = cancelled
+
+        future = _submit_model_work(model_name, recognize)
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        if cancelled is not None:
+            cancelled.set()
+        if future is not None:
+            # A late worker exception has no remaining asyncio waiter.
+            future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        raise
 
 
 def _delete_cohere_model() -> bool:

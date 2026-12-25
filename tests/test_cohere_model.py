@@ -295,46 +295,28 @@ async def test_locked_weight_does_not_expose_a_private_cache_path(model_cache, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("from_file", [True, False])
-async def test_cancellation_reaches_worker_and_preserves_input_until_it_returns(monkeypatch, tmp_path, from_file):
+async def test_cancellation_reaches_the_worker(monkeypatch):
     started = asyncio.Event()
     finished = asyncio.Event()
     loop = asyncio.get_running_loop()
     model = Mock()
-    temporary = tmp_path / "prepared.wav"
-    temporary.touch()
     signals = []
-
-    async def prepare(_path):
-        return temporary, temporary
 
     def recognize(_audio, *, cancelled, **_kwargs):
         loop.call_soon_threadsafe(started.set)
-        signals.append((cancelled.wait(5), temporary.exists()))
+        signals.append(cancelled.wait(5))
         loop.call_soon_threadsafe(finished.set)
         return ""
 
     model.recognize.side_effect = recognize
     monkeypatch.setattr(onnx_stt, "load_model", lambda *_args: model)
-    monkeypatch.setattr(onnx_stt, "_prepare_onnx_audio_path", prepare)
-    request = (
-        onnx_stt.transcribe_audio("ignored", model_name=MODEL)
-        if from_file
-        else onnx_stt.transcribe_audio_bytes(bytes(16000), model_name=MODEL)
-    )
-    task = asyncio.create_task(request)
+    task = asyncio.create_task(onnx_stt.transcribe_audio_bytes(bytes(16000), model_name=MODEL))
     await asyncio.wait_for(started.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.wait_for(finished.wait(), 6)
-    assert signals == [(True, True)]
-    if from_file:
-        async with asyncio.timeout(5):
-            while temporary.exists():
-                await asyncio.sleep(0.01)
-    else:
-        assert temporary.exists()
+    assert signals == [True]
 
 
 @pytest.mark.asyncio
@@ -395,11 +377,13 @@ async def test_file_pcm_and_preload_share_one_verified_session_and_delete_only_t
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, 16000, 0, "NONE", ""))
         stream.writeframes(b"\1\0" * 8000)
-    assert await onnx_stt.transcribe_audio(str(path), MODEL, "de-DE") == "Guten Morgen."
+    assert (
+        await onnx_stt.transcribe_audio_bytes(path.read_bytes(), model_name=MODEL, language="de-DE") == "Guten Morgen."
+    )
     assert await onnx_stt.transcribe_audio_bytes(path.read_bytes(), model_name=MODEL) == "Guten Morgen."
     create.assert_called_once_with(root, quantization="q4")
-    file_call, pcm_call = create.return_value.recognize.call_args_list
-    assert file_call.kwargs["language"] == "de-DE"
+    german_call, pcm_call = create.return_value.recognize.call_args_list
+    assert german_call.kwargs["language"] == "de-DE"
     assert isinstance(pcm_call.kwargs["cancelled"], threading.Event)
     assert not pcm_call.kwargs["cancelled"].is_set()
     assert pcm_call.kwargs["sample_rate"] == 16000
