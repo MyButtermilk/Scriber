@@ -38,9 +38,10 @@ _DIGEST = hashlib.sha256(_MEDIA).digest()
 
 
 @pytest.fixture
-def backend(tmp_path, monkeypatch):
+def backend(tmp_path, monkeypatch, empty_controller_db):
     database._close_all_connections()
     path = tmp_path / "transcripts.db"
+    path.write_bytes(empty_controller_db)
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SCRIBER_DATABASE_PATH", str(path))
     monkeypatch.setenv("SCRIBER_DOWNLOADS_DIR", str(tmp_path / "downloads"))
@@ -452,6 +453,8 @@ async def test_youtube_aliases_check_before_provider_planning_and_allow_a_new_jo
 
 @pytest.mark.asyncio
 async def test_migration_indexes_proven_legacy_video_ids_only_and_deletion_releases_identity(backend):
+    # Replace the current schema with the one of an old installation.
+    database._DB_PATH.unlink()
     with database._get_connection() as conn:
         conn.execute("""
             CREATE TABLE transcripts (
