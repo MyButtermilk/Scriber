@@ -23,7 +23,6 @@ import {
   type PodcastRuleSet,
   type PodcastSubscription,
 } from "@/lib/podcast-types";
-import "./PodcastRules.css";
 
 const changes = { mutationKey: ["podcasts", "change"] };
 const empty: PodcastRuleSet = { include: [], exclude: [], maxDurationMinutes: null };

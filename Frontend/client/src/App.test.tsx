@@ -18,6 +18,8 @@ const observed = vi.hoisted(() => ({
   fetch: vi.fn(),
   toast: vi.fn(),
   dismiss: vi.fn(),
+  podcasts: Promise.withResolvers<void>(),
+  youtube: vi.fn(),
   translate: (value: string) => value,
 }));
 
@@ -43,15 +45,16 @@ vi.mock("@/lib/frontend-performance", () => ({
 }));
 vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
-vi.mock("@/i18n", () => ({ translateNow: observed.translate, useI18n: () => ({ t: observed.translate }) }));
+vi.mock("@/i18n", () => ({
+  translateNow: observed.translate,
+  useI18n: () => ({ t: observed.translate, localeReady: true }),
+}));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/layout/AppLayout", async () => {
   const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
-  return { AppLayout: BackendOfflineBanner };
+  const StartingWorkspace = () => <div>Workspace starts</div>;
+  return { AppLayout: BackendOfflineBanner, StartingWorkspace };
 });
-vi.mock("@/components/AppErrorBoundary", () => ({
-  AppErrorBoundary: ({ children }: { children: ReactNode }) => children,
-}));
 vi.mock("@/components/RouteDocumentTitle", () => ({ RouteDocumentTitle: () => null }));
 vi.mock("@/components/ui/toaster", () => ({ Toaster: () => null }));
 vi.mock("@/components/ui/toast", () => ({ ToastAction: () => null }));
@@ -102,7 +105,10 @@ vi.mock("@/pages/LiveMic", async () => {
     },
   };
 });
-vi.mock("@/pages/Youtube", () => ({ default: () => null }));
+vi.mock("@/pages/Youtube", () => {
+  observed.youtube();
+  return { default: () => <div>Video list</div> };
+});
 vi.mock("@/pages/FileTranscribe", async () => {
   const { useWorkspaceShortcut } = await import("@/hooks/use-workspace-shortcut");
   const { useUrlQueryState } = await import("@/hooks/use-url-query-state");
@@ -124,7 +130,10 @@ vi.mock("@/pages/Meetings", () => ({
   default: ({ params }: { params?: { id?: string } }) => <div>Meeting {params?.id ?? "library"}</div>,
 }));
 vi.mock("@/pages/Settings", () => ({ default: () => <input aria-label="Credential" type="password" /> }));
-vi.mock("@/pages/Podcasts", () => ({ default: () => <div>Episode list</div> }));
+vi.mock("@/pages/Podcasts", async () => {
+  await observed.podcasts.promise;
+  return { default: () => <div>Episode list</div> };
+});
 vi.mock("@/pages/TranscriptDetail", () => ({ default: () => <div>Reader</div> }));
 vi.mock("@/pages/DebugConsole", () => ({ default: () => <div>Log console</div> }));
 vi.mock("@/pages/not-found", () => ({ default: () => <div>Unknown route</div> }));
@@ -164,6 +173,41 @@ async function visit(path: string) {
   act(() => window.history.pushState(null, "", path));
   await settle();
 }
+
+// These two come first. A page module loads once per file, and later tests let
+// the idle preloading run.
+it("keeps the current page until the code of a tab clicked too early has loaded", async () => {
+  vi.stubGlobal("requestIdleCallback", vi.fn());
+  render(<App />);
+  await settle();
+  act(() => window.history.pushState(null, "", "/podcasts"));
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.getByText("Live Mic route")).toBeVisible();
+  // A later click wins. The abandoned tab must not appear once it has loaded.
+  act(() => window.history.pushState(null, "", "/file"));
+  await vi.waitFor(() => expect(screen.getByRole("textbox", { name: "File filter" })).toBeVisible());
+  act(() => window.history.pushState(null, "", "/podcasts"));
+  expect(screen.getByRole("textbox", { name: "File filter" })).toBeVisible();
+  await act(async () => observed.podcasts.resolve());
+  await settle();
+  expect(screen.getByText("Episode list")).toBeVisible();
+  expect(screen.queryByRole("textbox", { name: "File filter" })).toBeNull();
+});
+
+it("shows a failed tab in its error boundary and loads it again on retry", async () => {
+  vi.stubGlobal("requestIdleCallback", vi.fn());
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  observed.youtube.mockImplementation(() => {
+    throw new Error("chunk unavailable");
+  });
+  render(<App />);
+  await settle();
+  await visit("/youtube");
+  await vi.waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("This section could not be opened"));
+  observed.youtube.mockReset();
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await vi.waitFor(() => expect(screen.getByText("Video list")).toBeVisible());
+});
 
 it("retains a list without background effects, shortcuts or filter writes to another route", async () => {
   render(<App />);

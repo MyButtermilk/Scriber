@@ -10,6 +10,7 @@ import { loadInitialBackendAccess } from "./lib/initial-backend-access";
 import { startFrontendLongTaskObserver } from "./lib/frontend-performance";
 import { initializeLocaleCatalog, LocaleProvider } from "./i18n";
 import { ThemeProvider } from "./components/theme-provider";
+import { preloadRouteChunk } from "./lib/route-preload";
 
 // Ignore ResizeObserver loop error - this is a known harmless error that occurs
 // with Radix UI components when elements resize during animations
@@ -34,9 +35,19 @@ if (isOverlayWindow) {
   document.body.dataset.scriberOverlayWindow = "true";
 }
 
+// Keep these in an object. The minifier folds a conditional between imports into
+// one call with one dependency list, and the tray and the overlay then download
+// the whole main app before their first frame.
+const windowModules = {
+  main: () => import("./App"),
+  tray: () => import("./components/TrayPanel"),
+  overlay: () => import("./components/NativeRecordingOverlay"),
+};
+
 async function renderApplication(): Promise<void> {
-  const localeScope = isTrayWindow || isOverlayWindow ? "shell" : "full";
-  const localeReady = initializeLocaleCatalog(localeScope).catch((error) => {
+  const localeReady = (
+    isTrayWindow || isOverlayWindow ? initializeLocaleCatalog("shell") : initializeLocaleCatalog("full", "start")
+  ).catch((error) => {
     console.debug("Initial interface translation catalog could not be loaded.", error);
   });
   if (!isOverlayWindow) void loadInitialBackendAccess();
@@ -45,17 +56,20 @@ async function renderApplication(): Promise<void> {
     const stopLongTaskObserver = startFrontendLongTaskObserver();
     window.addEventListener("beforeunload", stopLongTaskObserver, { once: true });
   }
-  // Fetch and evaluate only this window's module while its locale loads. The
-  // first React frame still waits for both, preserving localized startup.
-  const windowModule = isTrayWindow
-    ? import("./components/TrayPanel")
-    : isOverlayWindow
-      ? import("./components/NativeRecordingOverlay")
-      : import("./App");
+  // Fetch and evaluate only this window's module and the page it opens on while
+  // its locale loads. The first React frame still waits for all of them,
+  // preserving localized startup. App loads the other tabs after that frame.
+  const windowModule = windowModules[isTrayWindow ? "tray" : isOverlayWindow ? "overlay" : "main"]();
+  const pageModule = isTrayWindow || isOverlayWindow ? undefined : preloadRouteChunk(window.location.pathname);
   const errorBoundaryModule = !isTrayWindow && !isOverlayWindow ? import("./components/AppErrorBoundary") : null;
   // Observe an early module rejection immediately. MainApp's lazy boundary
   // below remains responsible for displaying the existing load-error UI.
-  await Promise.all([localeReady, windowModule.catch(() => undefined), errorBoundaryModule?.catch(() => undefined)]);
+  await Promise.all([
+    localeReady,
+    windowModule.catch(() => undefined),
+    pageModule?.catch(() => undefined),
+    errorBoundaryModule?.catch(() => undefined),
+  ]);
 
   const root = createRoot(document.getElementById("root")!);
   if (isTrayWindow) {

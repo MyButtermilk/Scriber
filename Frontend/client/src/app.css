@@ -1,0 +1,23 @@
+/* Every stylesheet of the main window, in cascade order. Do not import one of
+   these from a component: its rules would move into a page chunk, and the
+   cascade would then depend on the order in which the tabs load. */
+@import "./styles/page-intro.css";
+@import "./styles/stage.css";
+@import "./styles/recorder.css";
+@import "./styles/history.css";
+@import "./styles/videos.css";
+@import "./styles/media-progress.css";
+@import "./styles/media-help.css";
+@import "./styles/audio-player.css";
+@import "./styles/appearance-controls.css";
+@import "./styles/dropdowns.css";
+@import "./styles/summary-document.css";
+@import "./styles/transcript-reader.css";
+@import "./interface-polish.css";
+@import "./styles/capture-polish.css";
+@import "./styles/meetings-polish.css";
+@import "./styles/podcasts-polish.css";
+@import "./styles/settings-polish.css";
+@import "./components/icons/NavIcons.css";
+@import "./styles/podcast-reader-link.css";
+@import "./components/podcasts/PodcastRules.css";

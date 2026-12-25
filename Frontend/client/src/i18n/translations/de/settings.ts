@@ -748,7 +748,6 @@ export const settingsTranslations = {
   "Add voice": "Stimme hinzufügen",
   "Loading saved speakers": "Gespeicherte Sprecher werden geladen",
   "Saved speakers could not be loaded.": "Gespeicherte Sprecher konnten nicht geladen werden.",
-  "Try again": "Erneut versuchen",
   "No saved speakers yet. Add a named voice sample, or let Scriber learn familiar voices from future meetings.":
     "Noch keine Sprecher gespeichert. Füge eine benannte Stimmprobe hinzu oder lasse Scriber vertraute Stimmen aus künftigen Meetings lernen.",
   "Name saved speaker {{name}}": "Gespeicherten Sprecher {{name}} benennen",

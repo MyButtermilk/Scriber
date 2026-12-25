@@ -6,7 +6,9 @@ export type { AppLocale, TranslationValues } from "@/i18n/types";
 
 export const LANGUAGE_STORAGE_KEY = "scriber-ui-locale";
 
-export type LocaleCatalogScope = "full" | "shell";
+/** Each catalog contains the ones before it. */
+const CATALOG_SCOPES = ["start", "shell", "full"] as const;
+export type LocaleCatalogScope = (typeof CATALOG_SCOPES)[number];
 
 type TranslationCatalog = Readonly<Record<string, string>>;
 
@@ -84,30 +86,29 @@ function preferredLocale(): AppLocale {
 let currentLocale: AppLocale = preferredLocale();
 
 function hasGermanCatalog(scope: LocaleCatalogScope): boolean {
-  if (!germanTranslations) return false;
-  return scope === "shell" || loadedGermanCatalogScope === "full";
+  return loadedGermanCatalogScope !== null && covers(loadedGermanCatalogScope, scope);
 }
+
+function covers(loaded: LocaleCatalogScope, wanted: LocaleCatalogScope): boolean {
+  return CATALOG_SCOPES.indexOf(loaded) >= CATALOG_SCOPES.indexOf(wanted);
+}
+
+const catalogImporters: Record<LocaleCatalogScope, () => Promise<TranslationCatalog>> = {
+  start: () => import("@/i18n/translations/de/start").then((module) => module.startTranslations),
+  shell: () => import("@/i18n/translations/de/shell").then((module) => module.shellGermanTranslations),
+  full: () => import("@/i18n/translations/de").then((module) => module.germanTranslations),
+};
 
 function loadLocaleCatalog(locale: AppLocale, scope: LocaleCatalogScope = preferredCatalogScope): Promise<void> {
   if (locale !== "de" || hasGermanCatalog(scope)) return Promise.resolve();
-  if (
-    germanTranslationsPromise &&
-    (germanTranslationsPromiseScope === "full" || germanTranslationsPromiseScope === scope)
-  ) {
+  if (germanTranslationsPromise && germanTranslationsPromiseScope && covers(germanTranslationsPromiseScope, scope)) {
     return germanTranslationsPromise;
   }
-  const importPromise =
-    scope === "shell"
-      ? import("@/i18n/translations/de/shell").then((module) => {
-          if (loadedGermanCatalogScope !== "full") {
-            germanTranslations = module.shellGermanTranslations;
-            loadedGermanCatalogScope = "shell";
-          }
-        })
-      : import("@/i18n/translations/de").then((module) => {
-          germanTranslations = module.germanTranslations;
-          loadedGermanCatalogScope = "full";
-        });
+  const importPromise = catalogImporters[scope]().then((translations) => {
+    if (hasGermanCatalog(scope)) return;
+    germanTranslations = translations;
+    loadedGermanCatalogScope = scope;
+  });
   germanTranslationsPromiseScope = scope;
   const wrapped = importPromise.finally(() => {
     if (germanTranslationsPromise === wrapped) {
@@ -124,9 +125,14 @@ function loadLocaleCatalog(locale: AppLocale, scope: LocaleCatalogScope = prefer
 // dictionary chunk is ready, avoiding both an English flash and a permanent
 // dictionary cost on the English startup path. Auxiliary shell windows (tray
 // and overlay) pass scope="shell" to avoid loading the full main-app catalog.
-export function initializeLocaleCatalog(scope: LocaleCatalogScope = "full"): Promise<void> {
+// The main window passes first="start": its first frame needs few strings, and
+// LocaleProvider loads the full catalog right after it. See `localeReady`.
+export function initializeLocaleCatalog(
+  scope: LocaleCatalogScope = "full",
+  first: LocaleCatalogScope = scope,
+): Promise<void> {
   preferredCatalogScope = scope;
-  return loadLocaleCatalog(currentLocale, scope);
+  return loadLocaleCatalog(currentLocale, first);
 }
 
 function interpolate(template: string, values?: TranslationValues): string {
@@ -243,6 +249,8 @@ interface I18nContextValue {
   localeTag: string;
   setLocale: (locale: AppLocale) => void;
   localeLoadFailed: boolean;
+  /** False while only the strings of the first frame are translated. Open nothing else until then. */
+  localeReady: boolean;
   toggleLocale: () => void;
   t: (source: string, values?: TranslationValues) => string;
   formatDate: (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => string;
@@ -266,6 +274,8 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   // dictionary is loading. Only the most recent choice may publish or persist.
   const [localeLoadFailed, setLocaleLoadFailed] = useState(false);
   const choice = useRef<{ locale: AppLocale } | null>(null);
+  const [catalogLoaded, setCatalogLoaded] = useState(() => hasGermanCatalog(preferredCatalogScope));
+  const localeReady = locale === "en" || catalogLoaded;
   const setLocale = useCallback((nextLocale: AppLocale, persist = true) => {
     const request = { locale: nextLocale };
     choice.current = request;
@@ -274,9 +284,10 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       if (choice.current !== request) return;
       currentLocale = nextLocale;
       setLocaleState(nextLocale);
+      setCatalogLoaded(hasGermanCatalog(preferredCatalogScope));
       if (persist) writeStoredLocale(nextLocale);
     }
-    if (nextLocale === "de" && !germanTranslations) {
+    if (nextLocale === "de" && !hasGermanCatalog(preferredCatalogScope)) {
       void loadLocaleCatalog(nextLocale).then(activate, (error) => {
         if (choice.current !== request) return;
         choice.current = null;
@@ -297,6 +308,27 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, [locale]);
 
   useEffect(() => {
+    if (localeReady) return;
+    let current = true;
+    void loadLocaleCatalog("de").then(
+      () => {
+        if (current) setCatalogLoaded(true);
+      },
+      (error) => {
+        if (!current) return;
+        // English throughout is better than a half translated workspace.
+        currentLocale = "en";
+        setLocaleState("en");
+        setLocaleLoadFailed(true);
+        console.debug("Interface translation catalog could not be loaded.", error);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [localeReady]);
+
+  useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
       if (event.key === LANGUAGE_STORAGE_KEY && isAppLocale(event.newValue)) setLocale(event.newValue, false);
     };
@@ -310,7 +342,15 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
     };
   }, [setLocale]);
 
-  const t = useCallback((source: string, values?: TranslationValues) => translate(locale, source, values), [locale]);
+  const t = useCallback(
+    (source: string, values?: TranslationValues) => {
+      // The full catalog replaces the first one without a change of language.
+      // Every consumer needs a new function then.
+      void localeReady;
+      return translate(locale, source, values);
+    },
+    [locale, localeReady],
+  );
 
   const formatDate = useCallback(
     (value: Date | number | string, options?: Intl.DateTimeFormatOptions) => {
@@ -340,6 +380,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       locale,
       localeTag: LOCALE_TAGS[locale],
       localeLoadFailed,
+      localeReady,
       setLocale,
       toggleLocale,
       t,
@@ -357,6 +398,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       formatRelativeDate,
       locale,
       localeLoadFailed,
+      localeReady,
       setLocale,
       t,
       toggleLocale,

@@ -9,6 +9,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.doUnmock("@/i18n/translations/de");
+  vi.doUnmock("@/i18n/translations/de/start");
 });
 
 async function pendingCatalog() {
@@ -101,3 +102,35 @@ it("can load translations after a failed first import", async () => {
   expect(window.localStorage.getItem(key)).toBe("de");
   expect(result.current.localeLoadFailed).toBe(false);
 });
+
+it.each([true, false])(
+  "reports the first catalog as not ready until the full one settles (loads: %s)",
+  async (loads) => {
+    window.localStorage.setItem(key, "de");
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
+    vi.doMock("@/i18n/translations/de/start", () => ({ startTranslations: { Settings: "Einstellungen" } }));
+    const full = Promise.withResolvers<void>();
+    vi.doMock("@/i18n/translations/de", async () => {
+      await full.promise;
+      return { germanTranslations: { Settings: "Einstellungen", Ready: "Bereit" } };
+    });
+    const locale = await import("@/i18n");
+    await locale.initializeLocaleCatalog("full", "start");
+    const { result } = renderHook(locale.useI18n, { wrapper: locale.LocaleProvider });
+    expect(result.current).toMatchObject({ locale: "de", localeReady: false });
+    expect(result.current.t("Settings")).toBe("Einstellungen");
+    const first = result.current.t;
+    await act(async () => {
+      if (loads) full.resolve();
+      else full.reject(new Error("catalog unavailable"));
+      await vi.dynamicImportSettled();
+    });
+    // Consumers that only depend on the translator have to render again.
+    expect(result.current.t).not.toBe(first);
+    expect(result.current.localeReady).toBe(true);
+    expect(result.current.localeLoadFailed).toBe(!loads);
+    expect(result.current.t("Settings")).toBe(loads ? "Einstellungen" : "Settings");
+    expect(result.current.t("Ready")).toBe(loads ? "Bereit" : "Ready");
+    expect(window.localStorage.getItem(key)).toBe("de");
+  },
+);

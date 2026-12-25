@@ -1,20 +1,4 @@
-import "./styles/page-intro.css";
-import "./styles/stage.css";
-import "./styles/recorder.css";
-import "./styles/history.css";
-import "./styles/videos.css";
-import "./styles/media-progress.css";
-import "./styles/media-help.css";
-import "./styles/audio-player.css";
-import "./styles/appearance-controls.css";
-import "./styles/dropdowns.css";
-import "./styles/summary-document.css";
-import "./styles/transcript-reader.css";
-import "./interface-polish.css";
-import "./styles/capture-polish.css";
-import "./styles/meetings-polish.css";
-import "./styles/podcasts-polish.css";
-import "./styles/settings-polish.css";
+import "./app.css";
 import { settingsWriterFor } from "@/lib/settings-writer";
 import { Switch, Route, useLocation } from "wouter";
 import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
@@ -46,11 +30,18 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
-import { loadedRoute } from "@/lib/route-preload";
+import {
+  loadedRoute,
+  loadRoute,
+  preloadPrimaryRoutes,
+  preloadRouteChunk,
+  routeIsPending,
+  type RoutePreloadPath,
+} from "@/lib/route-preload";
 import { flushFrontendPerformanceReport, setFrontendPerformanceReportingEnabled } from "@/lib/frontend-performance";
 import { ToastAction } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
@@ -58,31 +49,8 @@ import { SETTINGS_CREDENTIAL_REQUEST_STORAGE_KEY } from "@/lib/storage-keys";
 import { openDesktopPath, openSettingsSection } from "@/lib/open-settings-section";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 
-// All six primary product tabs stay eager so every navigation path is immediate.
-import LiveMic from "@/pages/LiveMic";
-import Youtube from "@/pages/Youtube";
-import FileTranscribe from "@/pages/FileTranscribe";
-import Meetings from "@/pages/Meetings";
-import Settings from "@/pages/Settings";
-import Podcasts from "@/pages/Podcasts";
-
-// Lazy load only rarely accessed pages for slightly smaller initial bundle.
-// React.lazy suspends on its first render even when the chunk is already
-// loaded, and React then keeps the fallback for 300 ms. Render a preloaded page
-// directly, and keep that choice for the lifetime of the visit.
-const LazyDebugConsole = lazy(() => import("@/pages/DebugConsole"));
-const LazyTranscriptDetail = lazy(() => import("@/pages/TranscriptDetail"));
-function DebugConsole() {
-  const [Page] = useState<ComponentType>(() => loadedRoute("/debug") ?? LazyDebugConsole);
-  return <Page />;
-}
-function TranscriptDetail() {
-  const [Page] = useState<ComponentType>(() => loadedRoute("/transcript") ?? LazyTranscriptDetail);
-  return <Page />;
-}
 const NotFound = lazy(() => import("@/pages/not-found"));
 
-// Loading fallback component - only needed for lazy-loaded pages
 function PageLoader() {
   const { t } = useI18n();
   return (
@@ -92,13 +60,53 @@ function PageLoader() {
   );
 }
 
+// React.lazy suspends on its first render even when the chunk is already
+// loaded, and React then keeps the fallback for 300 ms. Render a loaded page
+// directly, and keep that choice for the lifetime of the visit. The error
+// boundary around this component mounts it again on retry, which starts a new
+// import, so the state must stay outside the Suspense boundary.
+function RoutePage({ path, params }: { path: RoutePreloadPath; params?: Record<string, string | undefined> }) {
+  const [Page] = useState(() => loadedRoute(path) ?? lazy(() => loadRoute(path)));
+  return (
+    <Suspense fallback={<PageLoader />}>
+      <Page params={params} />
+    </Suspense>
+  );
+}
+
+/**
+ * The location whose page can be drawn. A click can arrive before the idle
+ * preloading has reached its tab: the current page then stays until the code is
+ * there. A failed import is let through to the error boundary of its page.
+ * Null means that the very first page is still loading.
+ */
+function useReadyLocation(location: string): string | null {
+  const [settled, setSettled] = useState<string | null>(null);
+  const ready = settled === location || !routeIsPending(location);
+  if (ready && settled !== location) setSettled(location);
+
+  useEffect(() => {
+    if (ready) return;
+    let current = true;
+    const settle = () => {
+      if (current) setSettled(location);
+    };
+    void preloadRouteChunk(location)?.then(settle, settle);
+    return () => {
+      current = false;
+    };
+  }, [location, ready]);
+
+  return ready ? location : settled;
+}
+
 // Keep expensive virtual lists between primary tabs. Activity disconnects
 // their effects (socket, timers, query observers, shortcuts and measurements)
 // while hidden. The shared recorder and player live outside this boundary.
 const RETAINED_TABS = [
-  { path: "/", key: "live-mic", component: LiveMic },
-  { path: "/file", key: "file", component: FileTranscribe },
-  { path: "/debug", key: "debug", component: DebugConsole },
+  { path: "/", key: "live-mic" },
+  { path: "/file", key: "file" },
+  { path: "/debug", key: "debug" },
 ] as const;
 
 function RetainedTab({
@@ -115,15 +123,12 @@ function RetainedTab({
     if (!active) return null;
     setVisited(true);
   }
-  const Component = tab.component;
   return (
     <div inert={!active} hidden={!active} data-route-panel={tab.key} data-route-active={active}>
       <AppErrorBoundary variant="route" resetKey={active ? tab.path : undefined} onNavigateHome={onNavigateHome}>
         <Activity mode={active ? "visible" : "hidden"}>
           <RouteActiveContext.Provider value={active}>
-            <Suspense fallback={<PageLoader />}>
-              <Component />
-            </Suspense>
+            <RoutePage path={tab.path} />
           </RouteActiveContext.Provider>
         </Activity>
       </AppErrorBoundary>
@@ -132,8 +137,16 @@ function RetainedTab({
 }
 
 function TabRoutes() {
-  const [location, setLocation] = useLocation();
+  const [requested, setLocation] = useLocation();
+  const location = useReadyLocation(requested);
   const navigateHome = useCallback(() => setLocation("/"), [setLocation]);
+  if (location === null) {
+    return (
+      <AppWindowFrame>
+        <StartingWorkspace />
+      </AppWindowFrame>
+    );
+  }
   const path = location.replace(/\/$/, "").toLowerCase() || "/";
   const current = RETAINED_TABS.find((tab) => tab.path === path);
 
@@ -155,13 +168,25 @@ function TabRoutes() {
           <Suspense fallback={<PageLoader />}>
             {/* These routes own visit-scoped effects and state: meeting notes,
                 YouTube handoffs, episode visibility and credential dialogs. */}
-            <Switch>
-              <Route path="/meetings/:id" component={Meetings} />
-              <Route path="/meetings" component={Meetings} />
-              <Route path="/youtube" component={Youtube} />
-              <Route path="/podcasts" component={Podcasts} />
-              <Route path="/settings" component={Settings} />
-              <Route path="/transcript/:id">{(params) => <TranscriptDetail key={params.id} />}</Route>
+            <Switch location={location}>
+              <Route path="/meetings/:id">
+                {(params) => <RoutePage key="meetings" path="/meetings" params={params} />}
+              </Route>
+              <Route path="/meetings">
+                <RoutePage key="meetings" path="/meetings" />
+              </Route>
+              <Route path="/youtube">
+                <RoutePage key="youtube" path="/youtube" />
+              </Route>
+              <Route path="/podcasts">
+                <RoutePage key="podcasts" path="/podcasts" />
+              </Route>
+              <Route path="/settings">
+                <RoutePage key="settings" path="/settings" />
+              </Route>
+              <Route path="/transcript/:id">
+                {(params) => <RoutePage key={`transcript-${params.id}`} path="/transcript" />}
+              </Route>
               <Route component={NotFound} />
             </Switch>
           </Suspense>
@@ -478,6 +503,15 @@ function LocaleLoadNotice() {
 
 function App() {
   const [backendBaseReady, setBackendBaseReady] = useState(isInitialBackendAccessReady);
+  const [location] = useLocation();
+  const { localeReady } = useI18n();
+
+  // Pages can be chosen while the local service still starts. Load a chosen one
+  // at once and the remaining tabs when the window is idle.
+  useEffect(() => {
+    void preloadRouteChunk(location)?.catch(() => undefined);
+  }, [location]);
+  useEffect(() => void preloadPrimaryRoutes(), []);
 
   useEffect(() => {
     let cancelled = false;
@@ -489,7 +523,9 @@ function App() {
     };
   }, []);
 
-  if (!backendBaseReady) {
+  // Until the full translation catalog is there, only the strings of this first
+  // frame are translated.
+  if (!backendBaseReady || !localeReady) {
     return (
       <ThemeProvider defaultTheme="system" storageKey="scriber-theme">
         <AppWindowFrame>

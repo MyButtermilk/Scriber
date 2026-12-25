@@ -17,6 +17,7 @@ import { componentTranslations } from "@/i18n/translations/de/components";
 import { coreTranslations } from "@/i18n/translations/de/core";
 import { germanTranslations } from "@/i18n/translations/de";
 import { shellGermanTranslations } from "@/i18n/translations/de/shell";
+import { startTranslations } from "@/i18n/translations/de/start";
 import { meetingsTranslations } from "@/i18n/translations/de/meetings";
 import { settingsTranslations } from "@/i18n/translations/de/settings";
 import { transcriptionTranslations } from "@/i18n/translations/de/transcription";
@@ -186,6 +187,7 @@ test("German translations are non-empty and preserve placeholders", () => {
 
 test("overlapping catalogs never disagree on a German translation", () => {
   const catalogs = [
+    startTranslations,
     coreTranslations,
     componentTranslations,
     transcriptionTranslations,
@@ -217,6 +219,30 @@ test("all literal t calls have a German catalog entry", () => {
     }
   }
   assert.deepEqual(Array.from(missing).sort(), []);
+});
+
+test("start German catalog covers every string of the first frame", () => {
+  const sourceRoot = path.resolve(import.meta.dirname, "..");
+  const missing = new Set<string>();
+  // StartingWorkspace, the window frame around it and the startup error.
+  for (const name of [
+    "components/layout/AppLayout",
+    "components/layout/AppWindowFrame",
+    "components/DesktopTitleBar",
+    "components/BackendOfflineBanner",
+    "components/BrandMark",
+    "components/ui/sidebar-search",
+    "components/ui/workspace-message",
+    "components/theme-toggle",
+    "components/language-toggle",
+    "components/AppErrorBoundary",
+  ]) {
+    const file = path.join(sourceRoot, `${name}.tsx`);
+    for (const key of literalTranslationKeys(readFileSync(file, "utf8"), file)) {
+      if (!Object.hasOwn(startTranslations, key)) missing.add(key);
+    }
+  }
+  assert.deepEqual([...missing].sort(), []);
 });
 
 test("shell German catalog covers overlay and tray surfaces without conflicting with full catalog", () => {
