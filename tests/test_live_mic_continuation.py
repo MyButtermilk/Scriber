@@ -103,10 +103,7 @@ class _Harness:
 
 
 @pytest_asyncio.fixture
-async def continuation(monkeypatch, tmp_path):
-    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
-    database._close_all_connections()
-    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+async def continuation(monkeypatch, controller_database):
     monkeypatch.setenv("SCRIBER_MIC_WATCHDOG_INTERVAL_SEC", "0")
     monkeypatch.setenv("SCRIBER_PREWARM_MODELS_ON_STARTUP", "0")
     monkeypatch.setenv("SCRIBER_PREWARM_STT_ON_STARTUP", "0")

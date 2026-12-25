@@ -1,5 +1,6 @@
 """Provider-independent compact upload behavior at selection and live boundaries."""
 
+import hashlib
 import io
 import wave
 from pathlib import Path
@@ -28,6 +29,30 @@ from src.mistral_stt import MistralAsyncProcessor
 from src.modulate_stt import ModulateAsyncProcessor
 from src.runtime.media_tools import find_media_tool
 from src.smallest_stt import SmallestAsyncProcessor
+
+pytestmark = pytest.mark.usefixtures("ffprobe_once_per_content")
+
+
+@pytest.fixture(scope="module")
+def encoded_uploads() -> dict[tuple[str, ...], bytes]:
+    return {}
+
+
+@pytest.fixture
+def encode_once_per_content(monkeypatch, encoded_uploads):
+    """Run the real encoder once for the same options and audio."""
+    run = audio_prepare._run_generated_preparation
+
+    async def encode(command, target):
+        source = Path(command[command.index("-i") + 1])
+        options = [arg for arg in command if arg not in {str(source), str(target)}]
+        key = (*options, hashlib.sha256(source.read_bytes()).hexdigest())
+        if key not in encoded_uploads:
+            await run(command, target)
+            encoded_uploads[key] = target.read_bytes()
+        target.write_bytes(encoded_uploads[key])
+
+    monkeypatch.setattr(audio_prepare, "_run_generated_preparation", encode)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +153,7 @@ async def test_frozen_legacy_lossless_upload_keeps_its_exact_bytes(monkeypatch, 
     ids=lambda value: value.__name__ if isinstance(value, type) else None,
 )
 async def test_buffered_provider_passes_real_mp3_to_transport_and_cleans_it(
-    monkeypatch, processor_type, options, transport_name
+    monkeypatch, encode_once_per_content, processor_type, options, transport_name
 ):
     if not find_media_tool("ffmpeg") or not find_media_tool("ffprobe"):
         pytest.skip("FFmpeg and ffprobe are unavailable")

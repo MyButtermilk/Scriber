@@ -1,9 +1,12 @@
+import ctypes
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +44,79 @@ for provider_key in (
     "MODULATE_API_KEY",
 ):
     os.environ[provider_key] = "scriber-test-placeholder-never-send"
+
+
+# These files check SQLite settings, recovery or a rebuild, so they keep real flushes.
+_REAL_SQLITE_FLUSHES = {"test_sqlite_guard.py", "test_free_space.py"}
+
+
+def _set_sqlite_disk_flushes(enabled: bool) -> None:
+    """Skip FlushFileBuffers in SQLite. Tests cannot observe a power loss, and every pragma stays real."""
+    if os.name != "nt":
+        return
+
+    class Vfs(ctypes.Structure):
+        # The public sqlite3_vfs layout, version 3.
+        _fields_ = [
+            ("version", ctypes.c_int),
+            ("file_size", ctypes.c_int),
+            ("max_path", ctypes.c_int),
+            *((f"pointer_{index}", ctypes.c_void_p) for index in range(16)),
+            (
+                "set_system_call",
+                ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p),
+            ),
+        ]
+
+    import sqlite3  # noqa: F401  (loads the DLL that Python uses)
+
+    find = ctypes.CDLL("sqlite3.dll").sqlite3_vfs_find
+    find.restype = ctypes.POINTER(Vfs)
+    vfs = find(None)
+    # GetFileType has the same signature, no side effect, and returns 1 (TRUE) for a disk file.
+    kernel32 = ctypes.WinDLL("kernel32")
+    replacement = None if enabled else ctypes.cast(kernel32.GetFileType, ctypes.c_void_p)
+    assert vfs.contents.version >= 3
+    assert vfs.contents.set_system_call(ctypes.cast(vfs, ctypes.c_void_p), b"FlushFileBuffers", replacement) == 0
+
+
+_set_sqlite_disk_flushes(False)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _real_sqlite_flushes(request: pytest.FixtureRequest):
+    if request.path.name not in _REAL_SQLITE_FLUSHES:
+        yield
+        return
+    _set_sqlite_disk_flushes(True)
+    yield
+    _set_sqlite_disk_flushes(False)
+
+
+@pytest.fixture(scope="session")
+def _ffprobe_results() -> dict[tuple[str, ...], subprocess.CompletedProcess[bytes]]:
+    return {}
+
+
+@pytest.fixture
+def ffprobe_once_per_content(monkeypatch, _ffprobe_results):
+    """Run the real ffprobe once for identical file content. Starting it costs more than the check."""
+    from src import audio_prepare
+
+    run = subprocess.run
+
+    def probe(command, **kwargs):
+        source = Path(command[-1])
+        key = (*command[:-1], hashlib.sha256(source.read_bytes()).hexdigest(), source.suffix)
+        if key not in _ffprobe_results:
+            _ffprobe_results[key] = run(command, **kwargs)
+        return _ffprobe_results[key]
+
+    monkeypatch.setattr(
+        audio_prepare,
+        "subprocess",
+        SimpleNamespace(run=probe, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError),
+    )
 
 
 @pytest.fixture(scope="session")
