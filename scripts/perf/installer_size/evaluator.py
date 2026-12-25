@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -45,24 +44,11 @@ def canonical_json_bytes(value: Any) -> bytes:
     ).encode("utf-8")
 
 
-def document_sha256(value: dict[str, Any]) -> str:
-    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
-
-
 def _finding(code: str, message: str, *, field: str = "") -> dict[str, Any]:
     finding: dict[str, Any] = {"level": "block", "code": code, "message": message}
     if field:
         finding["field"] = field
     return finding
-
-
-def _nested(payload: dict[str, Any], dotted: str) -> Any:
-    current: Any = payload
-    for part in dotted.split("."):
-        if not isinstance(current, dict) or part not in current:
-            return None
-        current = current[part]
-    return current
 
 
 def _valid_nonnegative_int(value: Any) -> bool:

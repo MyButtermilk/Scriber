@@ -126,27 +126,6 @@ function Resolve-PythonPath {
     return "python"
 }
 
-function Wait-AppMainWindow {
-    param(
-        [System.Diagnostics.Process]$Process,
-        [System.Diagnostics.Stopwatch]$Stopwatch,
-        [int]$DeadlineSec
-    )
-
-    $deadline = (Get-Date).AddSeconds($DeadlineSec)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 100
-        $current = Get-Process -Id $Process.Id -ErrorAction SilentlyContinue
-        if (-not $current) {
-            return $null
-        }
-        if ([int64]$current.MainWindowHandle -ne 0) {
-            return [math]::Round($Stopwatch.Elapsed.TotalMilliseconds, 2)
-        }
-    }
-    return $null
-}
-
 function Test-TcpPortOpen {
     param(
         [int]$Port,

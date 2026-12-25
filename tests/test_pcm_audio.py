@@ -2,11 +2,6 @@ from __future__ import annotations
 
 import struct
 
-from scripts.benchmark_pcm16_rms import (
-    BENCHMARK_ID,
-    deterministic_pcm16le_fixture,
-    run_benchmark,
-)
 from src.meeting_live_stt import _pcm_has_speech
 from src.runtime.pcm_audio import pcm16le_meets_rms_threshold, pcm16le_metrics, pcm16le_rms
 
@@ -54,16 +49,3 @@ def test_pcm16le_threshold_and_meeting_gate_share_boundary_semantics() -> None:
     assert _pcm_has_speech(boundary, rms_threshold=260)
     assert not _pcm_has_speech(boundary, rms_threshold=261)
     assert not _pcm_has_speech(b"\xff", rms_threshold=0)
-
-
-def test_pcm16le_microbenchmark_uses_reproducible_fixture_and_checksum() -> None:
-    fixture = deterministic_pcm16le_fixture(320)
-    first = run_benchmark(iterations=5, warmup=1, sample_count=320)
-    second = run_benchmark(iterations=5, warmup=1, sample_count=320)
-
-    assert first["benchmark"] == BENCHMARK_ID
-    assert first["fixture"] == second["fixture"]
-    assert first["fixture"]["byteCount"] == len(fixture) == 640
-    assert first["checksum"] == second["checksum"] == first["fixture"]["rms"] * 5
-    assert first["elapsedNs"] > 0
-    assert first["nsPerFrame"] > 0

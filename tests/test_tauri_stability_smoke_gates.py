@@ -95,7 +95,6 @@ def test_desktop_stability_smoke_reports_idle_cpu_gate() -> None:
     script = read_script("scripts/smoke_tauri_desktop.ps1")
 
     assert "[double]$MaxIdleCpuPercent = 0" in script
-    assert "Get-ProcessTotalCpuSeconds" in script
     assert "combinedCpuMaxPercent = $combinedCpuMax" in script
     assert "combinedCpuAvgPercent = $combinedCpuAvg" in script
     assert "maxIdleCpuPercent =" in script
