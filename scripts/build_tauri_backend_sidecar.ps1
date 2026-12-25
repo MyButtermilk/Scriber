@@ -2141,14 +2141,28 @@ function Get-SherpaOnnxStaticArchive {
     }
 
     if (-not $cacheHit) {
+        # Every worktree has its own build folder. One copy per user serves them all.
+        $sharedPath = ""
+        $sharedHit = $false
+        if ($env:LOCALAPPDATA -and -not $env:GITHUB_ACTIONS) {
+            $sharedPath = Join-Path $env:LOCALAPPDATA "ScriberDev\downloads\$archiveName"
+            $sharedHit = (Test-Path -LiteralPath $sharedPath -PathType Leaf) -and
+                (Get-Item -LiteralPath $sharedPath).Length -le $maxArchiveBytes -and
+                (Get-Sha256Hex -Path $sharedPath) -eq $expectedSha256
+        }
         $partialPath = Join-Path $CacheRoot ("$archiveName.part-" + $PID)
         Assert-UnderRoot -Root $CacheRoot -Path $partialPath -Label "Sherpa-ONNX partial archive"
         try {
             if (Test-Path -LiteralPath $partialPath -PathType Leaf) {
                 Remove-Item -LiteralPath $partialPath -Force
             }
-            Write-Host "Downloading pinned Sherpa-ONNX 1.13.3 static archive."
-            Invoke-BoundedDownload -Uri $archiveUrl -OutputPath $partialPath -MaxBytes $maxArchiveBytes
+            if ($sharedHit) {
+                Write-Host "Copying pinned Sherpa-ONNX 1.13.3 static archive from the shared downloads."
+                Copy-Item -LiteralPath $sharedPath -Destination $partialPath
+            } else {
+                Write-Host "Downloading pinned Sherpa-ONNX 1.13.3 static archive."
+                Invoke-BoundedDownload -Uri $archiveUrl -OutputPath $partialPath -MaxBytes $maxArchiveBytes
+            }
             $partialItem = Get-Item -LiteralPath $partialPath
             if ($partialItem.Length -gt $maxArchiveBytes) {
                 throw "Sherpa-ONNX static archive exceeds the pinned size ceiling."
@@ -2161,6 +2175,17 @@ function Get-SherpaOnnxStaticArchive {
         } finally {
             if (Test-Path -LiteralPath $partialPath -PathType Leaf) {
                 Remove-Item -LiteralPath $partialPath -Force
+            }
+        }
+        if ($sharedPath -and -not $sharedHit) {
+            $sharedPartialPath = "$sharedPath.part-$PID"
+            try {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $sharedPath) | Out-Null
+                Copy-Item -LiteralPath $archivePath -Destination $sharedPartialPath
+                Move-Item -LiteralPath $sharedPartialPath -Destination $sharedPath -Force
+            } catch {
+                Write-Host "The archive was not added to the shared downloads: $($_.Exception.Message)"
+                Remove-Item -LiteralPath $sharedPartialPath -Force -ErrorAction SilentlyContinue
             }
         }
     }
