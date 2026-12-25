@@ -45,7 +45,7 @@ Paths written in code spans in the contract guides are relative to the repositor
 | YouTube sign-in, cookies or extension permissions | [YouTube session handling](docs/contracts/providers-and-media.md#youtube-session-handling) and [extension privacy](docs/CHROME_EXTENSION_PRIVACY.md) | Keep optional session transfer separate from the ordinary video link. |
 | Transcript artifacts, jobs, durable state, diagnostics or export | [Data and diagnostics](docs/contracts/data-and-diagnostics.md) | Preserve recovery, user data and redaction on failure. |
 | Performance, packaging, cache or installer changes | [Performance contracts](docs/contracts/performance.md) and [packaging handbook](docs/PERFORMANCE_AND_PACKAGING.md) | Limit upgrade cleanup to named artifacts. [Upgrade tests](tests/test_overlay_upgrade_tombstones.py) |
-| AutoResearch profiling and benchmark setup | [Profile doctor](doctor.ps1) and [performance handbook](docs/PERFORMANCE_AND_PACKAGING.md) | Select the profile and phase that produced the measurement. |
+| AutoResearch profiling and benchmark setup | [Profile doctor](doctor.ps1) and [performance handbook](docs/PERFORMANCE_AND_PACKAGING.md) | Compare only measurements from the same suite. |
 
 ## Choose a check
 

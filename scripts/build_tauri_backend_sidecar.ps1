@@ -57,7 +57,6 @@ param(
     [string]$RustDiarizationResultPath = "",
     [string]$RustDiarizationPrestageBackendDir = "",
     [switch]$ValidateRustWorkerCachesOnly,
-    [switch]$DeterministicResearchMetadata,
     [switch]$LocalPyInstallerNoClean,
     [ValidateSet("Official", "ClangPgo", "ClangPgoTail")]
     [string]$PythonRuntimeFlavor = "Official",
@@ -72,12 +71,6 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($DeterministicResearchMetadata -and $InstallPyInstaller) {
-    throw "Deterministic research builds require PyInstaller to be preinstalled; network installation is forbidden."
-}
-if ($DeterministicResearchMetadata -and $AuthenticodeCertificateThumbprint) {
-    throw "Deterministic research builds cannot contain nondeterministic Authenticode timestamps."
-}
 $script:BuildTimingStarted = [System.Diagnostics.Stopwatch]::StartNew()
 $script:BuildTimingPhases = [System.Collections.Generic.List[object]]::new()
 
@@ -2793,47 +2786,14 @@ function Write-SidecarBuildMetadata {
     }
 
     $script:BuildTimingStarted.Stop()
-    $metadataGeneratedAt = if ($DeterministicResearchMetadata) {
-        "1970-01-01T00:00:00.0000000Z"
-    } else {
-        (Get-Date).ToUniversalTime().ToString("o")
-    }
-    $metadataPreparedMediaTools = $PreparedMediaTools
-    $metadataMediaToolsCopied = $MediaToolsCopied
-    $metadataRustAudioSidecarCopied = $RustAudioSidecarCopied
-    $metadataRustDiarizationSidecarCopied = $RustDiarizationSidecarCopied
     $metadataLocalPolishingRuntimePrepared = Get-DeterministicResearchSidecarIdentity `
         -Value $LocalPolishingRuntimePrepared `
         -Fields @("manifestSha256", "manifestLength", "serverSha256", "serverLength", "version")
     $metadataTotalDurationMs = [int64]$script:BuildTimingStarted.ElapsedMilliseconds
     $metadataPhases = @($script:BuildTimingPhases)
-    if ($DeterministicResearchMetadata) {
-        # The packaged metadata is diagnostic-only. Research replicas retain
-        # the functional identities used by Test-SidecarTargetCurrent while
-        # excluding cache history, absolute paths, wall-clock timestamps, and
-        # timing jitter that can otherwise perturb NSIS compression size.
-        $metadataPreparedMediaTools = Get-DeterministicResearchSidecarIdentity `
-            -Value $PreparedMediaTools `
-            -Fields @("profile", "profileName", "manifestSha256", "manifestLength")
-        $metadataMediaToolsCopied = @(
-            $MediaToolsCopied | ForEach-Object {
-                if ($_ -is [string]) { Split-Path -Leaf ([string]$_) } else { $_ }
-            }
-        )
-        $metadataRustAudioSidecarCopied = Get-DeterministicResearchSidecarIdentity `
-            -Value $RustAudioSidecarCopied `
-            -Fields @("cacheKey", "sha256", "length", "isolatedCargoTarget")
-        $metadataRustDiarizationSidecarCopied = Get-DeterministicResearchSidecarIdentity `
-            -Value $RustDiarizationSidecarCopied `
-            -Fields @("cacheKey", "sha256", "length", "manifestSha256", "manifestLength")
-        $metadataTotalDurationMs = [int64]0
-        $metadataPhases = @()
-    }
-
     $metadata = [ordered]@{
         apiVersion = "1"
-        generatedAt = $metadataGeneratedAt
-        deterministicResearchMetadata = [bool]$DeterministicResearchMetadata
+        generatedAt = (Get-Date).ToUniversalTime().ToString("o")
         sidecarDir = $SidecarDir
         sidecarExe = $SidecarExe
         sidecar = [ordered]@{
@@ -2879,10 +2839,10 @@ function Write-SidecarBuildMetadata {
             pythonRuntimeFlavor = [string]$PythonRuntimeFlavor
             pythonJitMode = [string]$PythonJitMode
         }
-        preparedMediaTools = $metadataPreparedMediaTools
-        mediaToolsCopied = $metadataMediaToolsCopied
-        rustAudioSidecarCopied = $metadataRustAudioSidecarCopied
-        rustDiarizationSidecarCopied = $metadataRustDiarizationSidecarCopied
+        preparedMediaTools = $PreparedMediaTools
+        mediaToolsCopied = $MediaToolsCopied
+        rustAudioSidecarCopied = $RustAudioSidecarCopied
+        rustDiarizationSidecarCopied = $RustDiarizationSidecarCopied
         localPolishingRuntimePrepared = $metadataLocalPolishingRuntimePrepared
         totalDurationMs = $metadataTotalDurationMs
         phases = $metadataPhases
@@ -3375,8 +3335,7 @@ function Invoke-ScriberFfmpegProfileManifest {
     param(
         [string]$FfmpegPath,
         [string]$FfprobePath,
-        [string]$OutputPath,
-        [bool]$DeterministicMetadata = $false
+        [string]$OutputPath
     )
 
     $validator = Join-Path $RepoRoot "scripts\ffmpeg\validate_ffmpeg_profile.py"
@@ -3395,9 +3354,6 @@ function Invoke-ScriberFfmpegProfileManifest {
     )
     if ($FfprobePath) {
         $validatorArgs += @("--ffprobe", $FfprobePath)
-    }
-    if ($DeterministicMetadata) {
-        $validatorArgs += "--deterministic-research-metadata"
     }
 
     & $PythonPath @validatorArgs
@@ -3468,8 +3424,7 @@ function Copy-MediaTools {
         $null = Invoke-ScriberFfmpegProfileManifest `
             -FfmpegPath $copiedFfmpeg `
             -FfprobePath $copiedFfprobe `
-            -OutputPath $profileManifestPath `
-            -DeterministicMetadata ([bool]$DeterministicResearchMetadata)
+            -OutputPath $profileManifestPath
         $copied += $profileManifestPath
     }
 

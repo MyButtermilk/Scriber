@@ -189,7 +189,6 @@ def test_windows_builds_expose_locked_runtime_flavor_and_jit_parameters() -> Non
     assert '[string]$PythonRuntimeExperimentRoot = ""' in release
     assert '"-RuntimeCacheRoot", (Join-Path $resolvedPythonRuntimeExperimentRoot "runtime-cache")' in release
     assert '"-SidecarCacheRoot", (Join-Path $resolvedPythonRuntimeExperimentRoot "sidecar-cache")' in release
-    assert "Use either -PythonRuntimeExperimentRoot or -ResearchBuildRoot, not both." in release
     assert "Resolve-LockedNumPyWheel -Root $Root" in sidecar
     assert "python-runtime-manifest.json" in sidecar
 
