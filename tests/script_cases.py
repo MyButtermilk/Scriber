@@ -50,8 +50,6 @@ def run_script_cases(work: Path, cases: list[ScriptCase], *, shell: str = "power
             shell,
             "-NoProfile",
             "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
             "-File",
             str(REPO_ROOT / "tests/fixtures/run_script_cases.ps1"),
             "-CasesPath",

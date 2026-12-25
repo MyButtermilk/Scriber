@@ -19,11 +19,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-# Measured Windows hosted-runner per-file test CPU durations (seconds, mean of the
-# JUnit XMLs from Hybrid PR Checks runs 51597264925 and 51598125683, 2026-12-24)
-# so LPT sharding balances runtime instead of file count.
+# Start with Windows runner JUnit seconds (runs 51597264925 and 51598125683).
+# Adjust for the shortened release tests and the local cost of FFmpeg and
+# import checks measured on 2026-12-25. These are scheduling weights, not timeouts.
 KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/test_web_api_jobs.py": 76.0,
+    "tests/test_meeting_finalizer.py": 65.0,
     "tests/data/test_meeting_store.py": 46.9,
     "tests/test_podcasts.py": 45.6,
     "tests/test_live_mic_continuation.py": 42.9,
@@ -32,12 +33,11 @@ KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/test_tauri_stability_smoke_gates.py": 29.2,
     "tests/test_release_version_invalidation.py": 27.3,
     "tests/test_backend_layered_runtime.py": 27.1,
-    "tests/test_hybrid_release_readiness_runner.py": 27.1,
-    "tests/test_meeting_finalizer.py": 26.5,
     "tests/test_dictation_insertion_races.py": 20.2,
     "tests/api/test_duplicate_admission.py": 17.7,
     "tests/test_tauri_startup_failure_diagnostics.py": 13.9,
     "tests/api/test_import_duplicates.py": 13.5,
+    "tests/test_mp3_audio_parts_manifest.py": 12.0,
     "tests/test_database_search.py": 11.6,
     "tests/test_local_polishing.py": 11.1,
     "tests/test_meeting_tts_puppeteer_smoke.py": 11.1,
@@ -47,11 +47,14 @@ KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/test_openrouter_checkpoint_cancellation.py": 10.3,
     "tests/test_python_quality_environment.py": 9.7,
     "tests/test_windows_authenticode_gate.py": 9.6,
-    "tests/test_release_adaptive_cache_workflow.py": 9.5,
+    "tests/test_hybrid_release_readiness_runner.py": 10.0,
     "tests/data/test_transcript_artifact_store.py": 8.4,
     "tests/perf/test_windows_autoresearch_contract.py": 8.4,
+    "tests/test_openrouter_audio_parts.py": 8.0,
     "tests/test_media_progress.py": 7.5,
     "tests/api/test_meeting_import_routes.py": 7.3,
+    "tests/test_ffmpeg_profile_fixture_smoke.py": 7.0,
+    "tests/test_frozen_development_pruning.py": 7.0,
     "tests/test_web_api_checkpoint_resume.py": 6.6,
     "tests/test_pipeline_stop.py": 6.5,
     "tests/test_outlook_calendar.py": 6.3,
@@ -60,7 +63,6 @@ KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/test_meeting_capture.py": 6.1,
     "tests/test_backend_runtime_import_check.py": 5.9,
     "tests/test_azure_long_file_parts.py": 5.8,
-    "tests/test_mp3_audio_parts_manifest.py": 5.7,
     "tests/test_web_api_security.py": 5.7,
     "tests/test_mic_auto_stop_settings.py": 5.6,
     "tests/test_validate_hybrid_release_readiness.py": 5.5,
@@ -76,6 +78,7 @@ KNOWN_FILE_DURATION_WEIGHTS: dict[str, float] = {
     "tests/data/test_free_space.py": 4.6,
     "tests/test_config.py": 4.5,
     "tests/test_web_api_provider_audio.py": 4.5,
+    "tests/test_release_adaptive_cache_workflow.py": 4.0,
 }
 # Mean duration of the files below the four-second cutoff above.
 DEFAULT_FILE_WEIGHT_SECONDS = 0.7

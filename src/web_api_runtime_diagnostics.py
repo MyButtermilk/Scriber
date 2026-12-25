@@ -543,16 +543,6 @@ class _WebApiRuntimeDiagnosticsMixin:
             _summary_loaded=True,
         )
 
-    def _save_transcript_to_db(self, record: TranscriptRecord) -> None:
-        """Save a transcript to the database."""
-        if record.id in self._deleted_transcript_ids:
-            _wa().logger.debug(f"Skipping persistence for deleted transcript: {record.id}")
-            return
-        try:
-            _wa().db.save_transcript(record)
-        except Exception as e:
-            _wa().logger.error(f"Failed to save transcript to database: {e}")
-
     def _transcript_persistence_lock(self, transcript_id: str) -> asyncio.Lock:
         lock = self._transcript_persistence_locks.get(transcript_id)
         if lock is None:

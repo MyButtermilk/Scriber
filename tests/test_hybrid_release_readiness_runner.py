@@ -24,7 +24,7 @@ def powershell_exe() -> str:
 
 def run_runner(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(RUNNER_SCRIPT), *args],
+        [powershell_exe(), "-NoProfile", "-File", str(RUNNER_SCRIPT), *args],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
@@ -36,7 +36,7 @@ def run_runner(*args: str) -> subprocess.CompletedProcess[str]:
 def plan_host() -> Iterator[subprocess.Popen[str]]:
     """Plan in one PowerShell process, because starting one costs more than a plan."""
     with subprocess.Popen(
-        [powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PLAN_HOST_SCRIPT)],
+        [powershell_exe(), "-NoProfile", "-File", str(PLAN_HOST_SCRIPT)],
         cwd=REPO_ROOT,
         text=True,
         stdin=subprocess.PIPE,
