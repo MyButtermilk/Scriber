@@ -15,8 +15,8 @@ import webbrowser
 from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, date as date_type, datetime, time as time_type, timedelta
-from typing import Any
-from urllib.parse import quote, urlencode, urlparse
+from typing import Any, Literal, NamedTuple
+from urllib.parse import SplitResult, quote, unquote, urlencode, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -32,6 +32,16 @@ GRAPH_ME = "https://graph.microsoft.com/v1.0/me"
 SCOPES = "User.Read Calendars.Read Calendars.Read.Shared offline_access"
 GRAPH_SYNC_TIMEOUT_SECONDS = 60.0
 REAUTHORIZATION_REQUIRED_ERROR = "OutlookReauthorizationRequired"
+_PERSONAL_CALENDAR_ID = "scriber:outlook:personal"
+# Graph may use its OData spelling for delta and entity keys. Match the
+# operation case-insensitively, but compare decoded opaque IDs exactly.
+_GRAPH_PAGE_PATH = re.compile(
+    r"/v1\.0/(?:me|users/(?P<user>[^/]+)|users\('(?P<user_key>[^/']+)'\))/"
+    r"(?:(?P<delta>calendarView/(?:microsoft\.graph\.)?delta(?:\(\))?)"
+    r"|(?P<catalog>calendars)"
+    r"|(?P<view>calendars(?:/(?P<calendar>[^/]+)|\('(?P<calendar_key>[^/']+)'\))/calendarView))/?",
+    re.IGNORECASE | re.ASCII,
+)
 _ABSENCE_NOTICE_SUBJECT_PATTERN = re.compile(r"\b(?:urlaub|krank)\b", re.IGNORECASE)
 WINDOWS_TIMEZONE_TO_IANA = {
     "W. Europe Standard Time": "Europe/Berlin",
@@ -47,6 +57,10 @@ class _GraphUnauthorized(RuntimeError):
 
 class _GraphDeltaExpired(RuntimeError):
     pass
+
+
+class _GraphResourceUnavailable(ValueError):
+    """Graph denied access to the requested resource or could no longer find it."""
 
 
 class OutlookReauthorizationRequired(ValueError):
@@ -83,24 +97,23 @@ def _graph_datetime_utc(value: Any) -> str:
     """Return a canonical offset-aware UTC timestamp from Graph DateTimeTimeZone."""
     if not isinstance(value, dict):
         return ""
-    raw = str(value.get("dateTime") or "").strip()
-    zone = str(value.get("timeZone") or "UTC").strip()
-    if not raw:
+    raw = value.get("dateTime")
+    zone = value.get("timeZone")
+    if not isinstance(raw, str) or not isinstance(zone, str | None):
         return ""
+    raw = raw.strip()
+    zone = (zone or "UTC").strip()
     normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return ""
-    if parsed.tzinfo is None:
-        if zone.upper() in {"UTC", "ETC/UTC", "GMT"}:
-            parsed = parsed.replace(tzinfo=UTC)
-        else:
-            try:
+        if parsed.tzinfo is None:
+            if zone.upper() in {"UTC", "ETC/UTC", "GMT"}:
+                parsed = parsed.replace(tzinfo=UTC)
+            else:
                 parsed = parsed.replace(tzinfo=ZoneInfo(WINDOWS_TIMEZONE_TO_IANA.get(zone, zone)))
-            except ZoneInfoNotFoundError:
-                return ""
-    return parsed.astimezone(UTC).isoformat()
+        return parsed.astimezone(UTC).isoformat()
+    except ValueError, OverflowError, ZoneInfoNotFoundError:
+        return ""
 
 
 def _delta_window_needs_reseed(window_end: str, now: datetime) -> bool:
@@ -117,6 +130,86 @@ def _delta_window_needs_reseed(window_end: str, now: datetime) -> bool:
 
 def _is_absence_notice_subject(subject: Any) -> bool:
     return bool(_ABSENCE_NOTICE_SUBJECT_PATTERN.search(str(subject or "")))
+
+
+def _object_or_empty(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _valid_graph_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 2048
+        and value == value.strip()
+        and value not in (".", "..")
+        and not re.search(r"[\x00-\x1f\x7f]", value)
+    )
+
+
+def _valid_graph_contact(contact: Any) -> bool:
+    if not isinstance(contact, dict):
+        return False
+    email = contact.get("emailAddress", contact)
+    if not isinstance(email, dict) or not isinstance(email.get("address"), str | None):
+        return False
+    status = contact.get("status")
+    return isinstance(contact.get("type"), str | None) and (
+        status is None or (isinstance(status, dict) and isinstance(status.get("response"), str | None))
+    )
+
+
+def _validate_graph_event(event: Any) -> tuple[str, bool]:
+    """Return the event ID and whether this entry retires an earlier version."""
+    invalid = "Microsoft Graph returned an invalid calendar event."
+    if not isinstance(event, dict) or not _valid_graph_id(event.get("id")):
+        raise ValueError(invalid)
+    if "@removed" in event and not isinstance(event["@removed"], dict):
+        raise ValueError(invalid)
+    if not isinstance(event.get("isCancelled", False), bool):
+        raise ValueError(invalid)
+    if "@removed" in event or event.get("isCancelled"):
+        # A tombstone need not carry times, attendees or any other event data.
+        return event["id"], True
+    attendees = event.get("attendees", [])
+    if not isinstance(attendees, list) or not isinstance(event.get("isAllDay", False), bool):
+        raise ValueError(invalid)
+    organizer = event.get("organizer")
+    if organizer is not None and not _valid_graph_contact(organizer):
+        raise ValueError(invalid)
+    if not all(_valid_graph_contact(attendee) for attendee in attendees):
+        raise ValueError(invalid)
+    return event["id"], False
+
+
+class _CalendarSelection(NamedTuple):
+    calendars: list[dict[str, Any]]
+    selected_id: str
+    storage_id: str
+
+
+def _calendar_choices(
+    calendars: list[dict[str, Any]], selected_id: str, account: dict[str, Any] | None
+) -> _CalendarSelection:
+    """Keep the personal delta selectable, including in caches predating this fallback."""
+    default = next((item for item in calendars if item.get("isDefault") is True), None)
+    if default is None and account and account.get("address"):
+        # The picker needs a nonempty ID. isDefault maps it back to the ""
+        # storage key, and this local ID is never sent to Microsoft.
+        name = str(account.get("name") or "")[:200]
+        address = str(account["address"])[:320]
+        default = {
+            "id": _PERSONAL_CALENDAR_ID,
+            "name": name or address[:200],
+            "isDefault": True,
+            "ownerName": name,
+            "ownerAddress": address,
+        }
+        calendars = [default, *calendars]
+    selected = next((item for item in calendars if item["id"] == selected_id), default)
+    if selected is None:
+        return _CalendarSelection(calendars, "", "")
+    storage_id = "" if selected.get("isDefault") is True else selected["id"]
+    return _CalendarSelection(calendars, selected["id"], storage_id)
 
 
 class OutlookCalendarService:
@@ -461,10 +554,41 @@ class OutlookCalendarService:
         return self._remember_access_token(response.get("payload", {}))
 
     @staticmethod
-    def _validate_graph_url(url: str) -> None:
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.hostname != "graph.microsoft.com":
-            raise ValueError("Microsoft Graph pagination returned an invalid endpoint.")
+    def _validate_graph_url(url: str) -> SplitResult:
+        invalid = "Microsoft Graph pagination returned an invalid endpoint."
+        if not isinstance(url, str) or len(url) > 16_384 or re.search(r"[\x00-\x20\x7f\\#]", url):
+            raise ValueError(invalid)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            raise ValueError(invalid) from None
+        if parsed.scheme != "https" or parsed.netloc.lower() not in ("graph.microsoft.com", "graph.microsoft.com:443"):
+            raise ValueError(invalid)
+        return parsed
+
+    @classmethod
+    def _calendar_link(
+        cls,
+        url: str,
+        resource: Literal["catalog", "delta", "view"],
+        *,
+        user_keys: set[str],
+        calendar_id: str = "",
+    ) -> str:
+        """Only a continuation of this exact request can affect its snapshot."""
+        parsed = cls._validate_graph_url(url)
+        match = _GRAPH_PAGE_PATH.fullmatch(parsed.path)
+        invalid = "Microsoft Graph pagination returned an invalid calendar endpoint."
+        if not parsed.query or not match or not match[resource]:
+            raise ValueError(invalid)
+        user = unquote(match["user"] or match["user_key"] or "")
+        if "@" in user:
+            user = user.lower()
+        calendar = match["calendar"] or match["calendar_key"]
+        if (user and user not in user_keys) or (calendar and unquote(calendar) != calendar_id):
+            raise ValueError(invalid)
+        # Leave Graph's opaque continuation parameters and escaping untouched.
+        return url
 
     async def _graph_json(
         self,
@@ -490,7 +614,8 @@ class OutlookCalendarService:
                 # from a fresh bounded calendarView snapshot.
                 raise _GraphDeltaExpired()
             if response.status != 200:
-                raise ValueError(f"Microsoft Graph request failed (HTTP {response.status}).")
+                error = _GraphResourceUnavailable if response.status in (403, 404) else ValueError
+                raise error(f"Microsoft Graph request failed (HTTP {response.status}).")
             payload = await response.json()
         if not isinstance(payload, dict):
             raise ValueError("Microsoft Graph returned an invalid JSON object.")
@@ -502,7 +627,9 @@ class OutlookCalendarService:
             return None
         aliases = []
         for candidate in (value.get("mail"), value.get("userPrincipalName")):
-            address = str(candidate or "").strip().lower()
+            if not isinstance(candidate, str):
+                continue
+            address = candidate.strip().lower()
             if (
                 address
                 and len(address) <= 320
@@ -528,10 +655,12 @@ class OutlookCalendarService:
     def _calendar_payload(value: Any) -> dict[str, Any] | None:
         if not isinstance(value, dict):
             return None
-        calendar_id = str(value.get("id") or "").strip()
-        if not calendar_id or len(calendar_id) > 2048 or not isinstance(value.get("isDefaultCalendar"), bool):
+        calendar_id = value.get("id")
+        if not _valid_graph_id(calendar_id) or calendar_id == _PERSONAL_CALENDAR_ID:
             return None
-        owner = value.get("owner") if isinstance(value.get("owner"), dict) else {}
+        if not isinstance(value.get("isDefaultCalendar"), bool):
+            return None
+        owner = _object_or_empty(value.get("owner"))
         owner_address = str(owner.get("address") or "").strip().lower()
         if owner_address and (len(owner_address) > 320 or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", owner_address)):
             owner_address = ""
@@ -544,15 +673,16 @@ class OutlookCalendarService:
         }
 
     @classmethod
-    def _selected_storage_calendar_id(cls, state: Any) -> str:
-        calendars = cls._load_json(state["calendars_json"], []) if state else []
-        selected = str(state["selected_calendar_id"] or "") if state else ""
-        if not isinstance(calendars, list):
-            return ""
-        for calendar in calendars:
-            if isinstance(calendar, dict) and str(calendar.get("id") or "") == selected:
-                return "" if calendar.get("isDefault") is True else selected
-        return ""
+    def _cached_calendar_choices(cls, state: Any) -> _CalendarSelection:
+        if state is None:
+            return _CalendarSelection([], "", "")
+        calendars = [
+            item
+            for item in cls._load_json(state["calendars_json"], [])
+            if isinstance(item, dict) and _valid_graph_id(item.get("id"))
+        ]
+        account = cls._load_json(state["account_json"], {}) if state["last_sync_at"] else None
+        return _calendar_choices(calendars, str(state["selected_calendar_id"] or ""), account)
 
     async def _additional_calendar_events(
         self,
@@ -560,9 +690,11 @@ class OutlookCalendarService:
         token: str,
         start: datetime,
         end: datetime,
+        *,
+        user_keys: set[str],
     ) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, set[str]], list[dict[str, Any]]]:
         calendars: list[str] = []
-        calendar_catalog: list[dict[str, Any]] = []
+        calendar_catalog: dict[str, dict[str, Any]] = {}
         url = GRAPH_CALENDARS + "?" + urlencode({"$select": "id,name,isDefaultCalendar,owner"})
         visited_urls: set[str] = set()
         while url:
@@ -570,26 +702,34 @@ class OutlookCalendarService:
                 raise ValueError("Microsoft Graph calendar pagination did not terminate.")
             visited_urls.add(url)
             payload = await self._graph_json(session, url, token)
-            values = payload.get("value", [])
+            values = payload.get("value")
             if not isinstance(values, list):
                 raise ValueError("Microsoft Graph calendar list is invalid.")
             for item in values:
                 calendar = self._calendar_payload(item)
                 if calendar is None:
-                    continue
+                    raise ValueError("Microsoft Graph returned an invalid calendar.")
                 calendar_id = calendar["id"]
-                if all(existing["id"] != calendar_id for existing in calendar_catalog):
-                    calendar_catalog.append(calendar)
-                if not calendar["isDefault"] and calendar_id not in calendars:
+                if calendar_id in calendar_catalog:
+                    if calendar_catalog[calendar_id]["isDefault"] != calendar["isDefault"]:
+                        raise ValueError("Microsoft Graph returned inconsistent calendar metadata.")
+                    continue
+                calendar_catalog[calendar_id] = calendar
+                if not calendar["isDefault"]:
                     calendars.append(calendar_id)
                     if len(calendars) > 100:
                         raise ValueError("Microsoft Graph returned too many calendars.")
-            url = str(payload.get("@odata.nextLink") or "")
+            url = (
+                self._calendar_link(payload["@odata.nextLink"], "catalog", user_keys=user_keys)
+                if "@odata.nextLink" in payload
+                else ""
+            )
 
         changes: list[tuple[str, str, dict[str, Any]]] = []
         snapshots: dict[str, set[str]] = {}
+        event_count = 0
         for calendar_id in calendars:
-            snapshots[calendar_id] = set()
+            staged: dict[str, dict[str, Any]] = {}
             url = f"{GRAPH_CALENDARS}/{quote(calendar_id, safe='')}/calendarView?" + urlencode(
                 {
                     "startDateTime": start.isoformat(),
@@ -601,20 +741,40 @@ class OutlookCalendarService:
                 if url in visited_urls or len(visited_urls) >= 100:
                     raise ValueError("Microsoft Graph calendar-view pagination did not terminate.")
                 visited_urls.add(url)
-                payload = await self._graph_json(session, url, token)
-                values = payload.get("value", [])
+                try:
+                    payload = await self._graph_json(session, url, token)
+                except _GraphResourceUnavailable:
+                    # A share may be revoked between listing it and reading any
+                    # page. Discard its staged pages and let reconciliation retire
+                    # the old cache just as it would for a delisted calendar.
+                    break
+                values = payload.get("value")
                 if not isinstance(values, list):
                     raise ValueError("Microsoft Graph calendar-view payload is invalid.")
                 for event in values:
-                    if not isinstance(event, dict) or not event.get("id") or event.get("isCancelled"):
-                        continue
-                    event_id = self._calendar_event_storage_id(calendar_id, str(event["id"]))
-                    snapshots[calendar_id].add(event_id)
-                    changes.append((event_id, calendar_id, event))
-                    if len(changes) > 10_000:
+                    event_count += 1
+                    if event_count > 10_000:
                         raise ValueError("Microsoft Graph returned too many calendar events.")
-                url = str(payload.get("@odata.nextLink") or "")
-        return changes, snapshots, calendar_catalog
+                    graph_id, retired = _validate_graph_event(event)
+                    event_id = self._calendar_event_storage_id(calendar_id, graph_id)
+                    if retired:
+                        staged.pop(event_id, None)
+                    else:
+                        staged[event_id] = event
+                url = (
+                    self._calendar_link(
+                        payload["@odata.nextLink"], "view", user_keys=user_keys, calendar_id=calendar_id
+                    )
+                    if "@odata.nextLink" in payload
+                    else ""
+                )
+            else:
+                snapshots[calendar_id] = set(staged)
+                changes.extend((event_id, calendar_id, event) for event_id, event in staged.items())
+        accessible = [
+            calendar for calendar in calendar_catalog.values() if calendar["isDefault"] or calendar["id"] in snapshots
+        ]
+        return changes, snapshots, accessible
 
     @staticmethod
     def _read_sync_state() -> tuple[str, str, str]:
@@ -642,7 +802,7 @@ class OutlookCalendarService:
         start: datetime,
         end: datetime,
         now: datetime,
-        account: dict[str, Any] | None,
+        account: dict[str, Any],
         calendar_catalog: list[dict[str, Any]],
         selected_calendar_id: str,
     ) -> int:
@@ -650,16 +810,18 @@ class OutlookCalendarService:
         with db._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for event_id, calendar_id, event in changes:
-                if "@removed" in event:
+                if "@removed" in event or event.get("isCancelled"):
                     conn.execute("DELETE FROM outlook_calendar_events WHERE id=?", (event_id,))
                     changed += 1
                     continue
                 start_at = _graph_datetime_utc(event.get("start"))
                 end_at = _graph_datetime_utc(event.get("end"))
-                if not start_at or not end_at:
-                    continue
-                online = event.get("onlineMeeting") if isinstance(event.get("onlineMeeting"), dict) else {}
-                location = event.get("location") if isinstance(event.get("location"), dict) else {}
+                if not start_at or not end_at or end_at < start_at:
+                    # Skipping the row would advance the cursor while keeping
+                    # stale participants, or silently erase an event on reseed.
+                    raise ValueError("Microsoft Graph returned an invalid calendar event time.")
+                online = _object_or_empty(event.get("onlineMeeting"))
+                location = _object_or_empty(event.get("location"))
                 conn.execute(
                     """INSERT INTO outlook_calendar_events
                        (id,calendar_id,subject,start_at,end_at,organizer_json,attendees_json,
@@ -734,7 +896,7 @@ class OutlookCalendarService:
                     start.isoformat() if reseeding else None,
                     end.isoformat() if reseeding else None,
                     now.isoformat(),
-                    json.dumps(account or {}, ensure_ascii=False),
+                    json.dumps(account, ensure_ascii=False),
                     json.dumps(calendar_catalog, ensure_ascii=False),
                     selected_calendar_id,
                 ),
@@ -752,7 +914,7 @@ class OutlookCalendarService:
         window_end, saved_delta_link, saved_selected_calendar_id = await asyncio.to_thread(self._read_sync_state)
         now = datetime.now(UTC)
         start, end = now - timedelta(days=1), now + timedelta(days=30)
-        reseeding = force_reseed or _delta_window_needs_reseed(window_end, now)
+        reseeding = force_reseed or not saved_delta_link or _delta_window_needs_reseed(window_end, now)
         url = "" if reseeding else saved_delta_link
         if not url:
             url = (
@@ -772,6 +934,18 @@ class OutlookCalendarService:
             token,
         )
         account = self._account_payload(account_response)
+        if account is None:
+            raise ValueError("Microsoft Graph did not return a usable Outlook account identity.")
+        # A continuation can spell /me as /users/{id} or /users/{UPN}.
+        # The mailbox's mail alias alone is not a Graph user key.
+        user_keys: set[str] = set()
+        if _valid_graph_id(account_response.get("id")):
+            user_keys.add(account_response["id"])
+        upn = account_response.get("userPrincipalName")
+        if isinstance(upn, str) and upn.strip().lower() in account["aliases"]:
+            user_keys.add(upn.strip().lower())
+        if not reseeding:
+            self._calendar_link(url, "delta", user_keys=user_keys)
 
         # Stage every page before mutating SQLite. A timeout on page N must not
         # leave a partly refreshed attendee list or advance the delta cursor.
@@ -784,33 +958,33 @@ class OutlookCalendarService:
                 raise ValueError("Microsoft Graph calendar pagination did not terminate.")
             visited_urls.add(url)
             payload = await self._graph_json(session, url, token, delta_request=True)
-            values = payload.get("value", [])
+            values = payload.get("value")
             if not isinstance(values, list):
                 raise ValueError("Microsoft Graph calendar payload is invalid.")
             for event in values:
-                if isinstance(event, dict) and event.get("id"):
-                    changes.append((str(event["id"]), "", event))
-                    if "@removed" not in event:
-                        snapshot_ids.add(str(event["id"]))
-            url = str(payload.get("@odata.nextLink") or "")
-            delta_link = str(payload.get("@odata.deltaLink") or delta_link)
+                event_id, retired = _validate_graph_event(event)
+                changes.append((event_id, "", event))
+                if retired:
+                    snapshot_ids.discard(event_id)
+                else:
+                    snapshot_ids.add(event_id)
+            if "@odata.nextLink" in payload:
+                url = self._calendar_link(payload["@odata.nextLink"], "delta", user_keys=user_keys)
+            else:
+                # Only the last page can acknowledge all preceding changes.
+                delta_link = payload.get("@odata.deltaLink", "")
+                break
 
-        if not delta_link or len(delta_link) > 16_384:
+        if not delta_link:
             raise ValueError("Microsoft Graph calendar sync did not return a delta cursor.")
-        self._validate_graph_url(delta_link)
+        self._calendar_link(delta_link, "delta", user_keys=user_keys)
 
         additional_changes, additional_snapshots, calendar_catalog = await self._additional_calendar_events(
-            session, token, start, end
+            session, token, start, end, user_keys=user_keys
         )
         changes.extend(additional_changes)
 
-        selected_calendar_id = saved_selected_calendar_id
-        available_calendar_ids = {calendar["id"] for calendar in calendar_catalog}
-        if selected_calendar_id not in available_calendar_ids:
-            selected_calendar_id = next(
-                (calendar["id"] for calendar in calendar_catalog if calendar["isDefault"]),
-                calendar_catalog[0]["id"] if calendar_catalog else "",
-            )
+        choices = _calendar_choices(calendar_catalog, saved_selected_calendar_id, account)
 
         return int(
             await to_thread_cancellation_barrier(
@@ -824,10 +998,16 @@ class OutlookCalendarService:
                 end=end,
                 now=now,
                 account=account,
-                calendar_catalog=calendar_catalog,
-                selected_calendar_id=selected_calendar_id,
+                calendar_catalog=choices.calendars,
+                selected_calendar_id=choices.selected_id,
             )
         )
+
+    @staticmethod
+    def _check_sync_authorization() -> None:
+        row = db._get_connection().execute("SELECT last_error FROM outlook_calendar_state WHERE id=1").fetchone()
+        if row is not None and row["last_error"] == REAUTHORIZATION_REQUIRED_ERROR:
+            raise OutlookReauthorizationRequired()
 
     async def sync(self, session: ClientSession) -> int:
         # Bound the entire operation as well as each aiohttp request. A long
@@ -835,6 +1015,9 @@ class OutlookCalendarService:
         # and block a user's explicit refresh or disconnect action.
         async with asyncio.timeout(GRAPH_SYNC_TIMEOUT_SECONDS):
             async with self._mutation_lock:
+                # Another refresh may have exhausted its 401 retry while this
+                # request was queued. Only a new authorization can clear that.
+                await asyncio.to_thread(self._check_sync_authorization)
                 force_reseed = False
                 retried_unauthorized = False
                 retried_expired_delta = False
@@ -859,7 +1042,7 @@ class OutlookCalendarService:
             response = await asyncio.to_thread(self.shell_call, "outlookCredentialDelete", {}, timeout_seconds=3.0)
             if not response.get("success"):
                 raise ValueError(str(response.get("fallbackReason") or "Outlook credential deletion failed."))
-            payload = response.get("payload") if isinstance(response.get("payload"), dict) else {}
+            payload = _object_or_empty(response.get("payload"))
             if payload.get("credentialStored") is True or payload.get("deleted") is False:
                 raise ValueError("Outlook credential deletion was not confirmed by the private shell.")
             self._access_token = ""
@@ -872,11 +1055,9 @@ class OutlookCalendarService:
     @classmethod
     def _select_calendar_in_db(cls, normalized_id: str) -> None:
         with db._get_connection() as conn:
-            state = conn.execute("SELECT calendars_json FROM outlook_calendar_state WHERE id=1").fetchone()
-            calendars = cls._load_json(state["calendars_json"], []) if state else []
-            if not isinstance(calendars, list) or not any(
-                isinstance(calendar, dict) and str(calendar.get("id") or "") == normalized_id for calendar in calendars
-            ):
+            state = conn.execute("SELECT * FROM outlook_calendar_state WHERE id=1").fetchone()
+            choices = cls._cached_calendar_choices(state)
+            if not any(calendar["id"] == normalized_id for calendar in choices.calendars):
                 raise ValueError("Choose an available Outlook calendar.")
             conn.execute(
                 "UPDATE outlook_calendar_state SET selected_calendar_id=? WHERE id=1",
@@ -895,9 +1076,11 @@ class OutlookCalendarService:
         """Persist only a bounded error class; Graph/token details stay out of SQLite."""
         safe = "".join(char for char in str(error_type) if char.isalnum() or char in "_-")[:80]
         with db._get_connection() as conn:
+            # Route/background error reporting happens outside the mutation
+            # lock. A late transient failure must not undo rejected credentials.
             conn.execute(
-                "UPDATE outlook_calendar_state SET last_error=? WHERE id=1",
-                (safe or "CalendarSyncError",),
+                "UPDATE outlook_calendar_state SET last_error=? WHERE id=1 AND last_error<>?",
+                (safe or "CalendarSyncError", REAUTHORIZATION_REQUIRED_ERROR),
             )
             conn.commit()
 
@@ -907,7 +1090,7 @@ class OutlookCalendarService:
             authorization_pending = bool(self._pending)
             with self._read_snapshot() as conn:
                 state = conn.execute("SELECT * FROM outlook_calendar_state WHERE id=1").fetchone()
-                storage_calendar_id = self._selected_storage_calendar_id(state)
+                choices = self._cached_calendar_choices(state)
                 account = self._load_json(state["account_json"], {})
                 if not isinstance(account, dict) or not account.get("address"):
                     account = None
@@ -923,7 +1106,7 @@ class OutlookCalendarService:
                                    FROM outlook_calendar_events
                                    WHERE calendar_id=? AND is_cancelled=0 AND end_at>=?
                                    ORDER BY start_at,id""",
-                                (storage_calendar_id, datetime.now(UTC).isoformat()),
+                                (choices.storage_id, datetime.now(UTC).isoformat()),
                             )
                             if not _is_absence_notice_subject(candidate["subject"])
                         ),
@@ -936,8 +1119,8 @@ class OutlookCalendarService:
             "last_sync_at": "" if authorization_pending else state["last_sync_at"],
             "last_error": state["last_error"],
             "account": account,
-            "calendars": self._load_json(state["calendars_json"], []),
-            "selected_calendar_id": str(state["selected_calendar_id"] or ""),
+            "calendars": [] if authorization_pending else choices.calendars,
+            "selected_calendar_id": "" if authorization_pending else choices.selected_id,
             "next_event": self._calendar_event_payload(next_event, account=account) if next_event else None,
         }
 
@@ -982,7 +1165,7 @@ class OutlookCalendarService:
                 return None
             with self._read_snapshot() as conn:
                 state = conn.execute("SELECT * FROM outlook_calendar_state WHERE id=1").fetchone()
-                storage_calendar_id = self._selected_storage_calendar_id(state)
+                storage_calendar_id = self._cached_calendar_choices(state).storage_id
                 row = next(
                     (
                         candidate
@@ -1122,7 +1305,7 @@ class OutlookCalendarService:
                 raise ValueError("Finish the Outlook sign-in before loading calendar events.")
             with self._read_snapshot() as conn:
                 state = conn.execute("SELECT * FROM outlook_calendar_state WHERE id=1").fetchone()
-                storage_calendar_id = self._selected_storage_calendar_id(state)
+                storage_calendar_id = self._cached_calendar_choices(state).storage_id
                 rows = []
                 for candidate in conn.execute(
                     """SELECT * FROM outlook_calendar_events
@@ -1150,7 +1333,8 @@ class OutlookCalendarService:
     @staticmethod
     def _load_json(value: Any, fallback: Any) -> Any:
         try:
-            return json.loads(value) if value else fallback
+            decoded = json.loads(value) if value else fallback
+            return decoded if isinstance(decoded, type(fallback)) else fallback
         except TypeError, json.JSONDecodeError:
             return fallback
 
@@ -1170,8 +1354,13 @@ class OutlookCalendarService:
         def contact(value: Any, *, attendee: bool = False) -> dict[str, Any] | None:
             if not isinstance(value, dict):
                 return None
-            email = value.get("emailAddress") if isinstance(value.get("emailAddress"), dict) else value
-            address = str(email.get("address", "")).strip().lower()
+            email = value.get("emailAddress")
+            if not isinstance(email, dict):
+                email = value
+            raw_address = email.get("address")
+            if not isinstance(raw_address, str):
+                return None
+            address = raw_address.strip().lower()
             if not address or len(address) > 320 or not re.fullmatch(r"[^\s@<>]+@[^\s@<>]+", address):
                 return None
             is_current_user = address in account_aliases
@@ -1190,7 +1379,7 @@ class OutlookCalendarService:
                 attendee_type = str(value.get("type") or "required").strip().lower()
                 if attendee_type not in {"required", "optional", "resource"}:
                     attendee_type = "required"
-                status = value.get("status") if isinstance(value.get("status"), dict) else {}
+                status = _object_or_empty(value.get("status"))
                 response = re.sub(r"[^A-Za-z]", "", str(status.get("response") or "none"))[:40]
                 result["type"] = attendee_type
                 result["response"] = response or "none"

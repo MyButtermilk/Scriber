@@ -119,7 +119,11 @@ async def test_azure_real_parts_obey_limits_and_merge_native_words_on_source_clo
 ):
     original = mp3_recording.read_bytes()
     source_probe = probe_audio_input_file(mp3_recording)
-    max_bytes = len(original) * 2 if limit_trigger == "duration" else len(original) - 1
+    # Metadata alone can be removed in a single packet copy. To exercise
+    # the merge, put the MPEG payload itself one byte over the hard limit.
+    frames = openrouter_audio._scan_mp3_frames(mp3_recording)
+    payload_bytes = frames.byte_offsets[-1] - frames.byte_offsets[0]
+    max_bytes = len(original) * 2 if limit_trigger == "duration" else payload_bytes - 1
     max_duration = 6_000 if limit_trigger == "duration" else source_probe.duration_ms + 1
     monkeypatch.setattr(azure_mai_stt, "AZURE_MAI_MAX_AUDIO_BYTES", max_bytes)
     monkeypatch.setattr(azure_mai_stt, "AZURE_MAI_MAX_AUDIO_DURATION_MS", max_duration)

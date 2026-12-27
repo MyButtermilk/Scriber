@@ -17,6 +17,8 @@ import { componentTranslations } from "@/i18n/translations/de/components";
 import { coreTranslations } from "@/i18n/translations/de/core";
 import { germanTranslations } from "@/i18n/translations/de";
 import { shellGermanTranslations } from "@/i18n/translations/de/shell";
+import { workspaceGermanTranslations } from "@/i18n/translations/de/de-startup";
+import { sharedTranslations } from "@/i18n/translations/de/shared";
 import { meetingsTranslations } from "@/i18n/translations/de/meetings";
 import { settingsTranslations } from "@/i18n/translations/de/settings";
 import { transcriptionTranslations } from "@/i18n/translations/de/transcription";
@@ -188,6 +190,7 @@ test("overlapping catalogs never disagree on a German translation", () => {
   const catalogs = [
     coreTranslations,
     componentTranslations,
+    sharedTranslations,
     transcriptionTranslations,
     meetingsTranslations,
     settingsTranslations,
@@ -217,6 +220,53 @@ test("all literal t calls have a German catalog entry", () => {
     }
   }
   assert.deepEqual(Array.from(missing).sort(), []);
+});
+
+test("the startup dictionary covers every module reachable before Meetings or Settings", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const files = new Set(sourceFiles(root));
+  const pending = new Set([path.join(root, "main.tsx")]);
+  const missing = new Set<string>();
+  const delayed = new Set(
+    Object.keys(germanTranslations).filter((key) => !Object.hasOwn(workspaceGermanTranslations, key)),
+  );
+  assert.ok(delayed.size > 0);
+  // Follow local imports, including lazy pages, without importing React or
+  // executing app code. Include string constants passed indirectly to t().
+  for (const file of pending) {
+    const sourceFile = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest);
+    function inspect(node: ts.Node) {
+      if (ts.isStringLiteralLike(node)) {
+        const key = node.text;
+        if (delayed.has(key)) missing.add(`${path.relative(root, file)} • ${key}`);
+        if (key.startsWith("@/") || key.startsWith("./") || key.startsWith("../")) {
+          const target = key.startsWith("@/")
+            ? path.resolve(root, key.slice(2))
+            : path.resolve(path.dirname(file), key);
+          const relative = path.relative(root, target).replaceAll("\\", "/");
+          if (
+            relative === "pages/Settings" ||
+            relative === "pages/Meetings" ||
+            relative.startsWith("i18n/translations/")
+          )
+            return;
+          for (const suffix of [".ts", ".tsx", "/index.ts", "/index.tsx"]) {
+            const dependency = path.normalize(target + suffix);
+            if (files.has(dependency)) pending.add(dependency);
+          }
+        }
+      }
+      ts.forEachChild(node, inspect);
+    }
+    inspect(sourceFile);
+  }
+  for (const name of ["pages/LiveMic.tsx", "pages/FileTranscribe.tsx", "components/meeting/ActiveMeetingPill.tsx"]) {
+    assert.ok(pending.has(path.join(root, name)), `Missing startup coverage for ${name}`);
+  }
+  assert.deepEqual([...missing].sort(), []);
+  for (const [source, translated] of Object.entries(workspaceGermanTranslations)) {
+    assert.equal(germanTranslations[source], translated, source);
+  }
 });
 
 test("shell German catalog covers overlay and tray surfaces without conflicting with full catalog", () => {

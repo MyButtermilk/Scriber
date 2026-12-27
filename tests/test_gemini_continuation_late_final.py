@@ -7,6 +7,7 @@ TextInjector and controller's deferred injection path remain production code.
 
 import asyncio
 import json
+import threading
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -36,6 +37,7 @@ class _Socket:
         self.closed = False
         self.incoming = asyncio.Queue()
         self.setup_sent = asyncio.Event()
+        self.audio_sent = asyncio.Event()
         self.closed_event = asyncio.Event()
         self.on_end = None
 
@@ -56,6 +58,8 @@ class _Socket:
         if "setup" in message:
             await self.emit({"setupComplete": {}})
             self.setup_sent.set()
+        if message.get("realtimeInput", {}).get("audio"):
+            self.audio_sent.set()
         if message.get("realtimeInput", {}).get("audioStreamEnd") and self.on_end is not None:
             await self.on_end()
 
@@ -339,6 +343,68 @@ async def test_polishing_never_adopts_later_window_and_notice_follows_durable_hi
     for public in (events, saved, controller.get_state()):
         assert "dictationTarget" not in repr(public)
         assert "134567890123456789" not in repr(public)
+
+
+@pytest.mark.asyncio
+async def test_final_text_can_arrive_while_the_audio_lease_still_blocks_a_new_dictation(live, monkeypatch):
+    controller = live.controller
+    owner = web_api._audio_admission_owner(controller)
+    release = owner.store.release
+    writing = asyncio.Event()
+    commit = threading.Event()
+    loop = asyncio.get_running_loop()
+    attempts = []
+
+    def blocked_release(claim):
+        attempts.append(claim.owner_id)
+        loop.call_soon_threadsafe(writing.set)
+        assert commit.wait(15)
+        return release(claim)
+
+    monkeypatch.setattr(owner.store, "release", blocked_release)
+    monkeypatch.setattr(
+        controller,
+        "_save_transcript_to_db_async",
+        web_api.ScriberWebController._save_transcript_to_db_async.__get__(controller),
+    )
+    first, record, socket = await live.start()
+    await asyncio.wait_for(socket.audio_sent.wait(), 5)
+    await live.emit(first, socket, "Offen", final=False)
+
+    async def last_words():
+        await socket.emit({"serverContent": {"inputTranscription": {"text": "Letzte Worte."}}})
+
+    socket.on_end = last_words
+    stop = live.stop()
+    try:
+        await asyncio.wait_for(writing.wait(), 5)
+        await asyncio.wait_for(live.paste_events["Letzte Worte."].wait(), 5)
+        assert controller._is_stopping and owner.current.owner_id == record.id
+        assert not live.capture_released[first].is_set()
+        repeat = controller.request_live_mic_stop(expected_session_id=record.id)
+        assert repeat.payload["alreadyFinalizing"] and not repeat.payload["stopScheduled"]
+        stop.cancel()
+        await asyncio.sleep(0)
+        stop.cancel()
+        successor = asyncio.create_task(live.start())
+        await asyncio.sleep(0)
+        assert not stop.done() and not successor.done()
+        assert not controller._is_listening and controller._session_id == record.id
+    finally:
+        commit.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(stop, 5)
+    second, second_record, second_socket = await asyncio.wait_for(successor, 5)
+    assert web_api.db.get_transcript(record.id)["content"] == "Letzte Worte."
+    assert attempts == [record.id]
+    assert controller.request_live_mic_stop(expected_session_id=record.id).status == 409
+    assert owner.current.owner_id == second_record.id
+    await asyncio.wait_for(second_socket.audio_sent.wait(), 5)
+    await live.emit(second, second_socket, "Danach.")
+    await asyncio.wait_for(live.stop(), 5)
+    assert attempts == [record.id, second_record.id]
+    assert live.pasted == ["Letzte Worte.", "Danach."]
 
 
 @pytest.mark.asyncio

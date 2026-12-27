@@ -1,5 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { MeetingDetail } from "@/lib/api-types";
+import { getBackendSession } from "./backend-session";
+import { readMeetingDetail } from "./meeting-cache";
 
 const DWELL_MS = 150;
 type Intent = "pointer" | "focus";
@@ -8,15 +10,17 @@ type Intent = "pointer" | "focus";
 // consumer, or one adopted by navigation while the pointer leaves the row.
 export function createMeetingDetailPrefetch(
   client: QueryClient,
-  fetchDetail: (id: string, signal: AbortSignal) => Promise<MeetingDetail>,
+  fetchDetail: (id: string, signal: AbortSignal) => Promise<MeetingDetail | null>,
   staleTime: number,
 ) {
+  const session = getBackendSession();
   const intents: Record<Intent, string | null> = { pointer: null, focus: null };
   let candidate: { id: string; readyAt: number } | null = null;
   let active: { id: string; owned: boolean; adopted: boolean } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   function cancelUnusedRequest() {
+    if (session !== getBackendSession()) return;
     if (!active || active.id === candidate?.id || !active.owned || active.adopted) return;
     const queryKey = ["/api/meetings", active.id];
     const query = client.getQueryCache().find({ queryKey, exact: true });
@@ -29,7 +33,7 @@ export function createMeetingDetailPrefetch(
   }
 
   function start() {
-    if (!candidate || active) return;
+    if (!candidate || active || session.blocked || session !== getBackendSession()) return;
     const id = candidate.id;
     const queryKey = ["/api/meetings", id];
     // An existing consumer already has this request in flight. It owns cleanup.
@@ -39,14 +43,9 @@ export function createMeetingDetailPrefetch(
     void client
       .prefetchQuery({
         queryKey,
-        queryFn: async ({ signal }) => {
+        queryFn: ({ signal }) => {
           request.owned = true;
-          const before = client.getQueryData<MeetingDetail>(queryKey);
-          const detail = await fetchDetail(id, signal);
-          // Live events and edits may update this cache while the HTTP snapshot
-          // is in flight. Never replace those newer changes with speculation.
-          const current = client.getQueryData<MeetingDetail>(queryKey);
-          return current && current !== before ? current : detail;
+          return readMeetingDetail(client, id, () => fetchDetail(id, signal), signal);
         },
         staleTime,
       })

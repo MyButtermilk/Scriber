@@ -28,10 +28,13 @@ Already implemented and should not be regressed:
   search-index rowids through `_docsize` and covering indexes, find rows of older
   versions and interrupted imports through their partial indexes, and leave the
   full id comparison to `verify_search_index()` in the delayed maintenance task.
-- Hash the packaged local-polishing runtime before each spawn, not while the
-  controller is constructed. The check of the private copy and of the model
-  directly before the spawn decides what may run; do not add earlier full reads
-  of the same files, because the first local polishing waits for them.
+- Construct the controller without hashing the local-polishing runtime.
+  At cold start, hash the packaged files while copying them into one private
+  directory. Both Vulkan probes and the server share that copy. Verify it
+  again before each process starts.
+  After the last runtime check, hash the GGUF once and verify its file
+  identity immediately before launching the server. Keep this disk work
+  off the event loop.
 - The frozen launcher redirects bytecode of the application layer to
   `bytecode-cache/<manifest digest>` in the data directory. Never write or ship
   `.pyc` files inside `backend/app`; its file set must match the manifest exactly.
@@ -284,6 +287,13 @@ Already implemented and should not be regressed:
   still loading keeps the current page on screen until the new one is ready, so
   do not restore route-level Suspense blanks. `vite.config.ts` fails the build
   when the startup code of the main app, tray or overlay exceeds its size budget.
+  `Frontend/scripts/startup-chunks.ts` traverses static output imports once per
+  graph walk, counts shared code once and reports a cycle with its import path.
+  Dynamic imports stay outside the initial graph. The 1,110 kB German Live Mic
+  budget includes the workspace dictionary and the page's unique CSS assets.
+  Check other entry routes separately when deferring strings to a later page.
+  Backend readiness follows successful health and session checks. The diagnostic
+  acknowledgement runs independently and can retry after failure or reconnect.
   `AppLayout` must use the existing Wouter router and must not wrap routed
   children in a second keyed Router that remounts the page on every tab change.
 - Render an already loaded module directly instead of through `React.lazy`, which

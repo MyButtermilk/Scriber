@@ -74,7 +74,8 @@ class BufferedWavProcessor(FrameProcessor):
         provider's copies after the text; its owner must drain it before it closes
         the session.
         """
-        self._cleanup_tasks = cleanup_tasks
+        # A session created by _client() closes at the end of this recording.
+        self._cleanup_tasks = cleanup_tasks if self._session is not None else None
         if self._uploads_prepared_audio():
             self._capture_upload = CaptureTimeUpload(self.provider_name, _mp3_capture_command, suffix=".mp3")
 

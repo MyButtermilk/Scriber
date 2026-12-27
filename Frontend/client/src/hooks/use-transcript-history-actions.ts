@@ -8,7 +8,7 @@ import type { TranscriptDeleteResponse, TranscriptHistoryItem, TranscriptType } 
 import { apiUrl } from "@/lib/backend";
 import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 import { dropDeletedTranscript, hideTranscript } from "@/lib/hidden-transcripts";
-import { preloadRouteChunk } from "@/lib/route-preload";
+import { loadRoute } from "@/lib/route-preload";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
 import { forgetTranscript, invalidateTranscripts } from "@/lib/transcript-cache";
 import { friendlyError } from "@/lib/request-errors";
@@ -124,7 +124,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
       window.clearTimeout(intent.current);
       if (!id) return;
       const load = () => {
-        void preloadRouteChunk("/transcript/")?.catch(() => undefined);
+        void loadRoute("/transcript").catch(() => undefined);
         void client.prefetchQuery({ queryKey: ["/api/transcripts", id] });
       };
       if (now) load();

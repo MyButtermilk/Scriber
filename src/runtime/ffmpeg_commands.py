@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -348,10 +349,13 @@ def _probe(
     *,
     stream: str = "",
     output: str = "default=noprint_wrappers=1:nokey=1",
+    max_packets: int | None = None,
 ) -> list[str]:
     args = [ffprobe, "-v", "error"]
     if stream:
         args.extend(["-select_streams", stream])
+    if max_packets is not None:
+        args.extend(["-read_intervals", f"%+#{max_packets}"])
     args.extend(["-show_entries", entries, "-of", output, _path_arg(file_path)])
     return args
 
@@ -360,19 +364,30 @@ def ffprobe_duration_args(ffprobe: str, file_path: str | Path) -> list[str]:
     return _probe(ffprobe, file_path, "format=duration")
 
 
+def mp3_decode_clock_args(ffmpeg: str, file_path: str | Path) -> list[str]:
+    """Count decoded mono samples without storing PCM or requiring the null muxer."""
+    decode = pcm_pipe_decode_args(ffmpeg, file_path, sample_rate=8_000, channels=1)
+    # Emit only the final progress report within the 120 second process
+    # deadline. Only the small report goes to stdout, never the audio.
+    return [*decode[:-1], "-nostats", "-stats_period", "121", "-progress", "pipe:1", "-y", os.devnull]
+
+
 def ffprobe_audio_format_args(ffprobe: str, file_path: str | Path) -> list[str]:
     """Return one bounded JSON probe for the first audio stream.
 
     Container names and codec names are both required: an ``ogg`` or ``webm``
     suffix alone is never evidence that the payload contains Opus.
     """
+    mp3 = Path(file_path).suffix.lower() == ".mp3"
     return _probe(
         ffprobe,
         file_path,
-        "stream=codec_name,codec_type,sample_fmt,bits_per_sample,"
+        ("frame=nb_samples:" if mp3 else "") + "stream=codec_name,codec_type,sample_fmt,bits_per_sample,"
         "bits_per_raw_sample,sample_rate,channels:format=format_name,duration",
         stream="a:0",
         output="json",
+        # A decoder can reject every frame even when the demuxer exits 0.
+        max_packets=16 if mp3 else None,
     )
 
 

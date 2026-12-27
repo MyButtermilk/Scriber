@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "./WebSocketContext";
-import { createLiveMicSessionMessageGate } from "@/lib/runtime-message-state";
+import { createLiveMicSessionMessageGate, isLiveMicCaptureStatus, liveMicSessionId } from "@/lib/runtime-message-state";
 import { useBackendActions } from "@/hooks/use-backend-status";
 import { toast } from "@/hooks/use-toast";
 import {
@@ -24,22 +24,29 @@ export function micActivity(state: MicSnapshot, previous: MicActivity | null = n
   return "idle";
 }
 
-// Only the capture mode crosses page boundaries. The transcript, input warnings and
-// high-frequency meter samples stay local to the live dictation page.
+// Share only the capture mode and its identity across pages. Words, input
+// warnings and high-frequency meter samples stay local to Live Mic.
 const ActivityContext = createContext<MicActivity | null>(null);
+const CaptureIdContext = createContext<string | null>(null);
 export const useMicActivity = () => useContext(ActivityContext);
+export const useMicCaptureId = () => useContext(CaptureIdContext);
 
 export function LiveMicProvider({ children }: { children: ReactNode }) {
   const [accept] = useState(createLiveMicSessionMessageGate);
   const [activity, setActivity] = useState<MicActivity | null>(null);
+  const [captureId, setCaptureId] = useState<string | null>(null);
   useSharedWebSocket((message) => {
     switch (message.type) {
       case "state":
       case "status":
-        if (accept(message)) setActivity((previous) => micActivity(message, previous));
+        if (!accept(message)) return;
+        setActivity((previous) => micActivity(message, previous));
+        if (!isLiveMicCaptureStatus(message)) setCaptureId(null);
+        else if (message.type === "state" || message.sessionId) setCaptureId(liveMicSessionId(message));
         break;
       case "session_started":
-        accept(message);
+        if (!accept(message)) return;
+        setCaptureId(liveMicSessionId(message));
         setActivity("preparing");
         break;
       case "transcribing":
@@ -48,6 +55,7 @@ export function LiveMicProvider({ children }: { children: ReactNode }) {
         // An unscoped error can reject a second start while a capture is still live.
         if (message.type === "error" && !message.sessionId) return;
         if (accept(message)) {
+          setCaptureId(null);
           setActivity((previous) => (previous === "cleanup" || previous === "queued" ? previous : "idle"));
         }
         break;
@@ -56,7 +64,9 @@ export function LiveMicProvider({ children }: { children: ReactNode }) {
 
   return (
     <ActivityContext.Provider value={activity}>
-      <LiveMicCommandProvider>{children}</LiveMicCommandProvider>
+      <CaptureIdContext.Provider value={captureId}>
+        <LiveMicCommandProvider>{children}</LiveMicCommandProvider>
+      </CaptureIdContext.Provider>
     </ActivityContext.Provider>
   );
 }

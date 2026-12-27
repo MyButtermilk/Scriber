@@ -207,6 +207,28 @@ test("search matches never overlap and an empty query finds nothing", () => {
   assert.deepEqual(findTranscriptMatches([{ text: "abc" }], "zzz"), []);
 });
 
+test("search resumes after the whole expanded character without skipping the next match", () => {
+  assert.deepEqual(findTranscriptMatches([{ text: "sßss" }], "ss"), [
+    { blockIndex: 0, start: 0, end: 2 },
+    { blockIndex: 0, start: 2, end: 4 },
+  ]);
+  assert.deepEqual(findTranscriptMatches([{ text: "ß\u0301s" }], "s"), [
+    { blockIndex: 0, start: 0, end: 2 },
+    { blockIndex: 0, start: 2, end: 3 },
+  ]);
+});
+
+test("transcript search treats Greek final sigma like uppercase and medial sigma", () => {
+  const index = prepareTranscriptSearchIndex([{ text: "🚲 Φως ΦΩΣ φώσ" }]);
+  for (const query of ["φως", "ΦΩΣ", "φώσ"]) {
+    assert.deepEqual(findPreparedTranscriptMatches(index, query), [
+      { blockIndex: 0, start: 3, end: 6 },
+      { blockIndex: 0, start: 7, end: 10 },
+      { blockIndex: 0, start: 11, end: 14 },
+    ]);
+  }
+});
+
 test("match cycling wraps around in both directions", () => {
   assert.equal(wrappedMatchIndex(0, 3), 0);
   assert.equal(wrappedMatchIndex(1, 3), 1);

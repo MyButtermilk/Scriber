@@ -11,10 +11,12 @@ import React, {
 import {
   BACKEND_SESSION_TOKEN_REQUIRED_EVENT,
   backendSessionToken,
+  invalidateFrontendReady,
   isBackendSessionTokenRequired,
   reportFrontendReady,
   wsUrl,
 } from "@/lib/backend";
+import { getBackendSession } from "@/lib/backend-session";
 import type { MicrophoneDevice, TranscriptProgress } from "@/lib/api-types";
 import type { LocalPolishingProgressUpdate } from "@/lib/local-polishing";
 import type { MeetingNote, MeetingSegment, MeetingSummary, MeetingTranscriptCheckpoint } from "@/lib/api-types";
@@ -30,6 +32,7 @@ type BaseWsMessage = {
 type TranscriptSession = {
   id?: string | number;
   content?: string;
+  finalSequence?: number;
   [key: string]: unknown;
 };
 
@@ -99,7 +102,7 @@ export type ScriberWebSocketMessage =
       code?: string;
       actions?: InputWarningAction[];
     })
-  | (BaseWsMessage & { type: "transcript"; text: string; content?: string; isFinal: boolean })
+  | (BaseWsMessage & { type: "transcript"; text: string; content?: string; isFinal: boolean; finalSequence?: number })
   | (BaseWsMessage & {
       type: "error";
       message: string;
@@ -247,6 +250,8 @@ const WebSocketContext = createContext<WebSocketContextValue | null>(null);
 
 interface WebSocketProviderProps {
   children: React.ReactNode;
+  /** Same-session recovery, including a failed initial handshake. */
+  onReconnect?: () => void;
   /** WebSocket endpoint path, e.g. "/ws" */
   path?: string;
   /** Start the connection only after backend readiness is known */
@@ -259,9 +264,10 @@ interface WebSocketProviderProps {
   maxReconnectAttempts?: number;
 }
 
-type BackendSocketOptions = Omit<WebSocketProviderProps, "children"> & {
+type BackendSocketOptions = Omit<WebSocketProviderProps, "children" | "onReconnect"> & {
   onMessage: MessageHandler;
   onOpen: (reconnected: boolean) => void;
+  onDisconnect?: (interrupted: boolean) => void;
   maxReconnectDelay?: number;
 };
 
@@ -275,17 +281,19 @@ export function useBackendSocket({
   maxReconnectAttempts = Infinity,
   onMessage,
   onOpen,
+  onDisconnect,
 }: BackendSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
+  const openedOnce = useRef(false);
   const meetingLevels = useRef<MeetingLevels>("off");
   const [isConnected, setIsConnected] = useState(false);
   const receive = useEffectEvent(onMessage);
   const opened = useEffectEvent(onOpen);
+  const disconnected = useEffectEvent((interrupted = true) => onDisconnect?.(interrupted || !enabled));
 
   useEffect(() => {
     let timer: number | undefined;
     let attempts = 0;
-    let openedOnce = false;
 
     function closeCurrentSocket() {
       window.clearTimeout(timer);
@@ -310,6 +318,7 @@ export function useBackendSocket({
         ws = new WebSocket(wsUrl(path));
       } catch {
         // Constructor errors can include the authenticated URL.
+        disconnected();
         console.debug("Backend WebSocket unavailable.");
         retry();
         return;
@@ -320,8 +329,8 @@ export function useBackendSocket({
         attempts = 0;
         setIsConnected(true);
         ws.send(`meeting_levels:${meetingLevels.current}`);
-        opened(openedOnce);
-        openedOnce = true;
+        opened(openedOnce.current);
+        openedOnce.current = true;
       };
       ws.onmessage = (event) => {
         if (wsRef.current !== ws) return;
@@ -343,6 +352,7 @@ export function useBackendSocket({
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
         wsRef.current = null;
+        disconnected();
         setIsConnected(false);
         retry();
       };
@@ -356,6 +366,9 @@ export function useBackendSocket({
     window.addEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, restart);
     return () => {
       window.removeEventListener(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, restart);
+      // Replaying the effect can dispose an unopened socket without a
+      // transport failure. It still expires proof, but hasn't missed events.
+      if (wsRef.current) disconnected(openedOnce.current);
       closeCurrentSocket();
     };
   }, [enabled, path, autoReconnect, maxReconnectAttempts, reconnectDelay, maxReconnectDelay]);
@@ -368,7 +381,8 @@ export function useBackendSocket({
   return { isConnected, setMeetingLevels };
 }
 
-export function WebSocketProvider({ children, ...options }: WebSocketProviderProps) {
+export function WebSocketProvider({ children, onReconnect, ...options }: WebSocketProviderProps) {
+  const interruptedSession = useRef<ReturnType<typeof getBackendSession> | null>(null);
   const [listeners] = useState(() => ({
     events: new Set<MessageHandler>(),
     audio_level: new Set<MessageHandler>(),
@@ -380,8 +394,19 @@ export function WebSocketProvider({ children, ...options }: WebSocketProviderPro
   }));
   const { isConnected, setMeetingLevels } = useBackendSocket({
     ...options,
+    // Drop proof on loss, including a failed first handshake. A new access
+    // pair expires it separately, before health and the replacement socket race.
+    onDisconnect(interrupted) {
+      if (interrupted) interruptedSession.current = getBackendSession();
+      invalidateFrontendReady();
+    },
     onOpen() {
-      void reportFrontendReady({ force: true }).catch(() => console.debug("Frontend readiness beacon failed."));
+      void reportFrontendReady().catch(() => console.debug("Frontend readiness beacon failed."));
+      // A token or URL change already reset the queries. Failed handshakes
+      // in the same session can miss events even before the first open.
+      const interrupted = interruptedSession.current;
+      interruptedSession.current = null;
+      if (interrupted === getBackendSession()) onReconnect?.();
     },
     onMessage(message) {
       const type = message.type;

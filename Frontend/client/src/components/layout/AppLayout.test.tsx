@@ -99,6 +99,18 @@ describe("AppLayout navigation", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it("uses the router's case and trailing-slash rules for the active tab", () => {
+    const view = renderLayout("/SettIngs/");
+    for (const link of view.getAllByRole("link", { name: "Settings" })) {
+      expect(link).toHaveAttribute("aria-current", "page");
+    }
+  });
+
+  it.each(["/meetings/a/b", "/settings/more", "/file/extra"])("does not mark a prefix tab active for %s", (path) => {
+    const view = renderLayout(path);
+    expect(view.container.querySelector("a[aria-current]")).toBeNull();
+  });
+
   it("moves focus to the workspace without following the skip link's hash", () => {
     const view = renderLayout("/settings");
     const link = view.getByRole("link", { name: "Skip to main content" });

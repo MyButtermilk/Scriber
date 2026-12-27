@@ -2,22 +2,26 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LocaleProvider } from "@/i18n";
-import { parseTranscriptContent } from "@/lib/transcript-content";
+import { parseTranscriptContent, type TranscriptBlock } from "@/lib/transcript-content";
 import { TranscriptBlocksView, type BlockMatches } from "./TranscriptBlocksView";
 
-function view(content: string, matchesByBlock: ReadonlyMap<number, BlockMatches> = new Map()) {
-  return render(
+function reader(blocks: TranscriptBlock[], matchesByBlock: BlockMatches = new Map()) {
+  return (
     <LocaleProvider>
       <TranscriptBlocksView
-        blocks={parseTranscriptContent(content)}
+        blocks={blocks}
+        paragraphRefs={[]}
         matchesByBlock={matchesByBlock}
-        activeMatch={-1}
         native={false}
         selectedSpeaker={null}
         onSelectSpeaker={vi.fn()}
       />
-    </LocaleProvider>,
+    </LocaleProvider>
   );
+}
+
+function view(content: string, matchesByBlock?: BlockMatches) {
+  return render(reader(parseTranscriptContent(content), matchesByBlock));
 }
 
 const lines = (count: number, line: (index: number) => string) =>
@@ -77,12 +81,30 @@ describe("long transcripts", () => {
   it("lays out every turn before a search scrolls to its match", () => {
     vi.stubGlobal("requestIdleCallback", vi.fn());
     vi.stubGlobal("cancelIdleCallback", vi.fn());
-    const matches = new Map([[70, { offset: 0, matches: [{ blockIndex: 70, start: 0, end: 4 }] }]]);
+    const matches = new Map([[70, [{ blockIndex: 70, start: 0, end: 4 }]]]);
     const { container } = view(
       lines(100, (i) => `[${i}:00] Speaker ${i % 2}: Satz ${i}`),
       matches,
     );
     const turns = Array.from(container.querySelectorAll<HTMLElement>("[data-transcript-later]"));
     expect(turns.every((node) => node.style.contentVisibility === "visible")).toBe(true);
+    expect(requestIdleCallback).not.toHaveBeenCalled();
+  });
+
+  it("does not redo completed idle layout on search but lays out newly arrived turns", () => {
+    const idle: Array<() => void> = [];
+    vi.stubGlobal("requestIdleCallback", (callback: () => void) => idle.push(callback));
+    vi.stubGlobal("cancelIdleCallback", vi.fn());
+    const blocks = parseTranscriptContent(lines(65, (i) => `[${i}:00] Speaker ${i % 2}: Satz ${i}`));
+    const matches = new Map([[60, [{ blockIndex: 60, start: 0, end: 4 }]]]);
+    const { container, rerender } = render(reader(blocks));
+    while (idle.length) idle.shift()!();
+    const scans = vi.spyOn(container.firstElementChild!, "querySelectorAll");
+    rerender(reader(blocks, matches));
+    expect(scans).not.toHaveBeenCalled();
+    rerender(reader([...blocks, { speaker: "Speaker 1", text: "Next paragraph" }], matches));
+    const last = container.querySelectorAll<HTMLElement>("[data-transcript-later]");
+    expect(last[last.length - 1].style.contentVisibility).toBe("visible");
+    expect(idle).toHaveLength(0);
   });
 });

@@ -9,6 +9,94 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.doUnmock("@/i18n/translations/de");
+  vi.doUnmock("@/i18n/translations/de/de-startup");
+  vi.doUnmock("@/pages/Settings");
+  vi.doUnmock("@/pages/Meetings");
+  vi.doUnmock("@/pages/FileTranscribe");
+});
+
+const startGerman = { Ready: "Bereit" };
+const fullGerman = { ...startGerman, "Only on this tab": "Nur in diesem Tab" };
+
+it.each(["/settings", "/meetings"] as const)(
+  "waits for the deferred German labels before publishing %s",
+  async (path) => {
+    window.localStorage.setItem(key, "de");
+    const gate = Promise.withResolvers<void>();
+    const full = vi.fn(async () => {
+      await gate.promise;
+      return { germanTranslations: fullGerman };
+    });
+    vi.doMock("@/i18n/translations/de/de-startup", () => ({ workspaceGermanTranslations: startGerman }));
+    vi.doMock("@/i18n/translations/de", full);
+    vi.doMock("@/pages/Settings", () => ({ default: () => null }));
+    vi.doMock("@/pages/Meetings", () => ({ default: () => null }));
+    vi.doMock("@/pages/FileTranscribe", () => ({ default: () => null }));
+    const locale = await import("@/i18n");
+    const routes = await import("@/lib/route-preload");
+    await locale.initializeLocaleCatalog("workspace");
+    await routes.loadRoute("/file");
+    expect(locale.translateNow("Ready")).toBe("Bereit");
+    expect(full).not.toHaveBeenCalled();
+    const visit = routes.loadRoute(path);
+    const other = routes.loadRoute(path === "/settings" ? "/meetings" : "/settings");
+    expect(routes.loadRoute(path)).toBe(visit);
+    await vi.waitFor(() => expect(full).toHaveBeenCalledOnce());
+    expect(routes.loadedRoute(path)).toBeUndefined();
+    gate.resolve();
+    const [page] = await Promise.all([visit, other]);
+    expect(routes.loadedRoute(path)).toBe(page.default);
+    expect(locale.translateNow("Only on this tab")).toBe("Nur in diesem Tab");
+  },
+);
+
+it("keeps a full catalog after a slower startup import and a later language switch", async () => {
+  window.localStorage.setItem(key, "de");
+  const gate = Promise.withResolvers<void>();
+  vi.doMock("@/i18n/translations/de/de-startup", async () => {
+    await gate.promise;
+    return { workspaceGermanTranslations: startGerman };
+  });
+  vi.doMock("@/i18n/translations/de", () => ({ germanTranslations: fullGerman }));
+  const locale = await import("@/i18n");
+  const starting = locale.initializeLocaleCatalog("workspace");
+  await locale.initializeLocaleCatalog("full");
+  gate.resolve();
+  await starting;
+  expect(locale.translateNow("Only on this tab")).toBe("Nur in diesem Tab");
+  const { result } = renderHook(locale.useI18n, { wrapper: locale.LocaleProvider });
+  act(() => result.current.setLocale("en"));
+  expect(result.current.t("Only on this tab")).toBe("Only on this tab");
+  act(() => fromOtherWindow("de"));
+  expect(result.current.t("Only on this tab")).toBe("Nur in diesem Tab");
+});
+
+it("keeps the workspace usable when the extended catalog fails and retries on the next visit", async () => {
+  window.localStorage.setItem(key, "de");
+  vi.doMock("@/i18n/translations/de/de-startup", () => ({ workspaceGermanTranslations: startGerman }));
+  vi.doMock("@/i18n/translations/de", () => {
+    throw new Error("Missing chunk");
+  });
+  vi.doMock("@/pages/Settings", () => ({ default: () => null }));
+  const locale = await import("@/i18n");
+  const routes = await import("@/lib/route-preload");
+  await locale.initializeLocaleCatalog("workspace");
+  await expect(routes.loadRoute("/settings")).rejects.toThrow();
+  expect(routes.routeIsPending("/settings")).toBe(true);
+  expect(locale.translateNow("Ready")).toBe("Bereit");
+  vi.doMock("@/i18n/translations/de", () => ({ germanTranslations: fullGerman }));
+  await routes.loadRoute("/settings");
+  expect(locale.translateNow("Only on this tab")).toBe("Nur in diesem Tab");
+});
+
+it("loads full labels before switching to German on an already loaded English page", async () => {
+  const { result, locale, finish } = await pendingCatalog();
+  await locale.initializeLocaleCatalog("workspace");
+  act(() => result.current.setLocale("de"));
+  expect(result.current.locale).toBe("en");
+  await finish();
+  expect(result.current.locale).toBe("de");
+  expect(result.current.t("Ready")).toBe("Bereit");
 });
 
 async function pendingCatalog() {

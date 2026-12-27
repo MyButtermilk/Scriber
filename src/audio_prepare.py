@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import shutil
 import subprocess
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import IO, Any, BinaryIO
 from uuid import uuid4
@@ -26,6 +27,7 @@ from loguru import logger
 
 from src.core.provider_audio_formats import (
     AZURE_MAI_STRUCTURED_MODELS,
+    OPENROUTER_MAI25_MAX_AUDIO_BYTES,
     AudioInputFormat,
     AudioInputSelection,
     AudioSelectionMode,
@@ -49,6 +51,7 @@ from src.runtime.ffmpeg_commands import (
     webm_opus_transcode_args,
 )
 from src.runtime.media_tools import require_media_tool
+from src.runtime.mp3_frames import mp3_duration_ms
 from src.runtime.subprocess_utils import (
     communicate_or_kill_on_cancel,
     hidden_subprocess_kwargs,
@@ -56,6 +59,9 @@ from src.runtime.subprocess_utils import (
 
 _PROBE_MAX_BYTES = 64 * 1024
 _PROBE_TIMEOUT_SECONDS = 20.0
+# Limit the extra content reads to files likely to fit one request.
+# 64 MiB covers two hours at our standard 64 kbit/s MP3 bitrate.
+_MP3_PROOF_MAX_BYTES = {"openrouter_stt": OPENROUTER_MAI25_MAX_AUDIO_BYTES, "azure_mai": 64 * 1024 * 1024}
 
 
 class AudioFormatProbeError(ValueError):
@@ -76,6 +82,25 @@ class ProbedAudioInput:
     duration_ms: int | None
     byte_length: int
     has_id3_metadata: bool = False
+    duration_is_estimate: bool = False
+
+
+def _mp3_digest(source: Path) -> bytes:
+    with source.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedMp3:
+    """A complete format and duration probe bound to this preparation's exact bytes."""
+
+    probe: ProbedAudioInput
+    digest: bytes = field(repr=False)
+
+    def verify(self, source: Path) -> ProbedAudioInput:
+        if _mp3_digest(source) != self.digest:
+            raise ProviderAudioPreparationError("The MP3 contents changed after verification.")
+        return self.probe
 
 
 CAPTURE_TIME_MP3 = "capture_time_ffmpeg_mp3_v1"
@@ -103,6 +128,7 @@ class PreparedProviderAudio:
     generated: bool
     duration_ms: int | None = None
     verified_mtime_ns: int | None = None
+    verified_mp3: _VerifiedMp3 | None = field(default=None, repr=False, compare=False)
 
     def frozen_request_options(self) -> dict[str, Any]:
         return {
@@ -258,6 +284,22 @@ def probe_audio_input_file(
     *,
     ffprobe: str | None = None,
 ) -> ProbedAudioInput:
+    probe = probe_audio_format(path, ffprobe=ffprobe)
+    if not probe.duration_is_estimate:
+        return probe
+    try:
+        duration_ms = mp3_duration_ms(Path(path), timeout=_PROBE_TIMEOUT_SECONDS)
+    except OSError, subprocess.SubprocessError, RuntimeError, ValueError:
+        raise AudioFormatProbeError("Could not verify the MP3 duration.") from None
+    return replace(probe, duration_ms=duration_ms, duration_is_estimate=False)
+
+
+def probe_audio_format(
+    path: str | Path,
+    *,
+    ffprobe: str | None = None,
+) -> ProbedAudioInput:
+    """Check the container and codec. Use probe_audio_input_file for verified MP3 duration."""
     source = Path(path)
     if not source.is_file():
         raise AudioFormatProbeError("Audio source is not a file.")
@@ -287,6 +329,12 @@ def probe_audio_input_file(
         payload,
         suffix=source.suffix,
     )
+    if audio_format == AudioInputFormat.MP3 and source.suffix.lower() == ".mp3":
+        frames = payload.get("frames")
+        if not isinstance(frames, list) or not any(
+            isinstance(frame, Mapping) and _positive_int(frame.get("nb_samples")) for frame in frames
+        ):
+            raise AudioFormatProbeError("Could not decode audio at the start of this MP3.")
     stream = _first_mapping(payload.get("streams"))
     format_info = payload.get("format")
     duration_ms: int | None = None
@@ -308,6 +356,9 @@ def probe_audio_input_file(
         duration_ms=duration_ms,
         byte_length=source.stat().st_size,
         has_id3_metadata=has_id3_metadata,
+        # Without a valid frame-count tag FFprobe estimates MP3 format.duration
+        # from the leading bitrate. It cannot establish the last packet.
+        duration_is_estimate=audio_format == AudioInputFormat.MP3,
     )
 
 
@@ -393,6 +444,19 @@ async def _run_generated_preparation(command: list[str], target: Path) -> None:
         raise ProviderAudioPreparationError("Provider audio preparation did not create an artifact.")
 
 
+def _probe_upload(path: Path, provider: str, byte_length: int) -> tuple[ProbedAudioInput, _VerifiedMp3 | None]:
+    if path.suffix.lower() != ".mp3" or not 0 < byte_length <= _MP3_PROOF_MAX_BYTES.get(provider, 0):
+        return probe_audio_input_file(path), None
+    # Bind both sides of the actual decoder and frame checks. An unchanged
+    # path, length and modification time alone cannot authorize reuse.
+    digest = _mp3_digest(path)
+    probe = probe_audio_input_file(path)
+    if probe.audio_format != AudioInputFormat.MP3 or probe.duration_is_estimate or not probe.duration_ms:
+        return probe, None
+    verified = _VerifiedMp3(probe, digest)
+    return verified.verify(path), verified
+
+
 @asynccontextmanager
 async def prepare_provider_audio_file(
     source_path: str | Path,
@@ -408,7 +472,7 @@ async def prepare_provider_audio_file(
 
     source = Path(source_path)
     source_stat = source.stat()
-    probe = await asyncio.to_thread(probe_audio_input_file, source)
+    probe, verified_mp3 = await to_thread_cancellation_barrier(_probe_upload, source, provider, source_stat.st_size)
     output_stat = source.stat()
     if (source_stat.st_size, source_stat.st_mtime_ns) != (
         output_stat.st_size,
@@ -496,9 +560,10 @@ async def prepare_provider_audio_file(
                 )
             await _run_generated_preparation(command, generated_path)
             generated_stat = generated_path.stat()
-            generated_probe = await asyncio.to_thread(
-                probe_audio_input_file,
-                generated_path,
+            # On Windows the decoder or frame index may still hold the
+            # generated file open. Finish the check before unlink on cancel.
+            generated_probe, verified_mp3 = await to_thread_cancellation_barrier(
+                _probe_upload, generated_path, provider, generated_stat.st_size
             )
             output_stat = generated_path.stat()
             if (generated_stat.st_size, generated_stat.st_mtime_ns) != (
@@ -541,6 +606,7 @@ async def prepare_provider_audio_file(
             generated=generated,
             duration_ms=output_probe.duration_ms,
             verified_mtime_ns=output_stat.st_mtime_ns,
+            verified_mp3=verified_mp3,
         )
     finally:
         if generated_path is not None:

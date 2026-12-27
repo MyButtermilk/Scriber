@@ -2,6 +2,7 @@
 
 import shutil
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from html import escape
 from pathlib import Path
@@ -22,7 +23,7 @@ def _store_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     path = tmp_path_factory.mktemp("podcast-discovery-template") / "synthetic.db"
     db = PodcastStore(path)
     db.initialize()
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con:
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return path
 

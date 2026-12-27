@@ -8,7 +8,12 @@ import {
   transcriptHistoryQueryKey,
   type TranscriptHistoryPage,
 } from "@/hooks/use-transcript-history-query";
-import { isScriberId, type TranscriptHistoryItem, type YouTubeSearchItem } from "@/lib/api-types";
+import {
+  isScriberId,
+  type MediaSubmissionResponse,
+  type TranscriptHistoryItem,
+  type YouTubeSearchItem,
+} from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { parseBrowserYoutubeImport } from "@/lib/browser-youtube-import";
 import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
@@ -61,7 +66,7 @@ async function submit(
       }),
     },
     15_000,
-    (response) => readMediaSubmission<Partial<TranscriptHistoryItem>>(response, "youtube"),
+    (response) => readMediaSubmission<Partial<MediaSubmissionResponse>>(response, "youtube"),
   );
   if ("duplicate" in reply) return reply;
   const result = reply.accepted;
@@ -69,6 +74,7 @@ async function submit(
   // response string or seed history with an unrelated job or raw diagnostics.
   if (
     !isScriberId(result?.id) ||
+    (result.admissionPending !== undefined && result.admissionPending !== false) ||
     ("id" in item && item.id === result.id) ||
     ("error" in result && result.error) ||
     ("success" in result && result.success === false) ||

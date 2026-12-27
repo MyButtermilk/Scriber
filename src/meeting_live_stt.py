@@ -43,7 +43,7 @@ class LiveMeetingSegment:
 
 class _QueuedAudio(NamedTuple):
     pcm: bytes
-    timeline_start_ms: int
+    timeline_start_ms: float
 
 
 @dataclass(slots=True)
@@ -196,6 +196,7 @@ class SonioxMeetingStream:
         self.supervisor_task: asyncio.Task | None = None
         self.send_task: asyncio.Task | None = None
         self.receive_task: asyncio.Task | None = None
+        self._final_task: asyncio.Task[None] | None = None
         self._confirmed = _TurnWords()
         self._speaker_runs: list[_SpeakerRun] = []
         self.turn_index = 0
@@ -207,6 +208,7 @@ class SonioxMeetingStream:
         self._reconnect_initial_delay_s = max(0.01, reconnect_initial_delay_s)
         self._reconnect_max_delay_s = max(self._reconnect_initial_delay_s, reconnect_max_delay_s)
         self._stop_event = asyncio.Event()
+        self._stop_lock = asyncio.Lock()
         self._stopping = False
         self._stop_sentinel_queued = False
         self._stop_timeout_s = min(30.0, max(0.05, float(stop_timeout_s)))
@@ -214,9 +216,10 @@ class SonioxMeetingStream:
         self._background_tasks = AsyncTaskSupervisor(owner=f"meeting live STT ({source})")
         self._backpressure_task: asyncio.Future[None] | None = None
         self._turn_emitted = False
-        self._connection_timeline_offset_ms = self.timeline_offset_ms
+        self._connection_timeline_offset_ms = float(self.timeline_offset_ms)
         self._next_timeline_ms = float(self.timeline_offset_ms)
         self._provider_audio_cursor_ms = 0.0
+        self._pending_send_start_ms: float | None = None
         self._sent_timeline_spans: list[_SentTimelineSpan] = []
         self._interim_latency_samples_ms: list[int] = []
         self._speaker_numbers: dict[str, int] = {}
@@ -274,7 +277,7 @@ class SonioxMeetingStream:
             raise RuntimeError(f"Soniox connection setup failed ({type(exc).__name__})") from None
         return websocket
 
-    def enqueue(self, pcm: bytes) -> None:
+    def enqueue(self, pcm: bytes, timeline_start_ms: float | None = None) -> None:
         if self._background_tasks.sealed:
             return
         if not pcm:
@@ -287,8 +290,11 @@ class SonioxMeetingStream:
                 # interrupt provider streaming or durable audio capture.
                 self.smart_turn_failures += 1
                 self.smart_turn_analyzer = None
-        frame = _QueuedAudio(bytes(pcm), int(self._next_timeline_ms))
-        self._next_timeline_ms += len(pcm) / 32.0
+        # Recorder timestamps are absolute. Only successfully sent bytes advance
+        # the provider clock, which restarts at zero on every connection.
+        start_ms = self._next_timeline_ms if timeline_start_ms is None else timeline_start_ms
+        frame = _QueuedAudio(bytes(pcm), start_ms)
+        self._next_timeline_ms = start_ms + len(pcm) / 32.0
         if self.queue.full():
             try:
                 self.queue.get_nowait()
@@ -373,6 +379,17 @@ class SonioxMeetingStream:
                     task.cancel()
 
         cleanup_tasks = set(supervised_tasks)
+        # A failed or stalled transport can end without <end> or finished.
+        # Give confirmed words the remaining stop budget alongside close.
+        # An already-started speaker write must be joined, never replayed.
+        if self._final_task is not None:
+            cleanup_tasks.add(self._final_task)
+        if self._confirmed.pieces or self._final_task is not None:
+            cleanup_tasks.add(
+                asyncio.create_task(
+                    self._finish_interrupted_turn(stopping=True), name=f"meeting-live-flush-{self.source}"
+                )
+            )
         if websocket is not None:
             close_task = asyncio.create_task(
                 websocket.close(),
@@ -392,8 +409,13 @@ class SonioxMeetingStream:
             task.add_done_callback(self._consume_task_result)
 
     async def stop(self) -> None:
+        deadline = asyncio.get_running_loop().time() + self._stop_timeout_s
+        # A concurrent stop must not launch a second terminal speaker write.
+        async with self._stop_lock:
+            await self._stop_until(deadline)
+
+    async def _stop_until(self, deadline: float) -> None:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._stop_timeout_s
         backpressure_pending = await self._background_tasks.close(
             timeout_seconds=min(0.25, max(0.0, deadline - loop.time())),
             cancel=True,
@@ -451,6 +473,8 @@ class SonioxMeetingStream:
             self.supervisor_task = None
             self.send_task = None
             self.receive_task = None
+            self._final_task = None
+            self._pending_send_start_ms = None
             self.websocket = None
         if task_error is not None:
             raise task_error
@@ -461,7 +485,7 @@ class SonioxMeetingStream:
             while True:
                 self.websocket = websocket
                 self._connection_proven = False
-                self._connection_timeline_offset_ms = int(self._next_timeline_ms)
+                self._connection_timeline_offset_ms = self._next_timeline_ms
                 self._provider_audio_cursor_ms = 0.0
                 self._sent_timeline_spans = []
                 self.send_task = asyncio.create_task(
@@ -490,7 +514,6 @@ class SonioxMeetingStream:
                     except BaseException:
                         self.receive_task.cancel()
                         await asyncio.gather(self.receive_task, return_exceptions=True)
-                    await self._emit_final()
                     return
 
                 if self.receive_task in done:
@@ -506,7 +529,10 @@ class SonioxMeetingStream:
                 if self._stopping:
                     return
 
+                # The peer may have confirmed words before drain failed or
+                # was cancelled. Resolve them on this socket's clock first.
                 await self._finish_interrupted_turn()
+                self._pending_send_start_ms = None
                 # Provider IDs are scoped to this socket. Keep the next
                 # anonymous number, never the disconnected speaker map.
                 self._speaker_numbers.clear()
@@ -538,33 +564,43 @@ class SonioxMeetingStream:
                 if websocket is None:
                     return
         finally:
-            for pending_task in (self.send_task, self.receive_task):
-                if pending_task is not None and not pending_task.done():
+            # During stop, cleanup owns the last write and its clock until
+            # publication completes or the shared shutdown deadline expires.
+            owned = [task for task in (self.send_task, self.receive_task) if task is not None]
+            if not self._stopping:
+                self._pending_send_start_ms = None
+                if self._final_task is not None:
+                    owned.append(self._final_task)
+            for pending_task in owned:
+                if not pending_task.done():
                     pending_task.cancel()
-            await asyncio.gather(
-                *(task for task in (self.send_task, self.receive_task) if task is not None),
-                return_exceptions=True,
-            )
+            await asyncio.gather(*owned, return_exceptions=True)
 
-    async def _finish_interrupted_turn(self) -> None:
+    async def _finish_interrupted_turn(self, *, stopping: bool = False) -> None:
+        await self._join_final_task()
         if self._confirmed.pieces:
-            await self._emit_final()
+            if stopping:
+                # This cleanup task is itself covered by the stop deadline.
+                await self._write_confirmed_turn()
+            else:
+                await self._emit_final()
         elif self._turn_emitted:
             self.turn_index += 1
             self._turn_emitted = False
 
     async def _send_loop(self, websocket: Any) -> str:
-        first_frame = True
         while True:
             frame = await self.queue.get()
             try:
                 if frame is None:
                     return "stop"
-                if first_frame:
-                    self._connection_timeline_offset_ms = frame.timeline_start_ms
-                    first_frame = False
+                # WebSocket.send writes before awaiting transport drain. Make
+                # this one frame visible to the receiver without advancing
+                # the committed provider cursor until send succeeds.
+                self._pending_send_start_ms = frame.timeline_start_ms
                 await websocket.send(frame.pcm)
                 self._record_sent_frame(frame)
+                self._pending_send_start_ms = None
             finally:
                 self.queue.task_done()
 
@@ -579,7 +615,7 @@ class SonioxMeetingStream:
         if (
             previous is not None
             and abs(previous.provider_end_ms - provider_start) < 0.001
-            and abs(previous.meeting_end_ms - meeting_start) < 0.501
+            and abs(previous.meeting_end_ms - meeting_start) < 0.001
         ):
             # Only the event-loop owner extends the open span. The closed
             # spans stay ordered and immutable for subsequent timestamp seeks.
@@ -596,18 +632,16 @@ class SonioxMeetingStream:
             )
         self._provider_audio_cursor_ms = provider_end
 
-    def _meeting_time_for_provider_ms(self, value: int, *, endpoint: str) -> int:
+    def _meeting_time_for_provider_ms(self, value: int, *, endpoint: str, pending_start_ms: float | None = None) -> int:
         """Translate one provider timestamp through sent-audio gaps.
 
-        Start timestamps use the span to the right of an exact discontinuity;
-        end timestamps use the span to the left. This preserves a dropped-frame
-        gap instead of attributing the next word to the pre-gap clock.
+        At a gap, starts map to the right span and ends to the left span.
+        Only a response from the peer can place a word in the pending write.
+        Other lookups use the committed audio clock.
         """
         provider_ms = max(0.0, float(value))
         spans = self._sent_timeline_spans
-        if not spans:
-            return self._connection_timeline_offset_ms + round(provider_ms)
-        if provider_ms < spans[0].provider_start_ms:
+        if spans and provider_ms < spans[0].provider_start_ms:
             return round(spans[0].meeting_start_ms)
         # Provider audio is contiguous even across dropped preview frames.
         # Its ordered end times already form an index, without a second list.
@@ -616,33 +650,53 @@ class SonioxMeetingStream:
         if index < len(spans):
             span = spans[index]
             return round(span.meeting_start_ms + provider_ms - span.provider_start_ms)
-        last = spans[-1]
-        return round(last.meeting_end_ms + provider_ms - last.provider_end_ms)
+        # A start exactly at the cursor reaches this branch, while an end
+        # there still belongs to the preceding committed span.
+        if pending_start_ms is None:
+            pending_start_ms = spans[-1].meeting_end_ms if spans else self._connection_timeline_offset_ms
+        return round(pending_start_ms + (provider_ms - self._provider_audio_cursor_ms))
 
     async def _receive_loop(self, websocket: Any) -> None:
         async for raw in websocket:
             if await self._receive_message(json.loads(raw)):
                 return
 
-    async def _receive_message(self, content: dict[str, Any]) -> bool:
-        tokens = content.get("tokens")
-        if not isinstance(tokens, list):
-            tokens = []
-        interim: list[dict[str, Any]] = []
-        for index, token in enumerate(tokens):
+    def _append_until_endpoint(self, tokens: list[Any], index: int, interim: list[dict[str, Any]]) -> int | None:
+        while index < len(tokens):
+            token = tokens[index]
             # The decoded message is private to this receiver. Release each
             # consumed dictionary before awaiting any further segment writes.
             tokens[index] = None
+            index += 1
             if not isinstance(token, dict):
                 continue
             text = str(token.get("text", ""))
             if token.get("is_final"):
                 if text in END_TOKENS:
-                    await self._finish_provider_turn()
-                else:
-                    self._confirmed.append(token, text, self._speaker_runs if self.diarization else None)
+                    return index
+                self._confirmed.append(token, text, self._speaker_runs if self.diarization else None)
             elif text not in END_TOKENS:
                 interim.append(token)
+        return None
+
+    async def _publish_endpoints(self, tokens: list[Any], index: int | None, interim: list[dict[str, Any]]) -> None:
+        # A single response can contain confirmed words after an endpoint.
+        # Keep consuming it even if the transport dies during a speaker write.
+        while index is not None:
+            await self._finish_provider_turn()
+            index = self._append_until_endpoint(tokens, index, interim)
+
+    async def _receive_message(self, content: dict[str, Any]) -> bool:
+        tokens = content.get("tokens")
+        if not isinstance(tokens, list):
+            tokens = []
+        interim: list[dict[str, Any]] = []
+        index = self._append_until_endpoint(tokens, 0, interim)
+        if index is not None:
+            self._final_task = asyncio.create_task(
+                self._publish_endpoints(tokens, index, interim), name=f"meeting-live-final-{self.source}"
+            )
+            await self._join_final_task()
         # A partial message replaces the previous provisional suffix. It
         # cannot change confirmed times, text or votes on the next message.
         preview = self._confirmed
@@ -666,7 +720,23 @@ class SonioxMeetingStream:
             return True
         return False
 
+    async def _join_final_task(self) -> None:
+        # A transport task can be cancelled midway through a multi-speaker
+        # turn. Its replacement or stop() joins this same publication.
+        task = self._final_task
+        if task is not None:
+            await asyncio.shield(task)
+            if self._final_task is task:
+                self._final_task = None
+
     async def _emit_final(self) -> None:
+        if not self._confirmed.pieces:
+            await self._write_confirmed_turn()
+            return
+        self._final_task = asyncio.create_task(self._write_confirmed_turn(), name=f"meeting-live-final-{self.source}")
+        await self._join_final_task()
+
+    async def _write_confirmed_turn(self) -> None:
         if self._confirmed.pieces:
             runs = self._speaker_runs
             if not runs:
@@ -697,7 +767,7 @@ class SonioxMeetingStream:
             return
         analyzer = self.smart_turn_analyzer
         if analyzer is None:
-            await self._emit_final()
+            await self._write_confirmed_turn()
             return
         try:
             state, metrics = await analyzer.analyze_end_of_turn()
@@ -715,7 +785,7 @@ class SonioxMeetingStream:
         except Exception:
             self.smart_turn_failures += 1
             self.smart_turn_analyzer = None
-        await self._emit_final()
+        await self._write_confirmed_turn()
 
     def _speaker_label(self, speakers: dict[str, int]) -> str:
         if not speakers:
@@ -746,8 +816,15 @@ class SonioxMeetingStream:
         label = self._speaker_label(words.speakers)
         stable_base = f"live-{self.source}-{self.session_id[:8]}-{self.turn_index}"
         stable_id = stable_base if run_index == 0 else f"{stable_base}-r{run_index}"
-        absolute_start_ms = self._meeting_time_for_provider_ms(words.start_ms or 0, endpoint="start")
-        absolute_end_ms = self._meeting_time_for_provider_ms(words.end_ms or 0, endpoint="end")
+        # Only received words can use an uncommitted write. The reply may
+        # already be queued when the sender is cancelled or drain fails.
+        pending = self._pending_send_start_ms
+        absolute_start_ms = self._meeting_time_for_provider_ms(
+            words.start_ms or 0, endpoint="start", pending_start_ms=pending
+        )
+        absolute_end_ms = self._meeting_time_for_provider_ms(
+            words.end_ms or 0, endpoint="end", pending_start_ms=pending
+        )
         if not is_final and words.end_ms is not None:
             latency_ms = max(0, round(self._next_timeline_ms - absolute_end_ms))
             self._interim_latency_samples_ms.append(latency_ms)
@@ -839,10 +916,10 @@ class MeetingLiveTranscriber:
             await asyncio.gather(*(stream.stop() for stream in started), return_exceptions=True)
             raise
 
-    def enqueue_from_thread(self, source: str, pcm: bytes) -> None:
+    def enqueue_from_thread(self, source: str, pcm: bytes, timeline_start_ms: float | None = None) -> None:
         stream = self.streams.get(source)
         if stream is not None:
-            self.loop.call_soon_threadsafe(stream.enqueue, pcm)
+            self.loop.call_soon_threadsafe(stream.enqueue, pcm, timeline_start_ms)
 
     async def stop(self) -> None:
         await asyncio.gather(*(stream.stop() for stream in self.streams.values()), return_exceptions=True)

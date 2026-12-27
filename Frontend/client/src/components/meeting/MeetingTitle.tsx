@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingMutation } from "./useMeetingSession";
 import { Check, Pencil, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -20,8 +22,8 @@ export function MeetingTitle({ id, title }: Pick<MeetingSummary, "id" | "title">
   const form = useRef<HTMLFormElement>(null);
   const restoreFocus = useRef(false);
   const editing = draft !== null;
-  const save = useMutation({
-    scope: { id: `meeting-title-${id}` },
+  const save = useMeetingMutation({
+    scope: { id: `meeting-title-${getBackendSession().revision}-${id}` },
     mutationFn: (title: string) => apiJson<MeetingSummary>("PATCH", `/api/meetings/${id}`, { title }),
     onSuccess: (meeting) => applyMeetingSummaryEvent(client, meeting),
   });

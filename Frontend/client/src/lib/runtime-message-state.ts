@@ -1,37 +1,115 @@
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
-import type { MeetingState } from "./api-types";
+import type { BackendStateResponse, MeetingState } from "./api-types";
 import { isActiveMeetingState } from "./meeting-cache";
 
-/** Keep only lifecycle changes received during one bounded state request. */
+// Some older clients send only the record's ID, including on completion.
+export function liveMicSessionId(message: ScriberWebSocketMessage | BackendStateResponse) {
+  if (message.sessionId) return message.sessionId;
+  const record = "session" in message ? message.session : "current" in message ? message.current : null;
+  return String(record?.id ?? "") || null;
+}
+
+export function isLiveMicCaptureStatus(message: Extract<ScriberWebSocketMessage, { type: "state" | "status" }>) {
+  return (
+    !message.nativeCleanupPending &&
+    (message.listening || message.recordingState === "initializing" || message.recordingState === "recording")
+  );
+}
+
+/** Keep changes received during one bounded state read, scoped to the recording. */
 export function createLiveMicSnapshotFence() {
+  const request = new AbortController();
   let currentStateChanged = false;
-  // Undefined means no newer words. Null is an event from an older client without session IDs.
-  let finalOwner: string | null | undefined;
-  let interimOwner: string | null | undefined;
+  let startCleared = false;
+  let cleanupCleared = false;
+  let listeningSession: string | null | undefined;
+  let warningOwner: string | null | undefined;
+  const words = new Map<string | null, Extract<ScriberWebSocketMessage, { type: "transcript" }>[]>();
   const changedSessions = new Set<string>();
+  const markCapture = (sessionId: string | null) => {
+    listeningSession = sessionId;
+    currentStateChanged = true;
+  };
   return {
+    signal: request.signal,
+    cancel: () => request.abort(),
+    release() {
+      words.clear();
+      changedSessions.clear();
+      listeningSession = undefined;
+      warningOwner = undefined;
+    },
+    beginRetry() {
+      // The next read is newer than the first attempt's capture status.
+      // Retain speech and scoped stops/deletions that must not be undone.
+      currentStateChanged = false;
+      startCleared = false;
+      cleanupCleared = false;
+      if (listeningSession) changedSessions.delete(listeningSession);
+      listeningSession = undefined;
+      warningOwner = undefined;
+    },
+    forget(sessionId: string) {
+      changedSessions.add(sessionId);
+      if (listeningSession === sessionId) listeningSession = undefined;
+      return words.delete(sessionId);
+    },
     observe(message: ScriberWebSocketMessage): void {
       if (message.type === "transcript") {
-        interimOwner = message.sessionId || null;
-        if (message.isFinal) finalOwner = interimOwner;
-      } else if (
-        message.type === "state" ||
-        message.type === "session_started" ||
-        (message.type === "status" && typeof message.nativeCleanupPending === "boolean")
-      ) {
-        currentStateChanged = true;
+        const owner = message.sessionId || null;
+        const frames = words.get(owner) ?? [];
+        if (!message.isFinal && frames.at(-1)?.isFinal === false) frames.pop();
+        frames.push(message);
+        words.set(owner, frames);
+      } else if (message.type === "input_warning") {
+        warningOwner = message.sessionId || null;
+      } else if (message.type === "state" || message.type === "session_started") {
+        // The socket superseded the HTTP body. Keep the bounded deltas
+        // available for the socket snapshot itself, then discard the fence.
+        request.abort();
       } else if (["status", "transcribing", "session_finished", "error"].includes(message.type)) {
-        if (message.sessionId) changedSessions.add(message.sessionId);
+        // A rejected start has no recording. A former session's last status
+        // can also arrive after its successor started, with both flags false.
+        const sessionId = liveMicSessionId(message);
+        if (message.type === "error" && !sessionId) return;
+        if (message.type === "status" && isLiveMicCaptureStatus(message)) {
+          markCapture(sessionId);
+        } else if (!sessionId || sessionId === listeningSession) {
+          listeningSession = undefined;
+        }
+        if (message.type === "status") {
+          if (message.nativeCleanupPending || message.micStartPending) currentStateChanged = true;
+          if (message.micStartPending === false) startCleared = true;
+          if (message.nativeCleanupPending === false) cleanupCleared = true;
+        }
+        if (sessionId) changedSessions.add(sessionId);
         else currentStateChanged = true;
       }
     },
-    newerText(sessionId: string | null | undefined) {
-      const newer = (owner: string | null | undefined) =>
-        owner === null || (owner !== undefined && owner === sessionId);
-      return { preserveFinalText: newer(finalOwner), preserveInterimText: newer(interimOwner) };
+    recognizeMeter(sessionId: string) {
+      if (currentStateChanged || changedSessions.has(sessionId) || !words.has(sessionId)) return false;
+      markCapture(sessionId);
+      return true;
     },
-    acceptsSnapshot(snapshot: { sessionId?: string | null }): boolean {
-      return !currentStateChanged && (!snapshot.sessionId || !changedSessions.has(snapshot.sessionId));
+    wordsFor(sessionId: string | null, { newStart = false } = {}) {
+      // Older backends did not attach session IDs. Only explicitly matching
+      // words can belong to a newly announced recording.
+      if (newStart) return sessionId ? words.get(sessionId) : undefined;
+      return words.get(sessionId) ?? words.get(null) ?? [];
+    },
+    hasNewerWarning(sessionId: string | null) {
+      return !request.signal.aborted && (warningOwner === null || warningOwner === sessionId);
+    },
+    acceptsPrefix(sessionId: string | null) {
+      return listeningSession === sessionId;
+    },
+    acceptsSnapshot(state: BackendStateResponse): boolean {
+      if (currentStateChanged) return false;
+      const sessionId = liveMicSessionId(state);
+      if (sessionId) return !changedSessions.has(sessionId);
+      // When the producer is gone, these two controls can be the only
+      // remaining evidence of the recording in a delayed HTTP response.
+      return !((startCleared && state.micStartPending) || (cleanupCleared && state.nativeCleanupPending));
     },
   };
 }
@@ -39,10 +117,22 @@ export function createLiveMicSnapshotFence() {
 /** Follow the current capture while older recordings finish independently. */
 export function createLiveMicSessionMessageGate(): (message: ScriberWebSocketMessage) => boolean {
   let activeSessionId: string | null = null;
+  let finishedSessionId: string | null = null;
+  let finalizing = false;
   return (message) => {
-    const sessionId = typeof message.sessionId === "string" && message.sessionId ? message.sessionId : null;
-    if (message.type === "state" || message.type === "session_started") {
+    const sessionId = liveMicSessionId(message);
+    const capturing =
+      message.type === "session_started" ||
+      ((message.type === "state" || message.type === "status") && isLiveMicCaptureStatus(message));
+    if (sessionId && sessionId === finishedSessionId && (capturing || message.type === "transcribing")) return false;
+    if (message.type === "session_started" && sessionId && sessionId === activeSessionId) return false;
+    if (
+      message.type === "state" ||
+      message.type === "session_started" ||
+      (capturing && finalizing && sessionId && sessionId !== activeSessionId)
+    ) {
       activeSessionId = sessionId;
+      finalizing = !capturing;
       return true;
     }
     if (
@@ -58,9 +148,12 @@ export function createLiveMicSessionMessageGate(): (message: ScriberWebSocketMes
       return false;
     }
     if (message.type === "session_finished" || message.type === "error") {
+      finishedSessionId = sessionId ?? activeSessionId ?? finishedSessionId;
       activeSessionId = null;
-    } else if (sessionId && !activeSessionId) {
-      activeSessionId = sessionId;
+      finalizing = false;
+    } else if (message.type === "status" || message.type === "transcribing") {
+      finalizing = !capturing;
+      if (sessionId && sessionId !== finishedSessionId) activeSessionId = sessionId;
     }
     return true;
   };

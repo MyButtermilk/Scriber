@@ -61,7 +61,7 @@ _CHANNEL_QUERY_CHARACTERS = 100
 class PublicRecordPort(Protocol):
     """A transcript record as the REST layer serialises it."""
 
-    def to_public(self, *, include_content: bool) -> dict[str, Any]: ...
+    def to_submission(self) -> dict[str, Any]: ...
 
 
 class YoutubeControllerPort(Protocol):
@@ -428,7 +428,7 @@ async def transcribe(request: web.Request) -> web.Response:
         logger.error("Failed to start YouTube transcription (error_type={})", type(exc).__name__)
         return web.json_response({"message": "Failed to start YouTube transcription"}, status=500)
 
-    return web.json_response(rec.to_public(include_content=True))
+    return web.json_response(rec.to_submission())
 
 
 async def session_status(request: web.Request) -> web.Response:

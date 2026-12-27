@@ -28,6 +28,19 @@ class OnnxModelMissing(RuntimeError):
         super().__init__(self.message)
 
 
+class SpeechmaticsLanguageRequired(ValueError):
+    """Agent STT needs a language before a recording can start."""
+
+    code = "speechmatics_language_required"
+    message = (
+        "Speechmatics STT Streaming requires a language. Select the spoken language in Settings "
+        "or choose Speechmatics Batch for automatic language detection."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
 class ProviderTransportError(RuntimeError):
     """Credential-free provider failure safe for logs and public classifiers.
 
@@ -133,6 +146,7 @@ _KNOWN_CODES = (
     "missing_file_uri",
     "missing_job_id",
     "missing_provider_runtime",
+    SpeechmaticsLanguageRequired.code,
     "onnx_model_missing",
     "onnx_model_verification_failed",
     "missing_api_key",
@@ -279,6 +293,11 @@ def provider_user_error(provider: str | None, error: Exception | str) -> Provide
             f"{label} runtime is missing from this Scriber build. Reinstall Scriber or switch transcription provider.",
             code="missing_provider_runtime",
             retryable=False,
+        )
+
+    if normalized_provider == "speechmatics" and isinstance(error, SpeechmaticsLanguageRequired):
+        return _make_error(
+            normalized_provider, label, ErrorCategory.CONFIG_INVALID, error.message, code=error.code, retryable=False
         )
 
     if normalized_provider == "onnx_local":

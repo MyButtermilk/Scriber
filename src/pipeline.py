@@ -3,7 +3,6 @@ import contextlib
 import hashlib
 import importlib.util
 import math
-import os
 import re
 import threading as threading
 import time
@@ -30,7 +29,7 @@ from src.config import Config as Config
 from src.core.error_diagnostics import exception_diagnostics
 from src.core.media_progress import PartProgressCallback
 from src.core.provider_audio_formats import (
-    SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
+    SPEECHMATICS_BATCH_DEFAULT_BASE_URL as SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
     AudioInputFormat,
     ProviderAudioCapabilityError,
     ProviderAudioRouteKind,
@@ -42,13 +41,19 @@ from src.core.provider_audio_formats import (
 from src.core.provider_capabilities import (
     injects_immediately_in_live_mode as injects_immediately_in_live_mode,
 )
-from src.core.provider_errors import provider_transport_error
+from src.core.provider_errors import SpeechmaticsLanguageRequired, provider_transport_error
+from src.core.speechmatics_language import SPEECHMATICS_LANGUAGE_PACKS, speechmatics_language
 from src.injector import (
     InjectionTargetGuard as InjectionTargetGuard,
     TextInjector as TextInjector,
 )
+from src.live_mic_capture import (
+    _rust_capture_wav_plan as _rust_capture_wav_plan,
+    _speechmatics_capture_time_wav_enabled as _speechmatics_capture_time_wav_enabled,
+)
 from src.mic_silence_stop import MicSilenceStopObserver
 from src.microphone import MicrophoneInput as MicrophoneInput
+from src.microphone_transport import as_pipeline_input
 from src.pipeline_analyzers import (
     LIVE_STT_STOP_END_FRAME_FINALIZES as LIVE_STT_STOP_END_FRAME_FINALIZES,
     LIVE_STT_STOP_PROVIDER_MANUAL as LIVE_STT_STOP_PROVIDER_MANUAL,
@@ -139,93 +144,6 @@ async def _raise_soniox_status(response: Any, operation: str) -> None:
                 "soniox", operation, status=response.status, code="response_read_failed"
             ) from None
         raise provider_transport_error("soniox", operation, status=response.status, response_body=body)
-
-
-def _speechmatics_capture_time_wav_enabled() -> bool:
-    """Keep Rust WAV opt-in after the installed A/B no-regression check."""
-
-    return os.getenv(
-        "SCRIBER_SPEECHMATICS_CAPTURE_TIME_WAV",
-        "0",
-    ).strip().lower() not in {"0", "false", "no", "off"}
-
-
-def _rust_capture_wav_plan(
-    service_name: str,
-    *,
-    sample_rate: int,
-    channels: int,
-    execution_route: Mapping[str, Any] | None,
-    candidate_enabled: bool | None = None,
-) -> dict[str, Any] | None:
-    """Return the production Rust WAV plan for an exact WAV-upload route.
-
-    Speechmatics batch is deliberately the first production consumer. Azure
-    MAI and Soniox keep their separately measured preparation controls; this
-    must not silently run a second encoder beside those routes.
-    """
-
-    if candidate_enabled is None:
-        candidate_enabled = _speechmatics_capture_time_wav_enabled()
-    if not candidate_enabled:
-        return None
-    if str(service_name or "").strip().lower() != "speechmatics_async":
-        return None
-    if not isinstance(execution_route, Mapping):
-        return None
-    if isinstance(sample_rate, bool) or isinstance(channels, bool):
-        return None
-    try:
-        capability = resolve_provider_audio_capabilities(
-            "speechmatics_async",
-            "batch_v2",
-            "enhanced",
-        )
-        require_exact_audio_input_format(
-            capability,
-            AudioInputFormat.WAV_PCM16,
-            route_kind=ProviderAudioRouteKind.BATCH,
-        )
-    except ProviderAudioCapabilityError:
-        return None
-
-    default_endpoint = SPEECHMATICS_BATCH_DEFAULT_BASE_URL.rstrip("/")
-    expected_endpoint_sha256 = hashlib.sha256(default_endpoint.encode("utf-8")).hexdigest()
-    exact_route = {
-        "model": "batch-v2",
-        "provider_route": capability.route,
-        "audio_input_format": AudioInputFormat.WAV_PCM16.value,
-        "provider_audio_capability_id": capability.capability_id,
-        "provider_audio_capability_revision": capability.revision,
-        "audio_selection_mode": "generated",
-        "audio_preparation_implementation": "wav_pcm16_file_v1",
-        "transport": "direct_upload",
-        "provider_endpoint_sha256": expected_endpoint_sha256,
-    }
-    if any(str(execution_route.get(key) or "").strip() != expected for key, expected in exact_route.items()):
-        return None
-    if execution_route.get("audio_input_format_verified") is not True:
-        return None
-
-    try:
-        sample_rate = int(sample_rate)
-        channels = int(channels)
-    except TypeError, ValueError:
-        return None
-    if not 8_000 <= sample_rate <= 192_000 or not 1 <= channels <= 16:
-        return None
-    block_align = channels * 2
-    max_pcm_bytes = (64 * 1024 * 1024 // block_align) * block_align
-    return {
-        "schemaVersion": "1",
-        "format": "wav_pcm16",
-        "implementation": "wav_pcm16_file_v1",
-        "sampleRate": sample_rate,
-        "channels": channels,
-        "bitsPerSample": 16,
-        "queueCapacityFrames": 64,
-        "maxPcmBytes": max_pcm_bytes,
-    }
 
 
 def _module_spec_available(name: str) -> bool:
@@ -356,6 +274,8 @@ class ScriberPipeline(
         on_capture_stopped: Callable[[], Awaitable[None]] | None = None,
         transcription_checkpoint: Any | None = None,
         on_part_progress: PartProgressCallback | None = None,
+        prestarted_microphone: MicrophoneInput | None = None,
+        recording_prebuffer_ms: int = 0,
     ):
         self.service_name = service_name
         self.on_status_change = on_status_change
@@ -434,10 +354,16 @@ class ScriberPipeline(
                 raise ValueError("Soniox replay receive callback is required")
             if self.soniox_replay_model != Config.DEFAULT_SONIOX_RT_MODEL:
                 raise ValueError(f"Soniox replay model must be {Config.DEFAULT_SONIOX_RT_MODEL}")
-        # File/YouTube/meeting jobs pass a persisted immutable route here.  Live
-        # dictation intentionally keeps ``None`` and continues to read current
-        # settings at session start.
+        # Background jobs pass a persisted route. Live Speechmatics sessions
+        # bind their language before capture, including direct Python callers.
         self.execution_route = dict(execution_route) if execution_route is not None else None
+        self._speechmatics_language = None
+        if service_name in {"speechmatics", "speechmatics_async"}:
+            self._speechmatics_language = (
+                speechmatics_language(Config.LANGUAGE)
+                if self.execution_route is None
+                else speechmatics_language(self.execution_route.get("language"), frozen=True)
+            )
         self.transcription_checkpoint = transcription_checkpoint
         try:
             expected_duration = float(direct_file_expected_duration_seconds or 0.0)
@@ -449,10 +375,11 @@ class ScriberPipeline(
         self.pipeline: Any | None = None
         self.task: PipelineWorker | None = None
         self.runner: WorkerRunner | None = None
-        self.audio_input = None
+        self.audio_input = prestarted_microphone
+        self._recording_prebuffer_ms = recording_prebuffer_ms
         # Native producer ownership is separate from provider/pipeline
         # finalization.  ``None`` is intentionally fail closed.
-        self._native_audio_stop_confirmation: bool | None = True
+        self._native_audio_stop_confirmation: bool | None = True if prestarted_microphone is None else None
         self._provider_ingress_drain_processor: _ProviderIngressDrainProcessor | None = None
         self._provider_replay_capture_attestation: dict[str, Any] | None = None
         self._vad_observer: PipecatVadSpeechObserver | None = None
@@ -464,6 +391,7 @@ class ScriberPipeline(
         self._mic_prewarm_handoff_resumed = False
         self._start_done = asyncio.Event()
         self._start_done.set()
+        self._stop_during_start = False
         self._final_transcription_received = asyncio.Event()
         self._final_transcription_generation = 0
         self._last_final_transcription_at = 0.0
@@ -534,6 +462,8 @@ class ScriberPipeline(
             yield session
 
     def _execution_language(self) -> str:
+        if self._speechmatics_language is not None:
+            return self._speechmatics_language
         return str(self._execution_value("language", Config.LANGUAGE) or "")
 
     def _execution_selected_language(self) -> str | None:
@@ -544,13 +474,14 @@ class ScriberPipeline(
         """Return the frozen language in the shape Pipecat settings accept.
 
         Background jobs must not consult mutable ``Config.LANGUAGE`` after
-        their execution route has been selected.  Live sessions have no
-        execution route and retain the existing configuration fallback.
+        their execution route has been selected.
         """
 
         value = self._execution_selected_language()
         if value is None:
             return None
+        if self.service_name == "speechmatics" and value in SPEECHMATICS_LANGUAGE_PACKS:
+            return value
         normalized = value.strip().lower().replace("_", "-")
         return LANGUAGE_MAP.get(normalized) or LANGUAGE_MAP.get(normalized.split("-", 1)[0]) or value
 
@@ -734,6 +665,25 @@ class ScriberPipeline(
         self._last_final_transcription_at = time.monotonic()
         self._final_transcription_received.set()
 
+    def cancel_pending_start(self) -> None:
+        """Prevent late startup work while the admitted Stop schedules its finalizer."""
+        if not self.is_active:
+            self._stop_during_start = True
+        if callable(cancel := getattr(self.audio_input, "cancel_pending_start", None)):
+            cancel()
+
+    def _check_live_start(self) -> None:
+        # Stop may own native teardown while a slow setup step is finishing.
+        # Never construct a replacement source or run a retired session.
+        if self._stop_during_start:
+            raise asyncio.CancelledError
+
+    def _on_live_mic_ready(self) -> None:
+        if self.on_mic_ready:
+            self.on_mic_ready()
+        if self.on_status_change:
+            self.on_status_change("Listening")
+
     async def start(self):
         # Ensure any previous task is cleaned up
         if self.task and not self.task.has_finished():
@@ -763,44 +713,57 @@ class ScriberPipeline(
         self._final_transcription_received.clear()
         self._start_done.clear()
         try:
+            self._check_live_start()
+            if self.service_name == "speechmatics" and self._execution_selected_language() is None:
+                raise SpeechmaticsLanguageRequired()
             async with self._provider_session() as session:
+                self._check_live_start()
                 prewarm_active = bool(
                     self.mic_prewarm_manager is not None and getattr(self.mic_prewarm_manager, "is_active", False)
                 )
                 use_prewarm_for_capture = bool(Config.MIC_ALWAYS_ON or prewarm_active)
 
-                # Construct audio_input FIRST and kick off prewarm capture
-                # promotion concurrently with Pipecat/VAD setup so the first
-                # audio frame lands within ~5-10 ms of activation.
-                capture_device, capture_device_from_warm_lease = _resolve_live_mic_capture_device(
-                    self.mic_prewarm_manager
-                )
-                audio_input = MicrophoneInput(
-                    sample_rate=(48_000 if self._provider_replay_capture_enabled else Config.SAMPLE_RATE),
-                    channels=Config.CHANNELS,
-                    block_size=Config.MIC_BLOCK_SIZE,
-                    device=capture_device,
-                    fresh_device_resolver=(
-                        (lambda: _resolve_mic_device(Config.MIC_DEVICE)) if capture_device_from_warm_lease else None
-                    ),
-                    keep_alive=use_prewarm_for_capture,
-                    prewarm_manager=self.mic_prewarm_manager,
-                    on_audio_level=self.on_audio_level,
-                    on_ready=self.on_mic_ready,
-                    on_last_audio_chunk_sent=self.on_last_audio_chunk_sent,
-                    on_start_marker=self.on_audio_start_marker,
-                    on_provider_replay_fixture_consumed=(self.on_provider_replay_fixture_consumed),
-                    capture_audio_preparation=_rust_capture_wav_plan(
-                        self.service_name,
+                if self.audio_input is not None:
+                    # Cold startup already committed the first live frame. Bind
+                    # the consumer to that same queue, without a second lease.
+                    audio_input = self.audio_input
+                    audio_input.require_intact_startup_audio()
+                    audio_input.on_last_audio_chunk_sent = self.on_last_audio_chunk_sent
+                    audio_input.on_capture_wav_artifact = self._adopt_capture_wav_artifact
+                    audio_input.on_ready = self._on_live_mic_ready
+                else:
+                    # Construct audio_input FIRST and kick off prewarm capture
+                    # promotion concurrently with Pipecat/VAD setup so the first
+                    # audio frame lands within ~5-10 ms of activation.
+                    capture_device, capture_device_from_warm_lease = _resolve_live_mic_capture_device(
+                        self.mic_prewarm_manager
+                    )
+                    audio_input = MicrophoneInput(
                         sample_rate=(48_000 if self._provider_replay_capture_enabled else Config.SAMPLE_RATE),
                         channels=Config.CHANNELS,
-                        execution_route=self.execution_route,
-                        candidate_enabled=(self._speechmatics_capture_time_wav_enabled),
-                    ),
-                    on_capture_wav_artifact=self._adopt_capture_wav_artifact,
-                )
-                self._native_audio_stop_confirmation = None
-                self.audio_input = audio_input
+                        block_size=Config.MIC_BLOCK_SIZE,
+                        device=capture_device,
+                        fresh_device_resolver=(
+                            (lambda: _resolve_mic_device(Config.MIC_DEVICE)) if capture_device_from_warm_lease else None
+                        ),
+                        keep_alive=use_prewarm_for_capture,
+                        prewarm_manager=self.mic_prewarm_manager,
+                        on_audio_level=self.on_audio_level,
+                        on_ready=self._on_live_mic_ready,
+                        on_last_audio_chunk_sent=self.on_last_audio_chunk_sent,
+                        on_start_marker=self.on_audio_start_marker,
+                        on_provider_replay_fixture_consumed=(self.on_provider_replay_fixture_consumed),
+                        capture_audio_preparation=_rust_capture_wav_plan(
+                            self.service_name,
+                            sample_rate=(48_000 if self._provider_replay_capture_enabled else Config.SAMPLE_RATE),
+                            channels=Config.CHANNELS,
+                            execution_route=self.execution_route,
+                            candidate_enabled=(self._speechmatics_capture_time_wav_enabled),
+                        ),
+                        on_capture_wav_artifact=self._adopt_capture_wav_artifact,
+                    )
+                    self._native_audio_stop_confirmation = None
+                    self.audio_input = audio_input
                 pre_start_task: asyncio.Task[None] | None = None
                 if (
                     prewarm_active
@@ -808,7 +771,7 @@ class ScriberPipeline(
                     and callable(getattr(audio_input, "pre_start_capture", None))
                 ):
                     pre_start_task = asyncio.create_task(
-                        audio_input.pre_start_capture(),
+                        audio_input.pre_start_capture(recording_prebuffer_ms=self._recording_prebuffer_ms),
                         name="mic_pre_start_capture",
                     )
                     # Yield immediately so pre_start_capture() submits the Rust
@@ -817,6 +780,7 @@ class ScriberPipeline(
                     await asyncio.sleep(0)
 
                 try:
+                    self._check_live_start()
                     stt_service = self._create_stt_service(session)
                     if callable(prepare := getattr(stt_service, "prepare_for_dictation", None)):
                         prepare(
@@ -846,6 +810,7 @@ class ScriberPipeline(
                         silero=needs_vad or (Config.MIC_AUTO_STOP_ENABLED and self.on_silence_timeout is not None),
                         smart_turn=uses_smart_turn,
                     )
+                    self._check_live_start()
                     if needs_vad:
                         vad_analyzer = _create_vad_analyzer(
                             quiet_mic=(
@@ -990,7 +955,7 @@ class ScriberPipeline(
                 if vad_processor is not None:
                     self._vad_observer = PipecatVadSpeechObserver(enabled=True)
                 steps = _ordered_live_pipeline_steps(
-                    audio_input=self.audio_input,
+                    audio_input=as_pipeline_input(audio_input),
                     vad_processor=vad_processor,
                     vad_observer=self._vad_observer,
                     segmented_gate=segmented_gate,
@@ -1032,11 +997,8 @@ class ScriberPipeline(
                 await self.runner.add_workers(self.task)
                 if pre_start_task is not None:
                     await pre_start_task
+                self._check_live_start()
                 self.is_active = True
-
-                if self.on_status_change:
-                    self.on_status_change("Listening")
-
                 await self.runner.run()
 
         except (ValueError, ImportError) as e:
@@ -1081,6 +1043,8 @@ class ScriberPipeline(
             raise RuntimeError(self._terminal_error)
 
     async def stop(self, timeout_secs: float | None = None):
+        if not self._start_done.is_set() or self.audio_input is not None:
+            self.cancel_pending_start()
         # The accepted stop already pinned the destination. Do not wait for
         # native capture shutdown or a slow provider drain to send ready words.
         injector = getattr(self, "text_injector", None)
@@ -1116,44 +1080,56 @@ class ScriberPipeline(
         provider_ingress_audio_input = self.audio_input
         # Counted right before each commit, so only its own answer ends the wait.
         commit_results = self._stt_commit_results()
+        final_generation_before_commit = self._final_transcription_generation
+        final_response_pending = False
         if requires_pre_endframe_finalization:
-            final_generation_before_commit = self._final_transcription_generation
             await self._stop_audio_capture_for_segmented_finalization()
-            await self._abort_if_capture_stop_failed()
-            await self._await_provider_ingress_audio_drain(provider_ingress_audio_input)
-            await self._notify_capture_stopped()
-            settled_before_commit = commit_results.settled if commit_results is not None else 0
-            boundary_flushed = await self._flush_segmented_stt_buffers()
-            await self._await_async_vad_commit_final(
-                after_generation=final_generation_before_commit,
-                final_response_pending=boundary_flushed,
-                commit_results=commit_results,
-                settled_before=settled_before_commit,
-            )
-            await self._cleanup_audio_input()
         else:
-            final_generation_before_commit = self._final_transcription_generation
             final_response_pending = self._local_vad_final_response_pending()
             # Hand active capture back to the app-level idle prewarm before
             # closing this session. With MIC_ALWAYS_ON the native layer starts
             # the replacement WASAPI client first, so the Windows privacy light
             # remains continuous while transcription finalizes.
             await self._cleanup_audio_input()
-            await self._abort_if_capture_stop_failed()
-            await self._await_provider_ingress_audio_drain(provider_ingress_audio_input)
-            await self._notify_capture_stopped()
+        await self._abort_if_capture_stop_failed()
+        ingress_drained = await self._await_provider_ingress_audio_drain(provider_ingress_audio_input)
+        # Only an acknowledged fence after the STT processor proves the last
+        # PCM reached it. Keep the existing order for all other stop strategies.
+        async with self._release_capture_during_finalization(
+            overlap=ingress_drained and not requires_pre_endframe_finalization
+        ):
             settled_before_commit = commit_results.settled if commit_results is not None else 0
-            boundary_flushed = await self._flush_live_vad_finalization_turn()
+            if requires_pre_endframe_finalization:
+                boundary_flushed = await self._flush_segmented_stt_buffers()
+            else:
+                boundary_flushed = await self._flush_live_vad_finalization_turn()
             await self._await_async_vad_commit_final(
                 after_generation=final_generation_before_commit,
                 final_response_pending=(final_response_pending or boundary_flushed),
                 commit_results=commit_results,
                 settled_before=settled_before_commit,
             )
+            if requires_pre_endframe_finalization:
+                await self._cleanup_audio_input()
+            await self._finish_live_worker(
+                timeout_secs=timeout_secs,
+                is_async_finalization=is_async_finalization,
+                is_soniox_rt=self.service_name == "soniox" and not is_soniox_async,
+            )
 
+        await self._cleanup_audio_input()
+        self._break_pipeline_cycles()
+        self.is_active = False
+        if self.on_status_change:
+            self.on_status_change("Error" if self._terminal_error else "Stopped")
+        if self._terminal_error:
+            raise RuntimeError(self._terminal_error)
+
+    async def _finish_live_worker(
+        self, *, timeout_secs: float | None, is_async_finalization: bool, is_soniox_rt: bool
+    ) -> None:
         # For Soniox real-time: send stop_recording and wait for final tokens BEFORE pipeline shutdown.
         # This ensures all spoken audio is transcribed and injected before we close.
-        is_soniox_rt = self.service_name == "soniox" and not is_soniox_async
         soniox_manual_stop_done = False
         if is_soniox_rt and self.pipeline and hasattr(self.pipeline, "_processors"):
             for step in self.pipeline._processors:
@@ -1353,14 +1329,6 @@ class ScriberPipeline(
                         await asyncio.gather(t, return_exceptions=True)
             except Exception as e:
                 logger.debug(f"Soniox cleanup warning: {e}")
-
-        await self._cleanup_audio_input()
-        self._break_pipeline_cycles()
-        self.is_active = False
-        if self.on_status_change:
-            self.on_status_change("Error" if self._terminal_error else "Stopped")
-        if self._terminal_error:
-            raise RuntimeError(self._terminal_error)
 
     def _break_pipeline_cycles(self) -> None:
         """Release session resources without scanning the entire Python heap on the event loop."""

@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import {
   apiUrl,
+  type DesktopHotkeyStatus,
+  getHotkeyCaptureRenderer,
+  type HotkeyCaptureOwner,
+  isTauriRuntime,
   refreshGlobalHotkey,
   setGlobalHotkeyCaptureActive,
   setAutostartEnabled as setDesktopAutostartEnabled,
 } from "@/lib/backend";
 import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { getBackendSession } from "@/lib/backend-session";
+import { trackBootstrapAutostart } from "@/lib/settings-bootstrap";
 import { ApiRequestError } from "@/lib/request-errors";
 import { modelDownloadHelp } from "@/lib/local-polishing-help";
 import type {
@@ -34,6 +40,7 @@ import type { TextDraftStore } from "@/lib/text-draft-store";
 import {
   API_CREDENTIAL_SPEC_BY_ID,
   DEFAULT_AZURE_MAI_MODEL,
+  HOTKEY_MODIFIER_KEYS,
   canonicalCustomOpenRouterModelCode,
   hotkeyDisplayFromKeyboardEvent,
   isCanonicalCustomOpenRouterModelCode,
@@ -56,12 +63,79 @@ async function confirmModelAction<T extends LocalModelActionResponse = LocalMode
   return result;
 }
 
+// All three dialogs share the native shortcut registration. A save or
+// cleanup belongs to exactly one dialog in one visible renderer.
+let nextCapture = 0;
+interface ShortcutRecording {
+  signal: AbortSignal;
+  owner?: HotkeyCaptureOwner;
+  suspended?: boolean;
+  release?: Promise<DesktopHotkeyStatus | null>;
+  saving?: boolean;
+}
+
+function releaseShortcuts(recording: ShortcutRecording) {
+  return (recording.release ??= recording.owner
+    ? setGlobalHotkeyCaptureActive(recording.owner, false)
+    : Promise.resolve(null));
+}
+
+function beginDesktopCapture(setActive: (open: boolean) => void, recording: ShortcutRecording) {
+  const { signal } = recording;
+  const capture = ++nextCapture;
+  let retiredThrough = -1;
+  const cancel = () => {
+    if (!signal.aborted) setActive(false);
+  };
+  const checkVisibility = () => {
+    if (document.hidden) cancel();
+  };
+  // An import can keep the main WebView alive in the tray. Also observe
+  // visibility in case the window hides before native registration finishes.
+  document.addEventListener("visibilitychange", checkVisibility, { signal });
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) =>
+      listen<number>("scriber-hotkey-capture-cancelled", ({ payload }) => {
+        retiredThrough = Math.max(retiredThrough, payload);
+        if (recording.owner && recording.owner.renderer <= retiredThrough) cancel();
+      }),
+    )
+    .then((unlisten) => {
+      // Tauri returns an async unlisten function. IPC may have shut down.
+      const release = () => void Promise.resolve(unlisten()).catch(() => undefined);
+      if (signal.aborted) release();
+      else signal.addEventListener("abort", release, { once: true });
+    })
+    .catch(() => console.debug("Desktop hotkey cancellation listener unavailable."));
+  void getHotkeyCaptureRenderer()
+    .then(async (renderer) => {
+      if (signal.aborted || recording.release) return;
+      if (document.hidden || renderer <= retiredThrough) return cancel();
+      recording.owner = { renderer, capture };
+      const status = await setGlobalHotkeyCaptureActive(recording.owner, true);
+      recording.suspended = status?.captureSuspended === true;
+      if (!recording.suspended && !recording.release) cancel();
+    })
+    .catch(() => {
+      if (!signal.aborted && !recording.release) {
+        console.debug("Desktop hotkey capture unavailable.");
+        cancel();
+      }
+    });
+}
+
 function useHotkeyCapture(
   active: boolean,
   setActive: (open: boolean) => void,
-  setValue: (hotkey: string) => void,
+  savedValue: string,
   captureRef: RefObject<HTMLDivElement | null>,
 ) {
+  const current = useRef<ShortcutRecording | null>(null);
+  const [draft, setDraft] = useState(savedValue);
+  const changeOpen = (open: boolean) => {
+    if (open) setDraft(savedValue);
+    setActive(open);
+  };
   const onKeyDown = useCallback(
     (event: HotkeyCaptureEvent) => {
       event.preventDefault?.();
@@ -70,28 +144,37 @@ function useHotkeyCapture(
         setActive(false);
         return;
       }
-      const nextHotkey = hotkeyDisplayFromKeyboardEvent(event);
-      if (nextHotkey) setValue(nextHotkey);
+      if (HOTKEY_MODIFIER_KEYS.has(event.key)) return;
+      setDraft(hotkeyDisplayFromKeyboardEvent(event));
     },
-    [setActive, setValue],
+    [setActive],
   );
 
   useEffect(() => {
     if (!active) return;
-    void setGlobalHotkeyCaptureActive(true).catch((error) => {
-      console.debug("Could not suspend global hotkey while recording shortcut.", error);
-    });
+    const controller = new AbortController();
+    const desktop = isTauriRuntime();
+    if (desktop && document.hidden) {
+      setActive(false);
+      return;
+    }
+    const recording: ShortcutRecording = { signal: controller.signal };
+    current.current = recording;
+    if (desktop) beginDesktopCapture(setActive, recording);
     const focusFrame = window.requestAnimationFrame(() => captureRef.current?.focus());
     const handleWindowKeyDown = (event: KeyboardEvent) => onKeyDown(event);
     window.addEventListener("keydown", handleWindowKeyDown, true);
     return () => {
+      current.current = null;
+      controller.abort();
       window.cancelAnimationFrame(focusFrame);
       window.removeEventListener("keydown", handleWindowKeyDown, true);
-      void setGlobalHotkeyCaptureActive(false).catch((error) => {
-        console.debug("Could not resume global hotkey after recording shortcut.", error);
+      void releaseShortcuts(recording).catch(() => {
+        console.debug("Could not resume global hotkey after recording shortcut.");
       });
     };
-  }, [active, captureRef, onKeyDown]);
+  }, [active, captureRef, onKeyDown, setActive]);
+  return [current, active ? draft : savedValue, changeOpen] as const;
 }
 
 type SettingsState = ReturnType<typeof useSettingsState>;
@@ -182,11 +265,11 @@ export function useSettingsController() {
     customVocabularyStore,
     summarizationPromptStore,
     postProcessingPromptStore,
-    hotkey,
+    hotkey: savedHotkey,
     setHotkey,
-    postProcessingHotkey,
+    postProcessingHotkey: savedPostProcessingHotkey,
     setPostProcessingHotkey,
-    meetingHotkey,
+    meetingHotkey: savedMeetingHotkey,
     setMeetingHotkey,
     setRemoteDesktopHotkeys,
     setRemoteDesktopHotkeysSaving,
@@ -330,14 +413,24 @@ export function useSettingsController() {
     }
   };
 
-  useHotkeyCapture(isRecordingHotkey, setIsRecordingHotkey, setHotkey, hotkeyCaptureRef);
-  useHotkeyCapture(
+  const [dictationCapture, hotkeyDraft, changeDictationCapture] = useHotkeyCapture(
+    isRecordingHotkey,
+    setIsRecordingHotkey,
+    savedHotkey,
+    hotkeyCaptureRef,
+  );
+  const [postProcessingCapture, postProcessingHotkeyDraft, changePostProcessingCapture] = useHotkeyCapture(
     isRecordingPostProcessingHotkey,
     setIsRecordingPostProcessingHotkey,
-    setPostProcessingHotkey,
+    savedPostProcessingHotkey,
     postProcessingHotkeyCaptureRef,
   );
-  useHotkeyCapture(isRecordingMeetingHotkey, setIsRecordingMeetingHotkey, setMeetingHotkey, meetingHotkeyCaptureRef);
+  const [meetingCapture, meetingHotkeyDraft, changeMeetingCapture] = useHotkeyCapture(
+    isRecordingMeetingHotkey,
+    setIsRecordingMeetingHotkey,
+    savedMeetingHotkey,
+    meetingHotkeyCaptureRef,
+  );
 
   const saveMicrophone = useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId);
   const handleMicDeviceSelectFromDropdown = (deviceId: string) => saveMicrophone(deviceId, { micDevice: deviceId });
@@ -788,57 +881,77 @@ export function useSettingsController() {
   };
 
   const saveHotkeySetting = async (
-    field: "hotkey" | "postProcessingHotkey",
+    field: "hotkey" | "postProcessingHotkey" | "meetingHotkey",
     value: string,
     setValue: (v: string) => void,
+    current: RefObject<ShortcutRecording | null>,
     setRecording: (open: boolean) => void,
     successDescription: string,
   ) => {
+    const recording = current.current;
+    if (!recording || recording.saving || !value) return;
+    recording.saving = true;
+    const session = getBackendSession();
+    const ownsDialog = () => !recording.signal.aborted && current.current === recording;
+    let persisted = false;
     try {
       const updated = await updateSettings({ [field]: value });
+      if (session !== getBackendSession()) return;
+      persisted = true;
+      // Settings writes are serialized. Record the confirmed binding even
+      // when a newer dialog has its own unsaved draft on screen.
       setValue(updated[field] || value);
-      saved(successDescription);
+      if (!ownsDialog()) {
+        // A newer dialog may still be waiting for its renderer and never
+        // suspend. Rust serializes refresh with capture and skips registration
+        // while actually suspended, so it is safe to reconcile the saved key.
+        await refreshGlobalHotkey();
+        return;
+      }
+      if (field !== "meetingHotkey") saved(successDescription);
+      const wasSuspended = recording.suspended;
+      const released = await releaseShortcuts(recording);
+      if (session !== getBackendSession()) return;
+      // Rust refreshes the bindings when it resumes capture. Only an early
+      // save without a confirmed suspend/resume needs its own refresh, even
+      // if the user closed the dialog while release was pending.
+      const status = wasSuspended && released?.captureSuspended === false ? released : await refreshGlobalHotkey();
+      if (field === "meetingHotkey" && ownsDialog() && session === getBackendSession()) {
+        if (status?.meetingHotkey) setValue(status.meetingHotkey);
+        saved(successDescription);
+      }
     } catch (e) {
-      settingsError(e);
-      setRecording(false);
-      return;
-    }
-    try {
-      await setGlobalHotkeyCaptureActive(false);
-      await refreshGlobalHotkey();
-    } catch (e) {
-      settingsError(e, t("Saved, hotkey refresh failed"), 5000);
+      if (!ownsDialog() || session !== getBackendSession()) return;
+      if (field === "meetingHotkey") settingsError(e, t("Meeting hotkey save failed"), 5000);
+      else if (persisted) settingsError(e, t("Saved, hotkey refresh failed"), 5000);
+      else settingsError(e);
     } finally {
-      setRecording(false);
+      if (ownsDialog()) setRecording(false);
     }
   };
 
   const handleSaveHotkey = () =>
-    saveHotkeySetting("hotkey", hotkey, setHotkey, setIsRecordingHotkey, t("Hotkey updated."));
+    saveHotkeySetting("hotkey", hotkeyDraft, setHotkey, dictationCapture, setIsRecordingHotkey, t("Hotkey updated."));
 
   const handleSavePostProcessingHotkey = () =>
     saveHotkeySetting(
       "postProcessingHotkey",
-      postProcessingHotkey,
+      postProcessingHotkeyDraft,
       setPostProcessingHotkey,
+      postProcessingCapture,
       setIsRecordingPostProcessingHotkey,
       t("Post-processing hotkey updated."),
     );
 
-  const handleSaveMeetingHotkey = async () => {
-    try {
-      const updated = await updateSettings({ meetingHotkey });
-      setMeetingHotkey(updated.meetingHotkey || meetingHotkey);
-      await setGlobalHotkeyCaptureActive(false);
-      const status = await refreshGlobalHotkey();
-      if (status?.meetingHotkey) setMeetingHotkey(status.meetingHotkey);
-      saved(t("Meeting hotkey updated."));
-    } catch (e) {
-      settingsError(e, t("Meeting hotkey save failed"), 5000);
-    } finally {
-      setIsRecordingMeetingHotkey(false);
-    }
-  };
+  const handleSaveMeetingHotkey = () =>
+    saveHotkeySetting(
+      "meetingHotkey",
+      meetingHotkeyDraft,
+      setMeetingHotkey,
+      meetingCapture,
+      setIsRecordingMeetingHotkey,
+      t("Meeting hotkey updated."),
+    );
 
   const saveTranscriptionMode = useOptimisticSetting(
     state,
@@ -996,16 +1109,22 @@ export function useSettingsController() {
   };
 
   const handleAutostartChange = async (enabled: boolean) => {
+    const session = getBackendSession();
+    if (session.blocked) return;
+    const previous = { enabled: state.autostartEnabled, available: state.autostartAvailable };
     setAutostartEnabled(enabled);
     try {
-      const autostart = await setDesktopAutostartEnabled(enabled);
+      const update = setDesktopAutostartEnabled(enabled);
+      trackBootstrapAutostart(update, previous);
+      const autostart = await update;
+      if (session !== getBackendSession()) return;
       setAutostartEnabled(autostart.enabled);
       setAutostartAvailable(autostart.available);
 
-      saved(enabled ? t("Autostart enabled") : t("Autostart disabled"));
+      saved(autostart.enabled ? t("Autostart enabled") : t("Autostart disabled"));
     } catch (e) {
-      // Revert on error
-      setAutostartEnabled(!enabled);
+      if (session !== getBackendSession()) return;
+      setAutostartEnabled(previous.enabled);
       settingsError(e);
     }
   };
@@ -1154,6 +1273,12 @@ export function useSettingsController() {
 
   return {
     ...state,
+    hotkeyDraft,
+    postProcessingHotkeyDraft,
+    meetingHotkeyDraft,
+    setIsRecordingHotkey: changeDictationCapture,
+    setIsRecordingPostProcessingHotkey: changePostProcessingCapture,
+    setIsRecordingMeetingHotkey: changeMeetingCapture,
     handleSaveApiKey,
     handleMicDeviceSelectFromDropdown,
     handleSetFavoriteMic,

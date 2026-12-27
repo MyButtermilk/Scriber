@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import { readFileSync } from "node:fs";
+import { staticChunkGraph } from "./scripts/startup-chunks.ts";
 
 const packageJson = JSON.parse(readFileSync(path.resolve(import.meta.dirname, "package.json"), "utf-8"));
 
@@ -45,13 +46,15 @@ function startupChunks() {
   };
   type Window = keyof typeof windows;
   const needs = {} as Record<Window, Set<string>>;
+  const liveMic = "pages/LiveMic.tsx";
+  let liveMicModules = new Set<string>();
   const isMain = (id: string) => needs.main.has(id);
   const plugin: Plugin = {
     name: "scriber-startup-chunks",
     apply: "build",
     buildEnd(error) {
       if (error) return;
-      for (const [name, file] of Object.entries(windows) as [Window, string][]) {
+      const staticModules = (file: string) => {
         const reached = new Set<string>();
         const queue = [`${SOURCE}/${file}`];
         for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
@@ -61,13 +64,19 @@ function startupChunks() {
           reached.add(id);
           queue.push(...module.importedIds);
         }
+        return reached;
+      };
+      for (const [name, file] of Object.entries(windows) as [Window, string][]) {
+        const reached = staticModules(file);
         needs[name] = reached;
         const page = [...reached].find((id) => id.startsWith(`${SOURCE}/pages/`));
         if (page) this.error(`${file} imports ${page} statically. Load pages through lib/route-preload.ts.`);
       }
+      liveMicModules = staticModules(liveMic);
     },
     generateBundle(_options, bundle) {
       const chunks = Object.values(bundle).filter((file) => file.type === "chunk");
+      const reachable = staticChunkGraph(chunks);
       const loadedWith = (...sources: string[]) => {
         const files = new Set(chunks.filter((chunk) => chunk.isEntry));
         for (const source of sources) {
@@ -75,10 +84,7 @@ function startupChunks() {
           if (!owner) this.error(`${source} has no code of its own. Update the startup budget check.`);
           files.add(owner);
         }
-        for (const file of files) {
-          for (const imported of chunks) if (file.imports.includes(imported.fileName)) files.add(imported);
-        }
-        return [...files];
+        return reachable(files);
       };
       const check = (subject: string, size: number, budget: number) => {
         if (size > budget * 1000) {
@@ -91,7 +97,7 @@ function startupChunks() {
         check(`The code of the ${name} window`, codeSize(loadedWith(windows[name])), STARTUP_BUDGET_KB[name]);
       }
 
-      const page = loadedWith(windows.main, "pages/LiveMic.tsx", "i18n/translations/de/index.ts");
+      const page = loadedWith(windows.main, liveMic, "i18n/translations/de/de-startup.ts");
       const styles = new Set(page.flatMap((chunk) => [...(chunk.viteMetadata?.importedCss ?? [])]));
       const styleSize = [...styles].reduce((sum, name) => {
         const file = bundle[name];
@@ -122,6 +128,17 @@ function startupChunks() {
         test: (id: string) => isMain(id) && (needs.tray.has(id) || needs.overlay.has(id)),
       },
       { name: "workspace", priority: 5, test: isMain },
+      {
+        // Group small components shared by several lazy pages. Using the
+        // microphone graph keeps settings and editor code off the first page.
+        name: "page-ui",
+        priority: 1,
+        minShareCount: 4,
+        test: (id: string) =>
+          id.startsWith(SOURCE + "/components/") &&
+          liveMicModules.has(id) &&
+          !Object.values(needs).some((modules) => modules.has(id)),
+      },
     ],
   };
 }
@@ -130,7 +147,7 @@ function startupChunks() {
 // translations. germanLiveMic: all code and styles until the German Live Mic
 // page is visible. Lower a budget when the code shrinks. Raise it only for code
 // that the first frame needs.
-const STARTUP_BUDGET_KB = { main: 625, tray: 410, overlay: 415, germanLiveMic: 1190 };
+const STARTUP_BUDGET_KB = { main: 625, tray: 410, overlay: 415, germanLiveMic: 1110 };
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, import.meta.dirname, "");

@@ -203,6 +203,15 @@
   source and Meeting-clock timing unchanged.
   Attempt transitions and canonical-head replacement use compare-and-swap state
   versions; stale attempts become `superseded` and cannot overwrite newer work.
+- File and YouTube workers capture the job id and incremented attempt counter
+  under the same reservation that admits the worker. Reclaiming paid evidence
+  keeps its provider attempt id, so that id alone cannot establish ownership.
+  Verify the running job again inside the artifact lease and canonical commit
+  transactions. With separate databases reserve jobs before history, keeping
+  the jobs writer until history commits. A stale worker releases only its own
+  lease and leaves the newer job, transcript and notifications alone. Retries
+  of local completion do not consume a new remote request and must not show
+  the remote retry limit.
 - Stable fallback segment ids hash transcript id, source track, start/end,
   canonical speaker key, and NFKC/whitespace-normalized text. Do not include the
   artifact version. Parse timed YouTube JSON3/VTT cues as provider-segment
@@ -222,6 +231,11 @@
   untouched during migration. The reader can recognize a legacy failure-only
   marker when the field is empty. Never infer a cause from arbitrary speech.
 - Meeting live-STT timestamps use the sent-audio-to-Meeting-clock span map.
+  Anchor each preview block to the absolute sample position of its recorded
+  WAV track, including its resume offset. A reply can arrive while a socket
+  write is draining. Map that reply against the outstanding span, but advance
+  the committed cursor only on success. On interrupted shutdown, persist
+  confirmed words once even when the end-of-turn marker never arrives.
   Backpressure may discard live preview frames while durable capture continues;
   provider time is then discontinuous relative to the Meeting clock. Keep span
   coalescing and boundary-aware mapping, and do not restore a single connection
@@ -290,10 +304,18 @@
   enqueue commit keeps the source and is adopted; a confirmed miss cleans every
   admission projection; an unreadable exact state keeps the source, parent,
   mapping, and retry marker while excluding that row from ordinary pending scans.
+  The submission response can carry `admissionPending: true` while the durable
+  receipt is unknown. Show the uncertain state without automatically submitting
+  the media again. This flag is transient and absent from ordinary history.
   If removal of a provisional File or YouTube parent cannot be confirmed,
   schedule the exact record for another check in the normal resume lane.
   Retain it when the job store is unavailable. Never expire a provisional
   row by age, since another controller may still be committing its job.
+  Acquire the per-transcript byte lock in the history database's sibling
+  `.admissions.lock` file before saving the provisional parent. Hold it through
+  enqueue or rollback. Startup cleanup must obtain the same lock and recheck
+  both records under the queue and history writer reservations. The file may
+  remain empty after shutdown. The kernel releases the lock on process exit.
   Never reselect a provider between upload admission and execution. YouTube has
   no local source at enqueue, but the same post-commit cancellation boundary must
   finish mapping, history publication, artifact-parent persistence, and
@@ -312,6 +334,30 @@
   first persists `Deleting`, then removes the job row, owned source, and parent
   in that order. Startup resumes this intent and must never resurrect or schedule
   the deleted job.
+- A scan is advisory. Reserve the queue writer before checking the newest
+  attempt, due time and parent for dispatch. In split stores acquire the history
+  writer second. A cached processing row confers no right to cancel another
+  controller's running job. Deletion must still own the terminal revision
+  after reconciliation, and a delayed retry update can only change its own
+  queued attempt. Never recreate a missing transcript to publish progress.
+  Exclude blocked rows from the next immediate scan and arrange a bounded retry.
+  If neither cancellation write succeeds, retain only the observed job id,
+  attempt and revision in the running controller. Reconcile this stop before
+  dispatch. A changed revision retires that request. A 503 is unconfirmed and
+  an in-memory request cannot survive process exit.
+- Explicit checkpoint resume authorizes one transition from a specific
+  terminal parent revision and attempt. Consume `checkpointResumeFrom` with
+  that transition. The retained `checkpointResumeRequested` marker alone
+  cannot reopen a stopped parent. A lost recovery race or temporary read
+  error must preserve an already paid result and the winning attempt.
+  Check [queue controls](../../tests/test_web_api_queued_control.py) and
+  [paid-result recovery](../../tests/test_paid_result_recovery_races.py).
+- Publish a completed summary only after a revision-checked save. If its
+  acknowledgement is lost, compare the persisted result before reporting
+  failure. A storage retry must never call the provider again. Require an
+  explicit user retry for an orphaned pending summary. A deleted transcript
+  invalidates late work without ending the podcast worker.
+- Meeting recovery follows the same frozen-route principle.
   A recoverable Meeting attempt may be resumed only when workload, source track,
   provider, model, and language all match the Meeting's frozen route. A failed
   full-reprocess provider switch must update or roll back `final_provider` and

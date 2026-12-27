@@ -18,7 +18,7 @@ from src.core.provider_errors import (
 from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import report_progress
-from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _ASSEMBLYAI_BASE_URL = "https://api.assemblyai.com/v2"
@@ -131,93 +131,97 @@ async def transcribe_with_assemblyai_pre_recorded(
 ) -> dict[str, Any]:
     """Upload + transcribe with AssemblyAI Universal-3.5-Pro pre-recorded API."""
     headers = {"authorization": api_key}
+    async with remote_copy(
+        session,
+        cleanup_tasks,
+        name="assemblyai_cleanup",
+        delete=lambda identifier: _delete_assemblyai_transcript(session, headers, identifier),
+    ) as remember:
+        report_progress(on_progress, "Uploading audio...")
+        # Short/default jobs retain the historical five-minute upload budget. Long
+        # file and Meeting routes pass their separately calculated upload budget so
+        # a valid multi-hundred-megabyte track is not cut off before processing.
+        upload_timeout = (
+            min(max(30.0, float(upload_timeout_secs)), 3_600.0)
+            if upload_timeout_secs is not None
+            else min(max(30.0, timeout_secs * 0.4), 300.0)
+        )
+        async with session.post(
+            f"{_ASSEMBLYAI_BASE_URL}/upload",
+            data=audio_source,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=upload_timeout),
+        ) as upload_resp:
+            raw = await read_response_text_limited(upload_resp, 64 * 1024 * 1024)
+            if upload_resp.status not in (200, 201):
+                raise provider_transport_error(
+                    "assemblyai",
+                    "upload",
+                    status=upload_resp.status,
+                    response_body=raw,
+                )
+            upload_payload = parse_provider_json_response(
+                "assemblyai",
+                "upload_response",
+                raw,
+                empty_value={},
+            )
 
-    report_progress(on_progress, "Uploading audio...")
-    # Short/default jobs retain the historical five-minute upload budget. Long
-    # file and Meeting routes pass their separately calculated upload budget so
-    # a valid multi-hundred-megabyte track is not cut off before processing.
-    upload_timeout = (
-        min(max(30.0, float(upload_timeout_secs)), 3_600.0)
-        if upload_timeout_secs is not None
-        else min(max(30.0, timeout_secs * 0.4), 300.0)
-    )
-    async with session.post(
-        f"{_ASSEMBLYAI_BASE_URL}/upload",
-        data=audio_source,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=upload_timeout),
-    ) as upload_resp:
-        raw = await read_response_text_limited(upload_resp, 64 * 1024 * 1024)
-        if upload_resp.status not in (200, 201):
+        upload_url = str(upload_payload.get("upload_url") or "").strip()
+        if not upload_url:
             raise provider_transport_error(
                 "assemblyai",
-                "upload",
-                status=upload_resp.status,
-                response_body=raw,
+                "upload_response",
+                code="missing_upload_url",
             )
-        upload_payload = parse_provider_json_response(
-            "assemblyai",
-            "upload_response",
-            raw,
-            empty_value={},
-        )
 
-    upload_url = str(upload_payload.get("upload_url") or "").strip()
-    if not upload_url:
-        raise provider_transport_error(
-            "assemblyai",
-            "upload_response",
-            code="missing_upload_url",
-        )
+        submit_payload: dict[str, Any] = {
+            "audio_url": upload_url,
+            "speech_models": [model or DEFAULT_ASSEMBLYAI_UNIVERSAL_35_PRO_MODEL],
+            "speaker_labels": bool(speaker_labels),
+        }
+        submit_payload.update(build_u3pro_language_fields(language))
+        keyterms = build_keyterms_from_vocab(custom_vocab)
+        if keyterms:
+            submit_payload["keyterms_prompt"] = keyterms
+        elif str(custom_vocab or "").strip():
+            logger.warning("AssemblyAI keyterms_prompt omitted because no valid keyterms remained after sanitization")
 
-    submit_payload: dict[str, Any] = {
-        "audio_url": upload_url,
-        "speech_models": [model or DEFAULT_ASSEMBLYAI_UNIVERSAL_35_PRO_MODEL],
-        "speaker_labels": bool(speaker_labels),
-    }
-    submit_payload.update(build_u3pro_language_fields(language))
-    keyterms = build_keyterms_from_vocab(custom_vocab)
-    if keyterms:
-        submit_payload["keyterms_prompt"] = keyterms
-    elif str(custom_vocab or "").strip():
-        logger.warning("AssemblyAI keyterms_prompt omitted because no valid keyterms remained after sanitization")
+        report_progress(on_progress, "Processing transcription...")
+        async with session.post(
+            f"{_ASSEMBLYAI_BASE_URL}/transcript",
+            json=submit_payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as submit_resp:
+            raw = await read_response_text_limited(submit_resp, 64 * 1024 * 1024)
+            if submit_resp.status not in (200, 201):
+                raise provider_transport_error(
+                    "assemblyai",
+                    "transcript_submit",
+                    status=submit_resp.status,
+                    response_body=raw,
+                )
+            submit_data = parse_provider_json_response(
+                "assemblyai",
+                "transcript_submit_response",
+                raw,
+                empty_value={},
+            )
+            transcript_id = remember(submit_data.get("id"))
 
-    report_progress(on_progress, "Processing transcription...")
-    async with session.post(
-        f"{_ASSEMBLYAI_BASE_URL}/transcript",
-        json=submit_payload,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=60),
-    ) as submit_resp:
-        raw = await read_response_text_limited(submit_resp, 64 * 1024 * 1024)
-        if submit_resp.status not in (200, 201):
+        if not transcript_id:
             raise provider_transport_error(
                 "assemblyai",
-                "transcript_submit",
-                status=submit_resp.status,
-                response_body=raw,
+                "transcript_submit_response",
+                code="missing_transcript_id",
             )
-        submit_data = parse_provider_json_response(
-            "assemblyai",
-            "transcript_submit_response",
-            raw,
-            empty_value={},
-        )
 
-    transcript_id = str(submit_data.get("id") or "").strip()
-    if not transcript_id:
-        raise provider_transport_error(
-            "assemblyai",
-            "transcript_submit_response",
-            code="missing_transcript_id",
-        )
+        done_statuses = {"completed", "done", "succeeded", "success"}
+        error_statuses = {"error", "failed", "canceled", "cancelled"}
+        poll_start = asyncio.get_running_loop().time()
+        poll_delay = 0.75
 
-    done_statuses = {"completed", "done", "succeeded", "success"}
-    error_statuses = {"error", "failed", "canceled", "cancelled"}
-    poll_start = asyncio.get_running_loop().time()
-    poll_delay = 0.75
-
-    try:
         while True:
             elapsed = asyncio.get_running_loop().time() - poll_start
             if elapsed > timeout_secs:
@@ -261,12 +265,6 @@ async def transcribe_with_assemblyai_pre_recorded(
             else:
                 poll_delay = 0.75
             await asyncio.sleep(poll_delay)
-    finally:
-        await delete_remote_copies(
-            lambda: _delete_assemblyai_transcript(session, headers, transcript_id),
-            cleanup_tasks,
-            name="assemblyai_cleanup",
-        )
 
 
 async def _delete_assemblyai_transcript(
@@ -279,6 +277,7 @@ async def _delete_assemblyai_transcript(
         async with session.delete(
             f"{_ASSEMBLYAI_BASE_URL}/transcript/{transcript_id}",
             headers=headers,
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=15),
         ) as response:
             if response.status not in (200, 202, 204, 404):

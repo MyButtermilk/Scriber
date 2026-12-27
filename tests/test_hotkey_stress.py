@@ -85,14 +85,25 @@ class _StressFakePipeline:
 class _FakeKeyboard:
     def __init__(self):
         self.pressed = False
+        self.observed = asyncio.Event()
+
+    async def hold_until_polled(self, pressed: bool) -> None:
+        # Generate the next edge as soon as the real poller has sampled this
+        # one, regardless of how long the previous finalization took.
+        self.observed.clear()
+        self.pressed = pressed
+        await asyncio.wait_for(self.observed.wait(), timeout=5.0)
 
     def is_pressed(self, hotkey: str) -> bool:
+        self.observed.set()
         return self.pressed
 
 
 @pytest.fixture(autouse=True)
 def _fake_live_provider_readiness(monkeypatch):
-    """Keep lifecycle stress tests independent of local provider credentials."""
+    """Keep the fake pipeline independent of installed devices and local settings."""
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", False)
+    monkeypatch.setattr(Config, "MIC_POST_RECORDING_PREWARM_SECONDS", 0.0)
     monkeypatch.setattr(ScriberWebController, "_select_available_provider", lambda _self: "openai")
     monkeypatch.setattr(
         ScriberWebController,
@@ -266,10 +277,8 @@ async def test_hotkey_ptt_press_release_burst_stress_end_to_end(monkeypatch, tmp
         ptt_task = asyncio.create_task(ctl._ptt_loop())
         try:
             for _ in range(8):
-                fake_keyboard.pressed = True
-                await asyncio.sleep(0.07)
-                fake_keyboard.pressed = False
-                await asyncio.sleep(0.07)
+                await fake_keyboard.hold_until_polled(True)
+                await fake_keyboard.hold_until_polled(False)
         finally:
             fake_keyboard.pressed = False
             await ctl.stop_listening()
@@ -284,7 +293,7 @@ async def test_hotkey_ptt_press_release_burst_stress_end_to_end(monkeypatch, tmp
 
     _assert_controller_clean(ctl)
     _assert_pipeline_invariants()
-    assert len(ctl._history) >= 3
+    assert len(ctl._history) == 8
     assert all(rec.status == "completed" for rec in ctl._history)
     assert all(rec.content.strip().startswith("stress transcript") for rec in ctl._history)
     assert paste_mock.call_count == len(ctl._history)
@@ -325,9 +334,8 @@ async def test_cancelling_ptt_poller_does_not_cancel_active_finalization(
         patch("src.injector._paste_text", return_value=True),
     ):
         ptt_task = asyncio.create_task(ctl._ptt_loop())
-        fake_keyboard.pressed = True
-        await asyncio.sleep(0.07)
-        fake_keyboard.pressed = False
+        await fake_keyboard.hold_until_polled(True)
+        await fake_keyboard.hold_until_polled(False)
         await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
 
         background_stop = ctl._background_stop_task

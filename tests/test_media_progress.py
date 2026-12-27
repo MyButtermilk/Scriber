@@ -406,6 +406,7 @@ async def test_unknown_part_keeps_the_request_fence_without_sending_new_audio(co
 @pytest.mark.asyncio
 async def test_scheduled_retry_replaces_measurement_and_old_provider_cannot_restore_it(controller, monkeypatch):
     rec = record()
+    database.save_transcript(rec)
     controller._add_to_history(rec)
     store = controller._job_store
     job = store.enqueue(transcript_id=rec.id, job_type=JobType.FILE, payload={})

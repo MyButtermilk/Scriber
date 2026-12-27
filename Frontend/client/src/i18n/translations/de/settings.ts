@@ -1,66 +1,6 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const settingsTranslations = {
-  "Open add-on in Chrome Web Store": "Add-on im Chrome Web Store öffnen",
-  "The Chrome Web Store could not be opened. Please try again.":
-    "Der Chrome Web Store konnte nicht geöffnet werden. Bitte versuche es erneut.",
-  "Connect from browser": "Anmeldung aus Browser übernehmen",
-  "Cancel browser connection": "Verbindung abbrechen",
-  "Your browser could not be opened. Please try again.":
-    "Dein Browser konnte nicht geöffnet werden. Bitte versuche es erneut.",
-  "Browser connection could not be cancelled. Please try again.":
-    "Die Browserverbindung konnte nicht abgebrochen werden. Bitte versuche es erneut.",
-  "Reuse your existing YouTube sign-in from your normal browser via the Scriber add-on. Scriber uses only your YouTube sign-in, for up to two hours or until Scriber closes.":
-    "Übernimm deine bestehende YouTube-Anmeldung aus deinem normalen Browser über das Scriber-Add-on. Scriber verwendet nur deine YouTube-Anmeldung, höchstens zwei Stunden oder bis Scriber geschlossen wird.",
-  "YouTube opened in your browser. With add-on version 0.2.2 or later, your sign-in connects automatically and restarts this video. On older versions, click “Transcribe with Scriber” on the opened page.":
-    "YouTube wurde im Browser geöffnet. Ab Add-on-Version 0.2.2 wird deine Anmeldung automatisch übernommen und dieses Video startet sofort neu. Bei älteren Versionen klicke auf der geöffneten Seite auf „Mit Scriber transkribieren“.",
-  "YouTube opened in your browser. With add-on version 0.2.2 or later, your sign-in connects automatically. On older versions, click the Scriber add-on icon on the opened page.":
-    "YouTube wurde im Browser geöffnet. Ab Add-on-Version 0.2.2 wird deine Anmeldung automatisch übernommen. Bei älteren Versionen klicke auf der geöffneten Seite auf das Scriber-Add-on-Symbol.",
-  "Browser connection timed out. Make sure the Scriber add-on is installed and YouTube sign-in is allowed, then try again.":
-    "Die Browserverbindung hat zu lange gedauert. Prüfe, ob das Scriber-Add-on installiert und die YouTube-Anmeldung freigegeben ist, und versuche es erneut.",
-  "Confirm the installation in Chrome, then allow YouTube sign-in once in the add-on. Future videos from inside Scriber can then connect with one click.":
-    "Bestätige die Installation in Chrome und gib deine YouTube-Anmeldung einmal im Add-on frei. Danach lassen sich Videos direkt aus Scriber mit einem Klick verbinden.",
-  "Alternative: private sign-in window or sign-in file": "Alternativen: privates Anmeldefenster oder Anmeldedatei",
-  "Without the browser add-on you can try a private browser window or import a YouTube sign-in file. Note: Google may reject direct sign-in in isolated browser windows.":
-    "Ohne Browser-Add-on kannst du ein privates Browserfenster oder den Import einer Anmeldedatei versuchen. Hinweis: Google lehnt die direkte Anmeldung in isolierten Browserfenstern häufig ab.",
-  "Sign in to YouTube": "Bei YouTube anmelden",
-  "Cancel sign-in": "Anmeldung abbrechen",
-  "Complete sign-in in the browser. This video will then restart automatically.":
-    "Schließe die Anmeldung im Browser ab. Anschließend wird dieses Video automatisch erneut gestartet.",
-  "Complete sign-in in the browser. Scriber will connect automatically.":
-    "Schließe die Anmeldung im Browser ab. Scriber übernimmt die Verbindung automatisch.",
-  "The sign-in window could not be opened. Please try again.":
-    "Das Anmeldefenster konnte nicht geöffnet werden. Bitte versuche es erneut.",
-  "Sign-in could not be cancelled. Please try again.":
-    "Die Anmeldung konnte nicht abgebrochen werden. Bitte versuche es erneut.",
-  "Chrome or Edge is needed for this sign-in. You can also import a sign-in file below.":
-    "Für diese Anmeldung wird Chrome oder Edge benötigt. Alternativ kannst du unten eine Anmeldedatei importieren.",
-  "Sign-in took too long. Please try again.": "Die Anmeldung hat zu lange gedauert. Bitte versuche es erneut.",
-  "The sign-in window was closed or could not connect. Please try again.":
-    "Das Anmeldefenster wurde geschlossen oder konnte keine Verbindung herstellen. Bitte versuche es erneut.",
-  "YouTube requires sign-in. Connect your YouTube account below to continue.":
-    "YouTube verlangt eine Anmeldung. Verbinde unten dein YouTube-Konto, um fortzufahren.",
-  "YouTube rejected playback extraction. Connect a fresh YouTube sign-in below to try again.":
-    "YouTube hat das Laden abgelehnt. Melde dich unten erneut bei YouTube an, um es noch einmal zu versuchen.",
-  "YouTube requires sign-in. Start this video with the Scriber browser extension and allow YouTube sign-in once.":
-    "YouTube verlangt eine Anmeldung. Starte dieses Video über die Scriber-Browsererweiterung und gib dort einmal deine YouTube-Anmeldung frei.",
-  "YouTube rejected playback extraction. Open the video in your browser and start it again with the Scriber extension.":
-    "YouTube hat das Laden abgelehnt. Öffne das Video im Browser und starte es erneut über die Scriber-Erweiterung.",
-  "YouTube rejected playback extraction. Try a fresh YouTube sign-in. If it still fails, an upstream YouTube fix is needed.":
-    "YouTube hat das Laden des Videos abgelehnt. Versuche eine frisch exportierte YouTube-Anmeldung. Scheitert es weiterhin, ist eine Korrektur bei yt-dlp oder YouTube erforderlich.",
-  "YouTube requires sign-in. Import your YouTube sign-in in Settings, then retry this video.":
-    "YouTube verlangt eine Anmeldung. Importiere deine YouTube-Anmeldung in den Einstellungen und wiederhole das Video.",
-  "YouTube sign-in": "YouTube-Anmeldung",
-  "YouTube sign-in loaded": "YouTube-Anmeldung geladen",
-  "No YouTube sign-in loaded": "Keine YouTube-Anmeldung geladen",
-  "YouTube sign-in status is unavailable.": "Der Status der YouTube-Anmeldung ist nicht verfügbar.",
-  "YouTube sign-in file": "Datei für die YouTube-Anmeldung",
-  "Import YouTube sign-in": "YouTube-Anmeldung importieren",
-  "Clear YouTube sign-in": "YouTube-Anmeldung entfernen",
-  "The YouTube sign-in file is invalid or could not be imported.":
-    "Die Datei für die YouTube-Anmeldung ist ungültig oder konnte nicht importiert werden.",
-  "YouTube sign-in could not be cleared. Please try again.":
-    "Die YouTube-Anmeldung konnte nicht entfernt werden. Bitte erneut versuchen.",
   "Local dictation in Remote Desktop (experimental)": "Lokal diktieren in Remote Desktop (experimentell)",
   "Windows: keep dictation hotkeys local in the classic Remote Desktop client, including full screen. Enable clipboard sharing to paste into the remote text field. Requires a modifier with a letter, digit, function key, Space, Enter, Tab or Escape.":
     "Windows: Diktierkürzel im klassischen Remote-Desktop-Client lokal verwenden, auch im Vollbild. Aktiviere die Freigabe der Zwischenablage zum Einfügen ins entfernte Textfeld. Erfordert eine Zusatztaste mit Buchstabe, Ziffer, Funktionstaste, Leertaste, Enter, Tab oder Escape.",
@@ -75,33 +15,9 @@ export const settingsTranslations = {
   "Automatic stop settings updated.": "Einstellungen für den automatischen Stopp aktualisiert.",
   "Automatic stop settings could not be saved.":
     "Die Einstellungen für den automatischen Stopp konnten nicht gespeichert werden.",
-  "Live partials and completed turns · up to 60 minutes · Meta Model API key":
-    "Live-Zwischenstände und abgeschlossene Äußerungen · bis 60 Minuten · Meta-Model-API-Schlüssel",
-  "Transcribes after stop · files up to 10 minutes · Meta Model API key":
-    "Transkription nach dem Stoppen · Dateien bis 10 Minuten · Meta-Model-API-Schlüssel",
-  "Native speaker labels and approximate turn timestamps. Maximum 10 minutes per recording.":
-    "Native Sprechertrennung und ungefähre Zeitstempel je Äußerung. Maximal 10 Minuten pro Aufnahme.",
   // Languages and shared settings states.
-  "Auto-detect": "Automatisch",
-  German: "Deutsch",
-  Spanish: "Spanisch",
-  French: "Französisch",
-  Italian: "Italienisch",
-  Arabic: "Arabisch",
-  Greek: "Griechisch",
-  Japanese: "Japanisch",
-  Korean: "Koreanisch",
-  Dutch: "Niederländisch",
-  Polish: "Polnisch",
-  Portuguese: "Portugiesisch",
-  Vietnamese: "Vietnamesisch",
-  Chinese: "Chinesisch",
   Never: "Nie",
-  Unknown: "Unbekannt",
   "Not set": "Nicht festgelegt",
-  Default: "Standard",
-  auto: "auto",
-  en: "en",
   "No microphones available.": "Keine Mikrofone verfügbar.",
   "Mark a microphone with the star to prefer it when connected.":
     "Mit dem Stern legst du fest, welches Mikrofon Scriber bevorzugt.",
@@ -115,22 +31,14 @@ export const settingsTranslations = {
   "{{size}} MB": "{{size}} MB",
 
   // Provider metrics, credentials, and provider-specific guidance.
-  "Local (ONNX) - No API Key": "Lokal (ONNX) – kein API-Schlüssel",
-  "{{price}}€/M blended, ~{{tokensPerSecond}} Token/s": "{{price}} €/M gemischt, ~{{tokensPerSecond}} Token/s",
-  "{{price}}€/M blended, ~{{tokens}} Token/s": "{{price}} €/M gemischt, ~{{tokens}} Token/s",
-  "{{price}}€/M with AA Score {{score}}": "{{price}} €/M mit AA-Score {{score}}",
   "{{price}}/M blended · ~{{tokens}} tokens/s": "{{price}}/M gemischt · ~{{tokens}} Token/s",
   "{{price}}/M blended · AA score {{score}} · ~{{tokens}} tokens/s":
     "{{price}}/M gemischt · AA-Score {{score}} · ~{{tokens}} Token/s",
   "{{price}}/M · AA score {{score}}": "{{price}}/M · AA-Score {{score}}",
-  "{{price}}€/h with {{errorRate}}% Error": "{{price}} €/h bei {{errorRate}} % Fehlerquote",
-  "{{price}}€/h with {{error}}% Error": "{{price}} €/h bei {{error}} % Fehlerquote",
-  "{{price}}€/h with model-dependent Error": "{{price}} €/h · variable Fehlerquote",
   "{{price}}/h · WER {{error}}%": "{{price}}/Std. · WER {{error}} %",
   "{{price}}/h · model-dependent WER": "{{price}}/Std. · modellabhängige WER",
   "{{ready}} of {{total}} providers ready": "{{ready}} von {{total}} Anbietern einsatzbereit",
   "Ready only": "Nur einsatzbereite",
-  "0,00€/h with model-dependent Error": "0,00 €/h · variable Fehlerquote",
   "Benchmark notes": "Hinweise zu Benchmarks",
   "WER (word error rate) is the share of words a benchmark transcribed incorrectly; lower is better.":
     "Die WER (Wortfehlerrate) gibt an, welcher Anteil der Wörter im Benchmark falsch transkribiert wurde; niedriger ist besser.",
@@ -151,18 +59,10 @@ export const settingsTranslations = {
   "Euro estimates use a fixed rate of {{rate}}. Provider prices may change.":
     "Euro-Beträge sind Schätzungen mit dem festen Kurs {{rate}}. Anbieterpreise können sich ändern.",
   "Provider rate varies": "Anbieterpreis variiert",
-  "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes. Azure MAI-Transcribe-2.5 launch pricing applies through December 31, 2026.":
-    "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Tatsächliche Kosten können je nach Sprachanteil, Textausgabe, Tarif, Steuern, Wiederholungen und Anbieteränderungen abweichen. Der Einführungspreis für Azure MAI-Transcribe-2.5 gilt bis zum 31.12.2026.",
-  "Microsoft MAI · OpenRouter": "Microsoft MAI · OpenRouter",
-  "Microsoft MAI · Azure direct": "Microsoft MAI · Azure direkt",
   "One key for STT and AI · about 5% credit purchase fee":
     "Ein Schlüssel für STT und KI · rund 5 % Gebühr beim Guthabenkauf",
   "Azure direct · $0.10/audio hour through December 31, 2026 · no OpenRouter fee":
     "Azure direkt · 0,10 $/Audiostunde bis 31.12.2026 · keine OpenRouter-Gebühr",
-  "Gemini 3.5 Transcribe": "Gemini 3.5 Transcribe",
-  "Gemini 3.5 Transcribe Live": "Gemini 3.5 Transcribe Live",
-  "Interim and final text · smart transcription": "Zwischen- und Endergebnisse · intelligente Transkription",
-  "Speaker diarization and word timestamps · final text": "Sprechertrennung und Wortzeitstempel · finaler Text",
   "{{price}} / meeting hour": "{{price}} / Meetingstunde",
   "~{{price}} / meeting hour": "~{{price}} / Meetingstunde",
   "{{label}} logo": "{{label}}-Logo",
@@ -186,8 +86,6 @@ export const settingsTranslations = {
   "Speechmatics portal": "Speechmatics-Portal",
   "Soniox API key": "Soniox-API-Schlüssel",
   "Modulate.AI API key": "Modulate.AI-API-Schlüssel",
-  "Gemini API key": "Gemini-API-Schlüssel",
-  "Meta Model API key": "Meta-Model-API-Schlüssel",
   "Mistral API key": "Mistral-API-Schlüssel",
   "Smallest AI API key": "Smallest-AI-API-Schlüssel",
   "AssemblyAI API key": "AssemblyAI-API-Schlüssel",
@@ -252,11 +150,6 @@ export const settingsTranslations = {
   "Configured local model": "Konfiguriertes lokales Modell",
 
   // Load, save, and action feedback.
-  "Saved speakers unavailable ({{status}})": "Gespeicherte Sprecher nicht verfügbar ({{status}})",
-  "Microphones unavailable ({{status}})": "Mikrofone nicht verfügbar ({{status}})",
-  "Meeting transcription options unavailable ({{status}})":
-    "Optionen für die Meeting-Transkription nicht verfügbar ({{status}})",
-  "Outlook status unavailable ({{status}})": "Outlook-Status nicht verfügbar ({{status}})",
   "Saved speaker deleted": "Gespeicherter Sprecher gelöscht",
   "Saved speaker could not be updated": "Gespeicherter Sprecher konnte nicht aktualisiert werden",
   "Voice recognition ready": "Stimmerkennung ist bereit",
@@ -267,7 +160,6 @@ export const settingsTranslations = {
   "is ready": "ist bereit",
   "Scriber can match this voice in future meetings.": "Scriber kann diese Stimme künftig in Meetings zuordnen.",
   "Duplicate speakers merged": "Doppelte Sprecher zusammengeführt",
-  "Speakers could not be merged": "Sprecher konnten nicht zusammengeführt werden",
   "Continue in your browser": "Im Browser fortfahren",
   "Outlook calendar synchronized": "Outlook-Kalender synchronisiert",
   "Outlook calendar selection saved": "Outlook-Kalenderauswahl gespeichert",
@@ -288,10 +180,8 @@ export const settingsTranslations = {
   "No preferred microphone set.": "Kein bevorzugtes Mikrofon festgelegt.",
   "Local model selection updated.": "Auswahl des lokalen Modells aktualisiert.",
   "Quantization updated.": "Quantisierung aktualisiert.",
-  "Starting download...": "Download wird gestartet ...",
   "Download finished": "Download abgeschlossen",
   "Model downloaded successfully.": "Modell erfolgreich heruntergeladen.",
-  "Download failed": "Download fehlgeschlagen",
   "Model action not confirmed": "Modellaktion nicht bestätigt",
   "Check the model status before trying again.": "Prüfe vor einem erneuten Versuch den Modellstatus.",
   "The model is busy. Wait for the current operation to finish before trying again.":
@@ -304,60 +194,22 @@ export const settingsTranslations = {
     "Scriber konnte den Modellstatus nicht laden. Prüfe, ob der lokale Dienst läuft, und versuche es erneut.",
   "ONNX is unavailable. Check your Scriber installation, then try again.":
     "ONNX ist nicht verfügbar. Prüfe deine Scriber-Installation und versuche es erneut.",
-  "Free up disk space for the model files, then try the download again.":
-    "Gib Speicherplatz für die Modelldateien frei und starte den Download erneut.",
-  "The model files failed verification. Download them again. If this keeps happening, check for Scriber updates.":
-    "Die Prüfung der Modelldateien ist fehlgeschlagen. Lade sie erneut herunter. Prüfe bei wiederholten Fehlern, ob es ein Update für Scriber gibt.",
-  "This model requires download access. Check that your Scriber installation has access to it.":
-    "Für den Download ist eine Berechtigung erforderlich. Prüfe, ob deine Scriber-Installation auf dieses Modell zugreifen darf.",
-  "The model host denied access (HTTP {{status}}). Check that you have access to this model.":
-    "Der Anbieter hat den Zugriff verweigert (HTTP {{status}}). Prüfe, ob du auf dieses Modell zugreifen darfst.",
-  "The model file was not found (HTTP {{status}}). Check for Scriber updates.":
-    "Die Modelldatei wurde nicht gefunden (HTTP {{status}}). Prüfe, ob es ein Update für Scriber gibt.",
-  "The model host is limiting downloads (HTTP {{status}}). Wait a few minutes before trying again.":
-    "Der Anbieter begrenzt die Anzahl der Downloads (HTTP {{status}}). Warte einige Minuten und versuche es erneut.",
-  "The model host could not complete the download (HTTP {{status}}). Try again later.":
-    "Der Anbieter konnte den Download nicht abschließen (HTTP {{status}}). Versuche es später erneut.",
-  "The download was interrupted. Check your internet connection and try again.":
-    "Der Download wurde unterbrochen. Prüfe deine Internetverbindung und versuche es erneut.",
-  "Check your internet connection and free disk space, then try downloading the model again.":
-    "Prüfe deine Internetverbindung und den freien Speicherplatz auf dem Laufwerk. Lade das Modell dann erneut herunter.",
-  "Downloading model files ({{quantization}}). This can take a while...":
-    "Modelldateien werden heruntergeladen ({{quantization}}). Dies kann eine Weile dauern ...",
-  "Downloading files {{current}}/{{total}}...": "Dateien werden heruntergeladen: {{current}}/{{total}} ...",
-  "Preparing local model package...": "Lokales Modellpaket wird vorbereitet ...",
-  "Downloading {{file}} ({{downloaded}}/{{total}})": "{{file}} wird heruntergeladen ({{downloaded}}/{{total}})",
-  "Download failed: {{error}}": "Download fehlgeschlagen: {{error}}",
-  Deleted: "Gelöscht",
   "Model removed from cache.": "Modell aus dem Cache entfernt.",
-  "Delete failed": "Löschen fehlgeschlagen",
   "Summarization model updated.": "Zusammenfassungsmodell aktualisiert.",
   "Live post-processing model updated.": "Modell für die Live-Nachbearbeitung aktualisiert.",
   "Fallback model updated.": "Fallback-Modell aktualisiert.",
-  "Local polishing model could not be loaded.": "Das lokale Nachbearbeitungsmodell konnte nicht geladen werden.",
-  "Local polishing model status is invalid.": "Der Status der lokalen Nachbearbeitungsmodelle ist ungültig.",
   "Local model not ready": "Lokales Modell nicht bereit",
   "Install a local model, then choose Use locally.":
     "Installiere ein lokales Modell und wähle anschließend „Lokal verwenden“.",
-  "Live cleanup now runs on this device.": "Die Live-Bereinigung läuft jetzt auf diesem Gerät.",
-  "Live cleanup now uses the selected cloud model.":
-    "Die Live-Bereinigung verwendet jetzt das ausgewählte Cloud-Modell.",
-  "Download started": "Download gestartet",
   "The model will stay inactive until you choose Use locally.":
     "Das Modell bleibt inaktiv, bis du „Lokal verwenden“ auswählst.",
   "Download canceled": "Download abgebrochen",
   "Cancellation requested": "Abbruch angefordert",
   "Cancel failed": "Abbruch fehlgeschlagen",
-  "Credential not confirmed": "Speichern nicht bestätigt",
   "Your entry is still here. Check the Scriber connection, then save again.":
     "Deine Eingabe bleibt hier erhalten. Prüfe die Verbindung zu Scriber und speichere dann erneut.",
   "Cleanup setting unchanged": "Einstellung zur Nachbearbeitung nicht übernommen",
-  "Cleanup setting unconfirmed": "Nachbearbeitung noch ungeklärt",
-  "Cloud cleanup may be active. Wait for confirmation before using the cleanup shortcut.":
-    "Die Cloud könnte aktiv sein. Prüfe die Einstellung, bevor du mit Nachbearbeitung diktierst.",
-  "Check cleanup setting": "Einstellung prüfen",
   "Waiting for Scriber to confirm the cleanup setting.": "Scriber prüft, wo die Nachbearbeitung läuft.",
-  "Checking…": "Prüfung läuft…",
   "Local model removed": "Lokales Modell entfernt",
   "Auto-summarize enabled.": "Automatische Zusammenfassung aktiviert.",
   "Auto-summarize disabled.": "Automatische Zusammenfassung deaktiviert.",
@@ -372,7 +224,6 @@ export const settingsTranslations = {
   "All saved speakers and the local download were removed.":
     "Alle gespeicherten Sprecher und der lokale Download wurden entfernt.",
   "Live post-processing enabled.": "Live-Nachbearbeitung aktiviert.",
-  "Live post-processing disabled.": "Live-Nachbearbeitung deaktiviert.",
   "Saved, hotkey refresh failed": "Gespeichert, Hotkey-Aktualisierung fehlgeschlagen",
   "Hotkey updated.": "Hotkey aktualisiert.",
   "Post-processing hotkey updated.": "Hotkey für die Nachbearbeitung aktualisiert.",
@@ -392,7 +243,6 @@ export const settingsTranslations = {
   "Update check failed": "Update-Prüfung fehlgeschlagen",
   "Live post-processing prompt updated.": "Prompt für die Live-Nachbearbeitung aktualisiert.",
   "Live post-processing prompt reset.": "Prompt für die Live-Nachbearbeitung zurückgesetzt.",
-  "Update failed": "Update fehlgeschlagen",
   "Weekly update checks enabled.": "Wöchentliche Update-Prüfungen aktiviert.",
   "Automatic update checks disabled.": "Automatische Update-Prüfungen deaktiviert.",
   "Reminder set": "Erinnerung festgelegt",
@@ -412,10 +262,7 @@ export const settingsTranslations = {
 
   // Local model and desktop-update statuses.
   Downloaded: "Heruntergeladen",
-  Downloading: "Wird heruntergeladen",
-  Error: "Fehler",
   "Not downloaded": "Nicht heruntergeladen",
-  Skipped: "Übersprungen",
   Later: "Später",
   "Not checked": "Nicht geprüft",
   "Not configured": "Nicht konfiguriert",
@@ -428,8 +275,6 @@ export const settingsTranslations = {
   "Cloud async / segmented / batch": "Cloud – asynchron / segmentiert / Stapelverarbeitung",
   "Uploads completed speech segments or finalizes captured audio after recording stops.":
     "Lädt abgeschlossene Sprachsegmente hoch oder finalisiert das aufgenommene Audio nach dem Ende der Aufnahme.",
-  Local: "Lokal",
-  "Local ONNX": "Lokal (ONNX)",
   "Local ONNX STT": "Lokale ONNX-STT",
   "Runs on this device.": "Wird auf diesem Gerät ausgeführt.",
   "Select provider": "Anbieter auswählen",
@@ -472,10 +317,6 @@ export const settingsTranslations = {
   "The verified local runtime could not start. Reinstall Scriber or use cloud cleanup.":
     "Die geprüfte lokale Laufzeit konnte nicht starten. Installiere Scriber neu oder verwende die Cloud-Bereinigung.",
   "{{model}} download progress": "Downloadfortschritt für {{model}}",
-  "Verifying model files...": "Modelldateien werden geprüft ...",
-  "Checking local files...": "Lokale Dateien werden geprüft ...",
-  "Download failed. Check your internet connection and available disk space.":
-    "Download fehlgeschlagen. Prüfe deine Internetverbindung und den freien Speicherplatz.",
   "Downloading model files...": "Modelldateien werden heruntergeladen ...",
   "Canceling download...": "Download wird abgebrochen ...",
   "About {{minutes}} min remaining": "Noch etwa {{minutes}} Min.",
@@ -502,13 +343,7 @@ export const settingsTranslations = {
     "Fasse die wichtigsten Punkte, Entscheidungen und Aufgaben knapp und strukturiert zusammen.",
   "ONNX model": "ONNX-Modell",
   "Local speech recognition is active.": "Die lokale Spracherkennung ist aktiv.",
-  "Provider unconfirmed": "Spracherkennung nicht bestätigt",
-  "Cloud speech recognition may be active. Check the provider before dictating.":
-    "Die Spracherkennung könnte in der Cloud laufen. Prüfe vor dem Diktieren den Anbieter.",
-  "Check speech provider": "Anbieter prüfen",
   "Checking speech provider…": "Anbieter wird geprüft…",
-  "Speech provider confirmed.": "Anbieter für Spracherkennung bestätigt.",
-  "The speech provider change was not confirmed.": "Der Anbieterwechsel wurde nicht bestätigt.",
   "ONNX Runtime": "ONNX Runtime",
   "Download a model once for offline speech recognition.":
     "Lade einmalig ein Modell für die Offline-Spracherkennung herunter.",
@@ -529,31 +364,22 @@ export const settingsTranslations = {
   "Automatic summaries send file and YouTube transcripts to your summary provider.":
     "Für automatische Zusammenfassungen erhält dein Anbieter die Transkripte von Dateien und YouTube-Videos.",
   "Use Local ONNX": "Lokal (ONNX) verwenden",
-  "Local speech recognition was not confirmed.": "Die lokale Spracherkennung wurde nicht bestätigt.",
   "Loading local models...": "Lokale Modelle werden geladen ...",
   "onnx-asr is not installed.": "onnx-asr ist nicht installiert.",
-  Model: "Modell",
   "Select local model": "Lokales Modell auswählen",
   Quantization: "Quantisierung",
   "Select quantization": "Quantisierung auswählen",
   int8: "int8",
-  fp16: "fp16",
   fp32: "fp32",
-  q4: "q4",
-  "Downloading...": "Wird heruntergeladen ...",
   Download: "Herunterladen",
   "Speech-to-text provider": "Spracherkennungsanbieter",
   "Choose the primary transcription provider.": "Wähle den primären Transkriptionsanbieter.",
   "Current provider": "Aktueller Anbieter",
   "Model Name": "Modellname",
   "Mistral Segmented": "Mistral segmentiert",
-  "Groq Segmented": "Groq segmentiert",
-  "Creates the final transcript with speaker names and word-level timing after the meeting.":
-    "Erstellt nach dem Meeting das finale Transkript mit Sprecherzuordnung und Wortzeitstempeln.",
   "{{group}} transcription providers": "Transkriptionsanbieter: {{group}}",
 
   // Page shell and primary transcription controls.
-  "Workspace controls": "Arbeitsbereich-Steuerung",
   "Settings sections": "Einstellungsbereiche",
   "Search settings": "Einstellungen suchen",
   "No matching settings.": "Keine passenden Einstellungen gefunden.",
@@ -571,10 +397,8 @@ export const settingsTranslations = {
   "Add or update access to your transcription and summary providers.":
     "Verwalte die Zugänge für Spracherkennung und Zusammenfassungen.",
   Summarization: "Zusammenfassung",
-  Updates: "Updates",
   "Control how audio is captured and how the recording hotkey behaves.":
     "Lege fest, wie Audio aufgenommen wird und wie sich der Aufnahme-Hotkey verhält.",
-  Startup: "Startverhalten",
   "Start with Windows": "Mit Windows starten",
   "Launch Scriber when you log in.": "Scriber bei der Anmeldung starten.",
   "Microphone input": "Mikrofoneingang",
@@ -590,8 +414,6 @@ export const settingsTranslations = {
   "Keep the microphone ready for faster dictation. With a webcam microphone, the camera light may stay on.":
     "Hält das Mikrofon für einen schnelleren Diktatstart bereit. Bei Webcam-Mikrofonen kann die Kameraanzeige anbleiben.",
   "Recording control": "Aufnahmesteuerung",
-  "Configure the main hotkey, trigger mode, and recording overlay.":
-    "Konfiguriere den Haupt-Hotkey, den Auslösemodus und die Aufnahmeeinblendung.",
   "Recording mode": "Aufnahmemodus",
   "Choose how the hotkey behaves.": "Zum Diktieren einmal drücken oder gedrückt halten.",
   Toggle: "Umschalten",
@@ -607,6 +429,8 @@ export const settingsTranslations = {
   "Press the key combination you want to use as a shortcut.":
     "Drücke die Tastenkombination, die du als Hotkey verwenden möchtest.",
   "Hotkey capture area": "Eingabebereich für den Hotkey",
+  "This key cannot be used as a shortcut. Press another key.":
+    "Diese Taste eignet sich nicht als Tastenkürzel. Drücke eine andere Taste.",
   "Overlay visualization": "Aufnahmeanzeige",
   "Overlay visualization style": "Stil der Aufnahmeanzeige",
   Bars: "Balken",
@@ -614,9 +438,6 @@ export const settingsTranslations = {
   "Visualizer bars": "Anzahl der Balken",
   "Current count: {{count}}": "Aktuell {{count}}",
   "Applies to the classic bar overlay.": "Gilt für die klassische Balkenanzeige.",
-  "Transcript context": "Transkriptkontext",
-  "Give providers and summaries the domain terms and summary behavior they need.":
-    "Stelle Anbietern und Zusammenfassungen die benötigten Fachbegriffe und Vorgaben bereit.",
 
   // Meeting preferences.
   "Choose how new meetings are transcribed, summarized, protected, and connected to Outlook. Changes apply to new meetings.":
@@ -634,15 +455,12 @@ export const settingsTranslations = {
     "Zeigt Wörter während des Gesprächs an und transkribiert anschließend beide gespeicherten Spuren erneut für die finale Version.",
   "Estimate for a typical meeting hour with separate microphone and system-audio tracks. Provider prices can change.":
     "Schätzung für eine typische Meetingstunde mit getrennten Mikrofon- und Systemaudiospuren. Anbieterpreise können sich ändern.",
-  "Estimate for one hour with separate microphone and system-audio tracks. Actual invoices can vary with speech volume, token output, plan, taxes, retries, and provider changes.":
-    "Schätzung für eine Stunde mit getrennten Mikrofon- und Systemaudiospuren. Die tatsächliche Abrechnung kann je nach Sprachanteil, Token-Ausgabe, Tarif, Steuern, Wiederholungsversuchen und Anbieteränderungen abweichen.",
   "Live text": "Live-Text",
   "Shows words from your microphone and speakers as people talk.":
     "Zeigt während des Gesprächs Wörter aus Mikrofon und Lautsprechern an.",
   Off: "Aus",
   "No live provider cost": "Keine Kosten für einen Live-Anbieter",
   "Soniox Realtime": "Soniox Realtime",
-  "Final transcript": "Finales Transkript",
   "Choose the service that creates the accurate transcript and speaker names after the meeting.":
     "Wähle den Dienst, der nach dem Meeting das genaue Transkript und die Sprechernamen erstellt.",
   "Final meeting transcription model": "Modell für die finale Meeting-Transkription",
@@ -654,8 +472,6 @@ export const settingsTranslations = {
   "Scriber can add speaker names on this device.": "Scriber kann auf diesem Gerät Sprechernamen ergänzen.",
   "Works with meetings up to 5 hours.": "Funktioniert mit Meetings bis zu 5 Stunden.",
   "Choose a 5-hour option for very long meetings.": "Wähle für sehr lange Meetings eine Option für 5 Stunden.",
-  "Remote voices coming through your speakers are separated. People sharing the selected microphone currently appear together as":
-    "Entfernte Stimmen aus deinen Lautsprechern werden getrennt. Personen, die dasselbe ausgewählte Mikrofon verwenden, erscheinen derzeit gemeinsam als",
   "Remote voices and people sharing the selected microphone are separated when speaker detection is available. A single detected microphone speaker appears as You.":
     "Entfernte Stimmen und Personen am gemeinsam genutzten Mikrofon werden getrennt, wenn die Sprechererkennung verfügbar ist. Ein einzelner erkannter Mikrofonsprecher erscheint als „Du“.",
   You: "Du",
@@ -675,7 +491,6 @@ export const settingsTranslations = {
     "Trennt Sprecher auf diesem Gerät bei Aufnahmen bis zu 60 Minuten. Wähle für längere Aufnahmen einen Dienst, der Sprechernamen bereits unterstützt.",
   "Install speaker tool": "Sprecherwerkzeug installieren",
   "v{{version}} · {{size}} MB installed locally": "v{{version}} · {{size}} MB lokal installiert",
-  v: "v",
   "This version of Scriber does not include local speaker separation. Update Scriber or choose a service that includes speaker names.":
     "Diese Scriber-Version enthält keine lokale Sprechertrennung. Aktualisiere Scriber oder wähle einen Dienst, der Sprechernamen unterstützt.",
   "Keep live sentences together": "Live-Sätze zusammenhalten",
@@ -718,7 +533,6 @@ export const settingsTranslations = {
     "Scriber speichert während des Meetings den Audio- und Transkriptfortschritt, sodass bei einem Absturz nicht das gesamte Meeting verloren gehen sollte.",
 
   // Voice Library.
-  "Voice Library": "Stimmenbibliothek",
   "Optionally remember familiar voices and add their names in future meetings. Voice data stays on this device and is never included in exports or support files.":
     "Speichert auf Wunsch vertraute Stimmen und ergänzt ihre Namen in künftigen Meetings. Stimmdaten bleiben auf diesem Gerät und werden nie in Exporte oder Supportdateien aufgenommen.",
   "Recognize familiar speakers": "Vertraute Sprecher erkennen",
@@ -729,7 +543,6 @@ export const settingsTranslations = {
   "Voice recognition download": "Download der Stimmerkennung",
   "A one-time local download. Scriber checks it before use and applies it automatically to new meetings.":
     "Ein einmaliger lokaler Download. Scriber prüft ihn vor der Verwendung und wendet ihn automatisch auf neue Meetings an.",
-  Ready: "Bereit",
   "Installed, off": "Installiert, deaktiviert",
   "Turn on first": "Zuerst aktivieren",
   "Voice recognition is ready": "Stimmerkennung ist bereit",
@@ -742,16 +555,11 @@ export const settingsTranslations = {
     "Aktiviere zuerst die Erkennung vertrauter Sprecher, bevor du eine benannte Stimmprobe hinzufügst.",
   "{{count}} saved speaker": "{{count}} gespeicherter Sprecher",
   "{{count}} saved speakers": "{{count}} gespeicherte Sprecher",
-  saved: "gespeichert",
-  speaker: "Sprecher",
-  speakers: "Sprecher",
   "Add voice": "Stimme hinzufügen",
   "Loading saved speakers": "Gespeicherte Sprecher werden geladen",
   "Saved speakers could not be loaded.": "Gespeicherte Sprecher konnten nicht geladen werden.",
-  "Try again": "Erneut versuchen",
   "No saved speakers yet. Add a named voice sample, or let Scriber learn familiar voices from future meetings.":
     "Noch keine Sprecher gespeichert. Füge eine benannte Stimmprobe hinzu oder lasse Scriber vertraute Stimmen aus künftigen Meetings lernen.",
-  "Name saved speaker {{name}}": "Gespeicherten Sprecher {{name}} benennen",
   "Named voice sample saved. {{count}} sample total.": "Benannte Stimmprobe gespeichert. Insgesamt {{count}} Probe.",
   "Named voice sample saved. {{count}} samples total.": "Benannte Stimmprobe gespeichert. Insgesamt {{count}} Proben.",
   sample: "Probe",
@@ -760,8 +568,6 @@ export const settingsTranslations = {
   "{{count}} meeting matches. Name saved.": "{{count}} Meeting-Treffer. Name gespeichert.",
   "{{count}} meeting match. Choose a name.": "{{count}} Meeting-Treffer. Namen auswählen.",
   "{{count}} meeting matches. Choose a name.": "{{count}} Meeting-Treffer. Namen auswählen.",
-  match: "Treffer",
-  matches: "Treffer",
   "Delete saved speaker {{name}}": "Gespeicherten Sprecher {{name}} löschen",
   "Keep speaker…": "Behalten …",
   "Merge duplicate…": "Duplikat wählen …",
@@ -838,10 +644,8 @@ export const settingsTranslations = {
     "Scriber neu starten, anschließend hierher zurückkehren und „Outlook verbinden“ auswählen.",
   "Help for self-built copies": "Hilfe für selbst erstellte Builds",
   "Before starting Scriber, set": "Vor dem Start von Scriber festlegen:",
-  SCRIBER_OUTLOOK_CLIENT_ID: "SCRIBER_OUTLOOK_CLIENT_ID",
   "to the application ID from your Microsoft Entra public-client registration.":
     "auf die Anwendungs-ID aus deiner Microsoft-Entra-Registrierung für öffentliche Clients.",
-  "Next event, {{count}} participants": "Nächster Termin, {{count}} Teilnehmer",
   "Next event,": "Nächster Termin,",
   participants: "Teilnehmer",
   "Check again": "Erneut prüfen",
@@ -882,7 +686,6 @@ export const settingsTranslations = {
     "Google Cloud STT verwendet Cloud-Anmeldedaten, nicht den Gemini-API-Schlüssel. Gib den JSON-Pfad des Dienstkontos für das Projekt mit speech.googleapis.com ein.",
   "The key must belong to a region that supports the configured model.":
     "Der Schlüssel muss zu einer Region gehören, die das konfigurierte Modell unterstützt.",
-  Region: "Region",
   "Choose the model and automatic summary behavior.":
     "Wähle das Modell und das Verhalten für automatische Zusammenfassungen.",
   "Summary models": "Zusammenfassungsmodelle",
@@ -894,7 +697,6 @@ export const settingsTranslations = {
   "Use YouTube captions before audio transcription": "YouTube-Untertitel vor der Audiotranskription verwenden",
 
   // Desktop updates and transcription language.
-  "Update app": "App aktualisieren",
   "Keep Scriber current without interrupting recordings.": "Halte Scriber aktuell, ohne Aufnahmen zu unterbrechen.",
   "Update status": "Update-Status",
   "Automatic checks": "Automatische Prüfungen",
@@ -906,7 +708,6 @@ export const settingsTranslations = {
   "Release notes": "Versionshinweise",
   "Choose the interface and spoken languages separately.":
     "Oberfläche und gesprochene Sprache lassen sich getrennt einstellen.",
-  "Transcription language": "Transkriptionssprache",
   "With auto-detect, your provider identifies the spoken language.":
     "Mit „Automatisch“ erkennt dein Anbieter die gesprochene Sprache.",
 
@@ -923,7 +724,6 @@ export const settingsTranslations = {
   "For example, Alex": "Zum Beispiel Alex",
   "This name appears beside matching transcript segments.":
     "Dieser Name erscheint neben passenden Transkriptabschnitten.",
-  Microphone: "Mikrofon",
   "Windows default microphone": "Windows-Standardmikrofon",
   " (currently default)": " (derzeit Standard)",
   "Looking for microphones": "Mikrofone werden gesucht",
@@ -931,8 +731,6 @@ export const settingsTranslations = {
     "Die Mikrofonauswahl konnte nicht geladen werden. Das Windows-Standardmikrofon kann weiterhin verwendet werden.",
   "{{count}} microphone choice found.": "{{count}} Mikrofon gefunden.",
   "{{count}} microphone choices found.": "{{count}} Mikrofone gefunden.",
-  choice: "Auswahl",
-  choices: "Auswahlmöglichkeiten",
   "Windows default will be used.": "Das Windows-Standardmikrofon wird verwendet.",
   "Starting the microphone": "Mikrofon wird gestartet",
   "Creating the voice profile": "Stimmprofil wird erstellt",
@@ -952,8 +750,6 @@ export const settingsTranslations = {
   "Record 8-second sample": "8-sekündige Probe aufnehmen",
   "Delete this saved speaker?": "Diesen gespeicherten Sprecher löschen?",
   "This speaker": "Dieser Sprecher",
-  "{{name}} will no longer be recognized automatically in future meetings. Existing transcripts stay intact.":
-    "{{name}} wird in künftigen Meetings nicht mehr automatisch erkannt. Bestehende Transkripte bleiben unverändert.",
   "will no longer be recognized automatically in future meetings. Existing transcripts stay intact.":
     "wird in künftigen Meetings nicht mehr automatisch erkannt. Bestehende Transkripte bleiben unverändert.",
   "Delete speaker": "Sprecher löschen",

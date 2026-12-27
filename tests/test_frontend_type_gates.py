@@ -316,7 +316,7 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
     assert "useOptimisticSetting(state, state.favoriteMic, state.setFavoriteMic)" in settings_source
     assert "await saveFavorite(favoriteMic, { favoriteMic })" in settings_source
     assert "await updateSettings({ [field]: value });" in settings_source
-    assert 'saveHotkeySetting("hotkey", hotkey,' in settings_source
+    assert_source_contains_tokens(settings_source, 'saveHotkeySetting("hotkey", hotkeyDraft, setHotkey,')
     assert 'mode: mode === "press_hold" ? "push_to_talk" : "toggle"' in settings_source
     assert "await saveRecordingMode(mode, patch)" in settings_source
     assert "useOptimisticSetting(state, state.visualizerBarCount, state.setVisualizerBarCount)" in settings_source
@@ -343,9 +343,11 @@ def test_settings_and_youtube_mutations_use_authenticated_backend_access() -> No
 def test_settings_hotkey_recorder_uses_window_capture_listener() -> None:
     source = _settings_sources()
 
-    assert "void setGlobalHotkeyCaptureActive(true).catch" in source
-    assert "void setGlobalHotkeyCaptureActive(false).catch" in source
-    assert "await setGlobalHotkeyCaptureActive(false);" in source
+    assert "getHotkeyCaptureRenderer()" in source
+    assert "setGlobalHotkeyCaptureActive(recording.owner, true)" in source
+    assert "setGlobalHotkeyCaptureActive(recording.owner, false)" in source
+    assert "void releaseShortcuts(recording).catch" in source
+    assert "await releaseShortcuts(recording);" in source
     assert "await refreshGlobalHotkey();" in source
     assert "captureRef.current?.focus()" in source
     assert 'window.addEventListener("keydown", handleWindowKeyDown, true)' in source
@@ -366,7 +368,21 @@ def test_meeting_workspace_keeps_drafts_scoped_and_voice_library_lazy() -> None:
     assert "const chatQuestionStore = useTextDraftStore();" in meetings
     assert meetings.count('chatQuestionStore.set("");') == 2
     assert "}, [chatQuestionStore, selectedId]);" in meetings
-    assert "variables.id !== selectedId" in meetings
+    # Returning to the same meeting starts a new visit. Only the original
+    # visit can accept the answer, and a follow-up question must survive.
+    assert_source_contains_tokens(meetings, "const visit = useMemo(() => ({ id: selectedId }), [selectedId]);")
+    assert_source_contains_tokens(
+        meetings, "activeVisit.current = visit; return () => { activeVisit.current = null; };"
+    )
+    assert_source_contains_tokens(
+        meetings, "const isCurrentVisit = (id: string) => activeVisit.current === visit && visit.id === id;"
+    )
+    assert_source_contains_tokens(
+        meetings,
+        "if (!isCurrentVisit(variables.id)) return; "
+        "setChatAnswer(payload.message); "
+        'if (chatQuestionStore.get() === variables.question) chatQuestionStore.set("");',
+    )
     assert 'setTranscriptSearch("");' in meetings
     assert 'queryKey: ["/api/meetings/speaker-profiles"]' in settings
     # The Meeting workspace now intentionally reads the same local Voice

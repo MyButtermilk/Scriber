@@ -321,6 +321,9 @@ async def test_worker_timeout_kills_and_reaps_child_process(tmp_path: Path, monk
         )
 
     assert child.returncode is not None
+    # Windows can report the exit before its two pipe callbacks have run.
+    assert child.stdout is not None and child.stdout.at_eof()
+    assert child.stderr is not None and child.stderr.at_eof()
 
 
 @pytest.mark.asyncio

@@ -21,8 +21,13 @@ def transcript_preview(text: str) -> str:
 
 
 def transcript_fts_query(query: str, *, max_terms: int = 8) -> str:
+    text = str(query or "").lower()
+    # Python's \w includes "_", but FTS5 treats it as a separator. Keep
+    # punctuation-only queries like "_%" on the literal substring path.
+    if not any(char.isalnum() for char in text):
+        return ""
     # Quoting makes hyphens literal. The pattern cannot contain quotes.
-    matches = _FTS_TOKEN_RE.finditer(str(query or "").lower())
+    matches = _FTS_TOKEN_RE.finditer(text)
     tokens = (match[0] for match in islice(matches, max_terms))
     return " AND ".join(f'"{token}"*' if len(token) >= 2 else f'"{token}"' for token in tokens)
 

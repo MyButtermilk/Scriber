@@ -75,7 +75,7 @@ class _WebApiWsPolishingMixin:
         try:
             while not self._shutting_down:
                 model = self._local_polishing_model_snapshot(variant)
-                if model is None:
+                if model is None or model.get("operationId") != operation_id:
                     return
                 payload = local_polishing_model_progress_event(model)
                 if payload != last_payload:
@@ -622,6 +622,7 @@ class _WebApiWsPolishingMixin:
                 return
         _wa().logger.debug(f"Transcription received: final={is_final}, len={len(text) if text else 0}")
         broadcast_text = text
+        final_sequence = None
         if is_final and text:
             self._mark_hot_path(session_id or self._session_id, "first_final_token")
             self._mark_hot_path(session_id or self._session_id, "provider_final_received")
@@ -631,8 +632,12 @@ class _WebApiWsPolishingMixin:
                 record = self._live_mic_finalizing_records.get(session_id or "") or self._current
                 # The record and the injector drop a repeated final. An empty
                 # final still clears the live interim text.
-                if record and (session_id is None or record.id == session_id) and not record.append_final_text(text):
-                    broadcast_text = ""
+                if record and (session_id is None or record.id == session_id):
+                    if record.append_final_text(text):
+                        record.live_final_sequence += 1
+                        final_sequence = record.live_final_sequence
+                    else:
+                        broadcast_text = ""
             self._emit_workflow_event(
                 message="Final transcript chunk received",
                 event="pipeline.transcript.final",
@@ -647,7 +652,7 @@ class _WebApiWsPolishingMixin:
             )
         if session_id is None:
             session_id = self._session_id
-        payload = transcript_event(broadcast_text, bool(is_final), session_id=session_id)
+        payload = transcript_event(broadcast_text, bool(is_final), session_id=session_id, final_sequence=final_sequence)
         try:
             self._loop.call_soon_threadsafe(
                 self._queue_transcript_broadcast,
@@ -750,11 +755,16 @@ class _WebApiWsPolishingMixin:
         await self._save_transcript_to_db_async(record)
         await self._broadcast_history_updated(record=record, reason=reason)
 
-    def _on_pipeline_done(self, task: asyncio.Task, *, session_id: str | None = None) -> None:
-        # Ignore completions from tasks that are no longer the active live pipeline.
-        # This prevents stale callbacks from clobbering a newer session's state.
+    def _on_pipeline_done(
+        self, task: asyncio.Task, *, session_id: str | None = None, capture_stopped: asyncio.Event | None = None
+    ) -> None:
         if task is not self._pipeline_task:
-            _wa().logger.debug("Ignoring completed pipeline task that is no longer active")
+            # Stop detaches the runner before draining capture. A missing EOS
+            # can fail stop before it awaits the runner. Observe its exception
+            # without reporting a second failure or touching a new session.
+            error = None if task.cancelled() else task.exception()
+            if error is not None:
+                _wa().logger.debug("Retired live pipeline failed (error_type={})", type(error).__name__)
             return
 
         failure: ProviderUserError | None = None
@@ -792,7 +802,7 @@ class _WebApiWsPolishingMixin:
                 prewarm_cleanup_confirmed = True
                 try:
                     await self._stop_unretained_mic_prewarm(reason="live_mic_pipeline_ended_before_audio_cleanup")
-                except BaseException as prewarm_cleanup_exc:
+                except Exception as prewarm_cleanup_exc:
                     prewarm_cleanup_confirmed = False
                     _wa().logger.warning(
                         "Temporary microphone prewarm cleanup after pipeline exit failed: {}",
@@ -800,19 +810,20 @@ class _WebApiWsPolishingMixin:
                     )
                 pipeline = self._pipeline
                 native_stopped = _wa()._pipeline_native_audio_stop_confirmation(pipeline, pipeline_stop_completed=True)
-                if (not prewarm_cleanup_confirmed or native_stopped is not True) and session_id is not None:
-                    self._pending_live_mic_native_cleanup = (session_id, pipeline)
+                claim = _wa()._audio_admission_owner(self).current
+                if claim is not None and (claim.owner_kind != "live_mic" or claim.owner_id != session_id):
+                    claim = None
                 if prewarm_cleanup_confirmed and native_stopped is True:
-                    try:
-                        await _wa()._release_persistent_audio(self)
-                    except BaseException as release_exc:
-                        if session_id is not None and _wa()._audio_admission_owner(self).current is not None:
-                            self._pending_live_mic_native_cleanup = (session_id, pipeline)
-                        _wa().logger.warning(
-                            "Persistent native-audio admission release after pipeline exit failed: {}",
-                            type(release_exc).__name__,
-                        )
+                    if capture_stopped is not None:
+                        capture_stopped.set()
+                    if claim is not None:
+                        # The producer has stopped. Retain the matching durable
+                        # release until the owner clears it, even on failure.
+                        self._pending_live_mic_native_cleanup = (claim.owner_id, None)
                 else:
+                    claim = None
+                    if session_id is not None:
+                        self._pending_live_mic_native_cleanup = (session_id, pipeline)
                     _wa().logger.error("Persistent native-audio admission retained after unconfirmed pipeline cleanup")
                 self._is_listening = False
                 self._is_stopping = False
@@ -833,14 +844,24 @@ class _WebApiWsPolishingMixin:
                     self._live_mic_injection_predecessors.pop(session_id, None)
                     self._post_processing_session_ids.discard(session_id)
                 self._schedule_state_snapshot_broadcast()
+            # Never join lease loss under the lock its emergency stop needs.
+            if claim is not None:
+                try:
+                    await _wa()._release_persistent_audio(self, claim)
+                except Exception as release_exc:
+                    _wa().logger.warning(
+                        "Persistent native-audio admission release after pipeline exit failed: {}",
+                        type(release_exc).__name__,
+                    )
             if replay_execution is not None:
                 replay_execution.fail("pipeline_failed")
                 await replay_execution.close()
-            self._overlay_audio_enabled = False
-            if not failure_reported and not self._has_notified_live_mic_failure(session_id):
-                self._hide_recording_overlay_async(session_id=session_id)
-            if _wa()._audio_admission_owner(self).current is None:
-                self._resume_idle_mic_prewarm_after_capture()
+            if self._session_id is None or self._session_id == session_id:
+                self._overlay_audio_enabled = False
+                if not failure_reported and not self._has_notified_live_mic_failure(session_id):
+                    self._hide_recording_overlay_async(session_id=session_id)
+                if _wa()._audio_admission_owner(self).current is None and not self._shutting_down:
+                    self._resume_idle_mic_prewarm_after_capture()
             if ended_record is not None:
                 info = failure or self._provider_user_error(
                     RuntimeError("Live microphone session ended unexpectedly."),
@@ -923,9 +944,11 @@ class _WebApiWsPolishingMixin:
                 name="pipeline_error_broadcast",
             )
         finally:
-            # Schedule safe cleanup on the event loop
+            # Shutdown may cancel this detached task more than once. Finish
+            # native retirement, exact-claim release and failure persistence
+            # before propagating cancellation to its supervisor.
             self._spawn_detached_threadsafe(
-                _safe_cleanup,
+                lambda: _wa()._await_cleanup_barrier(_safe_cleanup()),
                 name="pipeline_completion_cleanup",
             )
 

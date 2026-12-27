@@ -13,6 +13,7 @@ const t = (source: string, values?: Values): string => {
     "Retrying audio download in {{seconds}}s ({{attempt}}/{{total}})":
       "Audiodownload wird in {{seconds}} s erneut versucht ({{attempt}}/{{total}})",
     "Retrying in {{seconds}}s ({{attempt}}/{{total}})": "Neuer Versuch in {{seconds}} s ({{attempt}}/{{total}})",
+    "Retrying local completion in {{seconds}}s": "Lokale Verarbeitung wird in {{seconds}} s fortgesetzt",
     "Downloading… {{percent}}": "Download läuft … {{percent}}",
     ETA: "Restzeit",
   };
@@ -31,6 +32,15 @@ test("localizes YouTube audio retry state separately from background job retries
     localizedProcessingStep("Retrying in 5s (2/3)", "Processing", t, formatNumber),
     "Neuer Versuch in 5 s (2/3)",
   );
+});
+
+test("keeps local work separate from the provider retry budget, including previously stored labels", () => {
+  for (const step of ["Retrying local completion in 5s", "Retrying local completion in 5s (2/1)"]) {
+    assert.equal(
+      localizedProcessingStep(step, "Processing", t, formatNumber),
+      "Lokale Verarbeitung wird in 5 s fortgesetzt",
+    );
+  }
 });
 
 test("keeps download progress evidence and ETA localized", () => {

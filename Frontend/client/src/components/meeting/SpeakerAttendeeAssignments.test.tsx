@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
+import { advanceBackendSession } from "@/lib/backend-session";
 import type { MeetingSpeakerAssignmentsResponse, OutlookCalendarEvent } from "@/lib/api-types";
 import { SpeakerAttendeeAssignments } from "./SpeakerAttendeeAssignments";
 
@@ -82,7 +83,7 @@ async function open(data = assignments()) {
   function row(index: number) {
     return within(view.container.querySelector<HTMLElement>('[data-speaker-assignment-id="id-' + index + '"]')!);
   }
-  return { panel, row };
+  return { panel, row, unmount: view.unmount };
 }
 
 it("opens a direct label field without attendees and keeps another edit on confirmation", async () => {
@@ -224,6 +225,24 @@ it("keeps the latest confirmation when an earlier suggestion request comes back 
   expect(items[0].confirmedAttendee).toBeNull();
   expect(screen.queryByRole("button", { name: "Suggest with AI" })).toBeNull();
   expect(apiRequest).toHaveBeenCalledTimes(2);
+});
+
+it("discards outstanding participant suggestions on a session change", async () => {
+  const first = assignments(true);
+  const { unmount } = await open(first);
+  const old = Promise.withResolvers<Response>();
+  apiRequest.mockReturnValueOnce(old.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Suggest with AI" }));
+  fireEvent.click(screen.getByRole("button", { name: "Request suggestions" }));
+  await waitFor(() => expect(apiRequest).toHaveBeenCalledOnce());
+  unmount();
+  advanceBackendSession(false);
+  const next = assignments();
+  client.setQueryData(query, next);
+  first.llmRequested = true;
+  first.items[0].suggestions = [{ source: "llm", attendee: guest, confidence: 0.82, reason: "First name" }];
+  await act(async () => old.resolve(Response.json(first)));
+  expect(client.getQueryData(query)).toEqual(next);
 });
 
 it("keeps a late list refresh from offering a second paid request", async () => {

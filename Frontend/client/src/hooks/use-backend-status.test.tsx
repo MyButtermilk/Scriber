@@ -8,6 +8,7 @@ const native = vi.hoisted(() => ({
   unlisten: vi.fn(),
   handler: undefined as ((event: { payload: unknown }) => void) | undefined,
   isTauriRuntime: vi.fn(() => true),
+  token: "test-token",
   loadAccess: vi.fn(),
   reportReady: vi.fn(),
   setBaseUrl: vi.fn(),
@@ -17,7 +18,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: native.listen }));
 vi.mock("@/lib/backend", () => ({
   apiUrl: (path: string) => `http://127.0.0.1:8765${path}`,
-  backendSessionToken: "test-token",
+  get backendSessionToken() {
+    return native.token;
+  },
   isTauriRuntime: native.isTauriRuntime,
   loadBackendBaseUrlFromTauri: native.loadAccess,
   reportFrontendReady: native.reportReady,
@@ -63,6 +66,7 @@ async function emit(payload: unknown = null) {
 beforeEach(() => {
   vi.useFakeTimers();
   native.handler = undefined;
+  native.token = "test-token";
   native.isTauriRuntime.mockReset().mockReturnValue(true);
   native.loadAccess.mockReset().mockResolvedValue(undefined);
   native.reportReady.mockReset().mockResolvedValue(undefined);
@@ -86,6 +90,68 @@ describe("HTTP readiness", () => {
   beforeEach(() => {
     native.isTauriRuntime.mockReturnValue(false);
   });
+
+  it("waits for the session check but never blocks the recorder on its diagnostic acknowledgement", async () => {
+    native.token = "";
+    const auth = deferred<Response>();
+    const report = deferred<void>();
+    native.reportReady.mockReturnValueOnce(report.promise);
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ ok: true, ready: true, apiVersion: "1" }))
+      .mockReturnValueOnce(auth.promise);
+    const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+    await settle();
+    expect(result.current.isOnline).toBe(false);
+    expect(native.reportReady).not.toHaveBeenCalled();
+    await act(async () => auth.resolve(Response.json({ ok: true })));
+    expect(native.reportReady).toHaveBeenCalledOnce();
+    expect(result.current.isOnline).toBe(true);
+    expect(result.current.isChecking).toBe(false);
+    await act(async () => report.resolve());
+  });
+
+  it.each([401, 403, 503])("keeps the transport off when the session check returns %i", async (statusCode) => {
+    native.token = "";
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(Response.json({ ok: true, ready: true, apiVersion: "1" }))
+      .mockResolvedValueOnce(new Response(null, { status: statusCode }));
+    const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+    await settle();
+    expect(result.current.isOnline).toBe(false);
+    expect(result.current.hasConnected).toBe(false);
+    expect(result.current.isChecking).toBe(false);
+    expect(native.reportReady).not.toHaveBeenCalled();
+  });
+
+  it.each([401, 403])(
+    "requires a successful session check after %i, even across a temporary outage",
+    async (denied) => {
+      native.token = "";
+      let status = 200;
+      vi.mocked(fetch).mockImplementation(async (url) =>
+        String(url).endsWith("/health")
+          ? Response.json({ ok: true, ready: true, apiVersion: "1" })
+          : new Response(null, { status }),
+      );
+      const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+      await settle();
+      expect(result.current.hasConnected).toBe(true);
+      for (const [next, allowed] of [
+        [503, true],
+        [denied, false],
+        [503, false],
+        [200, true],
+      ] as const) {
+        status = next;
+        await act(async () => {
+          await result.current.checkNow();
+        });
+        expect(result.current.isOnline).toBe(status === 200);
+        expect(result.current.hasConnected).toBe(allowed);
+      }
+      expect(result.current.hasConnected).toBe(true);
+    },
+  );
 
   it("keeps the deadline active until a stalled health response body finishes", async () => {
     vi.mocked(fetch).mockImplementationOnce(async (_url, init) => {

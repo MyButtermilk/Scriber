@@ -8,6 +8,7 @@ construct a ScriberWebController, a pipeline, or an audio device.
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -16,6 +17,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from src.api.http_security import attachment_content_disposition
 from src.api.runtime_routes import APP_SHUTDOWN_EVENT, RuntimeControllerPort, register_runtime_routes
 from src.core.rest_contracts import REST_API_VERSION
+from src.runtime.update_admission import update_admission_for
 
 
 class _StubController:
@@ -210,6 +212,101 @@ async def test_shutdown_requires_a_configured_session_token(monkeypatch):
         assert accepted.status == 200
         assert stop_event.is_set()
     finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_conditional_update_requires_the_managed_header_and_exact_idle_revision(monkeypatch):
+    stop = asyncio.Event()
+    controller = _StubController()
+    path = "/api/runtime/update-reservation"
+    revision = "a" * 64
+    headers = {"X-Scriber-Token": "fixture"}
+    body = {"apiVersion": REST_API_VERSION, "revision": revision}
+    client = await _client(controller, shutdown_event=stop)
+    try:
+        monkeypatch.delenv("SCRIBER_SESSION_TOKEN", raising=False)
+        assert (await client.post(path, headers=headers, json=body)).status == 403
+        monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "fixture")
+        for credentials in ({}, {"Authorization": "Bearer fixture"}, {"X-Scriber-Token": "wrong"}):
+            assert (await client.post(path, headers=credentials, json=body)).status == 401
+        assert (await client.post(path + "?scriberToken=fixture", json=body)).status == 401
+        origin = {**headers, "Origin": "http://tauri.localhost"}
+        assert (await client.post(path, headers=origin, json=body)).status == 403
+        for invalid in ([], {}, {**body, "apiVersion": "2"}, {**body, "revision": "x" * 64}):
+            assert (await client.post(path, headers=headers, json=invalid)).status == 400
+        # An active controller, a changed revision, or storage timeouts must
+        # all leave the same live backend open to real work and a later retry.
+        assert (await client.post(path, headers=headers, json=body)).status == 409
+        controller.get_update_readiness = AsyncMock(return_value={"idle": True, "revision": "b" * 64})
+        assert (await client.post(path, headers=headers, json=body)).status == 409
+        controller.get_update_readiness = AsyncMock(side_effect=TimeoutError)
+        assert (await client.post(path, headers=headers, json=body)).status == 503
+        assert not stop.is_set()
+        async with update_admission_for(controller).activity() as admitted:
+            assert admitted
+        controller.get_update_readiness = AsyncMock(return_value={"idle": True, "revision": revision})
+        result = await client.post(path, headers=headers, json=body)
+        assert result.status == 200 and result.headers["Cache-Control"] == "no-store"
+        assert await result.json() == {**body, "reserved": True}
+        assert stop.is_set()
+        assert (await client.post(path, headers=headers, json=body)).status == 409
+        assert (await client.post("/api/runtime/shutdown", headers=headers)).status == 200
+        assert not (await (await client.get("/api/runtime/update-readiness")).json())["idle"]
+        async with update_admission_for(controller).activity() as admitted:
+            assert not admitted
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_update_compare_rejects_work_finishing_during_storage_read_and_admits_only_one_owner(monkeypatch):
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "fixture")
+    stop = asyncio.Event()
+    reading, resume = asyncio.Event(), asyncio.Event()
+    controller = _StubController()
+    path = "/api/runtime/update-reservation"
+    revision = "a" * 64
+    headers = {"X-Scriber-Token": "fixture"}
+    body = {"apiVersion": REST_API_VERSION, "revision": revision}
+
+    async def delayed_snapshot():
+        reading.set()
+        await resume.wait()
+        return {"idle": True, "revision": revision}
+
+    controller.get_update_readiness = delayed_snapshot
+    app = web.Application()
+    register_runtime_routes(app, controller=controller)
+    app[APP_SHUTDOWN_EVENT] = stop
+    accepted = []
+
+    async def control(request):
+        accepted.append(request.path)
+        return web.json_response({"ok": True})
+
+    actions = ["/api/live-mic/toggle", "/api/live-mic/stop", "/api/meetings", "/api/file/transcribe"]
+    for action in actions:
+        app.router.add_post(action, control)
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        async with asyncio.timeout(5):
+            pending = asyncio.create_task(client.post(path, headers=headers, json=body))
+            await reading.wait()
+            for action in actions:
+                assert (await client.post(action)).status == 200
+            resume.set()
+            assert (await pending).status == 409 and not stop.is_set()
+            assert accepted == actions
+            first, second = await asyncio.gather(*(client.post(path, headers=headers, json=body) for _ in range(2)))
+            assert sorted([first.status, second.status]) == [200, 409]
+            assert stop.is_set()
+            for action in actions:
+                assert (await client.post(action)).status == 409
+            assert accepted == actions
+    finally:
+        resume.set()
         await client.close()
 
 

@@ -3,8 +3,9 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import type { MeetingNote } from "@/lib/api-types";
-import { setBackendBaseUrl, setBackendSessionToken } from "@/lib/backend";
+import { setBackendBaseUrl, setBackendSessionToken, setBackendSessionTokenRequired } from "@/lib/backend";
 import { MeetingNotesEditor } from "./MeetingNotesEditor";
+import { discardMeetingNotes } from "./meeting-note-sessions";
 import {
   MEETING_NOTE_GENERATION_STORAGE_KEY,
   MEETING_NOTE_KEEPALIVE_PAYLOAD_MAX_BYTES,
@@ -65,6 +66,7 @@ function NotesHarness({
   onSaved = () => undefined,
   saveNote,
   saveNoteOnTeardown,
+  scope,
   writerId = TEST_WRITER_ID,
 }: {
   initialBody?: string;
@@ -74,6 +76,7 @@ function NotesHarness({
   onSaved?: (savedNote: MeetingNote, meetingId: string) => void;
   saveNote: SaveMeetingNote;
   saveNoteOnTeardown?: SaveMeetingNote;
+  scope?: object;
   writerId?: string;
 }) {
   const generationRef = useRef(nextWriteGeneration ?? generationSequence());
@@ -86,6 +89,7 @@ function NotesHarness({
     onSaved,
     saveNote,
     saveNoteOnTeardown,
+    scope,
     writerId,
   });
   return (
@@ -141,6 +145,7 @@ describe("MeetingNotesEditor autosave", () => {
   });
 
   afterEach(() => {
+    setBackendSessionTokenRequired(false);
     setBackendBaseUrl("http://127.0.0.1:8765");
     setBackendSessionToken("");
     vi.unstubAllGlobals();
@@ -186,6 +191,174 @@ describe("MeetingNotesEditor autosave", () => {
 
     await resolveSave(secondSave, note("third", { generation: 2, applied: true }));
     expect(screen.getByLabelText("Saved")).toBeInTheDocument();
+  });
+
+  it("rejoins a departing save and lets the latest edit win across page visits", async () => {
+    const first = deferred<MeetingNote>();
+    const saveNote = vi
+      .fn<SaveMeetingNote>(async (_id, body, order) => note(body, order))
+      .mockImplementationOnce(() => first.promise);
+    const open = () => render(<NotesHarness initialBody="before" saveNote={saveNote} />);
+    const editor = () => screen.getByRole("textbox", { name: "Live notes" });
+    const page = open();
+    fireEvent.change(editor(), { target: { value: "first" } });
+    await advanceAutosave();
+    fireEvent.change(editor(), { target: { value: "before leaving" } });
+    page.unmount();
+    open();
+    expect(editor()).toHaveValue("before leaving");
+    fireEvent.change(editor(), { target: { value: "after reopening" } });
+    await advanceAutosave();
+    await resolveSave(first, note("first", { generation: 1, applied: true }));
+    await advanceAutosave();
+    expect(saveNote.mock.calls.map(([, body]) => body)).toEqual(["first", "after reopening"]);
+    expect(editor()).toHaveValue("after reopening");
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
+  it("preserves a failed departure save for explicit retry after returning", async () => {
+    const saveNote = vi
+      .fn<SaveMeetingNote>(async (_id, body, order) => note(body, order))
+      .mockRejectedValueOnce(new Error("offline"));
+    const page = render(<NotesHarness saveNote={saveNote} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "recover me" } });
+    page.unmount();
+    await advanceAutosave();
+    render(<NotesHarness saveNote={saveNote} />);
+    expect(screen.getByRole("textbox")).toHaveValue("recover me");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    await advanceAutosave();
+    expect(saveNote).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await advanceAutosave();
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
+  it("finishes a departing save against its original workspace only", async () => {
+    const first = deferred<MeetingNote>();
+    const saveNote = vi.fn<SaveMeetingNote>(() => first.promise);
+    const original = vi.fn();
+    const other = vi.fn();
+    const page = render(<NotesHarness scope={{}} saveNote={saveNote} onSaved={original} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "private" } });
+    await advanceAutosave();
+    page.rerender(<NotesHarness scope={{}} initialBody="other" saveNote={saveNote} onSaved={other} />);
+    expect(screen.getByRole("textbox")).toHaveValue("other");
+    await resolveSave(first, note("private"));
+    expect(original).toHaveBeenCalledOnce();
+    expect(other).not.toHaveBeenCalled();
+  });
+
+  it("retires the old draft and ignores its pending save when backend access changes", async () => {
+    const first = deferred<MeetingNote>();
+    const onSaved = vi.fn();
+    const saveNote = vi
+      .fn<SaveMeetingNote>(async (_id, body, order) => note(body, order))
+      .mockImplementationOnce(() => first.promise);
+    render(<NotesHarness saveNote={saveNote} onSaved={onSaved} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "old session" } });
+    await advanceAutosave();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "queued" } });
+    act(() => setBackendSessionToken("synthetic-session"));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    await resolveSave(first, note("old session"));
+    expect(onSaved).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "new session" } });
+    await advanceAutosave();
+    expect(saveNote.mock.calls.map(([, body]) => body)).toEqual(["old session", "new session"]);
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
+  it("forgets detached drafts when access is revoked and restored at the same endpoint", async () => {
+    const saveNote = vi.fn<SaveMeetingNote>().mockRejectedValue(new Error("offline"));
+    const page = render(<NotesHarness saveNote={saveNote} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "private draft" } });
+    page.unmount();
+    await advanceAutosave();
+    setBackendSessionTokenRequired(true);
+    setBackendSessionTokenRequired(false);
+    render(<NotesHarness saveNote={saveNote} initialBody="fresh" />);
+    expect(screen.getByRole("textbox")).toHaveValue("fresh");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("forgets pending and queued edits when a meeting is discarded", async () => {
+    const scope = {};
+    const first = deferred<MeetingNote>();
+    const saveNote = vi.fn<SaveMeetingNote>(() => first.promise);
+    const onSaved = vi.fn();
+    const page = render(<NotesHarness scope={scope} saveNote={saveNote} onSaved={onSaved} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
+    await advanceAutosave();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "queued" } });
+    page.unmount();
+    discardMeetingNotes(scope, "meeting-a");
+    await resolveSave(first, note("first"));
+    await advanceAutosave();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(saveNote).toHaveBeenCalledOnce();
+    render(<NotesHarness scope={scope} saveNote={saveNote} initialBody="clean" />);
+    expect(screen.getByRole("textbox")).toHaveValue("clean");
+  });
+
+  it("bounds recovery of failed drafts without evicting an active save", async () => {
+    const first = deferred<MeetingNote>();
+    const saveNote = vi
+      .fn<SaveMeetingNote>(() => Promise.reject(new Error("offline")))
+      .mockImplementationOnce(() => first.promise);
+    const open = (id: number) => render(<NotesHarness meetingId={String(id)} saveNote={saveNote} />);
+    for (let id = 0; id <= 9; id++) {
+      const page = open(id);
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft " + id } });
+      page.unmount();
+      await advanceAutosave();
+    }
+    for (const [id, expected] of [
+      [1, ""],
+      [2, "draft 2"],
+      [9, "draft 9"],
+      [0, "draft 0"],
+    ] as const) {
+      const page = open(id);
+      expect(screen.getByRole("textbox")).toHaveValue(expected);
+      page.unmount();
+    }
+    await resolveSave(first, note("draft 0"));
+    expect(saveNote).toHaveBeenCalledTimes(10);
+  });
+
+  it("protects the departing meeting on pagehide until its ordinary save settles", async () => {
+    const first = deferred<MeetingNote>();
+    const saveNote = vi.fn<SaveMeetingNote>(() => first.promise);
+    const teardown = vi.fn<SaveMeetingNote>(async (_id, body, order) => note(body, order));
+    const page = render(<NotesHarness saveNote={saveNote} saveNoteOnTeardown={teardown} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "last thought" } });
+    page.unmount();
+    expect(saveNote).toHaveBeenCalledOnce();
+    await act(async () => {
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(teardown).toHaveBeenCalledExactlyOnceWith("meeting-a", "last thought", {
+      writerId: TEST_WRITER_ID,
+      generation: 2,
+    });
+    await resolveSave(first, note("last thought", { generation: 1 }));
+    window.dispatchEvent(new Event("pagehide"));
+    expect(teardown).toHaveBeenCalledOnce();
+  });
+
+  it("does not retry a failed immediate save when the original typing timer expires", async () => {
+    const saveNote = vi.fn<SaveMeetingNote>().mockRejectedValue(new Error("offline"));
+    render(<NotesHarness saveNote={saveNote} saveNoteOnTeardown={saveNote} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "after typing" } });
+    await act(async () => {
+      window.dispatchEvent(new Event("pagehide"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    await advanceAutosave();
+    expect(saveNote).toHaveBeenCalledOnce();
   });
 
   it("keeps B when pagehide B reaches the server before in-flight A", async () => {
@@ -302,6 +475,53 @@ describe("MeetingNotesEditor autosave", () => {
     expect(saveNote).toHaveBeenCalledTimes(1);
   });
 
+  it("protects the same text on pagehide when only a non-keepalive request is pending", async () => {
+    const ordinary = deferred<MeetingNote>();
+    const saveNote = vi.fn<SaveMeetingNote>(() => ordinary.promise);
+    const teardown = vi.fn<SaveMeetingNote>(async (_id, body, order) => note(body, order));
+    render(<NotesHarness saveNote={saveNote} saveNoteOnTeardown={teardown} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "latest" } });
+    await advanceAutosave();
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    act(() => window.dispatchEvent(new Event("pagehide")));
+    expect(teardown).toHaveBeenCalledOnce();
+    expect(teardown).toHaveBeenCalledWith("meeting-a", "latest", { writerId: TEST_WRITER_ID, generation: 2 });
+    await resolveSave(ordinary, note("latest", { generation: 1 }));
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
+  it("accepts server normalization without an immediate write loop", async () => {
+    const saveNote = vi
+      .fn<SaveMeetingNote>()
+      .mockResolvedValueOnce(note("Pasted line", { generation: 1, applied: true }))
+      .mockRejectedValue(new Error("duplicate save"));
+    render(<NotesHarness saveNote={saveNote} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Pasted line\u0085" } });
+    await advanceAutosave();
+    await advanceAutosave();
+    expect(screen.getByRole("textbox")).toHaveValue("Pasted line");
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+    expect(saveNote).toHaveBeenCalledOnce();
+  });
+
+  it("does not restore a superseded draft when the user has reverted to the in-flight value", async () => {
+    const first = deferred<MeetingNote>();
+    const saveNote = vi
+      .fn<SaveMeetingNote>(async (_id, body, order) => note(body, order))
+      .mockImplementationOnce(() => first.promise);
+    render(<NotesHarness saveNote={saveNote} />);
+    const field = screen.getByRole("textbox");
+    fireEvent.change(field, { target: { value: "keep" } });
+    await advanceAutosave();
+    fireEvent.change(field, { target: { value: "removed again" } });
+    await advanceAutosave();
+    fireEvent.change(field, { target: { value: "keep" } });
+    await resolveSave(first, note("keep", { generation: 1, applied: true }));
+    await advanceAutosave();
+    expect(saveNote.mock.calls.map(([, body]) => body)).toEqual(["keep"]);
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
   it("raises its generation floor and retries after a stale response", async () => {
     const retry = deferred<MeetingNote>();
     const saveNote = vi
@@ -333,6 +553,33 @@ describe("MeetingNotesEditor autosave", () => {
     expect(window.localStorage.getItem(MEETING_NOTE_WRITER_STORAGE_KEY)).toBe(writer);
     expect(nextGeneration).toBeGreaterThan(firstGeneration + 50);
     expect(Number(window.localStorage.getItem(MEETING_NOTE_GENERATION_STORAGE_KEY))).toBe(nextGeneration);
+  });
+
+  it("keeps the draft recoverable when allocating a write generation fails", async () => {
+    const saveNote = vi.fn<SaveMeetingNote>(async (_id, body, order) => note(body, order));
+    const next = vi.fn(generationSequence()).mockImplementationOnce(() => {
+      throw new Error("Meeting note write generation is exhausted.");
+    });
+    render(<NotesHarness saveNote={saveNote} nextWriteGeneration={next} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft" } });
+    await advanceAutosave();
+    expect(saveNote).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox")).toHaveValue("draft");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await advanceAutosave();
+    expect(saveNote).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText("Saved")).toBeVisible();
+  });
+
+  it("does not accept an unrelated meeting as confirmation of the workspace note", async () => {
+    const onSaved = vi.fn();
+    vi.stubGlobal("fetch", async () => Response.json({ ...note("unrelated"), meetingId: "other" }));
+    render(<NotesHarness saveNote={saveWorkspaceMeetingNote} onSaved={onSaved} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "draft" } });
+    await act(async () => vi.advanceTimersByTimeAsync(700));
+    expect(screen.getByRole("textbox")).toHaveValue("draft");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(onSaved).not.toHaveBeenCalled();
   });
 
   it("uses ordinary fetch normally and credential-safe keepalive only on pagehide", async () => {

@@ -11,7 +11,9 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from src.core.media_progress import PartProgressCallback
+from src.core.provider_audio_formats import AudioInputFormat, AudioSelectionMode
 from src.core.provider_errors import ProviderTransportError, provider_transport_error
+from src.runtime.cancellation import to_thread_cancellation_barrier
 
 if TYPE_CHECKING:
     from src.audio_prepare import PreparedProviderAudio
@@ -35,6 +37,37 @@ def validate_part_result(provider: str, payload: Any) -> None:
         )
     if not valid:
         raise provider_transport_error(provider, "transcription_response", code="invalid_response", retryable=False)
+
+
+def _is_original_mp3(source: Path, expected_bytes: int, prepared: PreparedProviderAudio | None) -> bool:
+    if source.suffix.lower() != ".mp3":
+        return False
+    if prepared is None:
+        return True
+    return (
+        not prepared.generated
+        and prepared.selection_mode == AudioSelectionMode.ORIGINAL_PASSTHROUGH
+        and prepared.source_format == prepared.selected_format == AudioInputFormat.MP3
+        and prepared.byte_length == expected_bytes
+        and prepared.path.resolve() == source.resolve()
+    )
+
+
+def _verify_completed_original(source: Path, expected_bytes: int, checkpoint: DurableTranscriptionCheckpoint) -> None:
+    from src.data.transcription_part_store import TranscriptionCheckpointMismatch, source_sha256
+
+    def version() -> tuple[int, ...]:
+        stat = source.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    before = version()
+    if (
+        source.resolve() != Path(checkpoint.source_path)
+        or before[2] != expected_bytes
+        or source_sha256(source) != checkpoint.source_digest
+        or version() != before
+    ):
+        raise TranscriptionCheckpointMismatch("Completed transcription no longer matches the original recording.")
 
 
 async def transcribe_mp3_parts(
@@ -77,6 +110,24 @@ async def transcribe_mp3_parts(
             manifest = AudioPartsManifest.from_dict(
                 await checkpoint.bind(manifest=manifest.to_dict(), request_shape=request_shape)
             )
+            # A whole original was sent byte-for-byte, even if an old bitrate
+            # estimate put its end in the wrong place. Recover a confirmed
+            # result only after binding the route, request and exact content.
+            # Never authorize an upload or reinterpret a partial plan here.
+            if (
+                saved is not None
+                and manifest.passthrough
+                and manifest.max_audio_bytes == max_audio_bytes
+                and manifest.max_duration_ms == max_duration_ms
+                and _is_original_mp3(source, manifest.source_byte_length, prepared_audio)
+            ):
+                completed = await checkpoint.lookup(1)
+                if completed is not None:
+                    await to_thread_cancellation_barrier(
+                        _verify_completed_original, source, manifest.source_byte_length, checkpoint
+                    )
+                    validate_part_result(provider, completed)
+                    return {**completed, "_scriberChunkCount": 1}
         transcripts = []
         usage: dict[str, float] = {}
         fallback = False

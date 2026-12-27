@@ -65,6 +65,7 @@ from src.runtime.provider_replay import (
     provider_replay_post_processing_from_environment,
 )
 from src.runtime.support_bundle import redact_text
+from src.runtime.update_admission import update_admission_for
 from src.web_api_helpers import _DocumentExportGate, _MeetingArtifactDocumentRenderer, _TranscriptDocumentRenderer
 from src.web_api_meeting_helpers import _VoiceCaptureRuntimeAdapter
 from src.web_api_server import _LiveMicReplayAdapter
@@ -1452,6 +1453,7 @@ def create_app(controller: ScriberWebController) -> web.Application:
             _wa().data_dir() / "podcasts",
             _wa()._lazy_export("PodcastProcessor")(controller),
             notify=getattr(controller, "broadcast", None),
+            update_admission=update_admission_for(controller),
         ),
         should_start_immediately=lambda: (_wa().data_dir() / "podcasts" / "subscriptions.db").is_file(),
     )

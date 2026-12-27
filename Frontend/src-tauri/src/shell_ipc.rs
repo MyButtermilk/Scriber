@@ -191,7 +191,7 @@ where
 
 fn handle_shell_ipc_request(raw: &str, expected_token: &str) -> String {
     contain_shell_ipc_request_panic(raw, || {
-        handle_shell_ipc_request_unchecked(raw, expected_token)
+        handle_shell_ipc_request_unchecked(raw, expected_token, call_audio_sidecar_command)
     })
 }
 
@@ -227,7 +227,11 @@ where
     }
 }
 
-fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String {
+fn handle_shell_ipc_request_unchecked(
+    raw: &str,
+    expected_token: &str,
+    audio_command: impl FnOnce(&str, Value) -> AudioSidecarCallResult,
+) -> String {
     let started = Instant::now();
     let parsed = serde_json::from_str::<Value>(raw);
     let request = match parsed {
@@ -518,7 +522,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         }
         "audioCaptureStart" => match parse_audio_capture_start_options(payload) {
             Ok(options) => {
-                let result = call_audio_sidecar_command(
+                let result = audio_command(
                     "captureStart",
                     audio_capture_start_sidecar_payload(&options),
                 );
@@ -544,7 +548,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         },
         "audioCaptureStop" => match parse_audio_capture_stop_payload(payload) {
             Ok((stream_id, demote_to_prewarm)) => {
-                let result = call_audio_sidecar_command(
+                let result = audio_command(
                     "captureStop",
                     json!({
                         "streamId": stream_id,
@@ -567,10 +571,8 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         "audioCaptureArtifactRelease" => {
             match parse_audio_capture_artifact_release_payload(payload) {
                 Ok(lease_id) => {
-                    let result = call_audio_sidecar_command(
-                        "captureArtifactRelease",
-                        json!({"leaseId": lease_id}),
-                    );
+                    let result =
+                        audio_command("captureArtifactRelease", json!({"leaseId": lease_id}));
                     audio_sidecar_result_response_line(
                         request_id,
                         started,
@@ -590,7 +592,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         }
         "audioPrewarmStart" => match parse_audio_capture_start_options(payload) {
             Ok(options) => {
-                let result = call_audio_sidecar_command(
+                let result = audio_command(
                     "prewarmStart",
                     audio_prewarm_start_sidecar_payload(&options),
                 );
@@ -616,7 +618,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         },
         "audioPrewarmStop" => match parse_audio_prewarm_stop_payload(payload) {
             Ok(prewarm_id) => {
-                let result = call_audio_sidecar_command(
+                let result = audio_command(
                     "prewarmStop",
                     json!({
                         "prewarmId": prewarm_id,
@@ -636,7 +638,7 @@ fn handle_shell_ipc_request_unchecked(raw: &str, expected_token: &str) -> String
         },
         "audioPrewarmStatus" => match parse_audio_prewarm_stop_payload(payload) {
             Ok(prewarm_id) => {
-                let result = call_audio_sidecar_command(
+                let result = audio_command(
                     "prewarmStatus",
                     json!({
                         "prewarmId": prewarm_id,

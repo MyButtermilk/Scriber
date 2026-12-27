@@ -53,6 +53,16 @@ test("directs Cohere installation and verification failures to local models with
   assert.equal(dictationTranscriptHelp({ status: "failed", step: message }).kind, help.kind);
 });
 
+test("Speechmatics realtime requires a language and offers Batch for auto-detection", () => {
+  const failure = { provider: "speechmatics", code: "speechmatics_language_required", category: "config_invalid" };
+  const help = dictationHelp(failure);
+  assert.equal(help.action, "language");
+  assert.match(help.guidance, /Speechmatics Batch/);
+  check({ ...failure, code: "missing_api_key" }, "missingKey");
+  check({ ...failure, code: "model_not_available" }, "model");
+  check({ ...failure, category: "device_permission" }, "permission");
+});
+
 test("credentials, project access, usage limits and temporary provider problems have separate next steps", () => {
   check({ category: "config_invalid", code: "missing_api_key" }, "missingKey");
   check({ category: "auth_invalid" }, "rejectedKey");

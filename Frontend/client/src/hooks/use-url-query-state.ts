@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from "react";
+import { workspacePath } from "@/lib/route-titles";
 
 type ParseFn<T> = (raw: string | null) => T;
 type SerializeFn<T> = (value: T) => string | null;
@@ -50,9 +51,9 @@ export function useUrlQueryState<T>(key: string, defaultValue: T, options: UseUr
     // Activity reconnects layout effects on reveal, including when a history
     // entry was selected while this page was asleep. The URL wins over drafts.
     const reconnecting = pathname.current !== null;
-    pathname.current = window.location.pathname;
+    pathname.current = workspacePath(window.location.pathname);
     const restore = () => {
-      if (window.location.pathname !== pathname.current) return;
+      if (workspacePath(window.location.pathname) !== pathname.current) return;
       edited.current = false;
       setValue(readFromUrl());
     };
@@ -69,7 +70,7 @@ export function useUrlQueryState<T>(key: string, defaultValue: T, options: UseUr
     }
 
     const sync = () => {
-      if (!edited.current || window.location.pathname !== pathname.current) return;
+      if (!edited.current || workspacePath(window.location.pathname) !== pathname.current) return;
       edited.current = false;
       const params = new URLSearchParams(window.location.search);
       const serialized = serializeRef.current(value);

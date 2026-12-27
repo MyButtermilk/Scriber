@@ -17,6 +17,7 @@ async def _start_server() -> tuple[web.AppRunner, str]:
         return web.json_response({"ok": True})
 
     app.router.add_post("/private/path", ok)
+    app.router.add_delete("/private/path", ok)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -111,6 +112,29 @@ async def test_provider_http_session_view_attaches_context_implicitly() -> None:
         assert item["provider"] == "openai_async"
         assert item["outcome"] == "response_body"
         assert item["responseChunkCount"] >= 1
+    finally:
+        await transport.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generic_request", [False, True])
+async def test_remote_deletion_keeps_transport_diagnostics_without_reopening_provider_request(generic_request) -> None:
+    runner, url = await _start_server()
+    transport = ProviderHttpTransport()
+    markers: list[str] = []
+    try:
+        view = await transport.session_view(
+            provider="speechmatics_async", marker=lambda name, **_kwargs: markers.append(name)
+        )
+        request = view.request("DELETE", url) if generic_request else view.delete(url)
+        async with request as response:
+            assert await response.json() == {"ok": True}
+        assert markers == []
+        diagnostics = transport.diagnostics()
+        assert diagnostics["items"][0]["provider"] == "speechmatics_async"
+        assert diagnostics["items"][0]["outcome"] == "response_body"
+        assert "private/path" not in str(diagnostics)
     finally:
         await transport.close()
         await runner.cleanup()
@@ -213,6 +237,21 @@ async def test_provider_http_deferred_close_survives_repeated_cancellation() -> 
         await task
     assert slow_session.closed
     assert not transport.is_open
+
+
+@pytest.mark.asyncio
+async def test_loop_teardown_still_closes_the_pool_during_a_late_delete() -> None:
+    async def finish_recording():
+        transport = ProviderHttpTransport()
+        session = await transport.session()
+        async with transport.borrow():
+            assert not await transport.close()
+            transport.retain_delete(asyncio.create_task(asyncio.sleep(60)))
+        # Exiting asyncio.run cancels the stalled delete and its deferred close.
+        return session
+
+    session = await asyncio.to_thread(asyncio.run, finish_recording())
+    assert session.closed
 
 
 @pytest.mark.asyncio

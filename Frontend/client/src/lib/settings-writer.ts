@@ -2,7 +2,9 @@ import { useSyncExternalStore } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { PostProcessingEngine, SettingsResponse, SettingsUpdatePayload } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
-import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
+import { getBackendSession } from "./backend-session";
+import { fetchJsonWithTimeout, withPromiseTimeout } from "@/lib/fetch-with-timeout";
+import { ApiRequestError } from "@/lib/request-errors";
 import { clearResolvedMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { serviceToTranscriptionModel } from "@/lib/transcription-options";
@@ -40,12 +42,70 @@ function credentialsConfirmed(values: SettingsUpdatePayload, response: SettingsR
   );
 }
 
+const shortcutFields = ["hotkey", "postProcessingHotkey", "meetingHotkey"] as const;
+type ShortcutField = (typeof shortcutFields)[number];
+
+// Mirror the Windows aliases accepted by _normalize_hotkey_for_backend.
+// In particular, Cmd is the Windows key while CmdOrCtrl means Control.
+const shortcutModifiers = new Map([
+  ["ctrl", "ctrl"],
+  ["control", "ctrl"],
+  ["cmdorctrl", "ctrl"],
+  ["cmdorcontrol", "ctrl"],
+  ["commandorctrl", "ctrl"],
+  ["commandorcontrol", "ctrl"],
+  ["shift", "shift"],
+  ["alt", "alt"],
+  ["option", "alt"],
+  ["meta", "windows"],
+  ["cmd", "windows"],
+  ["command", "windows"],
+  ["win", "windows"],
+  ["windows", "windows"],
+  ["super", "windows"],
+]);
+
+function shortcutBinding(value: unknown) {
+  if (typeof value !== "string") return "";
+  const parts = value.split("+").map((part) => part.trim().toLowerCase());
+  const key = parts.pop();
+  if (!key || shortcutModifiers.has(key)) return "";
+  const modifiers: string[] = [];
+  for (const part of parts) {
+    const modifier = shortcutModifiers.get(part);
+    if (!modifier) return "";
+    modifiers.push(modifier);
+  }
+  // Modifier order can differ in older settings. Keep the final key and
+  // modifier count intact so a missing or extra token cannot confirm a PUT.
+  return [...modifiers.sort(), key].join("+");
+}
+
+function requireShortcut(field: ShortcutField, requested: string | undefined, settings: SettingsResponse) {
+  // The recorder displays "Meta + F8" and the shell uses "windows+f8".
+  // If both representations were sent, they must agree on the binding.
+  const expected = shortcutBinding(requested);
+  const raw = settings?.[`${field}Raw`];
+  if (
+    !expected ||
+    shortcutBinding(settings?.[field]) !== expected ||
+    (raw !== undefined && shortcutBinding(raw) !== expected)
+  ) {
+    throw new Error("Shortcut not confirmed");
+  }
+}
+
 export class CleanupConfirmationMissing extends Error {}
 export class SpeechConfirmationMissing extends Error {}
 
 // A write may outlive its Settings page. Serialize across navigation, retaining
 // only the route and the pending promise here, never a credential or prompt.
 function createWriter(client: QueryClient) {
+  const session = getBackendSession();
+  const isCurrent = () => session === getBackendSession();
+  function requireCurrentSession() {
+    if (!isCurrent() || session.blocked) throw new DOMException("Backend session changed", "AbortError");
+  }
   let tail = Promise.resolve();
   let cleanup: CleanupState = { phase: "initial", engine: null, enabled: false };
   let speech: SpeechState = { phase: "initial", model: "" };
@@ -67,7 +127,10 @@ function createWriter(client: QueryClient) {
   }
 
   function enqueue<T>(perform: () => Promise<T>): Promise<T> {
-    const next = tail.then(perform);
+    const next = tail.then(() => {
+      requireCurrentSession();
+      return perform();
+    });
     tail = next.then(
       () => undefined,
       () => undefined,
@@ -112,11 +175,13 @@ function createWriter(client: QueryClient) {
 
   async function checkRoute(change: RouteChange, expect?: SettingsUpdatePayload) {
     try {
+      requireCurrentSession();
       const current = await fetchJsonWithTimeout<SettingsResponse>(
         apiUrl("/api/settings"),
         { credentials: "include", cache: "no-store" },
         10_000,
       );
+      requireCurrentSession();
       acceptSettings(change, current, expect);
       return current;
     } catch {
@@ -126,7 +191,31 @@ function createWriter(client: QueryClient) {
     }
   }
 
+  async function checkShortcut(field: ShortcutField, requested: string | undefined) {
+    // Keep this read in the same writer slot. A newer PUT must wait for it,
+    // even if the recorder has closed. A transport ignoring abort must not
+    // strand the queue or publish a late response.
+    requireCurrentSession();
+    const timeout = 10_000;
+    const read = fetchJsonWithTimeout<SettingsResponse>(
+      apiUrl("/api/settings"),
+      { credentials: "include", cache: "no-store" },
+      timeout,
+    );
+    const current = await withPromiseTimeout(read, timeout, "Settings");
+    requireCurrentSession();
+    requireShortcut(field, requested, current);
+    const raw = `${field}Raw` as const;
+    const confirmed: SettingsResponse = { [field]: current[field], [raw]: current[raw] };
+    const previous = client.getQueryData<SettingsResponse>(["/api/settings"]);
+    remember(previous ? { ...previous, ...confirmed } : current);
+    return confirmed;
+  }
+
   async function send(patch: SettingsUpdatePayload, changesRoute: RouteChange) {
+    const shortcut =
+      Object.keys(patch).length === 1 ? shortcutFields.find((key) => patch[key] !== undefined) : undefined;
+    let responseReceived = false;
     let saved: SettingsResponse;
     try {
       saved = await fetchJsonWithTimeout<SettingsResponse>(apiUrl("/api/settings"), {
@@ -135,14 +224,21 @@ function createWriter(client: QueryClient) {
         body: JSON.stringify(patch),
         credentials: "include",
       });
+      responseReceived = true;
+      requireCurrentSession();
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid settings response");
+      if (shortcut) requireShortcut(shortcut, patch[shortcut], saved);
       if (patch.apiKeys && !credentialsConfirmed(patch, saved)) throw new Error("Credential not confirmed");
       if (patch.micDevice !== undefined || patch.favoriteMic !== undefined) {
         clearResolvedMicrophoneState();
       }
       acceptSettings(changesRoute, saved);
     } catch (error) {
+      requireCurrentSession();
       invalidateSettingsBootstrap();
+      if (shortcut && !responseReceived && !(error instanceof ApiRequestError)) {
+        return checkShortcut(shortcut, patch[shortcut]);
+      }
       if (!changesRoute.cleanup && !changesRoute.speech) throw error;
       // The next queued provider change will confirm the final selection.
       if (!changesRoute.cleanup && changesRoute.speech !== speech) throw new SpeechConfirmationMissing();
@@ -171,6 +267,7 @@ function createWriter(client: QueryClient) {
   }
 
   return {
+    isCurrent,
     snapshot: () => cleanup,
     speechSnapshot: () => speech,
     subscribe(listener: () => void) {
@@ -219,7 +316,7 @@ const writers = new WeakMap<QueryClient, ReturnType<typeof createWriter>>();
 
 export function settingsWriterFor(client: QueryClient) {
   let writer = writers.get(client);
-  if (!writer) {
+  if (!writer?.isCurrent()) {
     writer = createWriter(client);
     writers.set(client, writer);
   }

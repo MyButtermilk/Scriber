@@ -28,6 +28,7 @@ from src.core.provider_audio_formats import (
     resolve_provider_audio_capabilities,
     speechmatics_realtime_base_url,
 )
+from src.core.provider_errors import SpeechmaticsLanguageRequired
 from src.pipeline_analyzers import _redact_provider_error_text
 from src.pipeline_processors import (
     _filter_supported_kwargs,
@@ -945,7 +946,9 @@ class _ScriberPipelineSttFactoryMixin:
                 if additional_vocab_cls is not None
                 else []
             )
-            bound_language = self._execution_pipecat_language() or Language.EN
+            bound_language = self._execution_pipecat_language()
+            if bound_language is None:
+                raise SpeechmaticsLanguageRequired()
             diarize = bool(self.enable_speaker_diarization if for_file else False)
             settings_values = {
                 "model": bound_model,
@@ -1011,6 +1014,7 @@ class _ScriberPipelineSttFactoryMixin:
             return SpeechmaticsAsyncProcessor(
                 api_key=("local-replay" if self.speechmatics_batch_raw_transport is not None else api_key),
                 language=self._execution_language(),
+                language_is_frozen=True,
                 custom_vocab=self._execution_custom_vocab(),
                 session=session,
                 on_progress=self.on_progress,

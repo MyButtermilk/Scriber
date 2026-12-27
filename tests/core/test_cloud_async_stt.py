@@ -737,7 +737,8 @@ async def test_gemini_rejects_invalid_http_200_interactions(monkeypatch, respons
 
     deleted_files: list[str] = []
 
-    async def fake_upload(**_kwargs):
+    async def fake_upload(*, on_uploaded, **_kwargs):
+        on_uploaded("files/1")
         return {
             "name": "files/1",
             "uri": "https://files.invalid/1",

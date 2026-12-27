@@ -44,6 +44,14 @@ Validate accepted authentication with a real download before reporting sign-in r
 
 ## Provider requests and media processing
 
+- Resolve Speechmatics language at admission. Use an explicit selection
+  first, then a valid configured `SCRIBER_SPEECHMATICS_DEFAULT_LANGUAGE`.
+  Enhanced Batch accepts `auto` when neither is set. Streaming with
+  `linden-1` requires a fixed language and must return
+  `speechmatics_language_required` before opening the microphone if missing.
+  Preserve language packs and the frozen choice across retries. Never change
+  providers or upload a second time to discover the language.
+
 - Batch audio capabilities are keyed by exact provider, route, and model family
   in `src/core/provider_audio_formats.py`; batch and realtime capabilities are
   separate. A generic OGG or WebM container claim never proves Opus support,
@@ -91,9 +99,25 @@ Validate accepted authentication with a real download before reporting sign-in r
   limit only for audio inputs. Show individual rejections in mixed batches.
   Every upload must release its queue slot, including malformed responses.
   A successful admission requires a nonempty transcript ID.
-  Preserve fitting files intact. Necessary audio parts retain a versioned
-  original-time manifest and short overlap, prefer locally detected pauses,
-  and are individually size/duration checked before HTTP.
+- Measure the full MP3 duration for admission, preparation and splitting.
+  `src/runtime/mp3_frames.py` counts MPEG audio frames through the end of
+  the stream. Bitrate estimates and final packet timestamps can miss speech.
+  If the sample rate changes or the frame layout is uncertain, count decoded
+  PCM samples to the end of the file. Run these checks off the event loop.
+  The format probe must also decode audio at the start of the file.
+- Preparation can reuse a verified MP3 probe within one request. Hash the
+  bytes before and after the probe and check the same SHA-256 when planning
+  and reopening the file. A generated file needs its own verification.
+  Keep this temporary check separate from the durable source hash and frozen
+  request. On cancellation, wait for the worker to release temporary files
+  before deleting them.
+- Preserve fitting files intact. When splitting, keep a versioned manifest
+  on the source timeline. Prefer pauses and use local frame sizes for
+  variable-bitrate audio. Upload windows may overlap briefly, but their core
+  intervals must cover the whole recording exactly once. If a window already
+  contains the last packet, assign it the tail without another request.
+  Before HTTP, confirm that each copy starts with decodable audio and fits
+  the byte and duration limits.
   Merge by monotone timestamp-and-text evidence, never global string dedup or
   an LLM rewrite. Preserve uncertain text and project boundary warnings outside
   transcript speech. Scope provider speaker IDs to each request until overlap
@@ -110,6 +134,12 @@ Validate accepted authentication with a real download before reporting sign-in r
   current attempt when the HTTP client reports an initial connection failure
   or connect timeout, one transport attempt, zero bytes written and no response.
   A redirect, missing telemetry or lost response leaves the part protected.
+  If an older duration estimate was wrong, a confirmed response for the
+  entire original MP3 can still be valid. Match the saved route, request,
+  limits and manifest. Recheck the original path, size and SHA-256 before
+  reusing the validated response. Keep the saved manifest unchanged. This
+  exception never permits another upload or applies to generated files or
+  multipart plans.
 - Caption-first YouTube jobs persist the audio STT route only as
   `plannedFallbackRoute`. They select one actual `executionRoute` after caption
   resolution, and `executedRoute` must later match that selection. A successful
@@ -245,11 +275,15 @@ Validate accepted authentication with a real download before reporting sign-in r
   change formats and retry in response to a provider rejection. A dictation
   feeds the same FFmpeg command while the user speaks and encodes the PCM spool
   after stop only when that candidate failed.
-- A dictation hands over its text before the provider's copy is deleted. This
-  covers Soniox, Gemini, Speechmatics, Gladia and AssemblyAI through
-  `src/runtime/remote_cleanup.py`. The app owns these deletes on its shared HTTP
-  session and drains them at shutdown. A session that ends with the recording,
-  and every file job, still finishes the deletes before it returns.
+- Live Mic can return text while `src/runtime/remote_cleanup.py` supervises
+  best-effort deletes for Soniox, Gemini, Speechmatics, Gladia and AssemblyAI.
+  Wait for cleanup in File jobs, when the recording owns the session or
+  when the supervisor has stopped accepting tasks. For Gemini, Speechmatics,
+  Gladia and AssemblyAI, record the file or job ID before leaving the creation
+  response so cancellation still triggers cleanup. Hold the shared HTTP
+  session from upload through handoff. At pool shutdown, late deletes share
+  one second to finish and 250 ms to cancel.
+  A DELETE must never change the transcription's request status.
 - Soniox realtime authenticates every WebSocket upgrade (including reconnects)
   with `Authorization: Bearer`; start messages must not contain `api_key`.
   `src/soniox_realtime.py` adapts pinned Pipecat 1.14 connection setup and
@@ -416,15 +450,18 @@ Validate accepted authentication with a real download before reporting sign-in r
   fallback, and local polishing must use neither path. Settings exposes only
   supported OpenRouter fallback choices and persists the selection independently
   from the primary post-processing model.
-  The local path uses only the pinned LFM QAD prompt/policy and the sole
-  `qad_q4_0` model. It must never fall through to a cloud provider after a local
-  failure. In every failure case retain and insert the raw transcript. Do not
-  route File or YouTube jobs through this path.
+- Local polishing uses only the pinned LFM QAD prompt, policy and `qad_q4_0`
+  model for Live Mic. Keep File and YouTube jobs out of this path. One
+  seven-second deadline covers queueing, verification, startup, generation
+  and validation. On failure or expiry, insert the raw transcript and never
+  send it to a cloud fallback. A cold start may finish for the next dictation
+  without receiving the expired prompt. If generation stalls, retire the
+  server and confirm it has exited before starting a replacement.
   Local prewarm must wake an existing idle llama.cpp process as well as start
   a missing one. Its authenticated empty `/tokenize` request resumes b10158
-  without inference or prompt-cache changes; `/health` and `/props` do not
-  wake sleeping models. Keep this work under the manager's runtime lock and
-  scheduled at capture start so reload latency overlaps dictation.
+  without inference or prompt-cache changes. Neither `/health` nor `/props`
+  wakes sleeping models. Schedule the wake under the manager's runtime lock
+  at capture start, with a separate 15-second timeout.
 - Azure MAI defaults to `MAI-Transcribe-2.5`.
 - Migrate the exact app-persisted `mai-transcribe-1.5` and `MAI-Transcribe-2` defaults to that model;
   preserve explicit process overrides and unrelated custom model values.
@@ -434,12 +471,14 @@ Validate accepted authentication with a real download before reporting sign-in r
   fallback.
 - Azure MAI sends `SCRIBER_CUSTOM_VOCAB` as `phraseList`. Microsoft documents
   up to 10,000 terms for 2.5 and 200 for 2.
-- Azure MAI upload preparation is latency-first: existing MP3 uploads directly,
-  non-MP3 inputs are transcoded to mono 64k MP3, and live PCM buffers are encoded
-  to MP3 before upload. The Live Mic controller enables capture-time encoding
-  by default with a post-stop PCM fallback before upload. Standalone services
-  and the replay control default to post-stop encoding. Live Mic can send a
-  rewound, in-memory MP3 spool up to 2 MiB as a known-size multipart payload.
+- Azure MAI uploads fitting MP3s directly. For structured MAI models, remux
+  MP3s with leading ID3 metadata before the first upload, copying the audio
+  packets without re-encoding. Transcode non-MP3 inputs to mono 64-kbit/s MP3
+  and encode live PCM buffers to MP3 before upload. The Live Mic controller
+  enables capture-time encoding by default with a post-stop PCM fallback
+  before upload. Standalone services and the replay control default to
+  post-stop encoding. Live Mic can send a rewound, in-memory MP3 spool
+  up to 2 MiB as a known-size multipart payload.
   Stream larger or disk-backed spools and preserve the original source for
   replay transports. Keep the pool's connection deadlines separate from the
   overall response budget. Do not restore WAV upload without measured provider need.
@@ -461,8 +500,9 @@ Validate accepted authentication with a real download before reporting sign-in r
   A capture-time file is optional. An error while Scriber reads it selects the
   PCM fallback, and an error while Scriber closes it never discards a finished
   text or repeats a paid request.
-  A dictation that fits one request reuses the evidence of its capture-time MP3;
-  every other MP3 is probed before it is planned or sent.
+  A dictation that fits one request reuses the evidence of its capture-time MP3.
+  For imports, verify the prepared bytes against the complete probe or run a
+  fresh probe before planning and again before upload.
   The 2.5 route reserves 4,096 bytes for JSON fields before budgeting for base64.
   Frozen 2 and 1.5 multipart requests retain their 25,000,000-byte raw MP3 limit.
   The logical file route admits up to 2 GiB of

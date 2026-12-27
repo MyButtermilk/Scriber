@@ -1,10 +1,36 @@
+import { Link } from "wouter";
 import { ToastAction } from "@/components/ui/toast";
 import { toast } from "@/hooks/use-toast";
 import { formatNumberNow, translateNow } from "@/i18n";
-import { getFileUploadSnapshot, reviewFileImport, type FileUploadBatchResult } from "@/lib/file-upload-store";
+import {
+  getFileUploadSnapshot,
+  reviewFileImport,
+  type FileImportNotice,
+  type FileUploadBatchResult,
+} from "@/lib/file-upload-store";
 import { mayHaveStarted } from "@/lib/media-recovery";
 
 type Navigate = (path: string) => void;
+
+export function notifyClosedFileImports(notice: FileImportNotice) {
+  const issues = [
+    notice.failed === true && translateNow("File import unsuccessful"),
+    notice.unconfirmed === true && translateNow("Upload not confirmed"),
+    notice.duplicate === true && translateNow("Already in history"),
+  ].filter(Boolean);
+  if (!issues.length) return;
+  const label = translateNow("Review in Files");
+  toast({
+    title: issues.join(" · "),
+    description: translateNow("Check history first. Select the original file only if you need a new attempt."),
+    duration: 15_000,
+    action: (
+      <ToastAction altText={label} asChild>
+        <Link href="/file">{label}</Link>
+      </ToastAction>
+    ),
+  });
+}
 
 function visible(element?: Element | null) {
   const box = element?.getBoundingClientRect();

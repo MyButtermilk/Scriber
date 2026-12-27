@@ -70,6 +70,28 @@ it("reports an actionable key error without copying the response to the notifica
   expect(checkBackendStatus).not.toHaveBeenCalled();
 });
 
+it("offers the Speechmatics language choice without retrying the rejected start", async () => {
+  request.mockResolvedValueOnce(
+    Response.json(
+      {
+        provider: "speechmatics",
+        category: "config_invalid",
+        code: "speechmatics_language_required",
+        message: "private",
+      },
+      { status: 400 },
+    ),
+  );
+  await report("start");
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: expect.stringContaining("Speechmatics STT Streaming"),
+      description: expect.stringContaining("Speechmatics Batch"),
+    }),
+  );
+  expect(checkBackendStatus).not.toHaveBeenCalled();
+});
+
 it("waits at most five seconds for the entire stop reply and checks the local service only once", async () => {
   request.mockImplementationOnce(async (_path, init) => {
     const pending = () =>

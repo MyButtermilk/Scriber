@@ -25,6 +25,7 @@ from src.api.file_transcription_routes import (
     FileUploadPlan,
     register_file_transcription_routes,
 )
+from src.api.runtime_routes import APP_SHUTDOWN_EVENT, register_runtime_routes
 from src.api.upload_policy import FileUploadLimits, UploadLimit, file_upload_limits
 from src.core import logging_setup
 from src.data.import_identity import ImportSource
@@ -62,9 +63,13 @@ def _plan(*, source_is_video: bool = False) -> FileUploadPlan:
 @dataclass
 class _PublicRecord:
     id: str = "file-record"
+    admission_pending: bool = False
 
-    def to_public(self, *, include_content: bool) -> dict[str, object]:
-        return {"id": self.id, "status": "processing", "includeContent": include_content}
+    def to_submission(self) -> dict[str, object]:
+        reply: dict[str, object] = {"id": self.id, "status": "processing"}
+        if self.admission_pending:
+            reply["admissionPending"] = True
+        return reply
 
 
 class _Controller:
@@ -136,6 +141,22 @@ def _assert_upload_events(messages: list[str], correlation_id: str) -> list[dict
 
 
 @pytest.mark.asyncio
+async def test_upload_exposes_an_unconfirmed_queue_write_only_in_the_submission_reply(tmp_path):
+    controller = _Controller(tmp_path / "files")
+    controller.start_file_transcription = AsyncMock(return_value=_PublicRecord(admission_pending=True))
+    client = await _client(controller)
+    try:
+        form = FormData()
+        form.add_field("file", b"RIFF-WAVE", filename="accepted.wav", content_type="audio/wav")
+        response = await client.post("/api/file/transcribe", data=form)
+        assert response.status == 200
+        assert (await response.json())["admissionPending"] is True
+        controller.start_file_transcription.assert_awaited_once()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_file_upload_reaches_durable_admission_through_the_domain_route(
     tmp_path: Path, captured_file_logs
 ) -> None:
@@ -151,7 +172,7 @@ async def test_file_upload_reaches_durable_admission_through_the_domain_route(
 
     assert response.status == 200
     correlation_id = response.headers["X-Scriber-Correlation-Id"]
-    assert payload == {"id": correlation_id, "status": "processing", "includeContent": True}
+    assert payload == {"id": correlation_id, "status": "processing"}
     assert controller.started_ids == [correlation_id]
     assert len(controller.started) == 1
     admitted_path, admitted_name, admitted_plan = controller.started[0]
@@ -168,6 +189,89 @@ async def test_file_upload_reaches_durable_admission_through_the_domain_route(
     assert "admitted.wav" not in "".join(captured_file_logs)
     assert "RIFF-WAVE" not in "".join(captured_file_logs)
     assert file_transcription_routes._UPLOAD_CORRELATION_ID.get() is None
+
+
+@pytest.mark.asyncio
+async def test_update_waits_from_first_multipart_read_through_handoff_after_client_timeout(monkeypatch, tmp_path):
+    class ProductionServer(TestServer):
+        async def _make_runner(self, **kwargs):
+            # TestServer normally cancels the handler on disconnect. Use
+            # run_server's AppRunner behavior for a timed-out WebView.
+            kwargs["handler_cancellation"] = False
+            return await super()._make_runner(**kwargs)
+
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "fixture")
+    revision = "a" * 64
+    controller = _Controller(tmp_path / "files")
+    controller.get_update_readiness = AsyncMock(return_value={"idle": True, "revision": revision})
+    stages = [(asyncio.Event(), asyncio.Event()) for _ in range(3)]
+    finished = asyncio.Event()
+    stop = asyncio.Event()
+    multipart = web.Request.multipart
+    handoff = controller.start_file_transcription
+
+    async def barrier(index):
+        entered, release = stages[index]
+        entered.set()
+        await release.wait()
+
+    async def first_read(request):
+        await barrier(0)
+        return await multipart(request)
+
+    async def prepare(path, **_kwargs):
+        await barrier(1)
+        return path
+
+    async def enqueue(*args, **kwargs):
+        await barrier(2)
+        return await handoff(*args, **kwargs)
+
+    @web.middleware
+    async def observe(request, handler):
+        try:
+            return await handler(request)
+        finally:
+            if request.path == "/api/file/transcribe":
+                finished.set()
+
+    monkeypatch.setattr(web.Request, "multipart", first_read)
+    monkeypatch.setattr(file_transcription_routes, "maybe_compress_audio_upload", prepare)
+    monkeypatch.setattr(controller, "start_file_transcription", enqueue)
+    app = web.Application(middlewares=[observe])
+    register_runtime_routes(app, controller=controller)
+    register_file_transcription_routes(app, controller=controller)
+    app[APP_SHUTDOWN_EVENT] = stop
+    client = TestClient(ProductionServer(app))
+    await client.start_server()
+    form = FormData()
+    form.add_field("file", b"RIFF-WAVE", filename="admitted.wav", content_type="audio/wav")
+    upload = asyncio.create_task(client.post("/api/file/transcribe", data=form))
+    try:
+        async with asyncio.timeout(10):
+            for index, (entered, release) in enumerate(stages):
+                await entered.wait()
+                if index == 1:
+                    upload.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await upload
+                snapshot = await (await client.get("/api/runtime/update-readiness")).json()
+                assert snapshot == {"apiVersion": "1", "idle": False, "revision": None}
+                refused = await client.post(
+                    "/api/runtime/update-reservation",
+                    headers={"X-Scriber-Token": "fixture"},
+                    json={"apiVersion": "1", "revision": revision},
+                )
+                assert refused.status == 409 and not stop.is_set()
+                release.set()
+            await finished.wait()
+            assert len(controller.started) == 1
+            assert (await (await client.get("/api/runtime/update-readiness")).json())["idle"]
+    finally:
+        for _, release in stages:
+            release.set()
+        await asyncio.gather(upload, return_exceptions=True)
+        await client.close()
 
 
 @pytest.mark.asyncio

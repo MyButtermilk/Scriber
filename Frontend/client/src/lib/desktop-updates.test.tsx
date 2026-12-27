@@ -8,7 +8,6 @@ const mocks = vi.hoisted(() => ({
   install: vi.fn(),
   fetch: vi.fn(),
   close: vi.fn(),
-  relaunch: vi.fn(),
   tray: vi.fn(),
 }));
 
@@ -18,12 +17,47 @@ vi.mock("@/lib/backend", () => ({
   setTrayUpdateStatus: mocks.tray,
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.5.0" }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: mocks.invoke,
+  Channel: class {
+    constructor(readonly onmessage: (event: unknown) => void) {}
+  },
+}));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: mocks.relaunch }));
 
-const readinessPath = "/api/runtime/update-readiness";
-const idle = { apiVersion: "1", idle: true, revision: "a".repeat(64) };
+const download = { event: "download", challenge: "before", version: "0.6.0", notes: "A release", date: null };
+const verified = { event: "install", challenge: "after", downloadedBytes: 100 };
+type Args = { onEvent: { onmessage: (event: object) => void }; challenge: string; accepted: boolean };
+
+// Mock the shell boundary, including the wait for each live-feed confirmation.
+// Real signature, snapshot, reservation and rollback tests live in Rust.
+function installBridge() {
+  const decisions = new Map<string, boolean>();
+  let active = false;
+  return async (command: string, args: Args) => {
+    if (command === "confirm_desktop_update_install") {
+      decisions.set(args.challenge, args.accepted);
+      return true;
+    }
+    if (command !== "install_desktop_update") throw new Error("Unexpected native command");
+    if (active) return "inProgress";
+    const request = (event: typeof download | typeof verified) => {
+      decisions.delete(event.challenge);
+      args.onEvent.onmessage(event);
+      return decisions.get(event.challenge) === true;
+    };
+    active = true;
+    try {
+      if (!request(download)) return Promise.reject("changed");
+      await mocks.download(args.onEvent.onmessage);
+      if (!request(verified)) return Promise.reject("changed");
+      await mocks.install();
+      return "installed";
+    } finally {
+      active = false;
+    }
+  };
+}
 
 async function connect() {
   const { setDesktopUpdateActivity } = await import("./desktop-update-activity");
@@ -39,20 +73,14 @@ beforeEach(async () => {
     version: "0.6.0",
     currentVersion: "0.5.0",
     body: "A release",
-    download: mocks.download,
-    install: mocks.install,
     close: mocks.close,
   });
-  mocks.invoke.mockReset().mockResolvedValue(true);
+  mocks.invoke.mockReset().mockImplementation(installBridge());
   mocks.download.mockReset().mockResolvedValue(undefined);
   mocks.install.mockReset().mockResolvedValue(undefined);
-  mocks.fetch.mockReset().mockImplementation(async (path: string) => {
-    if (path === readinessPath) return Response.json(idle);
-    throw new Error("Unexpected request");
-  });
+  mocks.fetch.mockReset().mockRejectedValue(new Error("Unexpected guest request"));
   vi.stubGlobal("fetch", mocks.fetch);
   mocks.close.mockReset().mockResolvedValue(undefined);
-  mocks.relaunch.mockReset().mockResolvedValue(undefined);
   mocks.tray.mockReset().mockResolvedValue(undefined);
 });
 
@@ -96,6 +124,27 @@ describe("update checks and recovery", () => {
     updates.updateDesktopUpdateSettings({ autoCheckEnabled: true });
     expect((await updates.checkDesktopUpdateIfDue({ isBusy: true })).reason).toBe("busy");
     expect(mocks.check).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a metadata cleanup with a lost reply from blocking a check or explicit install", async () => {
+    vi.useFakeTimers();
+    const cleanup = Promise.withResolvers<void>();
+    mocks.close.mockReturnValueOnce(cleanup.promise);
+    const updates = await import("./desktop-updates");
+    const settled = vi.fn();
+    const first = updates.checkDesktopUpdate().then(settled);
+    await vi.waitFor(() => expect(mocks.close).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ phase: "available" }));
+    await first;
+    await updates.checkDesktopUpdate();
+    expect(mocks.check).toHaveBeenCalledTimes(2);
+    expect(mocks.close).toHaveBeenCalledTimes(2);
+    await updates.installDesktopUpdate();
+    cleanup.reject(new Error("delayed close failure"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.install).toHaveBeenCalledOnce();
+    expect(mocks.close).toHaveBeenCalledTimes(2);
   });
 
   it("closes a resource returned by the native plugin after a check timed out", async () => {
@@ -164,20 +213,21 @@ describe("startup after the previous process installed or abandoned an update", 
 });
 
 describe("shared main-window and tray update installation", () => {
-  it.each([
-    ["unconfirmed", null],
-    ["incompatible service", { ...idle, apiVersion: "2" }],
-    ["busy", { ...idle, idle: false }],
-  ] as const)("does not download when %s", async (_reason, state) => {
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    mocks.fetch.mockResolvedValueOnce(Response.json(state));
-    await expect(installDesktopUpdate()).rejects.toThrow(/Wait/);
-    expect(mocks.invoke).not.toHaveBeenCalled();
-    expect(mocks.download).not.toHaveBeenCalled();
-    expect(mocks.close).toHaveBeenCalledOnce();
-  });
+  it.each(["unconfirmed", "busy", "changed"] as const)(
+    "reports a native %s veto without a guest download or a restart",
+    async (problem) => {
+      mocks.invoke.mockRejectedValueOnce(problem);
+      const { installDesktopUpdate } = await import("./desktop-updates");
+      await expect(installDesktopUpdate()).rejects.toThrow(problem === "changed" ? /activity changed/ : /Wait/);
+      expect(mocks.invoke).toHaveBeenCalledOnce();
+      expect(mocks.check).not.toHaveBeenCalled();
+      expect(mocks.fetch).not.toHaveBeenCalled();
+      expect(mocks.download).not.toHaveBeenCalled();
+      expect(mocks.install).not.toHaveBeenCalled();
+    },
+  );
 
-  it.each(["reconnect", "start", "lost reply"] as const)(
+  it.each(["reconnect", "start", "lost reply", "file generation"] as const)(
     "discards the verified download after %s before restarting",
     async (change) => {
       const { installDesktopUpdate, desktopUpdateInstallErrorMessage } = await import("./desktop-updates");
@@ -188,109 +238,75 @@ describe("shared main-window and tray update installation", () => {
           publish("idle");
         }
         if (change === "start") publish("busy");
-        if (change === "lost reply") mocks.fetch.mockRejectedValueOnce(new Error("private diagnostic"));
+        if (change === "lost reply") return Promise.reject("unconfirmed");
+        if (change === "file generation") return Promise.reject("changed");
       });
       const result = await installDesktopUpdate().catch(desktopUpdateInstallErrorMessage);
-      expect(result).toMatch(change === "reconnect" ? /activity changed/ : /^Wait/);
+      expect(result).toMatch(change === "reconnect" || change === "file generation" ? /activity changed/ : /^Wait/);
       expect(mocks.install).not.toHaveBeenCalled();
-      expect(mocks.relaunch).not.toHaveBeenCalled();
-      expect(mocks.close).toHaveBeenCalledOnce();
-      expect(mocks.invoke).toHaveBeenLastCalledWith("finish_desktop_update_install");
+      if (change === "reconnect" || change === "start") {
+        expect(mocks.invoke).toHaveBeenLastCalledWith("confirm_desktop_update_install", {
+          challenge: "after",
+          accepted: false,
+        });
+      }
       publish("idle");
       await installDesktopUpdate();
       expect(mocks.install).toHaveBeenCalledOnce();
     },
   );
 
-  it("rejects a completed capture or service restart between two idle snapshots", async () => {
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    mocks.fetch
-      .mockResolvedValueOnce(Response.json(idle))
-      .mockResolvedValueOnce(Response.json({ ...idle, revision: "b".repeat(64) }));
-    await expect(installDesktopUpdate()).rejects.toThrow(/activity changed/);
-    expect(mocks.install).not.toHaveBeenCalled();
-    expect(mocks.invoke).toHaveBeenLastCalledWith("finish_desktop_update_install");
-    expect(mocks.close).toHaveBeenCalledOnce();
-  });
-
-  it("keeps the local idle-check deadline through the body and never retries the install itself", async () => {
-    vi.useFakeTimers();
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    mocks.download.mockImplementationOnce(async () => {
-      mocks.fetch.mockImplementationOnce(async (_path: string, { signal }: RequestInit) => ({
-        ok: true,
-        json: () =>
-          new Promise((_resolve, reject) => {
-            signal?.addEventListener("abort", () => reject(signal.reason));
-          }),
-      }));
-    });
-    const attempt = expect(installDesktopUpdate()).rejects.toThrow(/reconnect/);
-    await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
-    await vi.advanceTimersByTimeAsync(5_001);
-    await attempt;
-    expect(mocks.install).not.toHaveBeenCalled();
-    expect(mocks.download).toHaveBeenCalledOnce();
-    expect(mocks.close).toHaveBeenCalledOnce();
-  });
-
-  it("requires a fresh idle feed throughout the final REST read", async () => {
+  it("refuses a stale feed before the first byte even if it recovers during the shell check", async () => {
     const { installDesktopUpdate } = await import("./desktop-updates");
     const publish = await connect();
-    mocks.download.mockImplementationOnce(async () => {
-      mocks.fetch.mockImplementationOnce(async () => {
+    const bridge = installBridge();
+    mocks.invoke.mockImplementation(async (command: string, args: Args) => {
+      if (command === "install_desktop_update") {
         publish("busy");
-        return Response.json(idle);
-      });
+        publish("idle");
+      }
+      return bridge(command, args);
     });
-    await expect(installDesktopUpdate()).rejects.toThrow(/recording/);
+    await expect(installDesktopUpdate()).rejects.toThrow(/activity changed/);
+    expect(mocks.invoke).toHaveBeenLastCalledWith("confirm_desktop_update_install", {
+      challenge: "before",
+      accepted: false,
+    });
+    expect(mocks.download).not.toHaveBeenCalled();
     expect(mocks.install).not.toHaveBeenCalled();
-    expect(mocks.close).toHaveBeenCalledOnce();
+  });
+
+  it("checks the feed again before approving the verified package", async () => {
+    const { installDesktopUpdate } = await import("./desktop-updates");
+    const publish = await connect();
+    await expect(
+      installDesktopUpdate(({ percent }) => {
+        if (percent === 100) publish("busy");
+      }),
+    ).rejects.toThrow(/recording/);
+    expect(mocks.install).not.toHaveBeenCalled();
   });
 
   it("does not claim completion for unknown size or a failed verification", async () => {
     const { installDesktopUpdate, desktopUpdateInstallErrorMessage } = await import("./desktop-updates");
     const progress = vi.fn();
     mocks.download.mockImplementationOnce(async (send) => {
-      send({ event: "Started", data: {} });
-      send({ event: "Progress", data: { chunkLength: 10 } });
-      send({ event: "Finished" });
-      throw new Error("signature invalid (private diagnostic)");
+      send({ event: "progress", downloadedBytes: 10, totalBytes: null, percent: null });
+      return Promise.reject("verification");
     });
     const result = await installDesktopUpdate(progress).catch(desktopUpdateInstallErrorMessage);
     expect(result).toMatch(/verify/);
-    expect(result).not.toContain("private");
     expect(progress.mock.calls.map(([event]) => event.percent)).toEqual([undefined, undefined]);
-    expect(mocks.close).toHaveBeenCalledOnce();
     expect(mocks.install).not.toHaveBeenCalled();
   });
 
-  it("keeps a real in-process admission exclusive across independent WebView modules", async () => {
-    let active = false;
-    let nativeInstalling = false;
+  it("keeps a native admission exclusive across independent WebView modules", async () => {
     let rejectDownload!: (reason: Error) => void;
     const downloading = new Promise<void>((_resolve, reject) => {
       rejectDownload = reject;
     });
-    mocks.invoke.mockImplementation(async (command: string) => {
-      if (command === "begin_desktop_update_install") {
-        if (active) return false;
-        active = true;
-        nativeInstalling = true;
-        return true;
-      }
-      if (command === "finish_desktop_update_install") {
-        active = false;
-        nativeInstalling = false;
-      }
-      return undefined;
-    });
-    mocks.tray.mockImplementation(async (status: { installing: boolean }) => {
-      nativeInstalling = status.installing || active;
-    });
-    mocks.download.mockImplementation(async (progress) => {
-      progress({ event: "Started", data: { contentLength: 100 } });
-      progress({ event: "Progress", data: { chunkLength: 50 } });
+    mocks.download.mockImplementation(async (send) => {
+      send({ event: "progress", downloadedBytes: 50, totalBytes: 100, percent: 50 });
       await downloading;
     });
     const mainWindow = await import("./desktop-updates");
@@ -303,20 +319,16 @@ describe("shared main-window and tray update installation", () => {
       mainWindow.installDesktopUpdate(mainProgress),
       trayWindow.installDesktopUpdate(trayProgress),
     ]);
-
-    await vi.waitFor(() => expect(mocks.close).toHaveBeenCalledOnce());
-    expect(mocks.invoke.mock.calls.filter(([command]) => command === "begin_desktop_update_install")).toHaveLength(2);
+    await vi.waitFor(() =>
+      expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "install_desktop_update")).toHaveLength(2),
+    );
     expect(mocks.download).toHaveBeenCalledOnce();
-    expect(active).toBe(true);
-    expect(nativeInstalling).toBe(true);
     expect([mainProgress, trayProgress].filter((progress) => progress.mock.calls.length > 0)).toHaveLength(1);
     const ownerWindow = mainProgress.mock.calls.length > 0 ? mainWindow : trayWindow;
     const observingWindow = ownerWindow === mainWindow ? trayWindow : mainWindow;
     expect(ownerWindow.getCachedDesktopUpdateStatus().phase).toBe("installing");
     expect(ownerWindow.getCachedDesktopUpdateStatus().available).toBe(false);
     expect(observingWindow.getCachedDesktopUpdateStatus().phase).toBe("available");
-    observingWindow.publishDesktopUpdateStatusToTray(observingWindow.getCachedDesktopUpdateStatus());
-    expect(nativeInstalling).toBe(true);
     const persisted = JSON.parse(window.localStorage.getItem("scriber:desktop-update-cache:v2")!);
     expect(persisted).toMatchObject({ phase: "available", version: "0.6.0" });
     expect(persisted.message).not.toMatch(/installing|restarting/i);
@@ -324,70 +336,87 @@ describe("shared main-window and tray update installation", () => {
     rejectDownload(new Error("network disconnected"));
     const settled = await results;
     expect(settled.filter((result) => result.status === "rejected")).toHaveLength(1);
-    expect(mocks.invoke.mock.calls.filter(([command]) => command === "finish_desktop_update_install")).toHaveLength(1);
-    expect(active).toBe(false);
-    expect(nativeInstalling).toBe(false);
     expect(ownerWindow.getCachedDesktopUpdateStatus().phase).toBe("available");
-    expect(mocks.relaunch).not.toHaveBeenCalled();
-    expect(mocks.close).toHaveBeenCalledTimes(2);
+    expect(mocks.install).not.toHaveBeenCalled();
   });
 
-  it("admits one native installation before downloading and reports progress", async () => {
-    const order: string[] = [];
-    mocks.invoke.mockImplementation(async (command: string) => {
-      order.push(command);
-      return true;
+  it("allows only two activity replies without package, URL or process access", async () => {
+    mocks.download.mockImplementationOnce(async (send) => {
+      send({ event: "progress", downloadedBytes: 100, totalBytes: 100, percent: 99 });
     });
-    mocks.download.mockImplementation(async (progress) => {
-      order.push("download");
-      progress({ event: "Started", data: { contentLength: 100 } });
-      progress({ event: "Progress", data: { chunkLength: 100 } });
-      progress({ event: "Finished" });
-    });
-    mocks.install.mockImplementation(async () => {
-      order.push("install");
-    });
-    const { installDesktopUpdate } = await import("./desktop-updates");
+    const { installDesktopUpdate, getCachedDesktopUpdateStatus } = await import("./desktop-updates");
     const progress = vi.fn();
     await installDesktopUpdate(progress);
-    expect(order).toEqual(["begin_desktop_update_install", "download", "install", "finish_desktop_update_install"]);
-    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual([readinessPath, readinessPath]);
+    expect(mocks.invoke.mock.calls).toEqual([
+      ["install_desktop_update", { onEvent: expect.anything() }],
+      ["confirm_desktop_update_install", { challenge: "before", accepted: true }],
+      ["confirm_desktop_update_install", { challenge: "after", accepted: true }],
+    ]);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(mocks.check).not.toHaveBeenCalled();
     expect(progress.mock.calls.map(([event]) => event.percent)).toEqual([0, 99, 100]);
-    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ percent: 100 }));
-    expect(mocks.relaunch).toHaveBeenCalledOnce();
-    expect(mocks.close).toHaveBeenCalledOnce();
-    expect(mocks.tray).toHaveBeenCalledWith(expect.objectContaining({ installing: true }));
-    const { getCachedDesktopUpdateStatus } = await import("./desktop-updates");
+    expect(mocks.install).toHaveBeenCalledOnce();
+    expect(mocks.tray).not.toHaveBeenCalled();
     expect(getCachedDesktopUpdateStatus().phase).toBe("available");
     expect(JSON.parse(window.localStorage.getItem("scriber:desktop-update-cache:v2")!).phase).toBe("available");
   });
 
-  it("coalesces repeated clicks inside the same WebView", async () => {
-    const { installDesktopUpdate } = await import("./desktop-updates");
+  it("coalesces repeated clicks and never retries a failed launch without a new click", async () => {
+    const { installDesktopUpdate, getCachedDesktopUpdateStatus } = await import("./desktop-updates");
+    mocks.install.mockRejectedValueOnce("failed");
     const first = installDesktopUpdate();
     const second = installDesktopUpdate();
     expect(second).toBe(first);
-    await first;
+    await expect(first).rejects.toBe("failed");
     expect(mocks.download).toHaveBeenCalledOnce();
-  });
-
-  it("preserves the original failure when cleanup also fails", async () => {
-    mocks.download.mockRejectedValueOnce(new Error("download failed"));
-    mocks.invoke.mockImplementation(async (command: string) => {
-      if (command === "finish_desktop_update_install") throw new Error("closing shell");
-      return true;
+    expect(mocks.install).toHaveBeenCalledOnce();
+    expect(getCachedDesktopUpdateStatus()).toMatchObject({
+      available: true,
+      phase: "available",
+      message: "Update installation failed.",
     });
-    mocks.close.mockRejectedValueOnce(new Error("closing update"));
-    const { installDesktopUpdate } = await import("./desktop-updates");
-    await expect(installDesktopUpdate()).rejects.toThrow("download failed");
-    expect(mocks.close).toHaveBeenCalledOnce();
+    await installDesktopUpdate();
+    expect(mocks.install).toHaveBeenCalledTimes(2);
   });
 
-  it("closes the update resource if native admission cannot be obtained", async () => {
-    mocks.invoke.mockRejectedValueOnce(new Error("shell unavailable"));
+  it("ignores delayed activity requests after the native attempt has ended", async () => {
+    let channel!: Args["onEvent"];
+    mocks.invoke.mockImplementationOnce(async (_command: string, args: Args) => {
+      channel = args.onEvent;
+      return Promise.reject("unconfirmed");
+    });
     const { installDesktopUpdate } = await import("./desktop-updates");
-    await expect(installDesktopUpdate()).rejects.toThrow("shell unavailable");
+    await expect(installDesktopUpdate()).rejects.toThrow(/reconnect/);
+    channel.onmessage(download);
+    channel.onmessage(verified);
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+    expect(mocks.install).not.toHaveBeenCalled();
+  });
+
+  it("fails closed on an older shell without falling back to guest download or install", async () => {
+    mocks.invoke.mockRejectedValueOnce("Command install_desktop_update not found");
+    const { installDesktopUpdate, desktopUpdateInstallErrorMessage } = await import("./desktop-updates");
+    await expect(installDesktopUpdate().catch(desktopUpdateInstallErrorMessage)).resolves.toBe(
+      "Update installation failed.",
+    );
+    expect(mocks.invoke).toHaveBeenCalledOnce();
+    expect(mocks.check).not.toHaveBeenCalled();
+    expect(mocks.install).not.toHaveBeenCalled();
+  });
+
+  it("does not accept an installation response without both activity confirmations", async () => {
+    mocks.invoke.mockResolvedValueOnce("installed");
+    const { installDesktopUpdate } = await import("./desktop-updates");
+    await expect(installDesktopUpdate()).rejects.toThrow(/reconnect/);
+    expect(mocks.tray).not.toHaveBeenCalled();
+    expect(mocks.install).not.toHaveBeenCalled();
+  });
+
+  it("marks the running version current without creating a guest resource", async () => {
+    mocks.invoke.mockResolvedValueOnce("current");
+    const { installDesktopUpdate } = await import("./desktop-updates");
+    await expect(installDesktopUpdate()).resolves.toMatchObject({ phase: "current", available: false });
+    expect(mocks.check).not.toHaveBeenCalled();
     expect(mocks.download).not.toHaveBeenCalled();
-    expect(mocks.close).toHaveBeenCalledOnce();
   });
 });

@@ -76,3 +76,38 @@ async def test_api_rejects_invalid_opt_in_before_any_mutation(monkeypatch, inval
         await controller.update_settings({"remoteDesktopHotkeys": invalid, "hotkey": "ctrl+a"})
     assert Config.REMOTE_DESKTOP_HOTKEYS is False
     assert Config.HOTKEY == "ctrl+space"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["hotkey", "meetingHotkey", "postProcessingHotkey"])
+@pytest.mark.parametrize(
+    "invalid", ["Ctrl + +", "Ctrl + Shift + !", "Ctrl + SS", "Ctrl+ß", "Ctrl", "Alt+K+L", "F25", "Ctrl+NumpadEqual"]
+)
+async def test_invalid_shortcut_rejected_before_applying_any_setting(monkeypatch, field, invalid):
+    controller = ScriberWebController.__new__(ScriberWebController)
+    controller._settings_update_lock = asyncio.Lock()
+    mutations = Mock(side_effect=AssertionError("partial shortcut write"))
+    for setter in ("set_hotkey", "set_meeting_hotkey", "set_post_processing_hotkey"):
+        monkeypatch.setattr(Config, setter, mutations)
+    with pytest.raises(ValueError, match="shortcut"):
+        await controller.update_settings({"hotkey": "Ctrl + K", field: invalid})
+    mutations.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("display", "stored"),
+    [
+        ("Ctrl + NumpadAdd", "ctrl+numpadadd"),
+        ("Ctrl + Shift + 1", "ctrl+shift+1"),
+        ("Meta + Space", "windows+space"),
+        ("Control + Alt + K", "ctrl+alt+k"),
+        ("F24", "f24"),
+        ("Ctrl + =", "ctrl+="),
+        ("Ctrl + Left", "ctrl+left"),
+        ("Ctrl + KeyZ", "ctrl+keyz"),
+        ("Control + Digit1", "ctrl+digit1"),
+    ],
+)
+def test_shortcuts_keep_their_key_when_normalized(display, stored):
+    assert web_api._normalize_hotkey_for_backend(display) == stored
+    assert web_api._normalize_hotkey_for_backend(web_api._hotkey_to_display(stored)) == stored

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { isTauriRuntime } from "@/lib/backend";
+import type { FileImportNotice } from "@/lib/file-upload-store";
 
 type Theme = "dark" | "light" | "system";
 type ResolvedTheme = "dark" | "light";
@@ -129,7 +130,11 @@ async function initializeDesktopWindowFrame() {
   if (!isTauriRuntime()) return;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke("initialize_desktop_window_frame");
+    const notice = await invoke<FileImportNotice | null>("initialize_desktop_window_frame");
+    if (notice) {
+      const { notifyClosedFileImports } = await import("./file-import-feedback");
+      notifyClosedFileImports(notice);
+    }
   } catch (error) {
     console.debug("Desktop window frame initialization failed.", error);
   }

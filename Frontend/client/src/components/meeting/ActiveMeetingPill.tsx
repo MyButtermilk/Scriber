@@ -6,6 +6,8 @@ import { Button } from "@/components/ui/button";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useI18n } from "@/i18n";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingSession } from "./useMeetingSession";
 import { useMeetingControl } from "./useMeetingControl";
 import { useMeetingVisibility } from "./useMeetingVisibility";
 import { applyMeetingStateEvent, isMeetingContentEvent } from "./meeting-helpers";
@@ -25,6 +27,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   const { t } = useI18n();
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
+  const session = useMeetingSession();
   const [now, setNow] = useState(() => Date.now());
   const lastFrameAtRef = useRef({ microphone: 0, system: 0 });
   const previousMeetingIdRef = useRef<string | null>(null);
@@ -33,7 +36,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
   const wsWasConnectedRef = useRef(false);
   const [liveIssue, setLiveIssue] = useState<"" | "reconnecting" | "degraded">("");
   const meetingsQuery = useQuery(activeMeetingQuery(queryClient));
-  const meeting = meetingsQuery.data?.activeMeeting;
+  const meeting = session.blocked ? undefined : meetingsQuery.data?.activeMeeting;
   const handledInline = !!meeting && meeting.id === inlineMeeting;
   const ticking = useMeetingVisibility(!handledInline && meeting?.state === "recording");
 
@@ -69,6 +72,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
 
   const handleMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
+      if (session.blocked || session !== getBackendSession()) return;
       if (message.type === "meeting_state") {
         applyMeetingStateEvent(queryClient, message);
         return;
@@ -88,7 +92,7 @@ export function ActiveMeetingPill({ inlineMeeting }: { inlineMeeting: string }) 
         setLiveIssue(message.status === "recovered" ? "" : message.status);
       }
     },
-    [inlineMeeting, meeting, queryClient, ticking],
+    [inlineMeeting, meeting, queryClient, session, ticking],
   );
   const { isConnected } = useSharedWebSocket(handleMessage, "meeting_audio_presence");
 

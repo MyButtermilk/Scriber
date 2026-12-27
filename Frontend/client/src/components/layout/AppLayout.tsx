@@ -30,7 +30,7 @@ import {
   type ComponentProps,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { pageAccent } from "@/lib/route-titles";
+import { pageAccent, workspacePath } from "@/lib/route-titles";
 import { PageAccentContext } from "@/contexts/PageAccentContext";
 import { ReaderOriginContext } from "@/contexts/ReaderOriginContext";
 import { loadedCommandPalette, preloadCommandPalette, preloadRouteChunk } from "@/lib/route-preload";
@@ -150,7 +150,7 @@ const Navigation = memo(function Navigation({
   const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   function item({ href, icon: Icon, label }: NavigationItem, className?: string) {
-    const active = currentPath === href || currentPath.startsWith(`${href}/`);
+    const active = currentPath === href || (href === "/meetings" && /^\/meetings\/[^/]+$/.test(currentPath));
     const preload = onPreload && (() => onPreload(href));
     return (
       <li className={className}>
@@ -242,7 +242,7 @@ const Navigation = memo(function Navigation({
 
 export function AppLayout({ children, path }: AppLayoutProps) {
   const [location] = useLocation();
-  const currentKey = path || location;
+  const currentKey = workspacePath(path || location);
   // Only the narrow reader uses document scrolling. All histories stay bounded.
   return (
     <AppWindowFrame documentScroll={currentKey.startsWith("/transcript/")}>
@@ -259,7 +259,8 @@ export function AppLayout({ children, path }: AppLayoutProps) {
  * request data, open the socket or mount a page.
  */
 export function StartingWorkspace() {
-  const [path] = useLocation();
+  const [location] = useLocation();
+  const path = workspacePath(location);
   const { collapsed, toggle } = useSidebar();
   return (
     <div className="flex min-h-0 flex-1">

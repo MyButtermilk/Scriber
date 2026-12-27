@@ -1695,7 +1695,10 @@ async def test_favorite_restore_reconciles_inflight_prewarm_route_before_hotkey(
     ctl = ScriberWebController.__new__(ScriberWebController)
     ctl._is_listening = False
     ctl._is_stopping = False
+    ctl._shutting_down = False
+    ctl._live_mic_start_generation = 0
     ctl._live_mic_start_in_progress_generation = None
+    ctl._pending_live_mic_native_cleanup = None
     ctl._meeting_store = types.SimpleNamespace(active=lambda: None)
     ctl._mic_prewarm = _FakeMicPrewarmManager()
     ctl._start_mic_watchdog = MagicMock()
@@ -1729,7 +1732,10 @@ async def test_route_restart_cancellation_waits_for_native_worker(monkeypatch):
     ctl = ScriberWebController.__new__(ScriberWebController)
     ctl._is_listening = False
     ctl._is_stopping = False
+    ctl._shutting_down = False
+    ctl._live_mic_start_generation = 0
     ctl._live_mic_start_in_progress_generation = None
+    ctl._pending_live_mic_native_cleanup = None
     ctl._meeting_store = types.SimpleNamespace(active=lambda: None)
     ctl._mic_prewarm = types.SimpleNamespace(restart_for_route_change=restart)
     ctl._start_mic_watchdog = MagicMock()
@@ -3368,6 +3374,43 @@ async def test_live_mic_persists_only_final_transcript_frames():
 
     await asyncio.sleep(0)
     ctl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_mic_snapshot_and_finals_share_a_per_record_sequence_without_resending_text():
+    ctl = ScriberWebController(asyncio.get_running_loop())
+    record = _make_record("preview")
+    ctl._session_id = record.id
+    ctl._current = record
+
+    try:
+        with patch.object(ctl, "_queue_transcript_broadcast") as queue:
+            assert ctl.get_state()["current"]["finalSequence"] == 0
+            ctl._on_transcription("First", True, session_id=record.id)
+            ctl._on_transcription("First", True, session_id=record.id)
+            ctl._on_transcription("Maybe", False, session_id=record.id)
+            ctl._on_transcription("Second", True, session_id=record.id)
+            snapshot = ctl.get_state()["current"]
+            assert snapshot["content"] == "First\n\nSecond"
+            assert snapshot["finalSequence"] == 2
+            assert "finalSequence" not in record.to_public(include_content=True)
+
+            ctl._current = _make_record("next")
+            ctl._session_id = "next"
+            ctl._on_transcription("New", True, session_id="next")
+            assert ctl.get_state()["current"]["finalSequence"] == 1
+            await asyncio.sleep(0)
+            payloads = [call.args[0] for call in queue.call_args_list]
+            assert [(event["text"], event.get("finalSequence")) for event in payloads] == [
+                ("First", 1),
+                ("", None),
+                ("Maybe", None),
+                ("Second", 2),
+                ("New", 1),
+            ]
+            assert all("content" not in event for event in payloads)
+    finally:
+        ctl.shutdown()
 
 
 @pytest.mark.asyncio

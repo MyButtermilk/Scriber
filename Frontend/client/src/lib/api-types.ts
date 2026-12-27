@@ -698,6 +698,7 @@ export interface BackendStateResponse {
   current?: {
     id?: string | number;
     content?: string;
+    finalSequence?: number;
     [key: string]: unknown;
   } | null;
   sessionId?: string | null;
@@ -974,7 +975,9 @@ export interface TrayTranscriptItem {
   contentUnavailable?: boolean;
 }
 
-export type FileTranscribeResponse = TranscriptHistoryItem;
+/** Only the submission reply can report an unresolved queue write. Never replay it automatically. */
+export type MediaSubmissionResponse = TranscriptHistoryItem & { admissionPending?: boolean };
+export type FileTranscribeResponse = MediaSubmissionResponse;
 
 export interface TranscriptDeleteResponse {
   success: boolean;

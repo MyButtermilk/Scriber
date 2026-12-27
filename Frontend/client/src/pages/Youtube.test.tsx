@@ -580,17 +580,19 @@ describe("YouTube page", () => {
   });
 
   it.each([null, { id: "video", type: "youtube", status: "processing", resumeAvailable: false }])(
-    "never queues a new video on stale or incomplete recovery data (%#)", async (payload) => {
-    history.push(video({ status: "failed", sourceUrl: hit.url }));
-    request.mockResolvedValueOnce(Response.json(payload));
-    mount();
-    fireEvent.click(screen.getByRole("button", { name: "Retry transcription for A video" }));
-    await screen.findByText("Saved progress unavailable");
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][1].method).not.toBe("POST");
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(navigate).not.toHaveBeenCalled();
-  });
+    "never queues a new video on stale or incomplete recovery data (%#)",
+    async (payload) => {
+      history.push(video({ status: "failed", sourceUrl: hit.url }));
+      request.mockResolvedValueOnce(Response.json(payload));
+      mount();
+      fireEvent.click(screen.getByRole("button", { name: "Retry transcription for A video" }));
+      await screen.findByText("Saved progress unavailable");
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(request.mock.calls[0][1].method).not.toBe("POST");
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      expect(navigate).not.toHaveBeenCalled();
+    },
+  );
 
   it("warns before a second charge after an ambiguous provider 500, even in a fresh window", async () => {
     history.push(
@@ -625,8 +627,12 @@ describe("YouTube page", () => {
     expect(request.mock.calls[0][1].method).not.toBe("POST");
   });
 
-  it.each([{ id: "../settings?secret" }, { id: createdId, error: "secret" }, { id: createdId, status: "failed" }])(
-    "keeps an implausible start acknowledgement out of history and navigation (%#)", async (payload) => {
+  it.each([
+    { id: "../settings?secret" },
+    { id: createdId, error: "secret" },
+    { id: createdId, status: "failed" },
+    { id: createdId, status: "processing", admissionPending: true },
+  ])("keeps an implausible start acknowledgement out of history and navigation (%#)", async (payload) => {
     const client = new QueryClient();
     history.push(video({ status: "stopped", sourceUrl: hit.url }));
     request.mockResolvedValueOnce(

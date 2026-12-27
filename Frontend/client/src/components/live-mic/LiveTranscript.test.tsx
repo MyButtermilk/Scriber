@@ -195,6 +195,24 @@ it("shows the configured Cohere model only for local speech recognition without 
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("links a rejected Speechmatics start to the spoken language without changing settings", async () => {
+  const fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+  const help = dictationHelp({ provider: "speechmatics", code: "speechmatics_language_required" });
+  render(
+    <LocaleProvider>
+      <DictationNotice help={help} partial={false} />
+    </LocaleProvider>,
+  );
+  expect(await screen.findByRole("link", { name: "Transkriptionssprache" })).toHaveAttribute(
+    "href",
+    "/settings#setting-language",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(/Speechmatics.*automatische Spracherkennung.*Speechmatics Batch/);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it("links a missing Cohere installation to the local model selector without downloading", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);

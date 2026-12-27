@@ -42,6 +42,7 @@ class TranscriptView:
     duration: str
     summary_status: str = "idle"
     summary_running: bool = False
+    summary_updated_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ class TranscriptsControllerPort(Protocol):
 
     async def transcript_for_tray_copy(self, transcript_id: str) -> dict[str, Any] | None: ...
 
-    async def transcript_view(self, transcript_id: str) -> TranscriptView | None: ...
+    async def transcript_view(self, transcript_id: str, *, durable: bool = False) -> TranscriptView | None: ...
 
     def has_transcript_record(self, transcript_id: str) -> bool: ...
 
@@ -115,7 +116,9 @@ class TranscriptsControllerPort(Protocol):
 
     async def cancel_transcript(self, transcript_id: str) -> bool: ...
 
-    async def summarize_transcript(self, transcript_id: str) -> SummaryOutcome: ...
+    async def summarize_transcript(
+        self, transcript_id: str, *, expected_summary: tuple[str, str] | None = None
+    ) -> SummaryOutcome: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,8 +281,6 @@ async def delete_transcript(request: web.Request) -> web.Response:
         return web.json_response({"message": "Missing transcript ID"}, status=400)
 
     delete_status, found = await _controller(request).delete_transcript_record(transcript_id)
-    if delete_status == "not_found" or found is None:
-        return web.json_response({"message": "Transcript not found"}, status=404)
     if delete_status == "busy":
         return web.json_response(
             {"message": "Transcript is still stopping; try deleting it again."},
@@ -290,7 +291,9 @@ async def delete_transcript(request: web.Request) -> web.Response:
             {"message": "Failed to delete transcript from storage"},
             status=500,
         )
-    logger.info(f"Deleted transcript: {found.title} ({transcript_id})")
+    if delete_status == "not_found" or found is None:
+        return web.json_response({"message": "Transcript not found"}, status=404)
+    logger.info("Deleted transcript {}", transcript_id)
     return web.json_response({"success": True, "id": transcript_id})
 
 

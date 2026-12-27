@@ -14,11 +14,11 @@ use super::{
     recent_transcript_ids_from_value, request_backend_json_with_body, request_backend_shutdown,
     resolve_session_token, shell_ipc, shell_ipc_env_pairs, shortcut_id_for_hotkey,
     should_attach_benchmark_hotkey_marker, should_hide_window_instead_of_closing,
-    should_refresh_hotkey_after_backend_ready, should_show_initializing_overlay_for_hotkey,
-    should_show_tray_panel_for_click, should_wait_for_hotkey_backend, split_http_response,
-    tray_icon_image, tray_icon_kind, tray_icon_size_for_scale_factor, tray_tooltip,
-    wait_for_child_exit, youtube_deep_link_request_from_args, youtube_import_navigation_path,
-    BackendAccess, BackendCommandSpec, BackendManager, BackendStatus, BackendStatusChangeTracker,
+    should_show_initializing_overlay_for_hotkey, should_show_tray_panel_for_click,
+    should_wait_for_hotkey_backend, split_http_response, tray_icon_image, tray_icon_kind,
+    tray_icon_size_for_scale_factor, tray_tooltip, wait_for_child_exit,
+    youtube_deep_link_request_from_args, youtube_import_navigation_path, BackendAccess,
+    BackendCommandSpec, BackendManager, BackendStatus, BackendStatusChangeTracker,
     DesktopHotkeyState, NativeDeviceObserveOnlyLogState, PooledResponseError, ShellMenuSmokeAction,
     TrayIconKind, TrayState, TrayStatus, TrayStatusInner, UiLocale, YoutubeDeepLinkRequest,
     AUTOSTART_DEFAULT_ENV, BACKEND_START_TIMEOUT, BACKEND_START_TIMEOUT_ENV, DEFAULT_HOST,
@@ -851,24 +851,13 @@ fn managed_backend_start_timeout_waits_for_grace_period() {
 
 #[test]
 fn hotkey_registration_retries_once_after_backend_ready() {
-    assert!(!should_refresh_hotkey_after_backend_ready(false, false));
-    assert!(!should_refresh_hotkey_after_backend_ready(true, true));
-    assert!(should_refresh_hotkey_after_backend_ready(true, false));
-
-    let after_transient_error = super::hotkey_refresh_completed_after_attempt(false, false);
-    assert!(!after_transient_error);
-    assert!(should_refresh_hotkey_after_backend_ready(
-        true,
-        after_transient_error
-    ));
-
-    let after_success =
-        super::hotkey_refresh_completed_after_attempt(after_transient_error, true);
-    assert!(after_success);
-    assert!(!should_refresh_hotkey_after_backend_ready(
-        true,
-        after_success
-    ));
+    let manager = BackendManager::with_terminator(None, std::sync::Arc::new(|_| {}));
+    let session = super::lock_unpoisoned(&manager.state).session();
+    assert!(manager.hotkey_refresh_pending());
+    assert!(manager.finish_hotkey_refresh(session, false));
+    assert!(manager.hotkey_refresh_pending());
+    assert!(manager.finish_hotkey_refresh(session, true));
+    assert!(!manager.hotkey_refresh_pending());
 }
 
 #[test]
@@ -1264,6 +1253,24 @@ fn env_flag_enabled_accepts_common_negative_values() {
 fn normalize_global_shortcut_matches_tauri_syntax() {
     assert_eq!(normalize_global_shortcut("Ctrl + Alt + S"), "ctrl+alt+s");
     assert_eq!(normalize_global_shortcut("ctrl+shift+s"), "ctrl+shift+s");
+    for alias in ["Meta", "Windows", "Win", "Super"] {
+        let binding = normalize_global_shortcut(&format!("{alias} + Space"));
+        let id = shortcut_id_for_hotkey(&binding);
+        assert!(id.is_some());
+        assert_eq!(id, shortcut_id_for_hotkey("Super+Space"));
+    }
+    for valid in ["Ctrl + NumpadAdd", "Ctrl + Shift + 1", "Ctrl + Equal"] {
+        assert!(shortcut_id_for_hotkey(&normalize_global_shortcut(valid)).is_some());
+    }
+    for invalid in [
+        "Ctrl + +",
+        "Ctrl + Shift + !",
+        "Ctrl + SS",
+        "Ctrl++K",
+        "Ctrl + NumpadEqual",
+    ] {
+        assert!(shortcut_id_for_hotkey(&normalize_global_shortcut(invalid)).is_none());
+    }
 }
 
 #[test]
@@ -2100,7 +2107,9 @@ fn backend_shutdown_request_uses_authenticated_runtime_endpoint() {
         benchmark_activation_enabled: false,
     };
 
-    request_backend_shutdown(&access).expect("shutdown request succeeds");
+    let ack =
+        request_backend_shutdown(&access, || true, |_| true).expect("shutdown request succeeds");
+    assert_eq!(ack, super::ShutdownAck::Confirmed);
     let request = server.join().expect("shutdown test server joins");
 
     assert!(request.starts_with("POST /api/runtime/shutdown HTTP/1.1\r\n"));
@@ -2124,7 +2133,7 @@ fn read_http_request_head(stream: &mut std::net::TcpStream) -> Option<String> {
 }
 
 #[test]
-fn backend_json_requests_reuse_keep_alive_loopback_socket() {
+fn backend_json_reads_reuse_keep_alive_loopback_socket() {
     let listener = TcpListener::bind((DEFAULT_HOST, 0)).expect("bind keep-alive test server");
     let port = listener.local_addr().expect("server addr").port();
     let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2132,6 +2141,9 @@ fn backend_json_requests_reuse_keep_alive_loopback_socket() {
 
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept first connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         accepts_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut seen = Vec::new();
         for seq in 1..=2 {
@@ -2155,9 +2167,9 @@ fn backend_json_requests_reuse_keep_alive_loopback_socket() {
         benchmark_activation_enabled: false,
     };
 
-    let first = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+    let first = request_backend_json_with_body(&access, "GET", "/api/settings", None)
         .expect("first pooled request succeeds");
-    let second = request_backend_json_with_body(&access, "POST", "/api/live-mic/stop", None)
+    let second = request_backend_json_with_body(&access, "GET", "/api/transcripts/recent", None)
         .expect("second pooled request succeeds");
     clear_pooled_backend_streams(port);
 
@@ -2165,12 +2177,14 @@ fn backend_json_requests_reuse_keep_alive_loopback_socket() {
     assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(first["seq"], 1);
     assert_eq!(second["seq"], 2);
+    assert!(seen[0].starts_with("GET /api/settings HTTP/1.1\r\n"));
+    assert!(seen[1].starts_with("GET /api/transcripts/recent HTTP/1.1\r\n"));
     assert!(seen[0].contains("Connection: keep-alive\r\n"));
     assert!(seen[1].contains("Connection: keep-alive\r\n"));
 }
 
 #[test]
-fn backend_json_request_retries_once_on_stale_idle_eof() {
+fn backend_json_read_retries_once_on_stale_idle_eof() {
     let listener = TcpListener::bind((DEFAULT_HOST, 0)).expect("bind stale retry server");
     let port = listener.local_addr().expect("server addr").port();
     let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2208,7 +2222,7 @@ fn backend_json_request_retries_once_on_stale_idle_eof() {
         benchmark_activation_enabled: false,
     };
 
-    let first = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+    let first = request_backend_json_with_body(&access, "GET", "/api/settings", None)
         .expect("initial request succeeds");
     assert_eq!(first["ok"], true);
 
@@ -2216,14 +2230,131 @@ fn backend_json_request_retries_once_on_stale_idle_eof() {
         .recv_timeout(Duration::from_secs(2))
         .expect("server closed idle socket");
 
-    let second = request_backend_json_with_body(&access, "POST", "/api/live-mic/toggle", None)
+    let second = request_backend_json_with_body(&access, "GET", "/api/settings", None)
         .expect("stale idle socket retries once on fresh connection");
     clear_pooled_backend_streams(port);
 
     let retried_request = server.join().expect("stale retry server joins");
     assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(second["retried"], true);
-    assert!(retried_request.starts_with("POST /api/live-mic/toggle HTTP/1.1\r\n"));
+    assert!(retried_request.starts_with("GET /api/settings HTTP/1.1\r\n"));
+}
+
+#[test]
+fn backend_json_lost_toggle_ack_never_replays_or_displaces_a_live_read_socket() {
+    // Both the warmed socket and any new connections follow the same rule:
+    // answer reads, but accept a complete toggle and lose its acknowledgement.
+    // Replaying a pooled command would put a POST on each of two sockets.
+    fn serve(stream: &mut std::net::TcpStream) -> String {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let request = read_http_request_head(stream).expect("complete loopback request");
+        assert!(request.contains("Content-Length: 0\r\n"));
+        if request.starts_with("GET ") {
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+                )
+                .unwrap();
+        } else {
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        request
+    }
+
+    for path in [
+        "/api/live-mic/toggle",
+        "/api/live-mic/toggle-post-processing",
+        "/api/live-mic/start",
+        "/api/live-mic/stop-request",
+    ] {
+        let listener = TcpListener::bind((DEFAULT_HOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let access = BackendAccess {
+            base_url: format!("http://{DEFAULT_HOST}:{port}"),
+            session_token: "loopback-test".into(),
+            benchmark_activation_enabled: false,
+        };
+        let warm = listener.try_clone().unwrap();
+        let first_socket = thread::spawn(move || {
+            let (mut stream, _) = warm.accept().unwrap();
+            assert!(serve(&mut stream).starts_with("GET /api/settings "));
+            serve(&mut stream)
+        });
+        super::request_backend_json(&access, "GET", "/api/settings").unwrap();
+
+        listener.set_nonblocking(true).unwrap();
+        let client = thread::spawn(move || {
+            let result = super::post_backend_path_with_body(&access, path, None);
+            let next = super::request_backend_json(&access, "GET", "/api/transcripts/recent");
+            clear_pooled_backend_streams(port);
+            (result, next)
+        });
+        let mut fresh = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_finished() {
+            assert!(Instant::now() < deadline, "client stalled on {path}");
+            match listener.accept() {
+                Ok((mut stream, _)) => fresh.push(serve(&mut stream)),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => panic!("loopback accept failed: {err}"),
+            }
+        }
+        let (result, next) = client.join().unwrap();
+        let second_on_first = first_socket.join().unwrap();
+        let posts = fresh
+            .iter()
+            .chain([&second_on_first])
+            .filter(|request| request.starts_with("POST "))
+            .count();
+        assert_eq!(posts, 1, "repeated an accepted {path}");
+        assert_eq!(
+            result.unwrap_err(),
+            "backend closed connection before response"
+        );
+        assert_eq!(next.unwrap()["ok"], true);
+        assert!(second_on_first.starts_with("GET /api/transcripts/recent "));
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+        assert!(fresh[0].contains("Connection: close\r\n"));
+    }
+}
+
+#[test]
+fn backend_json_commands_do_not_seed_the_read_pool_even_if_the_peer_offers_keep_alive() {
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let access = BackendAccess {
+        base_url: format!("http://{DEFAULT_HOST}:{port}"),
+        session_token: "loopback-test".into(),
+        benchmark_activation_enabled: false,
+    };
+    let path = "/api/microphones/refresh";
+    let body = serde_json::json!({"source":"tauri","flow":"capture"});
+    let expected =
+        build_backend_http_request("POST", path, port, &access.session_token, &body.to_string());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = vec![0; expected.len()];
+        stream.read_exact(&mut request).unwrap();
+        assert_eq!(request, expected.as_bytes());
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\n{\"ok\":true}",
+            )
+            .unwrap();
+    });
+    let result = super::post_backend_path_with_body(&access, path, Some(&body));
+    server.join().unwrap();
+    assert_eq!(result.unwrap()["ok"], true);
+    assert!(super::take_pooled_backend_stream(port).is_none());
 }
 
 #[test]

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { settingsTranslations } from "@/i18n/translations/de/settings";
+import { workspaceGermanTranslations } from "@/i18n/translations/de/de-startup";
 import {
   GEMINI_ASYNC_TRANSCRIPTION_OPTION,
   GEMINI_CREDENTIAL_REQUIREMENT,
@@ -41,11 +41,11 @@ test("shows the dedicated async model in Meeting settings and localizes Gemini g
     detail: "Creates the final transcript with speaker names and word-level timing after the meeting.",
   });
   assert.equal(
-    settingsTranslations[GEMINI_REALTIME_TRANSCRIPTION_OPTION.routeNote],
+    workspaceGermanTranslations[GEMINI_REALTIME_TRANSCRIPTION_OPTION.routeNote],
     "Zwischen- und Endergebnisse · intelligente Transkription",
   );
   assert.equal(
-    settingsTranslations[GEMINI_ASYNC_TRANSCRIPTION_OPTION.routeNote],
+    workspaceGermanTranslations[GEMINI_ASYNC_TRANSCRIPTION_OPTION.routeNote],
     "Sprechertrennung und Wortzeitstempel · finaler Text",
   );
 });

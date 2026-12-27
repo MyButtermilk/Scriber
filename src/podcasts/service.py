@@ -19,6 +19,7 @@ from loguru import logger
 
 from src.core.logging_setup import emit_event
 from src.core.ws_contracts import podcast_episode_ready_event, podcast_episodes_discovered_event
+from src.podcasts import LINKED_TRANSCRIPT_UNAVAILABLE
 from src.podcasts.feeds import (
     ARTWORK_TYPES,
     MAX_ARTWORK_BYTES,
@@ -32,8 +33,9 @@ from src.podcasts.feeds import (
 from src.podcasts.processor import PodcastProcessor
 from src.podcasts.rules import PodcastRules
 from src.podcasts.store import PodcastStore, subscription_identifier
-from src.runtime.cancellation import to_thread_cancellation_barrier
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.task_supervisor import AsyncTaskSupervisor
+from src.runtime.update_admission import UpdateAdmission
 
 REFRESH_SECONDS = 30 * 60
 # Do not trust a publisher's "unchanged" for longer than this.
@@ -58,14 +60,20 @@ class PodcastService:
         startup_delay: float = 15,
         refresh_seconds: float = REFRESH_SECONDS,
         notify: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        update_admission: UpdateAdmission | None = None,
     ) -> None:
         self._root = root
+        self._update_admission = update_admission or UpdateAdmission()
         self._notify = notify
         self._audio = root / "audio"
         self._artwork = root / "artwork"
         self._artwork_locks: dict[str, asyncio.Lock] = {}
         self._artwork_failures: dict[str, float] = {}
-        self._store = PodcastStore(root / "subscriptions.db", keep_writer_open=True)
+        self._store = PodcastStore(
+            root / "subscriptions.db",
+            keep_writer_open=True,
+            history_path=processor.history_path if processor is not None else None,
+        )
         self._processor = processor
         self._http = transport or PodcastHttp()
         self._supervisor = AsyncTaskSupervisor(owner="podcasts")
@@ -83,10 +91,10 @@ class PodcastService:
         self._feed_versions: dict[str, tuple[FeedVersion, float]] = {}
         self._startup_delay = startup_delay
         self._refresh_seconds = refresh_seconds
-        self._active_episodes: set[str] = set()
+        self._active_episodes: dict[str, dict[str, Any]] = {}
         # A recovered queue entry alone cannot authorize another paid summary.
         # Consume this explicit retry once and only for the same transcript.
-        self._summary_retries: dict[str, tuple[str, str]] = {}
+        self._summary_retries: dict[str, tuple[str, str, tuple[str, str]]] = {}
         self._started = False
 
     async def _ensure_ready(self) -> None:
@@ -150,8 +158,8 @@ class PodcastService:
             # subscription came from a recent search result.
             feed = replace(feed, artwork_url=self._http.search_artwork(subscription_identifier(feed_url)))
         async with self._subscription_lock:
-            identifier = await to_thread_cancellation_barrier(
-                self._store.add, feed_url, feed, auto_process=auto_process
+            identifier, pending_cancel = await await_with_delayed_cancellation(
+                asyncio.to_thread(self._store.add, feed_url, feed, auto_process=auto_process)
             )
         self._wake.set()
         self._event(
@@ -160,6 +168,8 @@ class PodcastService:
             subscription_id=identifier,
             meta={"episodeCount": len(feed.episodes), "automatic": auto_process},
         )
+        if pending_cancel is not None:
+            raise pending_cancel
         return identifier
 
     async def set_subscription(self, identifier: str, *, auto_process: bool) -> bool:
@@ -187,31 +197,32 @@ class PodcastService:
     async def unsubscribe(self, identifier: str) -> bool:
         await self._ensure_ready()
         async with self._subscription_lock:
-            for episode_id in tuple(self._active_episodes):
-                active = await asyncio.to_thread(self._store.episode, episode_id)
-                if active and active["subscription_id"] == identifier:
-                    raise PodcastError(
-                        "Pause automatic processing and wait for the current episode before removing this subscription."
-                    )
+            if any(active["subscription_id"] == identifier for active in self._active_episodes.values()):
+                raise PodcastError(
+                    "Pause automatic processing and wait for the current episode before removing this subscription."
+                )
 
             def remove_subscription() -> bool:
                 subscription = self._store.subscription(identifier)
+                downloads = self._store.prepare_unsubscribe(identifier)
                 if subscription and subscription.get("artwork_url"):
                     self._discard_artwork(subscription["artwork_url"])
                 self._store.set_subscription(identifier, auto_process=False)
                 audio_root = self._audio.resolve()
-                for episode_id, extension in self._store.downloads(identifier):
+                for episode_id, extension in downloads:
                     target = self._audio / f"{episode_id}{extension}"
                     if target.resolve().parent != audio_root or target.is_symlink():
                         raise PodcastError("The podcast download could not be removed safely.")
                     target.unlink(missing_ok=True)
                 return self._store.remove(identifier)
 
-            removed = await to_thread_cancellation_barrier(remove_subscription)
+            removed, pending_cancel = await await_with_delayed_cancellation(asyncio.to_thread(remove_subscription))
             if removed:
                 self._summary_retries = {
                     key: value for key, value in self._summary_retries.items() if value[0] != identifier
                 }
+            if pending_cancel is not None:
+                raise pending_cancel
             return removed
 
     async def episodes(self, identifier: str, *, offset: int = 0, unread_only: bool = False) -> dict[str, Any]:
@@ -262,28 +273,34 @@ class PodcastService:
             if not episode or episode["status"] not in {"available", "failed"}:
                 return False
             transcript_id = episode["transcript_id"]
-            retry_summary = False
+            new_transcript_id = None
+            retry_summary = None
             if transcript_id:
-                view = await self._processor.view(transcript_id)
+                view = await self._processor.view(transcript_id, durable=True)
                 if view is None or view.status in {"failed", "stopped", "canceled", "cancelled"}:
                     # Only this explicit user retry can allocate a new paid attempt.
-                    transcript_id = uuid4().hex
-                    await to_thread_cancellation_barrier(
-                        self._store.update, identifier, status=episode["status"], transcript_id=transcript_id
-                    )
-                elif episode["status"] == "failed" and view.status == "completed":
-                    retry_summary = (
-                        not view.summary_running and not view.summary.strip() and view.summary_status != "idle"
-                    )
-            result = await to_thread_cancellation_barrier(self._store.queue, identifier)
+                    new_transcript_id = uuid4().hex
+                elif (
+                    episode["status"] == "failed"
+                    and view.status == "completed"
+                    and not view.summary_running
+                    and not view.summary.strip()
+                    and view.summary_status != "idle"
+                ):
+                    retry_summary = (view.summary_status, view.summary_updated_at)
+            # A disconnected request must not strand a committed queue entry
+            # without its one-shot summary permission or worker wakeup.
+            result, pending_cancel = await await_with_delayed_cancellation(
+                asyncio.to_thread(self._store.queue, identifier, new_transcript_id=new_transcript_id)
+            )
             if result and retry_summary:
-                self._summary_retries[identifier] = (episode["subscription_id"], transcript_id)
+                self._summary_retries[identifier] = (episode["subscription_id"], transcript_id, retry_summary)
         if result:
             self._event(
                 "episode_queued",
                 outcome="queued",
                 episode_id=identifier,
-                transcript_id=transcript_id,
+                transcript_id=new_transcript_id or transcript_id,
                 meta={
                     "from_status": episode["status"],
                     "to_status": "queued",
@@ -291,6 +308,8 @@ class PodcastService:
                 },
             )
         self._wake.set()
+        if pending_cancel is not None:
+            raise pending_cancel
         return result
 
     async def request_refresh(self) -> None:
@@ -455,7 +474,7 @@ class PodcastService:
             try:
                 if episode["id"] in self._active_episodes:
                     continue
-                view = await self._processor.view(episode["transcript_id"])
+                view = await self._processor.view(episode["transcript_id"], durable=True)
                 if view is not None and view.status == "completed" and view.summary.strip():
                     await to_thread_cancellation_barrier(self._discard_completed_audio, episode)
             except Exception as exc:
@@ -615,35 +634,24 @@ class PodcastService:
         try:
             notification = await self._process_episode(episode)
         finally:
-            # The source is no longer in use once processing has finished.
-            # Notifications must not retain media ownership or block removal.
-            self._active_episodes.discard(episode["id"])
+            # A retry can already own this ID when the failed write returns.
+            # Release only this claim and do so before any notification.
+            if self._active_episodes.get(episode["id"]) is episode:
+                del self._active_episodes[episode["id"]]
         if notification is not None:
             await self._publish(notification)
 
     async def _process_episode(self, episode: dict[str, Any]) -> dict[str, Any] | None:
         identifier = episode["id"]
-        retry_summary = self._summary_retries.pop(identifier, None) == (
-            episode["subscription_id"],
-            episode["transcript_id"],
+        retry = self._summary_retries.pop(identifier, None)
+        retry_summary = (
+            retry[2] if retry and retry[:2] == (episode["subscription_id"], episode["transcript_id"]) else None
         )
         transcript_id = episode["transcript_id"]
         started = time.monotonic()
         target = self._audio / f"{identifier}{episode['extension']}"
         current_stage = "downloading"
         stage_started = started
-        self._event(
-            "episode_started",
-            outcome="started",
-            episode_id=identifier,
-            transcript_id=transcript_id,
-            meta={
-                "from_status": episode["status"],
-                "to_status": current_stage,
-                "resume": episode["resuming"],
-                "download_only": bool(episode["download_only"]),
-            },
-        )
 
         async def stage(value: str) -> None:
             nonlocal current_stage, stage_started
@@ -658,15 +666,32 @@ class PodcastService:
             )
             current_stage, stage_started = value, time.monotonic()
 
+        linked_id = None
         try:
-            view = await self._processor.view(transcript_id)
+            self._event(
+                "episode_started",
+                outcome="started",
+                episode_id=identifier,
+                transcript_id=transcript_id,
+                meta={
+                    "from_status": episode["status"],
+                    "to_status": current_stage,
+                    "resume": episode["resuming"],
+                    "download_only": bool(episode["download_only"]),
+                },
+            )
+            view = await self._processor.view(transcript_id, durable=True)
             plan = None
             if view is None:
-                if retry_summary:
-                    raise PodcastError("The linked transcript is unavailable. Retry this episode to create it again.")
+                if not episode["admission_pending"] or self._processor.was_deleted(transcript_id):
+                    raise PodcastError(LINKED_TRANSCRIPT_UNAVAILABLE)
                 plan = self._processor.plan()
-            elif view.summary_running:
-                retry_summary = False
+            else:
+                # A resubscription can rediscover a deterministic File ID.
+                # Record that link even if shutdown interrupts the next stage.
+                linked_id = transcript_id
+                if view.summary_running:
+                    retry_summary = None
             source_reused = target.is_file()
             if view is None and not source_reused:
                 await self._prune_completed_audio()
@@ -696,7 +721,7 @@ class PodcastService:
                 # audio download, even if cleanup already removed the source.
                 size = 0
             await to_thread_cancellation_barrier(
-                self._store.update, identifier, status="downloading", downloaded_bytes=size
+                self._store.update, identifier, status="downloading", transcript_id=linked_id, downloaded_bytes=size
             )
             self._event(
                 "download_completed",
@@ -710,8 +735,18 @@ class PodcastService:
                 target, episode["title"], transcript_id, plan, stage, retry_summary=retry_summary
             )
             completed = await asyncio.to_thread(self._store.episode, identifier)
+            # A deletion may win after the summary releases ownership. The
+            # store rechecks the saved result with both SQLite writers held.
+            async with self._subscription_lock:
+                if self._processor.was_deleted(transcript_id):
+                    raise PodcastError(LINKED_TRANSCRIPT_UNAVAILABLE)
+                _, pending_cancel = await await_with_delayed_cancellation(
+                    asyncio.to_thread(self._store.update, identifier, status="completed", transcript_id=transcript_id)
+                )
         except asyncio.CancelledError:
-            await to_thread_cancellation_barrier(self._store.update, identifier, status="queued")
+            await to_thread_cancellation_barrier(
+                self._store.update, identifier, status="queued", transcript_id=linked_id
+            )
             self._event(
                 "episode_suspended",
                 outcome="cancelled",
@@ -739,13 +774,10 @@ class PodcastService:
             )
             return None
 
-        # Completion precedes cleanup and sits outside the retry handler:
-        # cancellation or a locked file must never requeue successful work.
-        # Media deletion runs after the lock is released: `_active_episodes`
-        # keeps removal/unsubscribe out until `_process` settles ownership, and
-        # neither lock may wait behind another worker's in-flight download.
-        async with self._subscription_lock:
-            await to_thread_cancellation_barrier(self._store.update, identifier, status="completed")
+        # A committed completion must never enter the cancellation/requeue path.
+        # Keep media ownership through cleanup without holding either lock.
+        if pending_cancel is not None:
+            raise pending_cancel
         try:
             await to_thread_cancellation_barrier(self._discard_completed_audio, episode)
         except Exception as exc:
@@ -760,7 +792,7 @@ class PodcastService:
             transcript_id=transcript_id,
             meta={"from_status": current_stage, "to_status": "completed"},
         )
-        if completed is not None:
+        if completed is not None and not self._processor.was_deleted(transcript_id):
             return podcast_episode_ready_event(
                 uuid4().hex,
                 episode_id=identifier,
@@ -778,13 +810,18 @@ class PodcastService:
             try:
                 await self._ensure_ready()
                 self._wake.clear()
-                async with self._subscription_lock:
-                    episode = await to_thread_cancellation_barrier(self._store.claim)
-                    if episode:
-                        self._active_episodes.add(episode["id"])
-                if episode is not None:
-                    await self._process(episode)
-                    continue
+                # An autonomous episode may adopt a File without an HTTP
+                # request. Include its claim, download, enqueue and summary.
+                async with self._update_admission.activity() as admitted:
+                    if not admitted:
+                        return
+                    async with self._subscription_lock:
+                        episode = await to_thread_cancellation_barrier(self._store.claim)
+                        if episode:
+                            self._active_episodes[episode["id"]] = episode
+                    if episode is not None:
+                        await self._process(episode)
+                        continue
                 await self._wake.wait()
             except asyncio.CancelledError:
                 raise

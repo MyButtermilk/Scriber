@@ -184,6 +184,96 @@ function pressFind() {
   return fireEvent.keyDown(window, { key: "f", code: "KeyF", ctrlKey: true });
 }
 
+/** jsdom implements the ranges, but not CSS highlight painting or geometry. */
+function stubNativeHighlights() {
+  const highlights = new Map<string, Set<AbstractRange>>();
+  let crossedParagraphs = false;
+  vi.stubGlobal("CSS", { ...globalThis.CSS, highlights });
+  vi.stubGlobal(
+    "Highlight",
+    class extends Set<AbstractRange> {
+      constructor(...ranges: AbstractRange[]) {
+        super(ranges);
+      }
+    },
+  );
+  vi.stubGlobal(
+    "Range",
+    class extends Range {
+      setStart(node: Node, offset: number) {
+        super.setStart(node, offset);
+        if (highlights.get("scriber-transcript-current")?.has(this) && this.endContainer !== node) {
+          crossedParagraphs = true;
+        }
+      }
+      getBoundingClientRect() {
+        return new DOMRect(0, 40, 100, 20);
+      }
+    },
+  );
+  return {
+    highlights,
+    current: () => [...highlights.get("scriber-transcript-current")!][0] as Range,
+    crossedParagraphs: () => crossedParagraphs,
+  };
+}
+
+/** jsdom doesn't lay out the reader. A summary moves overflow from the app to the open card. */
+function stubReaderViewports(container: HTMLElement) {
+  container.dataset.appScrollContainer = "true";
+  const panel = container.querySelector(".transcript-content")!.closest<HTMLElement>(".t-acc-presence")!;
+  const inPanel = () => !!container.querySelector(".has-summary-reader") && !readerSize.mobile;
+  for (const element of [container, panel]) {
+    Object.defineProperties(element, {
+      clientHeight: { value: 500 },
+      scrollHeight: { get: () => (inPanel() === (element === panel) ? 5500 : 500) },
+    });
+    element.getBoundingClientRect = () => new DOMRect(0, 100, 800, 500);
+    element.scrollBy = vi.fn(({ top }: ScrollToOptions) => {
+      element.scrollTop += top ?? 0;
+    }) as typeof element.scrollBy;
+    element.scrollTo = vi.fn(({ top }: ScrollToOptions) => {
+      element.scrollTop = top ?? 0;
+    }) as typeof element.scrollTo;
+  }
+  return panel;
+}
+
+function settleScroll(viewport: HTMLElement, top: number) {
+  viewport.scrollTop = top;
+  fireEvent.scroll(viewport);
+  fireEvent(viewport, new Event("scrollend"));
+}
+
+function settleOnBlock(viewport: HTMLElement, top: number, block: HTMLElement) {
+  const previous = document.elementFromPoint;
+  try {
+    document.elementFromPoint = () => block;
+    settleScroll(viewport, top);
+  } finally {
+    document.elementFromPoint = previous;
+  }
+}
+
+function stubReaderResize() {
+  let report = (_width: number) => {};
+  const disconnect = vi.fn();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(element: Element) {
+        if (!element.contains(document.querySelector(".transcript-content"))) return;
+        report = (width) =>
+          this.callback([{ contentRect: { width } } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      disconnect = disconnect;
+      unobserve() {}
+    },
+  );
+  return { resize: (width = 800) => report(width), disconnect };
+}
+
 describe("completed transcript", () => {
   beforeEach(() => {
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
@@ -342,6 +432,232 @@ describe("completed transcript", () => {
     expect(input).toHaveFocus();
   });
 
+  it.each(["native", "marks"])("keeps the active %s hit in view when the scroll container changes", async (mode) => {
+    const paint = mode === "native" ? stubNativeHighlights() : null;
+    const record = completed("a", "🚲 " + "Straße ".repeat(321), { summaryStatus: "pending", summaryRunning: true });
+    const { client, container } = mountRoute({ a: record }, "/transcript/a");
+    container.dataset.appScrollContainer = "true";
+    await screen.findByText(/🚲/);
+    const panel = stubReaderViewports(container);
+    const scrollPage = vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "strasse" } });
+    await screen.findByText("1 / 321");
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(screen.getByText("321 / 321")).toBeInTheDocument();
+    const hit = paint?.current() ?? container.querySelector<HTMLElement>("mark[aria-current]")!;
+    const layer = paint?.highlights.get("scriber-transcript-hits");
+    const builds = vi.mocked(prepareTranscriptSearchIndex).mock.calls.length;
+    expect(hit instanceof HTMLElement ? hit.textContent : hit.toString()).toBe("Straße");
+    // The old viewport is already near the bottom. The new one starts at zero.
+    const desktopHit = () => {
+      const scroller = container.querySelector(".has-summary-reader") ? panel : container;
+      return new DOMRect(10, 5340 - scroller.scrollTop, 60, 20);
+    };
+    hit.getBoundingClientRect = desktopHit;
+    settleScroll(container, 5000);
+    const saved = { ...record, summary: "## Just arrived", summaryStatus: "completed", summaryRunning: false };
+    client.setQueryData(["/api/transcripts", "a"], saved);
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(panel.scrollTop).toBe(5000);
+    expect(hit.getBoundingClientRect().top).toBe(340);
+    expect(scrollPage).not.toHaveBeenCalled();
+
+    // A normal poll must not undo the reader's own scrolling.
+    settleScroll(panel, 2000);
+    client.setQueryData(["/api/transcripts", "a"], { ...saved, title: "Updated" });
+    await screen.findByText("Updated");
+    expect(panel.scrollTop).toBe(2000);
+    expect(panel.scrollBy).toHaveBeenCalledTimes(1);
+    settleScroll(panel, 5000);
+
+    // A narrow window scrolls the document, even with a saved summary.
+    readerSize.mobile = true;
+    hit.getBoundingClientRect = () => new DOMRect(10, 7000, 60, 20);
+    client.setQueryData(["/api/transcripts", "a"], { ...saved, title: "Narrow" });
+    await screen.findByText("Narrow");
+    expect(scrollPage).toHaveBeenCalledWith({ top: 7010 - innerHeight / 2, behavior: "instant" });
+    expect(panel.scrollBy).toHaveBeenCalledTimes(1);
+
+    readerSize.mobile = false;
+    panel.scrollTop = 0;
+    hit.getBoundingClientRect = desktopHit;
+    client.setQueryData(["/api/transcripts", "a"], { ...saved, title: "Wide" });
+    await screen.findByText("Wide");
+    expect(panel.scrollTop).toBe(5000);
+    expect(scrollPage).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("321 / 321")).toBeInTheDocument();
+    expect(input).toHaveFocus();
+    expect(container.querySelectorAll(".transcript-content [aria-current]")).toHaveLength(1);
+    expect(prepareTranscriptSearchIndex).toHaveBeenCalledTimes(builds);
+    expect(paint?.current() ?? container.querySelector("mark[aria-current]")).toBe(hit);
+    expect(paint?.highlights.get("scriber-transcript-hits")).toBe(layer);
+  });
+
+  it("follows a visible hit through reflow but respects scrolling away from it", async () => {
+    const { resize, disconnect } = stubReaderResize();
+    const record = completed("a", canonicalContent, { summaryStatus: "pending", summaryRunning: true });
+    const { client, container, unmount } = mountRoute({ a: record }, "/transcript/a");
+    container.dataset.appScrollContainer = "true";
+    await screen.findByText("Über die Brücke gehen wir.");
+    const panel = stubReaderViewports(container);
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "uber" } });
+    await screen.findByText("1 / 3");
+    resize(); // Initial observer delivery.
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    const hit = container.querySelector<HTMLElement>("mark[aria-current]")!;
+    let y = 340;
+    hit.getBoundingClientRect = () => new DOMRect(10, y - container.scrollTop, 60, 20);
+    resize();
+    expect(container.scrollBy).not.toHaveBeenCalled();
+    y = 4340; // Rewrapping moved the last hit outside the viewport.
+    resize();
+    expect(container.scrollTop).toBe(4000);
+    expect(hit.getBoundingClientRect().top).toBe(340);
+
+    // The browser can also move the scroll offset while the text rewraps.
+    // Keep the paragraph in the middle where the reader left it.
+    const reading = container.querySelectorAll<HTMLElement>("[data-transcript-block]")[1];
+    let paragraphY = 2364;
+    reading.getBoundingClientRect = () => {
+      const scroller = container.querySelector(".has-summary-reader") ? panel : container;
+      return new DOMRect(10, paragraphY - scroller.scrollTop, 60, 20);
+    };
+    const previous = document.elementFromPoint;
+    try {
+      // The exact middle (350 px) is in the margin between speaker turns.
+      document.elementFromPoint = (_, y) =>
+        y <= 350 ? container.querySelector(".transcript-content") : reading.querySelector("p");
+      settleScroll(container, 2000);
+    } finally {
+      document.elementFromPoint = previous;
+    }
+    resize();
+    expect(container.scrollTop).toBe(2000);
+    paragraphY = 3364;
+    container.scrollTop = 1800;
+    resize();
+    expect(reading.getBoundingClientRect().top).toBe(364);
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      summary: "## Just arrived",
+      summaryStatus: "completed",
+      summaryRunning: false,
+    });
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(reading.getBoundingClientRect().top).toBe(364);
+    expect(screen.getByText("3 / 3")).toBeInTheDocument();
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText("1 / 3")).toBeInTheDocument();
+    expect(container.querySelector("mark[aria-current]")).toHaveTextContent("Über");
+    fireEvent.keyDown(input, { key: "Escape" });
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
+  it.each(["never opened", "closed"])("preserves a settled reading position with search %s", async (search) => {
+    const { resize } = stubReaderResize();
+    const record = completed("a", canonicalContent);
+    const { client, container } = mountRoute({ a: record }, "/transcript/a");
+    container.dataset.appScrollContainer = "true";
+    await screen.findByText("Über die Brücke gehen wir.");
+    const panel = stubReaderViewports(container);
+    if (search === "closed") {
+      pressFind();
+      fireEvent.keyDown(await screen.findByRole("searchbox"), { key: "Escape" });
+    } else {
+      // Explicitly choose the transcript so a later summary keeps it open.
+      fireEvent.click(sectionTrigger(/^Transcript/));
+      fireEvent.click(sectionTrigger(/^Transcript/));
+    }
+    panel.focus();
+    expect(document.hasFocus()).toBe(true);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    const paragraph = container.querySelectorAll<HTMLElement>("[data-transcript-block]")[1];
+    let paragraphY = 2340;
+    let pageScroll = 0;
+    vi.spyOn(window, "scrollBy").mockImplementation((options: number | ScrollToOptions) => {
+      if (typeof options === "object") pageScroll += options.top ?? 0;
+    });
+    paragraph.getBoundingClientRect = () => {
+      const scroller = container.querySelector(".has-summary-reader") ? panel : container;
+      return new DOMRect(10, paragraphY - (readerSize.mobile ? pageScroll : scroller.scrollTop), 60, 20);
+    };
+    resize();
+    resize(760);
+    expect(container.scrollBy).not.toHaveBeenCalled();
+    settleOnBlock(container, 2000, paragraph);
+    paragraphY = 3340;
+    resize(760); // Idle layout changed the height, not the available width.
+    expect(container.scrollBy).not.toHaveBeenCalled();
+    resize(720);
+    expect(paragraph.getBoundingClientRect().top).toBe(340);
+    readerSize.mobile = true;
+    paragraphY = 6300;
+    client.setQueryData(["/api/transcripts", "a"], { ...record, title: "Narrow" });
+    await screen.findByText("Narrow");
+    expect(paragraph.getBoundingClientRect().top).toBe(innerHeight / 2 - 10);
+    readerSize.mobile = false;
+    container.scrollTop = 0;
+    paragraphY = 3340;
+    client.setQueryData(["/api/transcripts", "a"], { ...record, title: "Wide" });
+    await screen.findByText("Wide");
+    expect(paragraph.getBoundingClientRect().top).toBe(340);
+    client.setQueryData(["/api/transcripts", "a"], { ...record, summary: "## Ready" });
+    await screen.findByRole("button", { name: "Copy summary" });
+    expect(panel.scrollTop).toBe(3000);
+    expect(paragraph.getBoundingClientRect().top).toBe(340);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("drops the paragraph anchor for inactive readers and replaced text", async () => {
+    const { resize } = stubReaderResize();
+    const focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const record = completed("a", canonicalContent);
+    const { client, container, unmount } = mountRoute({ a: record }, "/transcript/a");
+    container.dataset.appScrollContainer = "true";
+    await screen.findByText("Über die Brücke gehen wir.");
+    stubReaderViewports(container);
+    const paragraph = container.querySelectorAll<HTMLElement>("[data-transcript-block]")[1];
+    let y = 340;
+    paragraph.getBoundingClientRect = () => new DOMRect(10, y, 60, 20);
+    resize();
+    container.setAttribute("inert", "");
+    settleOnBlock(container, 2000, paragraph);
+    container.removeAttribute("inert");
+    y = 800;
+    resize(750);
+    expect(container.scrollBy).not.toHaveBeenCalled();
+
+    y = 340;
+    settleOnBlock(container, 2000, paragraph);
+    focused.mockReturnValue(false);
+    y = 1200;
+    resize(660);
+    focused.mockReturnValue(true);
+    resize(610);
+    expect(container.scrollBy).not.toHaveBeenCalled();
+
+    y = 340;
+    settleOnBlock(container, 2000, paragraph);
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      content: canonicalContent.replace("Brücke", "Straße"),
+    });
+    await screen.findByText("Über die Straße gehen wir.");
+    y = 2000;
+    resize(700);
+    resize(740);
+    expect(container.scrollBy).not.toHaveBeenCalled();
+    unmount();
+    resize(780);
+    expect(container.scrollBy).not.toHaveBeenCalled();
+  });
+
   it("compares both documents and restores the previous panels on exit", async () => {
     const user = userEvent.setup();
     mountRoute({ a: completed("a", canonicalContent, { summary: "## Action points" }) }, "/transcript/a");
@@ -498,6 +814,7 @@ describe("completed transcript", () => {
     await user.type(input, "zzz");
     await waitFor(() => expect(counter).toHaveTextContent("0 / 0"));
     expect(marks()).toHaveLength(0);
+    expect(prepareTranscriptSearchIndex).toHaveBeenCalledTimes(1);
 
     await user.type(input, "{Escape}");
     expect(screen.queryByRole("searchbox", { name: "Search transcript" })).toBeNull();
@@ -507,6 +824,99 @@ describe("completed transcript", () => {
     // Reopening starts with an empty query.
     pressFind();
     expect(await screen.findByRole("searchbox", { name: "Search transcript" })).toHaveValue("");
+  });
+
+  it("closes search with Escape from a match button and restores focus after copying the original", async () => {
+    const user = userEvent.setup();
+    const { container } = mountRoute({ a: completed("a", canonicalContent) }, "/transcript/a");
+    await screen.findByText("Über die Brücke gehen wir.");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    await user.type(input, "uber");
+    await user.click(screen.getByRole("button", { name: "Copy transcript" }));
+    expect(await navigator.clipboard.readText()).toBe(canonicalContent);
+    pressFind();
+    expect(input).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Previous match" })).toHaveFocus();
+    const scan = vi.spyOn(container.querySelector(".transcript-content")!, "querySelector");
+    vi.stubGlobal("matchMedia", () => ({ matches: true }));
+    await user.keyboard("{Enter}");
+    expect(container.querySelector('mark[aria-current="true"]')).toHaveTextContent("uber");
+    expect(container.querySelectorAll("mark[aria-current]")).toHaveLength(1);
+    expect(scan).not.toHaveBeenCalled();
+    expect(HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith(
+      expect.objectContaining({ behavior: "auto" }),
+    );
+    await user.keyboard("{Escape}");
+    expect(input).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Find in transcript" })).toHaveFocus();
+    expect(container.querySelector("mark")).toBeNull();
+  });
+
+  it("finds native ranges without DOM scans across searches, semantic marks and content changes", async () => {
+    const { highlights, current, crossedParagraphs } = stubNativeHighlights();
+    const repeated = "Straße ".repeat(161);
+    const content = `[Speaker 0]:\n[Speaker 1]: 🚲 ${repeated}\n[Speaker 0]: ${repeated}Mu\u0308nchen`;
+    const record = completed("a", content);
+    const { container, client, unmount } = mountRoute({ a: record }, "/transcript/a");
+    await screen.findByText(/Mu\u0308nchen/);
+    const root = container.querySelector(".transcript-content")!;
+    const turns = root.querySelectorAll("[data-transcript-speaker-turn]");
+    fireEvent.click(root.querySelector('[data-transcript-speaker-filter="Speaker 1"]')!);
+    expect(turns[2]).toHaveAttribute("data-dimmed", "true");
+    const scans = vi.spyOn(root, "querySelectorAll");
+    pressFind();
+    const input = await screen.findByRole("searchbox");
+    fireEvent.change(input, { target: { value: "stra" } });
+    await waitFor(() => expect(highlights.get("scriber-transcript-hits")?.size).toBe(322));
+    expect(turns[0]).toHaveAttribute("data-dimmed", "true");
+    expect(turns[2]).not.toHaveAttribute("data-dimmed");
+    expect(current().toString()).toBe("Stra");
+    expect(current().startOffset).toBe(3);
+    const previousCursor = current();
+    fireEvent.change(input, { target: { value: "strasse" } });
+    await waitFor(() => expect(current().toString()).toBe("Straße"));
+    const hits = highlights.get("scriber-transcript-hits");
+    const selection = window.getSelection()!;
+    const selected = document.createRange();
+    selected.setStart(current().startContainer, 0);
+    selected.setEnd(current().startContainer, 2);
+    selection.removeAllRanges();
+    selection.addRange(selected);
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(highlights.get("scriber-transcript-hits")).toBe(hits);
+    expect(current().startOffset).toBe(160 * "Straße ".length);
+    expect(current().startContainer.parentElement).toHaveAttribute("aria-current", "true");
+    expect(input).toHaveFocus();
+    expect(scans).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(current().startOffset).toBe(3);
+    expect(selection.toString()).toBe("🚲");
+    expect(crossedParagraphs()).toBe(false);
+    expect(previousCursor.collapsed).toBe(true);
+
+    fireEvent.change(input, { target: { value: "munchen" } });
+    await waitFor(() => expect(root.querySelector("mark")).toHaveTextContent("Mu\u0308nchen"));
+    expect(highlights.size).toBe(0);
+    expect(root.querySelector("p[aria-current]")).toBeNull();
+    fireEvent.change(input, { target: { value: "strasse" } });
+    await waitFor(() => expect(highlights.get("scriber-transcript-hits")?.size).toBe(322));
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(root.contains(current().startContainer)).toBe(true);
+    expect(current().toString()).toBe("Straße");
+
+    // A partial transcript can change even when its block count stays the same.
+    client.setQueryData(["/api/transcripts", "a"], {
+      ...record,
+      content: `[Speaker 0]: ${repeated}\n[Speaker 1]:\n[Speaker 0]: 🚲 ${repeated}`,
+    });
+    await waitFor(() => expect(current().startOffset).toBe(3 + 160 * "Straße ".length));
+    expect(highlights.get("scriber-transcript-hits")?.size).toBe(322);
+    expect(root.contains(current().startContainer)).toBe(true);
+    expect(current().toString()).toBe("Straße");
+    unmount();
+    expect(highlights.size).toBe(0);
   });
 
   it("leaves Ctrl+F to the browser when there is no transcript text", async () => {

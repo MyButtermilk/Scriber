@@ -36,7 +36,7 @@ def _feed(*items: FeedEpisode) -> PodcastFeed:
 @asynccontextmanager
 async def _routes(root: Path):
     transport = Mock(spec=PodcastHttp)
-    processor = Mock(spec=PodcastProcessor)
+    processor = Mock(spec=PodcastProcessor, history_path=None)
     service = PodcastService(root, processor, transport=transport, startup_delay=600)
     app = web.Application()
     register_podcast_routes(app, factory=lambda: service, should_start_immediately=lambda: False)
@@ -188,7 +188,7 @@ async def test_refresh_uses_rules_saved_while_the_feed_was_in_flight(tmp_path: P
 
     transport = Mock(spec=PodcastHttp)
     transport.feed.side_effect = delayed_feed
-    processor = Mock(spec=PodcastProcessor)
+    processor = Mock(spec=PodcastProcessor, history_path=None)
     notify = AsyncMock()
     service = PodcastService(tmp_path, processor, transport=transport, notify=notify)
     try:

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from uuid import NAMESPACE_URL, uuid5
 
+from src.podcasts import LINKED_TRANSCRIPT_UNAVAILABLE
 from src.podcasts.feeds import (
     MAX_EPISODE_TITLE,
     MAX_FEED_EPISODES,
@@ -43,6 +44,10 @@ def subscription_identifier(feed_url: str) -> str:
     return sha256(feed_url.encode()).hexdigest()[:32]
 
 
+def _initial_transcript_id(episode_id: str) -> str:
+    return uuid5(NAMESPACE_URL, f"scriber:podcast:{episode_id}").hex
+
+
 class RefreshResult(NamedTuple):
     queued: int
     discovered: int
@@ -51,8 +56,9 @@ class RefreshResult(NamedTuple):
 
 
 class PodcastStore:
-    def __init__(self, path: Path, *, keep_writer_open: bool = False) -> None:
+    def __init__(self, path: Path, *, keep_writer_open: bool = False, history_path: Path | None = None) -> None:
         self.path = path
+        self._history_path = history_path
         self._write_lock = threading.Lock()
         self._read_lock = threading.Lock()
         self._keep_writer_open = keep_writer_open
@@ -62,7 +68,9 @@ class PodcastStore:
         self._read_generation = 0
 
     def _open(self, *, shared: bool = False) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10, check_same_thread=not shared, factory=GuardedConnection)
+        connection = sqlite3.connect(
+            self.path, uri=True, timeout=10, check_same_thread=not shared, factory=GuardedConnection
+        )
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys=ON")
         return connection
@@ -74,46 +82,47 @@ class PodcastStore:
         return connection
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        if not self._keep_writer_open:
-            with closing(self._open()) as con, con:
-                yield con
-            return
-        con = getattr(self._read_local, "rw_conn", None)
-        if con is None or getattr(self._read_local, "rw_gen", -1) != self._read_generation:
-            con = self._open(shared=True)
-            with self._read_lock:
-                self._read_connections.append(con)
-                self._read_local.rw_conn = con
-                self._read_local.rw_gen = self._read_generation
-        with con:
-            yield con
-
-    @contextmanager
-    def _connect_readonly(self) -> Iterator[sqlite3.Connection]:
-        if not self._keep_writer_open:
-            with closing(self._open_readonly()) as con:
-                yield con
-            return
-        con = getattr(self._read_local, "ro_conn", None)
-        if con is None or getattr(self._read_local, "ro_gen", -1) != self._read_generation:
-            con = self._open_readonly()
-            with self._read_lock:
-                self._read_connections.append(con)
-                self._read_local.ro_conn = con
-                self._read_local.ro_gen = self._read_generation
-                self._read_local.attached_history = None
+    def _connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        key, generation_key = ("ro_conn", "ro_gen") if readonly else ("rw_conn", "rw_gen")
+        cached = self._keep_writer_open
+        con: sqlite3.Connection | None = getattr(self._read_local, key, None) if cached else None
+        if con is None or getattr(self._read_local, generation_key, -1) != self._read_generation:
+            con = self._open_readonly() if readonly else self._open(shared=cached)
+            if cached:
+                # A cancelled to_thread read may finish opening after close()
+                # drained the cache. In that case this reader owns the handle.
+                with self._read_lock:
+                    cached = self._keep_writer_open
+                    if cached:
+                        self._read_connections.append(con)
+                        setattr(self._read_local, key, con)
+                        setattr(self._read_local, generation_key, self._read_generation)
+                        if readonly:
+                            self._read_local.attached_history = None
         try:
-            yield con
+            with con:
+                try:
+                    yield con
+                finally:
+                    if readonly and con.in_transaction:
+                        con.rollback()
         finally:
-            if con.in_transaction:
-                con.rollback()
+            if not cached:
+                con.close()
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self, *, history_path: Path | None = None) -> Iterator[sqlite3.Connection]:
         # SQLite has one writer. Queue our workers before BEGIN instead of
         # spending SQLite's busy timeout competing with our own commits.
         with self._write_lock:
+            if history_path is not None:
+                # Completion and unsubscribe order their changes against File
+                # deletion. Keep history off the ordinary episode writer.
+                with closing(self._open()) as con, con:
+                    con.execute("ATTACH DATABASE ? AS history", (history_path.absolute().as_uri() + "?mode=rw",))
+                    con.execute("BEGIN IMMEDIATE")
+                    yield con
+                return
             if not self._keep_writer_open:
                 with self._connect() as con:
                     yield con
@@ -168,7 +177,7 @@ class PodcastStore:
                     media_url TEXT NOT NULL, extension TEXT NOT NULL, published_at TEXT NOT NULL,
                     duration_seconds INTEGER, discovered_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'available',
                     transcript_id TEXT NOT NULL DEFAULT '', downloaded_bytes INTEGER NOT NULL DEFAULT 0,
-                    download_only INTEGER NOT NULL DEFAULT 0,
+                    download_only INTEGER NOT NULL DEFAULT 0, admission_pending INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
                     seen_at TEXT NOT NULL DEFAULT '', read_at TEXT NOT NULL DEFAULT '',
                     played_at TEXT NOT NULL DEFAULT '', auto_hold TEXT NOT NULL DEFAULT '',
@@ -216,6 +225,10 @@ class PodcastStore:
                 )
             if "download_only" not in columns:
                 con.execute("ALTER TABLE episodes ADD COLUMN download_only INTEGER NOT NULL DEFAULT 0")
+            if "admission_pending" not in columns:
+                # Legacy reserved IDs cannot prove the File request never ran.
+                # Reuse a linked transcript, but require a retry if it is gone.
+                con.execute("ALTER TABLE episodes ADD COLUMN admission_pending INTEGER NOT NULL DEFAULT 0")
             # Episodes stored before listening state existed count as seen and
             # their finished transcripts as read; an update must not flood the
             # library with old episodes marked new.
@@ -639,12 +652,26 @@ class PodcastStore:
         with self._write() as con:
             return bool(con.execute("DELETE FROM subscriptions WHERE id=?", (identifier,)).rowcount)
 
-    def downloads(self, identifier: str) -> list[tuple[str, str]]:
-        with self._connect() as con:
-            return [
-                (row["id"], row["extension"])
-                for row in con.execute("SELECT id,extension FROM episodes WHERE subscription_id=?", (identifier,))
-            ]
+    def prepare_unsubscribe(self, identifier: str) -> list[tuple[str, str]]:
+        """Preserve File retry identities before removing any downloads or subscription rows."""
+        with self._write(history_path=self._history_path) as con:
+            rows = con.execute(
+                "SELECT id,extension,transcript_id FROM episodes WHERE subscription_id=?", (identifier,)
+            ).fetchall()
+            if self._history_path is not None:
+                # Older builds kept retry IDs only in this subscription. Even
+                # when the summary failed, its File must not be submitted again.
+                con.executemany(
+                    """INSERT INTO history.podcast_transcript_links (episode_id, transcript_id)
+                       SELECT ?,id FROM history.transcripts WHERE id=? AND type='file'
+                       ON CONFLICT(episode_id) DO UPDATE SET transcript_id=excluded.transcript_id""",
+                    (
+                        (row["id"], row["transcript_id"])
+                        for row in rows
+                        if row["transcript_id"] and row["transcript_id"] != _initial_transcript_id(row["id"])
+                    ),
+                )
+            return [(row["id"], row["extension"]) for row in rows]
 
     def completed_audio_candidates(self, filenames: set[str]) -> list[dict[str, str]]:
         """Check retained byte counts and files renamed before the count was committed."""
@@ -690,7 +717,7 @@ class PodcastStore:
     ) -> dict[str, Any]:
         if not self.path.is_file():
             return {"items": [], "total": 0}
-        with self._connect_readonly() as con:
+        with self._connect(readonly=True) as con:
             conditions = []
             params: dict[str, Any] = {"limit": limit, "offset": offset}
             if subscription_id is not None:
@@ -847,23 +874,42 @@ class PodcastStore:
                 return None
             episode = dict(row)
             episode["resuming"] = bool(row["transcript_id"])
+            initial_id = _initial_transcript_id(row["id"])
             if not episode["resuming"]:
-                episode["transcript_id"] = uuid5(NAMESPACE_URL, f"scriber:podcast:{row['id']}").hex
+                episode["transcript_id"] = initial_id
+                episode["admission_pending"] = 1
+            # A failed lookup must leave the queue untouched. An explicit
+            # replacement has its own ID and cannot inherit an old result.
+            if (
+                self._history_path is not None
+                and episode["admission_pending"]
+                and episode["transcript_id"] == initial_id
+            ):
+                uri = self._history_path.absolute().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=10)) as history:
+                    retry = history.execute(
+                        "SELECT transcript_id FROM podcast_transcript_links WHERE episode_id=?", (row["id"],)
+                    ).fetchone()
+                if retry:
+                    episode.update(transcript_id=retry[0], resuming=True, admission_pending=0)
             con.execute(
-                "UPDATE episodes SET status='downloading',transcript_id=?,error='',updated_at=? WHERE id=?",
-                (episode["transcript_id"], now_iso(), row["id"]),
+                """UPDATE episodes SET status='downloading',transcript_id=?,admission_pending=?,
+                   error='',updated_at=? WHERE id=?""",
+                (episode["transcript_id"], episode["admission_pending"], now_iso(), row["id"]),
             )
             return episode
 
-    def queue(self, identifier: str) -> bool:
+    def queue(self, identifier: str, *, new_transcript_id: str | None = None) -> bool:
+        """Replace a failed attempt only if the new queue entry commits."""
         stamp = now_iso()
         with self._write() as con:
             return bool(
                 con.execute(
                     """UPDATE episodes SET
+                       transcript_id=COALESCE(?,transcript_id),admission_pending=?,
                        status='queued',error='',updated_at=?,seen_at=CASE WHEN seen_at='' THEN ? ELSE seen_at END
                        WHERE id=? AND status IN ('available','failed')""",
-                    (stamp, stamp, identifier),
+                    (new_transcript_id, new_transcript_id is not None, stamp, stamp, identifier),
                 ).rowcount
             )
 
@@ -887,11 +933,27 @@ class PodcastStore:
             "failed",
         }:
             raise ValueError("Invalid episode status")
-        with self._write() as con:
+        # A download can resume before first admission. Linking an existing
+        # transcript or entering 'admitting' consumes permission to submit audio.
+        keep_pending = status in {"queued", "downloading"} and transcript_id is None
+        history_path = self._history_path if status == "completed" and transcript_id is not None else None
+        with self._write(history_path=history_path) as con:
+            if history_path is not None:
+                # The history writer orders this test and the episode commit
+                # against deletion, including deletion from another controller.
+                saved = con.execute(
+                    """SELECT 1 FROM history.transcripts t JOIN episodes e ON e.transcript_id=t.id
+                       WHERE e.id=? AND t.id=? AND t.type='file' AND t.status='completed'
+                       AND t.step IS NOT 'Deleting' AND TRIM(t.content)<>'' AND TRIM(t.summary)<>''""",
+                    (identifier, transcript_id),
+                ).fetchone()
+                if saved is None:
+                    raise PodcastError(LINKED_TRANSCRIPT_UNAVAILABLE)
             con.execute(
                 """UPDATE episodes SET status=?,transcript_id=COALESCE(?,transcript_id),
+                admission_pending=admission_pending AND ?,
                 downloaded_bytes=COALESCE(?,downloaded_bytes),error=?,updated_at=? WHERE id=?""",
-                (status, transcript_id, downloaded_bytes, error[:300], now_iso(), identifier),
+                (status, transcript_id, keep_pending, downloaded_bytes, error[:300], now_iso(), identifier),
             )
 
     def clear_completed_download(self, identifier: str) -> bool:

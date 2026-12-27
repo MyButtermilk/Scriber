@@ -44,7 +44,6 @@ fn should_wait_for_hotkey_backend(ready: bool, starting: bool) -> bool {
 fn start_backend_supervisor(app: AppHandle) {
     std::thread::spawn(move || {
         let mut backend_status_changes = BackendStatusChangeTracker::default();
-        let mut hotkey_refreshed_after_ready = false;
         let mut last_hotkey_refresh_error: Option<String> = None;
         let mut tray_refreshed_after_ready = false;
         let mut not_ready_ticks: u32 = 0;
@@ -55,36 +54,20 @@ fn start_backend_supervisor(app: AppHandle) {
                 // put credentials, paths, or process identities in this event.
                 let _ = app.emit("backend-status-changed", ());
             }
-            if should_refresh_hotkey_after_backend_ready(status.ready, hotkey_refreshed_after_ready)
-            {
-                match refresh_global_hotkey_for_app(&app) {
-                    Ok(_) => {
-                        hotkey_refreshed_after_ready = hotkey_refresh_completed_after_attempt(
-                            hotkey_refreshed_after_ready,
-                            true,
-                        );
-                        last_hotkey_refresh_error = None;
-                    }
-                    Err(err) => {
-                        hotkey_refreshed_after_ready = hotkey_refresh_completed_after_attempt(
-                            hotkey_refreshed_after_ready,
-                            false,
-                        );
-                        if last_hotkey_refresh_error.as_deref() != Some(err.as_str()) {
-                            write_shell_log(&format!(
-                                "global hotkey registration after backend ready failed; will retry: {err}"
-                            ));
-                            last_hotkey_refresh_error = Some(err);
-                        }
-                    }
+            if let Err(err) = refresh_pending_hotkey(&app, status.ready) {
+                if last_hotkey_refresh_error.as_deref() != Some(err.as_str()) {
+                    write_shell_log(&format!(
+                        "global hotkey registration after backend ready failed; will retry: {err}"
+                    ));
+                    last_hotkey_refresh_error = Some(err);
                 }
+            } else {
+                last_hotkey_refresh_error = None;
             }
             if status.ready && !tray_refreshed_after_ready {
                 refresh_tray_menu_for_app(&app, "backend ready");
                 tray_refreshed_after_ready = true;
             } else if !status.ready {
-                hotkey_refreshed_after_ready = false;
-                last_hotkey_refresh_error = None;
                 tray_refreshed_after_ready = false;
             }
             let sleep_interval = if !status.ready {
@@ -96,14 +79,16 @@ fn start_backend_supervisor(app: AppHandle) {
                 } else {
                     Duration::from_millis(250)
                 }
-            } else if !hotkey_refreshed_after_ready || !tray_refreshed_after_ready {
+            } else if manager.hotkey_refresh_pending() || !tray_refreshed_after_ready {
                 not_ready_ticks = 0;
                 Duration::from_millis(500)
             } else {
                 not_ready_ticks = 0;
                 BACKEND_SUPERVISOR_IDLE_INTERVAL
             };
-            std::thread::sleep(sleep_interval);
+            if !manager.wait_for_supervisor_tick(sleep_interval) {
+                break;
+            }
         }
     });
 }
@@ -164,18 +149,19 @@ fn start_native_device_event_monitor(
     }
 }
 
-fn should_refresh_hotkey_after_backend_ready(
-    backend_ready: bool,
-    hotkey_refreshed_after_ready: bool,
-) -> bool {
-    backend_ready && !hotkey_refreshed_after_ready
-}
-
-fn hotkey_refresh_completed_after_attempt(
-    already_completed: bool,
-    attempt_succeeded: bool,
-) -> bool {
-    already_completed || attempt_succeeded
+fn refresh_pending_hotkey<R: Runtime>(app: &AppHandle<R>, ready: bool) -> Result<(), String> {
+    let manager = app.state::<BackendManager>();
+    if !ready || !manager.hotkey_refresh_pending() {
+        return Ok(());
+    }
+    let hotkey_state = app.state::<DesktopHotkeyState>();
+    let _registration_guard = lock_unpoisoned(&hotkey_state.registration);
+    // An explicit refresh may already have succeeded while we waited. Never
+    // rebuild a working (even partially registered) set of shortcuts then.
+    if manager.hotkey_refresh_pending() {
+        refresh_global_hotkey_for_app_locked(app, &hotkey_state)?;
+    }
+    Ok(())
 }
 
 fn tauri_global_hotkey_enabled() -> bool {
@@ -189,9 +175,19 @@ fn tauri_global_hotkey_enabled() -> bool {
         .unwrap_or(true)
 }
 
-fn shortcut_id_for_hotkey(hotkey: &str) -> Option<u32> {
-    hotkey
+fn parse_global_shortcut(hotkey: &str) -> Result<Shortcut, String> {
+    let shortcut = hotkey
         .parse::<Shortcut>()
+        .map_err(|_| "Invalid global shortcut".to_string())?;
+    // global-hotkey 0.8 maps this key to VK_E on Windows.
+    if shortcut.key == tauri_plugin_global_shortcut::Code::NumpadEqual {
+        return Err("Unsupported global shortcut key".into());
+    }
+    Ok(shortcut)
+}
+
+fn shortcut_id_for_hotkey(hotkey: &str) -> Option<u32> {
+    parse_global_shortcut(hotkey)
         .ok()
         .map(|shortcut| shortcut.id())
 }
@@ -349,8 +345,13 @@ fn normalize_global_shortcut(hotkey: &str) -> String {
     hotkey
         .split('+')
         .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(|part| part.to_ascii_lowercase())
+        .map(|part| {
+            let key = part.to_ascii_lowercase();
+            match key.as_str() {
+                "win" | "windows" | "meta" => "super".to_owned(),
+                _ => key,
+            }
+        })
         .collect::<Vec<_>>()
         .join("+")
 }
@@ -437,15 +438,55 @@ fn connect_backend_stream(
     Ok(stream)
 }
 
-fn request_backend_shutdown(access: &BackendAccess) -> Result<(), String> {
-    let (host, port) = parse_loopback_backend_url(&access.base_url)?;
+struct ShutdownResponseReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for ShutdownResponseReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownAck {
+    Confirmed,
+    Unconfirmed,
+}
+
+fn request_backend_shutdown(
+    access: &BackendAccess,
+    mut child_is_running: impl FnMut() -> bool,
+    owns_endpoint: impl FnOnce(&TcpStream) -> bool,
+) -> Result<ShutdownAck, String> {
+    let (host, port) = parse_loopback_backend_url(&access.base_url)
+        .map_err(|_| "invalid managed shutdown endpoint")?;
+    if access.session_token.trim().is_empty() || access.session_token.contains(['\r', '\n']) {
+        return Err("invalid managed shutdown credentials".into());
+    }
     clear_pooled_backend_streams(port);
+    if !child_is_running() {
+        return Err("managed backend is no longer running".into());
+    }
     let addr = SocketAddr::from((host, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .map_err(|err| format!("could not connect for backend shutdown: {err}"))?;
+        .map_err(|_| "could not connect for backend shutdown")?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .map_err(|_| "could not set backend shutdown deadline")?;
+    // The listener can change even while the old process is still alive.
+    // Check this exact connection and then the original process handle,
+    // before constructing or sending a request containing credentials.
+    if !owns_endpoint(&stream) || !child_is_running() {
+        return Err("managed shutdown endpoint ownership could not be verified".into());
+    }
     let request = build_backend_http_request(
         "POST",
         "/api/runtime/shutdown",
@@ -455,13 +496,29 @@ fn request_backend_shutdown(access: &BackendAccess) -> Result<(), String> {
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|err| format!("could not write backend shutdown request: {err}"))?;
-    let response = read_backend_response_limited(&mut stream, BACKEND_HEALTH_MAX_RESPONSE_BYTES)?;
-    let (status, _) = split_http_response(&response)?;
-    if !status.starts_with("HTTP/1.1 2") && !status.starts_with("HTTP/1.0 2") {
-        return Err(format!("backend shutdown returned {status}"));
+        .map_err(|_| "could not write backend shutdown request")?;
+    // A complete response acknowledges the request even if Python is still
+    // draining work and has not yet closed the socket. Never retry this POST.
+    let mut reader = ShutdownResponseReader {
+        stream,
+        deadline: Instant::now() + Duration::from_secs(1),
+    };
+    // EOF, a truncated reply or a timeout after write_all cannot disprove
+    // admission. Preserve the same bounded grace period, without a second POST.
+    let code = read_backend_http_response(&mut reader, BACKEND_HEALTH_MAX_RESPONSE_BYTES)
+        .ok()
+        .and_then(|response| {
+            let mut parts = response.status.split_ascii_whitespace();
+            if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+                return None;
+            }
+            parts.next()?.parse::<u16>().ok()
+        });
+    match code {
+        Some(200..=299) => Ok(ShutdownAck::Confirmed),
+        Some(code @ 400..=499) => Err(format!("backend shutdown returned HTTP {code}")),
+        _ => Ok(ShutdownAck::Unconfirmed),
     }
-    Ok(())
 }
 
 fn request_backend_json(access: &BackendAccess, method: &str, path: &str) -> Result<Value, String> {
@@ -489,17 +546,27 @@ fn request_backend_json_with_body(
     let read_timeout = backend_read_timeout(method, path);
     let write_timeout = Duration::from_secs(2);
     let body_text = body.map(Value::to_string).unwrap_or_default();
+    // EOF before the first response byte can also mean the backend applied a
+    // command and lost its reply. Repeating a stop toggle would start a new
+    // recording. Only a bodyless read may borrow or replace an idle socket.
+    let pooled_read = method == "GET" && body.is_none();
     let request = build_backend_http_request_with_connection(
         method,
         path,
         port,
         &access.session_token,
         &body_text,
-        "keep-alive",
+        if pooled_read { "keep-alive" } else { "close" },
     );
 
-    let mut pooled_stream = take_pooled_backend_stream(port);
-    for attempt in 0..2 {
+    let mut pooled_stream = if pooled_read {
+        take_pooled_backend_stream(port)
+    } else {
+        None
+    };
+    // Taking the cached stream consumes the only retry opportunity. A
+    // failure on a fresh socket is final, even on a partial write.
+    loop {
         let (mut stream, reused) = if let Some(stream) = pooled_stream.take() {
             configure_backend_stream(&stream, read_timeout, write_timeout);
             (stream, true)
@@ -511,7 +578,7 @@ fn request_backend_json_with_body(
         };
 
         if let Err(err) = stream.write_all(request.as_bytes()) {
-            if reused && attempt == 0 && is_retryable_idle_socket_error(&err) {
+            if reused && is_retryable_idle_socket_error(&err) {
                 continue;
             }
             return Err(format!("could not write backend request: {err}"));
@@ -520,7 +587,7 @@ fn request_backend_json_with_body(
         let response =
             match read_backend_http_response(&mut stream, BACKEND_JSON_MAX_RESPONSE_BYTES) {
                 Ok(response) => response,
-                Err(PooledResponseError::StaleConnection(_)) if reused && attempt == 0 => {
+                Err(PooledResponseError::StaleConnection(_)) if reused => {
                     continue;
                 }
                 Err(
@@ -531,7 +598,7 @@ fn request_backend_json_with_body(
                 }
             };
 
-        if response.keep_alive {
+        if pooled_read && response.keep_alive {
             return_pooled_backend_stream(port, stream);
         }
 
@@ -542,8 +609,6 @@ fn request_backend_json_with_body(
         return serde_json::from_str::<Value>(&response.body)
             .map_err(|err| format!("backend returned invalid JSON: {err}"));
     }
-
-    Err("backend request failed after retrying stale connection".to_string())
 }
 
 fn find_bytes_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -229,6 +229,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 #[derive(Debug, Default)]
 struct TrayState {
     inner: Mutex<TrayStatusInner>,
+    shortcuts: Mutex<desktop_update::ShortcutAdmission>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +284,7 @@ struct TrayStatusInner {
     meeting_state: Option<TrayMeetingState>,
     update_available: bool,
     update_owner: Option<desktop_update::Owner>,
+    install_handoff: Option<desktop_update::InstallHandoff>,
     update_version: Option<String>,
     update_message: String,
 }
@@ -295,6 +297,7 @@ impl Default for TrayStatusInner {
             meeting_state: None,
             update_available: false,
             update_owner: None,
+            install_handoff: None,
             update_version: None,
             update_message: String::new(),
         }
@@ -491,6 +494,66 @@ struct BackendLaunchConfig {
     app_version: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackendShutdown {
+    Exit,
+    Update(Uuid),
+}
+
+/// Admission and the completion deadline must remain accessible while
+/// another thread holds the backend state lock (for example during spawn).
+#[derive(Default)]
+struct BackendControl {
+    shutdown: Mutex<Option<(BackendShutdown, Arc<ShutdownWait>)>>,
+    changed: std::sync::Condvar,
+}
+
+impl BackendControl {
+    fn shutdown_reason(&self) -> Option<BackendShutdown> {
+        lock_unpoisoned(&self.shutdown)
+            .as_ref()
+            .map(|(reason, _)| *reason)
+    }
+}
+
+struct ShutdownWait {
+    deadline: Instant,
+    /// An overlapping crash or restart may finish before our worker runs.
+    drained: AtomicBool,
+    done: Mutex<bool>,
+    settled: std::sync::Condvar,
+}
+
+impl ShutdownWait {
+    fn finish(&self) {
+        *lock_unpoisoned(&self.done) = true;
+        self.settled.notify_all();
+    }
+
+    fn wait(&self) {
+        let (done, _) = self
+            .settled
+            .wait_timeout_while(
+                lock_unpoisoned(&self.done),
+                self.deadline.saturating_duration_since(Instant::now()),
+                |done| !*done,
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let timed_out = !*done;
+        drop(done);
+        if timed_out {
+            write_shell_log("managed backend shutdown reached the shell exit deadline");
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BackendSession {
+    generation: u64,
+    port: u16,
+    child_pid: Option<u32>,
+}
+
 struct BackendState {
     base_url: String,
     port: u16,
@@ -508,12 +571,47 @@ struct BackendState {
     /// While set, the managed child has been detached for a blocking stop and no
     /// caller may probe, attach to, or spawn a backend on this shell's port.
     terminating: Option<u64>,
-    termination_generation: u64,
+    session_generation: u64,
+    control: Arc<BackendControl>,
+    hotkey_refresh_pending: bool,
+}
+
+impl BackendState {
+    fn session(&self) -> BackendSession {
+        BackendSession {
+            generation: self.session_generation,
+            port: self.port,
+            child_pid: self.child.as_ref().map(Child::id),
+        }
+    }
+
+    fn invalidate_readiness(&mut self) {
+        self.last_ready_at = None;
+        self.hotkey_refresh_pending = true;
+        // A stale registration result must not settle or be needed to wake
+        // the next generation. This state is the supervisor's wait predicate.
+        self.control.changed.notify_all();
+    }
+
+    fn advance_session(&mut self) -> u64 {
+        self.invalidate_readiness();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.session_generation
+    }
+
+    fn owns_session(&self, session: BackendSession) -> bool {
+        self.control.shutdown_reason().is_none()
+            && self.terminating.is_none()
+            && self.session() == session
+    }
 }
 
 /// Ownership detached from `BackendState` so the blocking stop/wait/audio-drain
 /// work can run without holding `BackendManager.state`.
 struct ManagedBackendTermination {
+    unexpected: Option<(String, std::io::Result<std::process::ExitStatus>)>,
+    python_redirector: bool,
+    shutdown: Option<BackendShutdown>,
     child: Option<Child>,
     job: Option<BackendJob>,
     access: BackendAccess,
@@ -547,7 +645,19 @@ struct BackendJob;
 pub struct SingleInstanceGuard {
     handle: HANDLE,
     show_event: HANDLE,
+    restart_event: HANDLE,
     started_at_ms: u128,
+}
+
+#[cfg(windows)]
+impl SingleInstanceGuard {
+    fn announce_restart(&self) {
+        // Tauri starts the new executable before the old process has exited.
+        // Keep ownership until exit; only a deliberate restart may wait.
+        if unsafe { SetEvent(self.restart_event) } == 0 {
+            write_shell_log("single-instance restart signal unavailable");
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -566,6 +676,9 @@ impl Drop for SingleInstanceGuard {
             }
             if !self.show_event.is_null() {
                 let _ = CloseHandle(self.show_event);
+            }
+            if !self.restart_event.is_null() {
+                let _ = CloseHandle(self.restart_event);
             }
         }
     }
@@ -700,6 +813,7 @@ impl std::ops::Deref for BackendManager {
 
 pub struct BackendManagerInner {
     state: Mutex<BackendState>,
+    control: Arc<BackendControl>,
     /// Blocking stop/wait/audio-drain phase. Production uses
     /// `terminate_managed_child`; tests inject a gated seam.
     terminator: BackendTerminator,
@@ -721,7 +835,18 @@ impl<'a> BackendTerminationGuard<'a> {
     fn finish(mut self) -> MutexGuard<'a, BackendState> {
         self.armed = false;
         let mut state = lock_unpoisoned(&self.manager.state);
+        // Make completing this generation and accepting a shutdown mutually
+        // exclusive. A late worker must join the cleanup that just finished,
+        // but a later independent shutdown still needs its own audio drain.
+        let active = lock_unpoisoned(&self.manager.control.shutdown);
+        if state.terminating == Some(self.generation) {
+            if let Some((_, wait)) = active.as_ref() {
+                wait.drained.store(true, Ordering::Release);
+            }
+        }
         finish_managed_termination(&mut state, self.generation);
+        drop(active);
+        self.manager.control.changed.notify_all();
         state
     }
 }
@@ -731,6 +856,7 @@ impl Drop for BackendTerminationGuard<'_> {
         if self.armed {
             let mut state = lock_unpoisoned(&self.manager.state);
             finish_managed_termination(&mut state, self.generation);
+            self.manager.control.changed.notify_all();
         }
     }
 }
@@ -744,8 +870,10 @@ impl BackendManager {
         shell_ipc_config: Option<shell_ipc::ShellIpcConfig>,
         terminator: BackendTerminator,
     ) -> Self {
+        let control = Arc::new(BackendControl::default());
         Self(Arc::new(BackendManagerInner {
             terminator,
+            control: control.clone(),
             state: Mutex::new(BackendState {
                 base_url: base_url(DEFAULT_PORT),
                 port: DEFAULT_PORT,
@@ -760,13 +888,205 @@ impl BackendManager {
                 session_token: resolve_session_token(),
                 shell_ipc_config,
                 terminating: None,
-                termination_generation: 0,
+                session_generation: 0,
+                control,
+                hotkey_refresh_pending: true,
             }),
         }))
+    }
+
+    /// Keep a single absolute deadline across Quit, both RunEvents and a
+    /// concurrent backend restart. Even blocked native audio cleanup cannot
+    /// hold the exit callback indefinitely.
+    fn shutdown(&self, reason: BackendShutdown) {
+        self.shutdown_with_timeout(reason, Duration::from_secs(12));
+    }
+
+    fn shutdown_with_timeout(&self, reason: BackendShutdown, timeout: Duration) {
+        self.shutdown_checked(reason, timeout, None);
+    }
+
+    /// An updater may stop only the generation that admitted conditional
+    /// shutdown. A concurrent restart or Quit wins without detaching its child.
+    fn shutdown_checked(
+        &self,
+        reason: BackendShutdown,
+        timeout: Duration,
+        expected: Option<BackendSession>,
+    ) -> bool {
+        self.shutdown_checked_with_worker_start(reason, timeout, expected, || {})
+    }
+
+    fn shutdown_checked_with_worker_start(
+        &self,
+        reason: BackendShutdown,
+        timeout: Duration,
+        expected: Option<BackendSession>,
+        before_stop: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let state = if let Some(session) = expected {
+            let Ok(state) = self.state.try_lock() else {
+                return false;
+            };
+            if !state.owns_session(session) {
+                return false;
+            }
+            Some(state)
+        } else {
+            None
+        };
+        // A detached child is not proof of exit if even the job kill failed.
+        // Keep a handle to the exact process across the bounded worker wait.
+        #[cfg(windows)]
+        let process = {
+            use std::os::windows::io::AsHandle;
+            match state.as_ref().and_then(|state| state.child.as_ref()) {
+                Some(child) => match child.as_handle().try_clone_to_owned() {
+                    Ok(handle) => Some(handle),
+                    Err(_) => return false,
+                },
+                None => None,
+            }
+        };
+        let (wait, first) = {
+            // Never take the backend state lock while holding this lock.
+            let mut active = lock_unpoisoned(&self.control.shutdown);
+            if let Some((owner, wait)) = active.as_mut() {
+                if expected.is_some() {
+                    return false;
+                }
+                if reason == BackendShutdown::Exit {
+                    *owner = reason;
+                }
+                (wait.clone(), false)
+            } else {
+                let wait = Arc::new(ShutdownWait {
+                    deadline,
+                    drained: AtomicBool::new(false),
+                    done: Mutex::new(false),
+                    settled: std::sync::Condvar::new(),
+                });
+                *active = Some((reason, wait.clone()));
+                (wait, true)
+            }
+        };
+        drop(state);
+        if first {
+            let manager = self.clone();
+            let barrier = wait.clone();
+            let worker = std::thread::Builder::new()
+                .name("scriber-backend-shutdown".into())
+                .spawn(move || {
+                    before_stop();
+                    manager.stop_for_shutdown(&barrier);
+                    barrier.finish();
+                });
+            if let Err(error) = worker {
+                write_shell_log(&format!("backend shutdown worker failed: {error}"));
+                wait.finish();
+            }
+        }
+        wait.wait();
+        let settled = *lock_unpoisoned(&wait.done);
+        let Some(session) = expected else {
+            return settled;
+        };
+        #[cfg(windows)]
+        if let Some(handle) = process {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the owned duplicate stays live for this nonblocking poll.
+            if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
+                return false;
+            }
+        }
+        settled
+            && self.state.try_lock().is_ok_and(|state| {
+                state.terminating.is_none()
+                    && state.child.is_none()
+                    && state.session_generation == session.generation.wrapping_add(1)
+                    && self.shutdown_reason() == Some(reason)
+            })
+    }
+
+    fn stop_for_shutdown(&self, wait: &Arc<ShutdownWait>) {
+        let mut state = lock_unpoisoned(&self.state);
+        // A failed update may have released its admission while the worker
+        // waited for the state lock. Never detach a later backend then.
+        if !lock_unpoisoned(&self.control.shutdown)
+            .as_ref()
+            .is_some_and(|(_, active)| Arc::ptr_eq(active, wait))
+            || wait.drained.load(Ordering::Acquire)
+        {
+            return;
+        }
+        state.invalidate_readiness();
+        if state.terminating.is_some() {
+            let _guard = self
+                .control
+                .changed
+                .wait_timeout_while(
+                    state,
+                    wait.deadline.saturating_duration_since(Instant::now()),
+                    |s| s.terminating.is_some(),
+                )
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        } else {
+            drop(self.stop_managed_child_outside_lock(state, "Managed backend is stopping"));
+        }
+    }
+
+    /// Only a returned installer can undo its own handoff. A destroyed
+    /// window cannot prove that the installer failed to launch.
+    fn finish_update(&self, failed_handoff: Option<Uuid>) -> bool {
+        let mut active = lock_unpoisoned(&self.control.shutdown);
+        if matches!(active.as_ref(), Some((BackendShutdown::Update(owner), _)) if Some(*owner) == failed_handoff)
+        {
+            *active = None;
+            self.control.changed.notify_all();
+        }
+        active.is_none()
     }
 }
 
 impl BackendManagerInner {
+    fn shutdown_reason(&self) -> Option<BackendShutdown> {
+        self.control.shutdown_reason()
+    }
+
+    fn hotkey_refresh_pending(&self) -> bool {
+        let state = lock_unpoisoned(&self.state);
+        self.shutdown_reason().is_none() && state.hotkey_refresh_pending
+    }
+
+    fn finish_hotkey_refresh(&self, session: BackendSession, succeeded: bool) -> bool {
+        let mut state = lock_unpoisoned(&self.state);
+        if !state.owns_session(session) {
+            return false;
+        }
+        state.hotkey_refresh_pending = !succeeded;
+        if !succeeded {
+            // Settings, capture resume and destroyed-window cleanup all use
+            // this path. Wake even a supervisor in its 45-second idle wait.
+            self.control.changed.notify_all();
+        }
+        true
+    }
+
+    fn wait_for_supervisor_tick(&self, interval: Duration) -> bool {
+        let state = lock_unpoisoned(&self.state);
+        let exiting = || self.shutdown_reason() == Some(BackendShutdown::Exit);
+        let (_state, _) = self
+            .control
+            .changed
+            .wait_timeout_while(state, interval, |s| {
+                !exiting()
+                    && (interval != BACKEND_SUPERVISOR_IDLE_INTERVAL || !s.hotkey_refresh_pending)
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !exiting()
+    }
+
     /// Detaches the managed child under the caller's lock, releases the lock
     /// for the blocking stop (graceful HTTP shutdown, child wait, kill path,
     /// and both audio-sidecar drains), then re-acquires it to finalize. The
@@ -777,10 +1097,40 @@ impl BackendManagerInner {
     /// lock; at most one termination runs at a time.
     fn stop_managed_child_outside_lock<'a>(
         &'a self,
-        mut state: MutexGuard<'a, BackendState>,
+        state: MutexGuard<'a, BackendState>,
         message: &str,
     ) -> MutexGuard<'a, BackendState> {
-        let (termination, generation) = begin_managed_termination(&mut state, message);
+        self.detach_and_stop(state, message, None)
+    }
+
+    fn refresh_child_state<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, BackendState>,
+    ) -> MutexGuard<'a, BackendState> {
+        let Some(child) = state.child.as_mut() else {
+            return state;
+        };
+        let (outcome, message) = match child.try_wait() {
+            Ok(None) => return state,
+            Ok(Some(status)) => (Ok(status), format!("Managed backend exited with {status}")),
+            Err(error) => {
+                let message = format!("Failed to inspect backend process: {error}");
+                (Err(error), message)
+            }
+        };
+        // Log writes, native drains and closing the kill job can block.
+        // Publish the detached generation before doing any of that work.
+        self.detach_and_stop(state, &message, Some(outcome))
+    }
+
+    fn detach_and_stop<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, BackendState>,
+        message: &str,
+        unexpected: Option<std::io::Result<std::process::ExitStatus>>,
+    ) -> MutexGuard<'a, BackendState> {
+        let (mut termination, generation) = begin_managed_termination(&mut state, message);
+        termination.unexpected = unexpected.map(|outcome| (state.launch_kind.clone(), outcome));
         let guard = BackendTerminationGuard {
             manager: self,
             generation,
@@ -819,15 +1169,19 @@ impl BackendManagerInner {
     fn fast_ready_access(&self) -> Option<BackendAccess> {
         let mut state = lock_unpoisoned(&self.state);
         if state.launch_config.is_none()
+            || self.shutdown_reason().is_some()
             || state.terminating.is_some()
             || state.unhealthy_since.is_some()
             || state.last_ready_at.is_none()
         {
             return None;
         }
-        refresh_child_state(&mut state);
-        if state.child.is_none() && force_managed_backend() {
-            state.last_ready_at = None;
+        state = self.refresh_child_state(state);
+        if self.shutdown_reason().is_some()
+            || state.last_ready_at.is_none()
+            || (state.child.is_none() && force_managed_backend())
+        {
+            state.invalidate_readiness();
             return None;
         }
         Some(BackendAccess {
@@ -848,9 +1202,9 @@ impl BackendManagerInner {
 
     fn ensure_started(&self) -> BackendStatus {
         // Phase 1: snapshot under lock, then release before the blocking health check.
-        let (port, force_managed, child_pid, starting, access) = {
+        let (session, force_managed, starting, access) = {
             let mut state = lock_unpoisoned(&self.state);
-            if state.launch_config.is_none() {
+            if state.launch_config.is_none() || self.shutdown_reason().is_some() {
                 return status_from_state(&state, false);
             }
             if state.terminating.is_some() {
@@ -858,11 +1212,13 @@ impl BackendManagerInner {
                 // process or spawn a second backend on the same port.
                 return status_from_state(&state, false);
             }
-            refresh_child_state(&mut state);
+            state = self.refresh_child_state(state);
+            if self.shutdown_reason().is_some() {
+                return status_from_state(&state, false);
+            }
             (
-                state.port,
+                state.session(),
                 force_managed_backend(),
-                state.child.as_ref().map(Child::id),
                 state.started_at.is_some(),
                 BackendAccess {
                     base_url: state.base_url.clone(),
@@ -871,6 +1227,9 @@ impl BackendManagerInner {
                 },
             )
         };
+        let BackendSession {
+            port, child_pid, ..
+        } = session;
 
         // Phase 2: blocking probes outside the lock. A public health response alone
         // cannot prove that an existing process belongs to this shell instance: a
@@ -898,10 +1257,13 @@ impl BackendManagerInner {
         // Phase 3: relock and decide, guarding against port changes while unlocked.
         {
             let mut state = lock_unpoisoned(&self.state);
-            if state.terminating.is_some() {
+            if !state.owns_session(session) {
                 return status_from_state(&state, false);
             }
-            refresh_child_state(&mut state);
+            state = self.refresh_child_state(state);
+            if self.shutdown_reason().is_some() {
+                return status_from_state(&state, false);
+            }
             let current_child_pid = state.child.as_ref().map(Child::id);
             if ready
                 && backend_snapshot_identity_matches(port, state.port, child_pid, current_child_pid)
@@ -930,7 +1292,7 @@ impl BackendManagerInner {
                     }
                 } else {
                     let unhealthy_since = *state.unhealthy_since.get_or_insert(now);
-                    state.last_ready_at = None;
+                    state.invalidate_readiness();
                     if managed_backend_unhealthy_timed_out(Some(unhealthy_since), now) {
                         write_shell_log("managed backend remained unhealthy; restarting");
                         state = self.stop_managed_child_outside_lock(
@@ -952,18 +1314,21 @@ impl BackendManagerInner {
 
     fn restart(&self) -> Result<BackendStatus, String> {
         // Phase 1: snapshot under lock.
-        let (port, access) = {
+        let (session, access) = {
             let mut state = lock_unpoisoned(&self.state);
-            if state.launch_config.is_none() {
+            if state.launch_config.is_none() || self.shutdown_reason().is_some() {
                 return Err(state.message.clone());
             }
             if state.terminating.is_some() {
                 // Coalesce with the replacement already in flight.
                 return Ok(status_from_state(&state, false));
             }
-            refresh_child_state(&mut state);
+            state = self.refresh_child_state(state);
+            if self.shutdown_reason().is_some() {
+                return Err(state.message.clone());
+            }
             (
-                state.port,
+                state.session(),
                 BackendAccess {
                     base_url: state.base_url.clone(),
                     session_token: state.session_token.clone(),
@@ -971,18 +1336,27 @@ impl BackendManagerInner {
                 },
             )
         };
+        let port = session.port;
 
         // Phase 2: an external backend must answer with this shell's token. A
         // public health response from a stale process must not block recovery.
-        let appears_external =
-            !force_managed_backend() && health_ready(port) && authenticated_backend_ready(&access);
+        let appears_external = session.child_pid.is_none()
+            && !force_managed_backend()
+            && health_ready(port)
+            && authenticated_backend_ready(&access);
 
         // Phase 3: relock and act.
         let mut state = lock_unpoisoned(&self.state);
-        if state.terminating.is_some() {
+        if self.shutdown_reason().is_some() {
+            return Err(state.message.clone());
+        }
+        if state.terminating.is_some() || state.session() != session {
             return Ok(status_from_state(&state, false));
         }
-        refresh_child_state(&mut state);
+        state = self.refresh_child_state(state);
+        if self.shutdown_reason().is_some() {
+            return Err(state.message.clone());
+        }
         // Guard: only reject if the port hasn't changed and we still have no managed child.
         if state.child.is_none() && appears_external && state.port == port {
             let message =
@@ -993,6 +1367,9 @@ impl BackendManagerInner {
 
         let mut state =
             self.stop_managed_child_outside_lock(state, "Managed backend is restarting");
+        if self.shutdown_reason().is_some() {
+            return Err(state.message.clone());
+        }
         let new_port = select_backend_port(state.port);
         let status = start_managed_backend(&mut state, new_port, "Managed backend restarted");
         if status.managed {

@@ -70,6 +70,45 @@ async def failed_checkpoint_job(path, *, unknown=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("split", [False, True])
+async def test_delete_waiting_to_publish_intent_cannot_remove_resumed_checkpoint(isolated_database, split):
+    path = isolated_database.with_name("jobs.db") if split else isolated_database
+    owner, store, job, rec, source, route = await failed_checkpoint_job(path)
+    peer = ScriberWebController(asyncio.get_running_loop(), job_store=JobStore(path))
+    original_save = owner._save_transcript_to_db_async
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def run_resumed(record, file_path, *, provider):
+        checkpoint = await peer._file_transcription_checkpoint(record, file_path, route)
+        assert await checkpoint.lookup(1) == {"text": "paid part"}
+        started.set()
+        await release.wait()
+
+    async def resume_before_delete(record, **kwargs):
+        if record.step == "Deleting":
+            assert await peer.resume_checkpointed_transcription(rec.id, check_duplicates=True)
+            await asyncio.wait_for(started.wait(), 5)
+        return await original_save(record, **kwargs)
+
+    peer._run_file_transcription = AsyncMock(side_effect=run_resumed)
+    owner._save_transcript_to_db_async = resume_before_delete
+    try:
+        result, _ = await owner.delete_transcript_record(rec.id)
+        assert result == "busy"
+        assert store.get(job.id).status == JobStatus.RUNNING
+        assert database.get_transcript_or_raise(rec.id)["status"] == "processing"
+        assert source.is_file() and store.has_transcription_checkpoint(job.id)
+        assert not owner.has_transcript_record(rec.id)
+    finally:
+        release.set()
+        await asyncio.gather(*peer._running_tasks.values())
+        await peer._wait_for_detached_tasks()
+        peer.close_persistence_stores()
+        owner.close_persistence_stores()
+
+
+@pytest.mark.asyncio
 async def test_recovery_reads_only_status_and_checkpoint_evidence(isolated_database):
     controller, store, _, rec, source, _ = await failed_checkpoint_job(isolated_database)
     assert not controller.has_transcript_record(rec.id)
@@ -226,12 +265,15 @@ async def test_unknown_request_cannot_resume_from_public_controller(isolated_dat
 
 
 @pytest.mark.asyncio
-async def test_restart_adopts_explicit_queue_even_if_parent_save_was_interrupted(isolated_database):
+@pytest.mark.parametrize("old_status", ["failed", "stopped"])
+async def test_restart_adopts_explicit_queue_even_if_parent_save_was_interrupted(isolated_database, old_status):
     controller, store, job, rec, source, route = await failed_checkpoint_job(isolated_database)
     from src.data.transcription_part_store import source_sha256
 
+    if old_status == "stopped":
+        database.save_transcript(replace(rec, status="stopped", step="Stopped by user"))
     assert store.queue_checkpoint_resume(job.id, source_digest=source_sha256(source), expected_attempt=1)
-    assert database.get_transcript(rec.id)["status"] == "failed"
+    assert database.get_transcript(rec.id)["status"] == old_status
     schedule = Mock(return_value=True)
     with (
         patch.object(controller, "_schedule_file_job", schedule),
@@ -243,8 +285,76 @@ async def test_restart_adopts_explicit_queue_even_if_parent_save_was_interrupted
     assert resumed.id == rec.id
     assert resumed.status == "processing"
     assert resumed.content == ""
+    assert database.get_transcript(rec.id)["status"] == "processing"
     assert store.has_transcription_checkpoint(job.id)
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("old_status", ["failed", "stopped"])
+async def test_stopping_resumed_work_blocks_replay_even_when_the_job_write_fails(
+    isolated_database, monkeypatch, claimed, old_status
+):
+    controller, store, job, rec, source, route = await failed_checkpoint_job(isolated_database)
+    if old_status == "stopped":
+        database.save_transcript(replace(rec, status="stopped", step="Stopped by user"))
+    monkeypatch.setattr(ScriberWebController, "_schedule_retry_scan", Mock())
+    monkeypatch.setattr(ScriberWebController, "_broadcast_history_updated", AsyncMock())
+    try:
+        with (
+            patch.object(controller, "_load_or_freeze_background_route", AsyncMock(return_value=route)),
+            # Let the dispatcher reload and cache the admitted parent. Pause
+            # just before runner registration so both claim states are testable.
+            patch.object(controller, "_schedule_file_job") as schedule,
+        ):
+            assert await controller.resume_checkpointed_transcription(rec.id)
+            schedule.assert_called_once()
+            assert controller._get_history_record(rec.id) is schedule.call_args.args[0]
+        if claimed:
+            assert store.mark_running(job.id)
+            controller._register_task(rec.id, asyncio.create_task(asyncio.Event().wait()))
+        with patch.object(store, "mark_terminal_projection_pending", side_effect=OSError("write failed")):
+            assert await controller.cancel_transcript(rec.id)
+        assert database.get_transcript(rec.id)["status"] == "stopped"
+        assert store.get(job.id).status == (JobStatus.RUNNING if claimed else JobStatus.QUEUED)
+    finally:
+        controller.close_persistence_stores()
+
+    restarted = ScriberWebController(asyncio.get_running_loop(), job_store=JobStore(isolated_database))
+    try:
+        with patch.object(restarted, "_schedule_file_job") as schedule:
+            assert await restarted.resume_pending_jobs(recover_running=True) == 0
+            assert await restarted.resume_pending_jobs() == 0
+            schedule.assert_not_called()
+        assert restarted._job_store.get(job.id).status == JobStatus.CANCELED
+        assert restarted._job_store.has_transcription_checkpoint(job.id)
+        assert source.is_file()
+        assert (await restarted.transcript_recovery(rec.id)).resume_available
+    finally:
+        restarted.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+async def test_older_resume_must_never_override_a_newer_terminal_parent(isolated_database):
+    controller, store, job, rec, source, _ = await failed_checkpoint_job(isolated_database)
+    from src.data.transcription_part_store import source_sha256
+
+    try:
+        assert store.queue_checkpoint_resume(job.id, source_digest=source_sha256(source), expected_attempt=1)
+        # A second failure can have the same status, but it belongs to a later revision.
+        database.save_transcript(replace(rec, updated_at="2031-02-11T12:30:45", content="new failure"))
+        with (
+            patch.object(controller, "_schedule_file_job") as schedule,
+            patch.object(controller, "_schedule_retry_scan"),
+            patch.object(controller, "_broadcast_history_updated", new=AsyncMock()),
+        ):
+            assert await controller.resume_pending_jobs() == 0
+            schedule.assert_not_called()
+        assert store.get(job.id).status == JobStatus.FAILED
+        assert database.get_transcript(rec.id)["content"] == "new failure"
+    finally:
+        controller.close_persistence_stores()
 
 
 @pytest.mark.asyncio
@@ -259,6 +369,136 @@ async def test_terminal_settlement_retains_source_until_explicit_delete(isolated
     assert not source.exists()
     assert not store.has_transcription_checkpoint(job.id)
     store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lookup", "projection", "deleted"])
+async def test_unavailable_checkpoint_parent_never_blocks_other_ready_work(isolated_database, monkeypatch, failure):
+    from src.data.transcription_part_store import source_sha256
+
+    controller, store, job, rec, source, _ = await failed_checkpoint_job(isolated_database)
+    monkeypatch.setattr(controller, "_schedule_retry_scan", Mock())
+    monkeypatch.setattr(controller, "_broadcast_history_updated", AsyncMock())
+    schedule = Mock(return_value=True)
+    monkeypatch.setattr(controller, "_schedule_file_job", schedule)
+    try:
+        assert store.queue_checkpoint_resume(job.id, source_digest=source_sha256(source), expected_attempt=1)
+        next_parent = replace(rec, id="independent", status="processing", step="Queued")
+        database.save_transcript(next_parent)
+        store.enqueue(transcript_id=next_parent.id, job_type=JobType.FILE, payload={"path": str(source)})
+        if failure == "deleted":
+            assert database.delete_transcript(rec.id)
+        elif failure == "projection":
+            monkeypatch.setattr(database, "reopen_checkpoint_parent", Mock(side_effect=sqlite3.OperationalError()))
+        else:
+            read = database.get_transcript
+            monkeypatch.setattr(database, "get_transcript", lambda key: None if key == rec.id else read(key))
+        assert await controller.resume_pending_jobs() == 1
+        assert [args[0].id for args, _ in schedule.call_args_list] == [next_parent.id]
+        assert job.id not in {item.id for item in store.list_pending()}
+        assert store.has_transcription_checkpoint(job.id)
+        assert source.is_file()
+    finally:
+        controller.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", ["failed", "stopped"])
+async def test_stop_revokes_a_queued_resume_even_when_terminal_status_writes_fail(isolated_database, old_status):
+    controller, store, job, rec, source, route = await failed_checkpoint_job(isolated_database)
+    database.save_transcript(replace(rec, status=old_status))
+    controller._add_to_history(rec)
+    try:
+        with store._connect() as conn:
+            conn.execute(
+                """CREATE TRIGGER delayed_projection BEFORE UPDATE OF status ON transcripts
+                   WHEN NEW.status='processing' BEGIN SELECT RAISE(FAIL,'projection unavailable'); END"""
+            )
+            conn.execute(
+                """CREATE TRIGGER failed_stop BEFORE UPDATE OF status ON jobs
+                   WHEN OLD.status='queued' AND NEW.status IN ('failed','canceled')
+                   BEGIN SELECT RAISE(FAIL,'queue status unavailable'); END"""
+            )
+        with (
+            patch.object(controller, "_schedule_retry_scan"),
+            patch.object(controller, "_broadcast_history_updated", AsyncMock()),
+            patch.object(controller, "_load_or_freeze_background_route", AsyncMock(return_value=route)),
+            patch.object(controller, "resume_pending_jobs", AsyncMock(return_value=0)),
+        ):
+            assert await controller.resume_checkpointed_transcription(rec.id)
+            assert await controller.cancel_transcript(rec.id)
+        with store._connect() as conn:
+            conn.execute("DROP TRIGGER delayed_projection")
+            conn.execute("DROP TRIGGER failed_stop")
+        persisted = database.get_transcript(rec.id)
+        assert not store.get(job.id).resumes_parent(persisted["status"], persisted["updatedAt"])
+        assert source.is_file()
+    finally:
+        controller.close_persistence_stores()
+
+    restarted = ScriberWebController(asyncio.get_running_loop(), job_store=JobStore(isolated_database))
+    try:
+        with patch.object(restarted, "_schedule_file_job") as schedule, patch.object(restarted, "_schedule_retry_scan"):
+            assert await restarted.resume_pending_jobs(recover_running=True) == 0
+        schedule.assert_not_called()
+        assert restarted._job_store.has_transcription_checkpoint(job.id)
+    finally:
+        restarted.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+async def test_peer_consuming_projection_before_response_is_still_one_accepted_request(isolated_database):
+    controller, store, job, rec, _, route = await failed_checkpoint_job(isolated_database)
+    controller._add_to_history(rec)
+    real = store.project_checkpoint_resume
+
+    def peer_first(*args, **kwargs):
+        assert real(*args, **kwargs)
+        assert store.mark_running(job.id)
+        return real(*args, **kwargs)
+
+    try:
+        with (
+            patch.object(store, "project_checkpoint_resume", side_effect=peer_first),
+            patch.object(controller, "_schedule_retry_scan"),
+            patch.object(controller, "_broadcast_history_updated", AsyncMock()),
+            patch.object(controller, "_load_or_freeze_background_route", AsyncMock(return_value=route)),
+            patch.object(controller, "_schedule_file_job") as schedule,
+        ):
+            assert await controller.resume_checkpointed_transcription(rec.id)
+            assert (await controller.get_transcript(rec.id))["status"] == "processing"
+        schedule.assert_not_called()
+        assert store.get(job.id).attempts == 2
+    finally:
+        controller.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_projection_is_consumed_even_with_equal_timestamps(isolated_database):
+    controller, store, job, rec, source, route = await failed_checkpoint_job(isolated_database)
+    original = replace(rec, status="stopped", step="Stopped by user")
+    database.save_transcript(original)
+    try:
+        with (
+            patch.object(controller, "_schedule_retry_scan"),
+            patch.object(controller, "_load_or_freeze_background_route", AsyncMock(return_value=route)),
+            patch.object(controller, "resume_pending_jobs", AsyncMock(return_value=0)),
+            patch.object(controller, "_broadcast_history_updated", AsyncMock()),
+        ):
+            assert await controller.resume_checkpointed_transcription(rec.id)
+        assert "checkpointResumeFrom" not in store.get(job.id).payload
+        # A concurrent controller has confirmed a stop at the very same timestamp.
+        database.save_transcript(original)
+        with (
+            patch.object(controller, "_schedule_retry_scan"),
+            patch.object(controller, "_schedule_file_job") as schedule,
+        ):
+            assert await controller.resume_pending_jobs() == 0
+            schedule.assert_not_called()
+        assert store.get(job.id).status == JobStatus.CANCELED
+        assert source.is_file()
+    finally:
+        controller.close_persistence_stores()
 
 
 @pytest.mark.asyncio
@@ -374,7 +614,7 @@ def youtube_audio(monkeypatch):
         target.write_bytes(b"fixture-prepared-mp3")
 
     async def split(command, target):
-        start = float(command[command.index("-ss") + 1])
+        start = float(command[command.index("-ss") + 1]) if "-ss" in command else 0
         durations[target] = round(float(command[command.index("-t") + 1]) * 1000)
         target.write_bytes(b"first" if start == 0 else b"second")
 

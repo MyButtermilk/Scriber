@@ -1,5 +1,7 @@
 import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import { Search, Waves } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import type { MeetingDetail, MeetingSegment } from "@/lib/api-types";
 import { createMeetingSegmentProjector, voiceKey } from "@/lib/meeting-segment-display";
 import { createReviewFilter, nextReviewMatchId, reviewTimeRangeBounds } from "@/lib/meeting-review-timeline";
@@ -8,6 +10,7 @@ import { MeetingSpeakerNames } from "./MeetingSpeakerNames";
 import { VirtualMeetingTranscript } from "./MeetingTranscriptView";
 import { OPEN_STATES, formatOffset } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
+import { canCorrectTranscript } from "./useMeetingCorrection";
 
 const idle = () => () => {};
 
@@ -91,10 +94,12 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
     }
     return capturing && !reviewFiltersActive ? visibleTranscriptSegments.length - 1 : 0;
   }, [reviewTarget, visibleTranscriptSegments, capturing, reviewFiltersActive]);
-  const canEditVisibleTranscript = useMemo(
-    () => detail.state === "ready" && visibleTranscriptSegments.every((segment) => segment.revision === "canonical"),
-    [detail.state, visibleTranscriptSegments],
-  );
+  // A missed version can belong to any row. Wait for the complete snapshot
+  // before opening or submitting an editor, while retaining existing drafts.
+  const canEditTranscript =
+    canCorrectTranscript(detail.state) &&
+    !(ctrl.detailQuery.isStale && ctrl.queryClient.getQueryState(["/api/meetings", detail.id])?.isInvalidated);
+  const correction = ctrl.correctionEditor.active;
   const { reviewSpeakers, voices, estimated } = useMemo(() => {
     const speakers = new Map<string, string>();
     const voices = new Map<string, number>();
@@ -188,6 +193,23 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
         </>
       )}
       {groupedSegments.length === 0 && detail.speakers.length > 0 && <MeetingSpeakerNames ctrl={ctrl} />}
+      {correction && !ctrl.segmentStarts.has(correction.segment.id) && (
+        <div className="space-y-2 rounded-md border border-warning/40 p-3 text-sm">
+          <label className="block space-y-2">
+            <span role="alert">{t("Source no longer in the transcript")}</span>
+            <Textarea readOnly value={correction.draft.get()} rows={3} />
+          </label>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={ctrl.savingSegmentId === correction.segment.id}
+            onClick={ctrl.correctionEditor.cancelEdit}
+          >
+            {t("Discard")}
+          </Button>
+        </div>
+      )}
       {estimated && (
         <p className="meeting-estimated">{t("≈ marks estimated times. Exact word timing was not available.")}</p>
       )}
@@ -237,10 +259,9 @@ export function MeetingTranscriptPanel({ ctrl, detail }: { ctrl: MeetingsControl
             onPlay={playSegment}
             canAssignSpeakers={!OPEN_STATES.has(detail.state)}
             onAssignSpeaker={ctrl.focusSpeakerAssignment}
-            canEdit={canEditVisibleTranscript}
-            savingSegmentId={
-              ctrl.segmentEditMutation.isPending ? (ctrl.segmentEditMutation.variables?.segment.id ?? "") : ""
-            }
+            canEdit={canEditTranscript}
+            editor={ctrl.correctionEditor}
+            savingSegmentId={ctrl.savingSegmentId}
             onSave={ctrl.saveSegment}
             onUndo={ctrl.undoSegment}
           />

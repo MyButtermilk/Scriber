@@ -770,6 +770,11 @@ async def test_update_readiness_blocks_work_and_detects_a_completed_capture(monk
         monkeypatch.setattr(ctl, "get_state", MagicMock(side_effect=AssertionError))
         initial = await ctl.get_update_readiness()
         assert initial["idle"] and await ctl.get_update_readiness() == initial
+        ctl._uncertain_job_commits["unresolved"] = "exact-job"
+        assert not ctl._running_tasks
+        assert await ctl.get_update_readiness() == blocked
+        ctl._uncertain_job_commits.clear()
+        assert await ctl.get_update_readiness() == initial
         for field in (
             "_is_listening",
             "_is_stopping",
@@ -820,6 +825,115 @@ async def test_update_readiness_blocks_work_and_detects_a_completed_capture(monk
     finally:
         waiting.cancel()
         ctl.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+async def test_conditional_shutdown_excludes_queued_hotkeys_recovery_and_later_http_starts(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "fixture")
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    controller = ScriberWebController(asyncio.get_running_loop())
+    audio = MagicMock(side_effect=AssertionError("unexpected capture admission"))
+    recovery = AsyncMock(side_effect=AssertionError("unexpected retry scan"))
+    monkeypatch.setattr(controller._audio_admission_store, "acquire", audio)
+    monkeypatch.setattr(controller, "_resume_pending_jobs_unlocked", recovery)
+    app = web_api.create_app(controller)
+    stop = asyncio.Event()
+    app[APP_SHUTDOWN_EVENT] = stop
+    headers = {"X-Scriber-Token": "fixture"}
+    path = "/api/runtime/update-reservation"
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        initial = await controller.get_update_readiness()
+        body = {"apiVersion": "1", "revision": initial["revision"]}
+        # No device or provider is touched. These commands are waiting for
+        # their lock before either has a durable generation or running task.
+        for lock, command in (
+            (controller._listening_lock, controller.start_listening),
+            (controller._resume_jobs_lock, controller.resume_pending_jobs),
+        ):
+            async with lock:
+                waiting = asyncio.create_task(command())
+                try:
+                    await asyncio.sleep(0)
+                    assert not waiting.done()
+                    assert await controller.get_update_readiness() == {"idle": False, "revision": None}
+                    assert (await client.post(path, headers=headers, json=body)).status == 409
+                    assert not stop.is_set()
+                finally:
+                    waiting.cancel()
+                    await asyncio.gather(waiting, return_exceptions=True)
+            assert await controller.get_update_readiness() == initial
+
+        assert (await client.post(path, headers=headers, json=body)).status == 200
+        assert stop.is_set()
+        for action in (
+            "/api/live-mic/toggle",
+            "/api/live-mic/start",
+            "/api/live-mic/toggle-post-processing",
+            "/api/meetings",
+            "/api/file/transcribe",
+            "/api/youtube/transcribe",
+        ):
+            response = await client.post(action, headers=headers)
+            assert response.status == 409 and (await response.json())["message"] == "Desktop update in progress"
+        assert await controller.start_listening() is None
+        assert await controller.resume_pending_jobs() == 0
+        audio.assert_not_called()
+        recovery.assert_not_awaited()
+        assert (await client.post("/api/runtime/shutdown", headers=headers)).status == 200
+    finally:
+        await client.close()
+        controller.close_persistence_stores()
+
+
+@pytest.mark.asyncio
+async def test_update_and_autonomous_podcast_claim_share_the_controller_gate(monkeypatch, tmp_path):
+    from src.api.podcast_routes import _LAZY_PODCASTS
+
+    monkeypatch.setenv("SCRIBER_SESSION_TOKEN", "fixture")
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    controller = ScriberWebController(asyncio.get_running_loop())
+    app = web_api.create_app(controller)
+    stop = asyncio.Event()
+    app[APP_SHUTDOWN_EVENT] = stop
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    started = asyncio.Event()
+
+    async def hold_episode(_episode):
+        started.set()
+        await asyncio.Event().wait()
+
+    try:
+        # Use the production factory and exactly one worker, without starting
+        # a feed refresh, network download or transcription.
+        service = app[_LAZY_PODCASTS](False)
+        claim = MagicMock(return_value={"id": "test"})
+        monkeypatch.setattr(service, "_startup_delay", 0)
+        monkeypatch.setattr(service, "_ensure_ready", AsyncMock())
+        monkeypatch.setattr(service._store, "claim", claim)
+        monkeypatch.setattr(service, "_process_episode", hold_episode)
+        snapshot = await controller.get_update_readiness()
+        worker = asyncio.create_task(service._run())
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            assert not (await controller.get_update_readiness())["idle"]
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+        assert await controller.get_update_readiness() == snapshot
+        result = await client.post(
+            "/api/runtime/update-reservation",
+            headers={"X-Scriber-Token": "fixture"},
+            json={"apiVersion": "1", "revision": snapshot["revision"]},
+        )
+        assert result.status == 200 and stop.is_set()
+        await asyncio.wait_for(service._run(), 5)
+        claim.assert_called_once()
+    finally:
+        await client.close()
+        controller.close_persistence_stores()
 
 
 @pytest.mark.asyncio

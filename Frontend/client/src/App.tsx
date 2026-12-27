@@ -1,7 +1,7 @@
 import "./app.css";
 import { settingsWriterFor } from "@/lib/settings-writer";
 import { Switch, Route, useLocation } from "wouter";
-import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { DesktopActivity } from "@/components/DesktopActivity";
 import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
@@ -30,10 +30,22 @@ import {
 } from "@/lib/recording-error-toast";
 import { showPostProcessingFallbackToast, type CredentialSettingsRequest } from "@/lib/post-processing-fallback-toast";
 import { dismiss, toast } from "@/hooks/use-toast";
-import { Activity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { getBackendSession, subscribeBackendSession } from "@/lib/backend-session";
 import { isTauriRuntime } from "@/lib/backend";
 import { isInitialBackendAccessReady, loadInitialBackendAccess } from "@/lib/initial-backend-access";
 import { preloadPrimaryTabData } from "@/lib/tab-data-preload";
+import { workspacePath } from "@/lib/route-titles";
 import {
   loadedRoute,
   loadRoute,
@@ -137,6 +149,7 @@ function RetainedTab({
 }
 
 function TabRoutes() {
+  const session = useSyncExternalStore(subscribeBackendSession, getBackendSession);
   const [requested, setLocation] = useLocation();
   const location = useReadyLocation(requested);
   const navigateHome = useCallback(() => setLocation("/"), [setLocation]);
@@ -147,7 +160,7 @@ function TabRoutes() {
       </AppWindowFrame>
     );
   }
-  const path = location.replace(/\/$/, "").toLowerCase() || "/";
+  const path = workspacePath(location);
   const current = RETAINED_TABS.find((tab) => tab.path === path);
 
   return (
@@ -182,7 +195,7 @@ function TabRoutes() {
                 <RoutePage key="podcasts" path="/podcasts" />
               </Route>
               <Route path="/settings">
-                <RoutePage key="settings" path="/settings" />
+                <RoutePage key={`settings-${session.revision}`} path="/settings" />
               </Route>
               <Route path="/transcript/:id">
                 {(params) => <RoutePage key={`transcript-${params.id}`} path="/transcript" />}
@@ -278,6 +291,11 @@ function PostProcessingFallbackToastBridge() {
   return null;
 }
 
+function refreshSettings(client: QueryClient) {
+  invalidateSettingsBootstrap();
+  void client.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
+}
+
 function QueryInvalidationBridge() {
   const client = useQueryClient();
   const transcripts = useMemo(() => createTranscriptInvalidator(client), [client]);
@@ -317,8 +335,11 @@ function QueryInvalidationBridge() {
               : undefined,
       });
     }
-    if (msg.type === "settings_updated" || msg.type === "microphones_updated") invalidateSettingsBootstrap();
-    if (msg.type === "settings_updated") void settingsWriterFor(client).verify();
+    if (msg.type === "microphones_updated") invalidateSettingsBootstrap();
+    if (msg.type === "settings_updated") {
+      refreshSettings(client);
+      void settingsWriterFor(client).verify();
+    }
   }, "transcript_progress");
 
   useEffect(() => transcripts.clear, [transcripts]);
@@ -330,7 +351,6 @@ function QueryInvalidationBridge() {
       if (connection.current === "interrupted") {
         transcripts.reconnect();
         void settingsWriterFor(client).verify();
-        invalidateSettingsBootstrap();
       }
       connection.current = "online";
     } else if (connection.current === "online") {
@@ -441,12 +461,23 @@ function TauriNavigationBridge() {
 function RuntimeShell() {
   const isOnline = useBackendOnline();
   const queryClient = useQueryClient();
+  const wasOnline = useRef(false);
   useDeviceChangeRefresh(isOnline);
 
   useEffect(() => {
+    if (wasOnline.current && !isOnline) {
+      // The service may restart on the very same URL. A user can visit
+      // Settings as soon as health recovers, before the next socket opens.
+      invalidateSettingsBootstrap();
+    }
+    wasOnline.current = isOnline;
     if (!isOnline) return;
-    void preloadPrimaryRoutes();
-    return preloadPrimaryTabData(queryClient);
+    const stopRoutes = preloadPrimaryRoutes();
+    const stopData = preloadPrimaryTabData(queryClient);
+    return () => {
+      stopRoutes();
+      stopData();
+    };
   }, [isOnline, queryClient]);
 
   useEffect(() => {
@@ -455,7 +486,13 @@ function RuntimeShell() {
   }, [isOnline]);
 
   return (
-    <WebSocketProvider path="/ws" autoReconnect={true} reconnectDelay={1000} enabled={isOnline}>
+    <WebSocketProvider
+      path="/ws"
+      autoReconnect={true}
+      reconnectDelay={1000}
+      enabled={isOnline}
+      onReconnect={() => refreshSettings(queryClient)}
+    >
       <FrontendPerformanceFlushBridge />
       <RecordingErrorToastBridge />
       <PostProcessingFallbackToastBridge />

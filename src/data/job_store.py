@@ -4,10 +4,10 @@ import json
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from src.data.import_identity import youtube_key
 from src.data.transcription_part_store import DurableTranscriptionCheckpoint, init_checkpoint_schema
 from src.runtime.paths import database_path
 from src.runtime.sqlite_guard import ThreadLocalSQLiteStore
+from src.summary_html import summary_visible_text
 
 
 # Keep the established ``str(member)`` representation; SQLite stores ``.value``.
@@ -195,11 +196,37 @@ class JobRecord:
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
 
+    def is_due(self) -> bool:
+        """Use the same normalized local timestamps as list_pending."""
+        return self.status == JobStatus.QUEUED and (not self.next_retry_at or self.next_retry_at <= _now_iso())
+
+    @property
+    def has_durable_result(self) -> bool:
+        return bool(
+            self.provider_request_state == PROVIDER_REQUEST_RESULT_DURABLE
+            and self.provider_request_attempt == self.attempts
+            and self.provider_result_attempt_id
+        )
+
     @property
     def provider_result_attempt_id(self) -> str:
         value = self.payload.get("providerResultAttemptId")
         text = str(value or "").strip()
         return text if re.fullmatch(r"[A-Za-z0-9._-]{1,160}", text) else ""
+
+    def resumes_parent(self, status: str, updated_at: str) -> bool:
+        """Only an unconsumed request can reopen its original terminal revision."""
+        origin = self.payload.get("checkpointResumeFrom")
+        return (
+            self.status == JobStatus.QUEUED
+            and self.payload.get("checkpointResumeRequested") is True
+            and isinstance(origin, dict)
+            and type(origin.get("attempt")) is int
+            and origin["attempt"] == self.attempts
+            and status in {"failed", "stopped"}
+            and origin.get("status") == status
+            and origin.get("updatedAt") == updated_at
+        )
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> JobRecord:
@@ -223,6 +250,19 @@ class JobRecord:
             created_at=row["created_at"] or "",
             updated_at=row["updated_at"] or "",
         )
+
+
+@dataclass(frozen=True)
+class RunningJobSnapshot:
+    """Pre-listener job ids with the precise claim and request state observed."""
+
+    revisions: Mapping[str, tuple[int, str, str]]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.revisions)
+
+    def restrict(self, ids: Iterable[str]) -> RunningJobSnapshot:
+        return RunningJobSnapshot({key: self.revisions[key] for key in ids if key in self.revisions})
 
 
 ImportJobLookup = Callable[[str, str, str], bool | None]
@@ -260,6 +300,10 @@ def import_job_active(conn: sqlite3.Connection, transcript_id: str, kind: str, p
     return match.fetchone() is not None
 
 
+class JobClaimLost(RuntimeError):
+    """The job was stopped, replaced or claimed again by another worker."""
+
+
 class JobStore(ThreadLocalSQLiteStore):
     """Persistence layer for resumable background jobs."""
 
@@ -272,6 +316,7 @@ class JobStore(ThreadLocalSQLiteStore):
         # A checked resume reads matching parents inside the job transaction
         # on shared stores. Never replace a function while a query is active.
         conn.create_function("scriber_youtube_key", 1, youtube_key, deterministic=True)
+        conn.create_function("scriber_summary_text", 2, summary_visible_text, deterministic=True)
 
     def separate_import_lookup(self, history_path: Path) -> ImportJobLookup | None:
         """Shared stores must use the history transaction, including its writer reservation."""
@@ -315,10 +360,11 @@ class JobStore(ThreadLocalSQLiteStore):
             )
             conn.execute(
                 """
-                    CREATE INDEX IF NOT EXISTS idx_jobs_transcript_id
-                    ON jobs(transcript_id)
+                    CREATE INDEX IF NOT EXISTS idx_jobs_transcript_latest
+                    ON jobs(transcript_id, created_at DESC, id DESC)
                     """
             )
+            conn.execute("DROP INDEX IF EXISTS idx_jobs_transcript_id")
             columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             provider_state_added = "provider_request_state" not in columns
             provider_attempt_added = "provider_request_attempt" not in columns
@@ -508,6 +554,7 @@ class JobStore(ThreadLocalSQLiteStore):
         *,
         source_digest: str,
         expected_attempt: int,
+        expected_parent: tuple[str, str] | None = None,
         duplicate_guard: Callable[[Path, sqlite3.Connection, str, str], AbstractContextManager[None]] | None = None,
     ) -> bool:
         """Explicitly queue only missing/definitely rejected parts or known remote IDs."""
@@ -516,6 +563,8 @@ class JobStore(ThreadLocalSQLiteStore):
             row = conn.execute(
                 "SELECT j.payload, j.transcript_id, j.type FROM jobs j JOIN transcription_checkpoints c ON c.job_id = j.id "
                 "WHERE j.id = ? AND j.attempts = ? AND j.status IN ('failed', 'canceled') "
+                "AND j.id = (SELECT id FROM jobs WHERE transcript_id = j.transcript_id "
+                "ORDER BY created_at DESC, id DESC LIMIT 1) "
                 "AND c.source_sha256 = ? "
                 "AND NOT EXISTS (SELECT 1 FROM transcription_parts p WHERE p.job_id = j.id "
                 "AND p.state NOT IN ('unsent', 'rejected', 'succeeded', 'remote'))",
@@ -530,6 +579,27 @@ class JobStore(ThreadLocalSQLiteStore):
                 reservation.enter_context(duplicate_guard(self._db_path, conn, row["transcript_id"], row["type"]))
             payload = json.loads(row["payload"])
             payload["checkpointResumeRequested"] = True
+            # The flag also records past resumes. Never let it alone overrule
+            # a later stop if the job's terminal write was interrupted.
+            payload.pop("checkpointResumeFrom", None)
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'transcripts' AND type = 'table'").fetchone():
+                parent = conn.execute(
+                    "SELECT status, updated_at FROM transcripts WHERE id = ? AND type = ? "
+                    "AND status IN ('failed', 'stopped') AND COALESCE(step, '') <> 'Deleting'",
+                    (row["transcript_id"], row["type"]),
+                ).fetchone()
+                if expected_parent is not None and (parent is None or tuple(parent) != expected_parent):
+                    conn.rollback()
+                    return False
+                if parent is not None:
+                    expected_parent = (parent["status"], parent["updated_at"])
+            if expected_parent is not None:
+                status, updated_at = expected_parent
+                payload["checkpointResumeFrom"] = {
+                    "status": status,
+                    "updatedAt": updated_at,
+                    "attempt": expected_attempt,
+                }
             conn.execute(
                 "UPDATE transcription_parts SET state = 'unsent', status = NULL "
                 "WHERE job_id = ? AND state = 'rejected'",
@@ -541,6 +611,36 @@ class JobStore(ThreadLocalSQLiteStore):
                 (json.dumps(payload, ensure_ascii=False, sort_keys=True), _now_iso(), job_id),
             )
             conn.commit()
+            return True
+
+    def project_checkpoint_resume(
+        self,
+        job_id: str,
+        *,
+        transcript_id: str,
+        kind: str,
+        previous_status: str,
+        previous_updated_at: str,
+        save_parent: Callable[[Path, sqlite3.Connection], bool],
+    ) -> bool:
+        """Consume the exact resume permission with the history transition."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+                (transcript_id,),
+            ).fetchone()
+            if row is None or row["id"] != job_id or row["type"] != kind:
+                return False
+            job = JobRecord.from_row(row)
+            if not job.resumes_parent(previous_status, previous_updated_at):
+                return False
+            if not save_parent(self._db_path, conn):
+                return False
+            conn.execute(
+                "UPDATE jobs SET payload = json_remove(payload, '$.checkpointResumeFrom') WHERE id = ?",
+                (job_id,),
+            )
             return True
 
     def enqueue(
@@ -608,6 +708,93 @@ class JobStore(ThreadLocalSQLiteStore):
         if not row:
             return None
         return JobRecord.from_row(row)
+
+    @contextmanager
+    def guard_orphan_upload(
+        self,
+        transcript_id: str,
+        *,
+        history_path: Path,
+        history: sqlite3.Connection,
+        created_at: str,
+        updated_at: str,
+        title: str,
+        source_url: str,
+        workspace_exists: bool,
+        job_type: JobType = JobType.FILE,
+    ) -> Iterator[bool]:
+        """Reserve both writers through optional source removal and the final history delete.
+
+        A startup metadata snapshot and a missing job are only hints. Recheck
+        that exact provisional parent after taking the same writer reservations
+        as checkpoint resume, including when history and jobs share a database.
+        """
+        with self._lock, ExitStack() as reservations:
+            jobs = history if self._db_path == history_path else reservations.enter_context(self._connect())
+            reservations.enter_context(history)
+            jobs.execute("BEGIN IMMEDIATE")
+            if jobs is not history:
+                history.execute("BEGIN IMMEDIATE")
+            parent = history.execute(
+                """
+                SELECT 1 FROM transcripts WHERE id = ? AND type = ?
+                  AND status = 'processing' AND step = 'Queued'
+                  AND created_at = ? AND updated_at = ? AND title = ?
+                  AND (COALESCE(source_url, '') = ? OR (type = 'file' AND COALESCE(source_url, '') = ''))
+                  AND COALESCE(content, '') = ''
+                  AND COALESCE(summary, '') = ''
+                  AND NOT EXISTS (SELECT 1 FROM transcription_attempts WHERE transcript_id = ?)
+                  AND NOT EXISTS (SELECT 1 FROM transcript_source_assets WHERE transcript_id = ?)
+                """,
+                (
+                    transcript_id,
+                    job_type.value,
+                    created_at,
+                    updated_at,
+                    title,
+                    source_url,
+                    transcript_id,
+                    transcript_id,
+                ),
+            ).fetchone()
+            if (
+                parent is None
+                or jobs.execute(
+                    "SELECT 1 FROM jobs WHERE transcript_id = ? OR id = ? LIMIT 1", (transcript_id, transcript_id)
+                ).fetchone()
+            ):
+                yield False
+                return
+
+            # Only inspect paths for an actual orphan workspace. Matching the
+            # complete upload token conservatively covers either slash style
+            # and Windows case aliases without opening any other job's file.
+            if workspace_exists:
+                referenced = jobs.execute(
+                    """
+                    SELECT 1 FROM jobs WHERE type = 'file' AND (
+                        transcript_id = ? COLLATE NOCASE OR instr(lower(json_extract(payload, '$.path')), ?)
+                    )
+                    UNION ALL SELECT 1 FROM transcription_checkpoints WHERE instr(lower(source_path), ?)
+                    LIMIT 1
+                    """,
+                    (transcript_id, transcript_id, transcript_id),
+                ).fetchone()
+                if (
+                    referenced
+                    or history.execute(
+                        """
+                        SELECT 1 FROM transcript_source_assets WHERE instr(lower(relative_path), ?)
+                        UNION ALL SELECT 1 FROM transcripts WHERE type = 'file' AND id != ?
+                          AND (id = ? COLLATE NOCASE OR instr(lower(source_url), ?))
+                        LIMIT 1
+                        """,
+                        (transcript_id, transcript_id, transcript_id, transcript_id),
+                    ).fetchone()
+                ):
+                    yield False
+                    return
+            yield True
 
     def freeze_execution_route(
         self,
@@ -783,19 +970,99 @@ class JobStore(ThreadLocalSQLiteStore):
             conn.commit()
             return int(cursor.rowcount or 0) == 1
 
-    def list_pending(self, *, limit: int = 100) -> list[JobRecord]:
+    @contextmanager
+    def guard_running_write(
+        self,
+        transcript_id: str,
+        claim: tuple[str, int],
+        target_path: Path,
+        target: sqlite3.Connection,
+    ) -> Iterator[None]:
+        """Check the dispatch attempt inside the writer that publishes its result.
+
+        For split databases reserve jobs before history, matching dispatch.
+        For shared databases check on the target connection to avoid taking
+        a second writer on the same SQLite file.
+        """
+        with ExitStack() as locks:
+            if target_path.resolve() == self._db_path.resolve():
+                jobs = target
+            else:
+                locks.enter_context(self._lock)
+                jobs = locks.enter_context(self._connect())
+                jobs.execute("BEGIN IMMEDIATE")
+            target.execute("BEGIN IMMEDIATE")
+            row = jobs.execute(
+                "SELECT id, attempts, status FROM jobs WHERE transcript_id = ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (transcript_id,),
+            ).fetchone()
+            if row is None or row["status"] != JobStatus.RUNNING.value or (row["id"], row["attempts"]) != claim:
+                raise JobClaimLost("The transcription attempt is no longer current")
+            yield
+
+    def project_inactive_parent(
+        self,
+        transcript_id: str,
+        *,
+        queued: tuple[str, int] | None,
+        queued_revision: str | None = None,
+        save_parent: Callable[[Path, sqlite3.Connection], bool],
+    ) -> bool:
+        """Publish deletion (no active work) or a change to an exact queued attempt.
+
+        Hold the same writer used by claim and resume until the conditional
+        history write commits, including when history has its own database.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if queued is None:
+                active = conn.execute(
+                    "SELECT 1 FROM jobs WHERE transcript_id = ? AND status IN ('queued', 'running') LIMIT 1",
+                    (transcript_id,),
+                ).fetchone()
+                if active is not None:
+                    return False
+            else:
+                row = conn.execute(
+                    "SELECT id, attempts, status, updated_at FROM jobs WHERE transcript_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (transcript_id,),
+                ).fetchone()
+                if (
+                    row is None
+                    or row["status"] != JobStatus.QUEUED.value
+                    or (row["id"], row["attempts"]) != queued
+                    or (queued_revision is not None and row["updated_at"] != queued_revision)
+                ):
+                    return False
+            return save_parent(self._db_path, conn)
+
+    @staticmethod
+    def _pending_exclusion(transcript_ids: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+        # Skip the subquery entirely on ordinary scans. Bind a single array so
+        # even a large set of uncertain commits cannot exhaust SQLite variables.
+        if not transcript_ids:
+            return "", ()
+        return "AND transcript_id NOT IN (SELECT value FROM json_each(?))", (json.dumps(transcript_ids),)
+
+    def list_pending(self, *, limit: int = 100, excluded_transcript_ids: tuple[str, ...] = ()) -> list[JobRecord]:
         now = _now_iso()
         query_limit = max(1, int(limit))
+        exclusion, params = self._pending_exclusion(excluded_transcript_ids)
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM jobs
                 WHERE status = ?
                   AND (next_retry_at = '' OR next_retry_at IS NULL OR next_retry_at <= ?)
+                  AND id = (SELECT newer.id FROM jobs newer WHERE newer.transcript_id = jobs.transcript_id
+                            ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1)
+                  {exclusion}
                 ORDER BY created_at ASC, id ASC
                 LIMIT ?
                 """,
-                (JobStatus.QUEUED.value, now, query_limit),
+                (JobStatus.QUEUED.value, now, *params, query_limit),
             ).fetchall()
         return [JobRecord.from_row(row) for row in rows]
 
@@ -840,31 +1107,41 @@ class JobStore(ThreadLocalSQLiteStore):
 
     def list_running_job_ids(self) -> tuple[str, ...]:
         """Snapshot exact jobs that were already running at process start."""
+        return tuple(self.snapshot_running_jobs())
+
+    def snapshot_running_jobs(self) -> RunningJobSnapshot:
+        """Read all claim revisions in one query, without loading job payloads."""
 
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id FROM jobs
+                SELECT id, attempts, updated_at, provider_request_state FROM jobs
                 WHERE status = ?
                 ORDER BY created_at ASC, id ASC
                 """,
                 (JobStatus.RUNNING.value,),
             ).fetchall()
-        return tuple(str(row["id"]) for row in rows)
+        return RunningJobSnapshot(
+            {row["id"]: (row["attempts"], row["updated_at"], row["provider_request_state"]) for row in rows}
+        )
 
-    def seconds_until_next_retry(self) -> float | None:
+    def seconds_until_next_retry(self, *, excluded_transcript_ids: tuple[str, ...] = ()) -> float | None:
         now = datetime.now()
+        exclusion, params = self._pending_exclusion(excluded_transcript_ids)
         with self._connect() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT next_retry_at
                 FROM jobs
                 WHERE status = ?
                   AND next_retry_at != ''
-                ORDER BY next_retry_at ASC, id ASC
+                  AND id = (SELECT newer.id FROM jobs newer WHERE newer.transcript_id = jobs.transcript_id
+                            ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1)
+                  {exclusion}
+                ORDER BY next_retry_at ASC
                 LIMIT 1
                 """,
-                (JobStatus.QUEUED.value,),
+                (JobStatus.QUEUED.value, *params),
             ).fetchone()
         if not row:
             return None
@@ -1056,44 +1333,96 @@ class JobStore(ThreadLocalSQLiteStore):
             conn.commit()
             return True
 
+    @staticmethod
+    def _running_provider_outcome(conn: sqlite3.Connection, job_id: str, *, require_latest: bool) -> sqlite3.Row | None:
+        """Read a fenced attempt while the caller owns the job writer."""
+        return conn.execute(
+            """
+            SELECT * FROM jobs WHERE id = ? AND status = ?
+              AND provider_request_attempt = attempts AND provider_request_state IN (?, ?)
+              AND (? = 0 OR id = (
+                  SELECT newer.id FROM jobs AS newer WHERE newer.transcript_id = jobs.transcript_id
+                  ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1
+              ))
+            """,
+            (
+                job_id,
+                JobStatus.RUNNING.value,
+                PROVIDER_REQUEST_MAY_BE_COMMITTED,
+                PROVIDER_REQUEST_RESULT_DURABLE,
+                require_latest,
+            ),
+        ).fetchone()
+
+    def fail_unknown_provider_outcome(self, expected: JobRecord, *, last_error: str) -> JobRecord | None:
+        """Reserve a failed projection only while the inspected outcome is still current."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._running_provider_outcome(conn, expected.id, require_latest=True)
+            if row is None or JobRecord.from_row(row) != expected:
+                conn.rollback()
+                return None
+            failed = conn.execute(
+                """
+                UPDATE jobs SET status = ?, updated_at = ?, next_retry_at = '',
+                    last_error = ?, terminal_projection_pending = 1
+                WHERE id = ? RETURNING *
+                """,
+                (JobStatus.FAILED.value, _now_iso(), last_error, expected.id),
+            ).fetchone()
+            if failed is None:
+                # The writer still owns the verified row. A rejected write
+                # leaves the same intent outstanding for the next scan.
+                raise sqlite3.OperationalError("Provider outcome failure was not stored")
+            conn.commit()
+            return JobRecord.from_row(failed)
+
     def queue_provider_result_recovery(
         self,
         job_id: str,
         *,
         retry_at: str = "",
+        expected_job: JobRecord | None = None,
+        bind_attempt_id: str | None = None,
     ) -> bool:
-        """Queue only a controller-verified durable provider-stage recovery."""
+        """Queue a verified result without taking back a peer's newer claim."""
 
+        if bind_attempt_id is not None and (
+            expected_job is None or not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", bind_attempt_id)
+        ):
+            raise ValueError("A recovered binding requires an exact job and valid attempt id")
         now = _now_iso()
         normalized_retry_at = _normalize_retry_iso(retry_at)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT payload FROM jobs WHERE id = ? AND status = ? "
-                "AND provider_request_attempt = attempts "
-                "AND provider_request_state IN (?, ?)",
-                (
-                    job_id,
-                    JobStatus.RUNNING.value,
-                    PROVIDER_REQUEST_MAY_BE_COMMITTED,
-                    PROVIDER_REQUEST_RESULT_DURABLE,
-                ),
-            ).fetchone()
+            row = self._running_provider_outcome(conn, job_id, require_latest=expected_job is not None)
             if row is None:
                 conn.rollback()
                 return False
-            try:
-                payload = json.loads(row["payload"] or "{}")
-            except json.JSONDecodeError:
-                payload = {}
-            attempt_id = str(payload.get("providerResultAttemptId") or "").strip() if isinstance(payload, dict) else ""
-            if not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", attempt_id):
+            # BEGIN IMMEDIATE keeps this revision stable through the UPDATE.
+            # A peer can have queued and reclaimed the very same paid result
+            # while the scanner was validating its route and local artifact.
+            current = JobRecord.from_row(row)
+            if expected_job is not None and current != expected_job:
+                conn.rollback()
+                return False
+            payload = row["payload"]
+            if bind_attempt_id is not None:
+                # The stage may have committed just before the original
+                # process exited. Bind its unique match and queue it together.
+                if current.payload.get("providerResultAttemptId"):
+                    conn.rollback()
+                    return False
+                payload = json.dumps(
+                    {**current.payload, "providerResultAttemptId": bind_attempt_id}, ensure_ascii=False, sort_keys=True
+                )
+            elif not current.provider_result_attempt_id:
                 conn.rollback()
                 return False
             cursor = conn.execute(
                 """
                     UPDATE jobs
-                    SET status = ?, provider_request_state = ?,
+                    SET status = ?, provider_request_state = ?, payload = ?,
                         next_retry_at = ?, last_error = '', updated_at = ?
                     WHERE id = ? AND status = ?
                       AND provider_request_attempt = attempts
@@ -1102,6 +1431,7 @@ class JobStore(ThreadLocalSQLiteStore):
                 (
                     JobStatus.QUEUED.value,
                     PROVIDER_REQUEST_RESULT_DURABLE,
+                    payload,
                     normalized_retry_at,
                     now,
                     job_id,
@@ -1112,6 +1442,8 @@ class JobStore(ThreadLocalSQLiteStore):
             )
             if int(cursor.rowcount or 0) != 1:
                 conn.rollback()
+                if expected_job is not None:
+                    raise sqlite3.OperationalError("Provider result recovery was not queued")
                 return False
             conn.commit()
             return True
@@ -1121,6 +1453,7 @@ class JobStore(ThreadLocalSQLiteStore):
         *,
         eligible_job_ids: Iterable[str] | None = None,
     ) -> int:
+        """Reset interrupted requests, preserving peer claims newer than a startup snapshot."""
         now = _now_iso()
         eligible = (
             tuple(dict.fromkeys(str(item) for item in eligible_job_ids if str(item)))
@@ -1130,7 +1463,27 @@ class JobStore(ThreadLocalSQLiteStore):
         if eligible is not None and not eligible:
             return 0
         with self._lock, self._connect() as conn:
-            if eligible is None:
+            if isinstance(eligible_job_ids, RunningJobSnapshot):
+                # The worker may have been reclaimed between the provider scan
+                # and this write. Check every original claim inside its UPDATE.
+                cursor = conn.executemany(
+                    """
+                    UPDATE jobs SET status = ?, updated_at = ?
+                    WHERE id = ? AND attempts = ? AND updated_at = ? AND status = ?
+                      AND provider_request_attempt = attempts AND provider_request_state = ?
+                      AND id = (
+                          SELECT newer.id FROM jobs AS newer WHERE newer.transcript_id = jobs.transcript_id
+                          ORDER BY newer.created_at DESC, newer.id DESC LIMIT 1
+                      )
+                    """,
+                    (
+                        (JobStatus.QUEUED.value, now, job_id, attempts, updated_at, JobStatus.RUNNING.value, state)
+                        for job_id, (attempts, updated_at, state) in eligible_job_ids.revisions.items()
+                        if state == PROVIDER_REQUEST_NOT_STARTED
+                    ),
+                )
+                changed = max(0, cursor.rowcount)
+            elif eligible is None:
                 cursor = conn.execute(
                     """
                         UPDATE jobs
@@ -1173,9 +1526,28 @@ class JobStore(ThreadLocalSQLiteStore):
             conn.commit()
             return changed
 
-    def mark_running(self, job_id: str) -> bool:
-        now = _now_iso()
-        with self._lock, self._connect() as conn:
+    def mark_running(
+        self,
+        job_id: str,
+        *,
+        dispatch_guard: Callable[[Path, sqlite3.Connection, JobRecord], AbstractContextManager[bool]] | None = None,
+    ) -> bool:
+        with self._lock, self._connect() as conn, ExitStack() as reservation:
+            if dispatch_guard is not None:
+                # The earlier SELECT is only a scheduling hint. A stop, a
+                # new attempt or a rescheduled retry can win before this lock.
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE transcript_id = (SELECT transcript_id FROM jobs WHERE id = ?) "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (job_id,),
+                ).fetchone()
+                if row is None or row["id"] != job_id:
+                    return False
+                job = JobRecord.from_row(row)
+                if not job.is_due() or not reservation.enter_context(dispatch_guard(self._db_path, conn, job)):
+                    return False
+            now = _now_iso()
             cursor = conn.execute(
                 """
                     UPDATE jobs
@@ -1243,6 +1615,7 @@ class JobStore(ThreadLocalSQLiteStore):
         job_id: str,
         *,
         expected_status: JobStatus,
+        expected_projection: JobRecord | None = None,
     ) -> bool:
         """Acknowledge complete parent/source settlement for one terminal row."""
 
@@ -1254,6 +1627,10 @@ class JobStore(ThreadLocalSQLiteStore):
             raise ValueError("terminal projection can only be cleared for a terminal job")
         now = _now_iso()
         with self._lock, self._connect() as conn:
+            if expected_projection is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if expected_projection.id != job_id or not self._owns_projection(conn, expected_projection):
+                    return False
             cursor = conn.execute(
                 """
                     UPDATE jobs
@@ -1276,12 +1653,126 @@ class JobStore(ThreadLocalSQLiteStore):
             and not bool(row["terminal_projection_pending"])
         )
 
+    def defer_pending_recovery(self, job: JobRecord, *, delay: float, missing_parent: bool = False) -> None:
+        """Back off one unverified row without modifying a subsequent claim or any paid result."""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs SET status = ?, updated_at = ?, next_retry_at = ?, last_error = ?
+                WHERE id = ? AND status = 'queued' AND updated_at = ? AND attempts = ?
+                """,
+                (
+                    "failed" if missing_parent else "queued",
+                    _now_iso(),
+                    "" if missing_parent else (datetime.now() + timedelta(seconds=max(1.0, delay))).isoformat(),
+                    "Checkpoint history is missing" if missing_parent else "Waiting for transcript history",
+                    job.id,
+                    job.updated_at,
+                    job.attempts,
+                ),
+            )
+
+    def revoke_unprojected_resume(self, job: JobRecord) -> JobRecord | None:
+        """Invalidate a pending reopen even if terminal status writes are unavailable.
+
+        The previous terminal transcript then wins normal reconciliation. A
+        different request, a claimed job or an already consumed grant must
+        never be modified by this fallback.
+        """
+        origin = job.payload.get("checkpointResumeFrom")
+        if not isinstance(origin, dict):
+            return None
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE jobs SET payload = json_remove(payload, '$.checkpointResumeFrom'),
+                                updated_at = ?, next_retry_at = ''
+                WHERE id = ? AND attempts = ? AND status = 'queued' AND updated_at = ?
+                  AND id = (SELECT id FROM jobs WHERE transcript_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)
+                  AND json_extract(payload,'$.checkpointResumeFrom.attempt') = attempts
+                  AND json_extract(payload,'$.checkpointResumeFrom.status') = ?
+                  AND json_extract(payload,'$.checkpointResumeFrom.updatedAt') = ?
+                RETURNING *
+                """,
+                (
+                    _now_iso(),
+                    job.id,
+                    job.attempts,
+                    job.updated_at,
+                    job.transcript_id,
+                    origin.get("status"),
+                    origin.get("updatedAt"),
+                ),
+            )
+            row = cursor.fetchone()
+            return JobRecord.from_row(row) if row is not None else None
+
+    def cancel_pending_transcript(self, job: JobRecord) -> str | None:
+        """Acquire a stopped intent only if the latest job still awaits a runner."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                UPDATE jobs SET status = 'canceled', updated_at = ?, next_retry_at = '',
+                    last_error = 'Stopped by user', terminal_projection_pending = 1
+                WHERE id = (
+                    SELECT id FROM jobs WHERE transcript_id = ?
+                    ORDER BY created_at DESC, id DESC LIMIT 1
+                ) AND id = ? AND type = ? AND attempts = ? AND updated_at = ? AND status = 'queued'
+                RETURNING id
+                """,
+                (_now_iso(), job.transcript_id, job.id, job.job_type.value, job.attempts, job.updated_at),
+            ).fetchone()
+            return str(row["id"]) if row else None
+
+    def pending_revision_from_history(
+        self, history_path: Path, history: sqlite3.Connection, transcript_id: str
+    ) -> tuple[str, int, str] | None:
+        """Recover an exact cancellation key if only the queue connection failed."""
+        if self._db_path != history_path:
+            return None
+        row = history.execute(
+            "SELECT id, attempts, updated_at, status FROM jobs WHERE transcript_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (transcript_id,),
+        ).fetchone()
+        if not row or row["status"] != JobStatus.QUEUED.value:
+            return None
+        return row["id"], row["attempts"], row["updated_at"]
+
+    @staticmethod
+    def _owns_projection(conn: sqlite3.Connection, job: JobRecord) -> bool:
+        """Check the latest revision inside the writer that will publish it."""
+        row = conn.execute(
+            "SELECT id, attempts, status, updated_at, created_at FROM jobs WHERE transcript_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (job.transcript_id,),
+        ).fetchone()
+        return row is not None and tuple(row) == (
+            job.id,
+            job.attempts,
+            job.status.value,
+            job.updated_at,
+            job.created_at,
+        )
+
+    def project_canceled_parent(
+        self, job: JobRecord, *, save_parent: Callable[[Path, sqlite3.Connection], bool]
+    ) -> bool:
+        """A stop cannot follow the job ID into another controller's checkpoint resume."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if job.status != JobStatus.CANCELED or not self._owns_projection(conn, job):
+                return False
+            return save_parent(self._db_path, conn)
+
     def mark_terminal_projection_pending(
         self,
         job_id: str,
         *,
         status: JobStatus,
         last_error: str = "",
+        pending_only: JobRecord | None = None,
+        expected_projection: JobRecord | None = None,
     ) -> bool:
         """Persist a reconstructable terminal intent or align a pending one."""
 
@@ -1291,8 +1782,16 @@ class JobStore(ThreadLocalSQLiteStore):
             JobStatus.CANCELED,
         }:
             raise ValueError("terminal projection intent requires a terminal status")
+        if pending_only is not None:
+            if status != JobStatus.CANCELED or job_id != pending_only.id:
+                raise ValueError("only a matching queued cancellation can be claimed before dispatch")
+            return self.cancel_pending_transcript(pending_only) is not None
         now = _now_iso()
         with self._lock, self._connect() as conn:
+            if expected_projection is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if expected_projection.id != job_id or not self._owns_projection(conn, expected_projection):
+                    return False
             cursor = conn.execute(
                 """
                     UPDATE jobs

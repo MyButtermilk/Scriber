@@ -141,7 +141,9 @@ class _WebApiYoutubeMixin:
             except Exception:
                 _wa().logger.exception("Failed to broadcast durable YouTube job {}", rec.id)
 
-        async with self._resume_jobs_lock:
+        async with self._resume_jobs_lock, self._background_admission_guard(rec.id) as reserved:
+            if not reserved:
+                raise TranscriptPersistenceError("Could not reserve YouTube admission")
             parent = (
                 self._ensure_artifact_transcript_row(rec, import_source=source)
                 if source is not None
@@ -546,6 +548,7 @@ class _WebApiYoutubeMixin:
                 workload="youtube",
                 provider=route.provider,
                 language=route.language,
+                language_is_frozen=True,
                 model=route.model,
                 provider_route=route.provider_route,
                 audio_input_format=frozen_audio_selection.audio_format.value,

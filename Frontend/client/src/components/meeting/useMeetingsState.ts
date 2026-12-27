@@ -1,10 +1,12 @@
 import type { MeetingLevelSink } from "./meeting-audio";
 import { useMeetingVisibility } from "./useMeetingVisibility";
+import { discardMeetingNotes } from "./meeting-note-sessions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { apiJson } from "@/lib/api-json";
+import { getBackendSession } from "@/lib/backend-session";
 import { OUTLOOK_SYNC_REQUEST_TIMEOUT_MS } from "@/lib/queryClient";
 import type { MeetingExportResult } from "@/lib/meeting-export";
 import type { MeetingEmailDraftAttachment } from "@/lib/meeting-export-utils";
@@ -25,6 +27,7 @@ import {
   meetingDetailRefetchInterval,
   mergeMeetingProcessingProgress,
   MEETING_HISTORY_QUERY_KEY,
+  readMeetingDetail,
   refreshMeetingCapabilities,
   refreshMeetingCollections,
   refreshMeetingDetail,
@@ -89,6 +92,7 @@ export function useMeetingsState(selectedId: string) {
   const newMeetingSetupEnabled = isNewMeetingSetupEnabled(selectedId);
   const [, setLocation] = useLocation();
   const queryClient = useQueryClient();
+  const session = getBackendSession();
   const meetingWsConnected = useSocketConnected();
   const [title, setTitle] = useState("");
   const [selectedCalendarEventId, setSelectedCalendarEventId] = useState("");
@@ -113,10 +117,15 @@ export function useMeetingsState(selectedId: string) {
   // A new request can intentionally revisit the same passage.
   const [reviewTarget, setReviewTarget] = useState<ReviewTarget | null>(null);
   const [followPlayback, setFollowPlayback] = useState(true);
-  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [emailMeetingId, setEmailMeetingId] = useState<string | null>(null);
+  const emailDialogOpen = emailMeetingId === selectedId;
+  const setEmailDialogOpen = useCallback((open: boolean) => setEmailMeetingId(open ? selectedId : null), [selectedId]);
   const [reprocessDialogOpen, setReprocessDialogOpen] = useState(false);
   const [reprocessMode, setReprocessMode] = useState<MeetingReprocessMode>("speaker_identity");
-  const [lastExport, setLastExport] = useState<Extract<MeetingExportResult, { status: "saved" }> | null>(null);
+  const [savedExport, setLastExport] = useState<
+    (Extract<MeetingExportResult, { status: "saved" }> & { meetingId: string }) | null
+  >(null);
+  const lastExport = savedExport?.meetingId === selectedId ? savedExport : null;
   const [meetingImportCandidate, setMeetingImportCandidate] = useState<{
     file: File;
     title: string;
@@ -155,12 +164,25 @@ export function useMeetingsState(selectedId: string) {
 
   const deletingSelectedMeeting = Boolean(selectedId && meetingPendingDelete?.id === selectedId);
   const batch = useMemo(() => createLiveSegmentBatch(queryClient, selectedId), [queryClient, selectedId]);
+  const fetchDetail = useCallback(
+    (id: string, signal: AbortSignal) =>
+      fetchJson<MeetingDetail | null>(`/api/meetings/${id}`, signal, () => {
+        // Retire the draft before detaching the editor can flush it.
+        if (!signal.aborted && session === getBackendSession()) {
+          discardMeetingNotes(queryClient, id);
+          setEmailMeetingId((openId) => (openId === id ? null : openId));
+          queryClient.removeQueries({ queryKey: ["/api/meetings", id, "email-preview"], exact: true });
+        }
+        return null;
+      }),
+    [queryClient, session],
+  );
   const detailQuery = useQuery<MeetingDetail | null>({
     queryKey: ["/api/meetings", selectedId],
     queryFn: ({ signal }) => {
       // Older drafts must never be replayed over a refreshed snapshot.
       batch.flush();
-      return fetchJson<MeetingDetail | null>(`/api/meetings/${selectedId}`, signal, () => null);
+      return readMeetingDetail(queryClient, selectedId, () => fetchDetail(selectedId, signal), signal);
     },
     enabled: Boolean(selectedId && !deletingSelectedMeeting),
     select: selectWorkspace,
@@ -340,13 +362,8 @@ export function useMeetingsState(selectedId: string) {
     selectedCalendarEventId,
   ]);
   const meetingDetailPrefetch = useMemo(
-    () =>
-      createMeetingDetailPrefetch(
-        queryClient,
-        (id, signal) => fetchJson<MeetingDetail>(`/api/meetings/${id}`, signal),
-        MEETING_DETAIL_STALE_TIME_MS,
-      ),
-    [queryClient],
+    () => createMeetingDetailPrefetch(queryClient, fetchDetail, MEETING_DETAIL_STALE_TIME_MS),
+    [queryClient, fetchDetail],
   );
   useEffect(() => () => meetingDetailPrefetch.dispose(), [meetingDetailPrefetch]);
   useEffect(() => {
@@ -375,16 +392,6 @@ export function useMeetingsState(selectedId: string) {
         : null,
     [detail?.errorCode, detail?.errorMessage, detail?.state, t],
   );
-  const detailState = detail?.state;
-  const persistedProgress = detail?.processingProgress;
-  useEffect(() => {
-    if (!detailState || !["stopping", "finalizing", "analyzing"].includes(detailState)) {
-      setMeetingProgress(null);
-      return;
-    }
-    if (!persistedProgress) return;
-    setMeetingProgress((current) => mergeMeetingProcessingProgress(current, persistedProgress));
-  }, [detailState, persistedProgress]);
   const speakerProfilesQuery = useQuery<SpeakerProfilesResponse>({
     queryKey: ["/api/meetings/speaker-profiles"],
     queryFn: ({ signal }) => fetchJson("/api/meetings/speaker-profiles", signal),
@@ -399,11 +406,11 @@ export function useMeetingsState(selectedId: string) {
     recipients: Array<{ name: string; address: string }>;
     subject: string;
     body: string;
-  }>({
+  } | null>({
     queryKey: ["/api/meetings", selectedId, "email-preview"],
-    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}/email-preview`, signal),
+    queryFn: ({ signal }) => fetchJson(`/api/meetings/${selectedId}/email-preview`, signal, () => null),
     enabled: Boolean(detail && selectedId && emailDialogOpen && !deletingSelectedMeeting),
-    staleTime: 10_000,
+    staleTime: (query) => (query.state.data === null ? 0 : 10_000),
   });
 
   useEffect(() => {
@@ -414,7 +421,7 @@ export function useMeetingsState(selectedId: string) {
     setReviewTarget(null);
     setFollowPlayback(true);
     fallbackNoticeToastRef.current = "";
-    setEmailDialogOpen(false);
+    setEmailMeetingId(null);
     setReprocessDialogOpen(false);
     setReprocessMode("speaker_identity");
     setEmailAttachment("pdf");
@@ -430,6 +437,20 @@ export function useMeetingsState(selectedId: string) {
     setTranscriptSearch("");
     setRetryFinalProvider("");
   }, [chatQuestionStore, selectedId]);
+
+  // Restore progress after the selection reset, including a cache hit for
+  // which subsequent polls return the exact same object.
+  const detailState = detail?.state;
+  const persistedProgress = detail?.processingProgress;
+  useEffect(() => {
+    if (!detailState || !["stopping", "finalizing", "analyzing"].includes(detailState)) {
+      setMeetingProgress(null);
+      return;
+    }
+    if (persistedProgress) {
+      setMeetingProgress((current) => mergeMeetingProcessingProgress(current, persistedProgress));
+    }
+  }, [selectedId, detailState, persistedProgress]);
 
   useEffect(() => {
     if (detail?.id && detail.state === "finalization_failed") {
@@ -452,6 +473,7 @@ export function useMeetingsState(selectedId: string) {
 
   const handleWsMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
+      if (session.blocked || session !== getBackendSession()) return;
       if (message.type === "microphones_updated") {
         void queryClient.invalidateQueries({ queryKey: ["/api/meetings/audio-devices"], exact: true });
       }
@@ -594,7 +616,7 @@ export function useMeetingsState(selectedId: string) {
         }
       }
     },
-    [batch, deferSegments, meetingImportId, queryClient, refreshMeetingData, selectedId, setLocation, t],
+    [batch, deferSegments, meetingImportId, queryClient, refreshMeetingData, selectedId, session, setLocation, t],
   );
   useSharedWebSocket(handleWsMessage, visible && detail?.state === "recording" ? "meeting_audio_level" : "events");
 

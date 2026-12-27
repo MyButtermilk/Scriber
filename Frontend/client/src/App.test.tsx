@@ -1,8 +1,8 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, type ComponentProps, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
-import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
+import type { ScriberWebSocketMessage, WebSocketProvider } from "@/contexts/WebSocketContext";
 import { queryClient } from "@/lib/queryClient";
 import { mediaProgressFor } from "@/lib/media-progress";
 import { loadedRoute, preloadRouteChunk } from "@/lib/route-preload";
@@ -14,6 +14,7 @@ const observed = vi.hoisted(() => ({
   activeFileEffects: 0,
   fileShortcut: vi.fn(),
   transportRenders: 0,
+  reconnect: undefined as (() => void) | undefined,
   checkNow: undefined as (() => Promise<boolean>) | undefined,
   fetch: vi.fn(),
   toast: vi.fn(),
@@ -38,14 +39,18 @@ vi.mock("./lib/queryClient", async () => {
   return { queryClient: new QueryClient() };
 });
 vi.mock("@/lib/settings-bootstrap", () => ({ invalidateSettingsBootstrap: vi.fn() }));
-vi.mock("@/lib/tab-data-preload", () => ({ preloadPrimaryTabData: () => undefined }));
+vi.mock("@/lib/tab-data-preload", () => ({ preloadPrimaryTabData: () => () => {} }));
 vi.mock("@/lib/frontend-performance", () => ({
   flushFrontendPerformanceReport: vi.fn(),
   setFrontendPerformanceReportingEnabled: vi.fn(),
 }));
 vi.mock("@/hooks/use-device-change-refresh", () => ({ useDeviceChangeRefresh: vi.fn() }));
 vi.mock("@/hooks/use-toast", () => ({ toast: observed.toast, dismiss: observed.dismiss }));
-vi.mock("@/i18n", () => ({ translateNow: observed.translate, useI18n: () => ({ t: observed.translate }) }));
+vi.mock("@/i18n", () => ({
+  initializeLocaleCatalog: async () => {},
+  translateNow: observed.translate,
+  useI18n: () => ({ t: observed.translate }),
+}));
 vi.mock("@/components/theme-provider", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/components/layout/AppLayout", async () => {
   const { BackendOfflineBanner } = await import("@/components/BackendOfflineBanner");
@@ -67,8 +72,9 @@ vi.mock("@/contexts/WebSocketContext", () => ({
     }, [handler]);
     return { isConnected: false };
   },
-  WebSocketProvider: ({ children, enabled }: { children: ReactNode; enabled: boolean }) => {
+  WebSocketProvider: ({ children, enabled, onReconnect }: ComponentProps<typeof WebSocketProvider>) => {
     observed.transportRenders += 1;
+    observed.reconnect = onReconnect;
     return (
       <div data-testid="transport" data-enabled={String(enabled)}>
         {children}
@@ -150,6 +156,7 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/");
   observed.pageRenders = 0;
   observed.transportRenders = 0;
+  observed.reconnect = undefined;
   observed.checkNow = undefined;
   observed.fetch.mockReset().mockImplementation(async () => health(true));
   vi.stubGlobal("fetch", observed.fetch);
@@ -221,6 +228,16 @@ it("shows a failed tab in its error boundary and loads it again on retry", async
   observed.youtube.mockReset();
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await vi.waitFor(() => expect(screen.getByText("Video list")).toBeVisible());
+});
+
+it("keeps the active File filter connected when the route spelling changes", async () => {
+  render(<App />);
+  await visit("/FiLe/?q=before");
+  const filter = screen.getByRole("textbox", { name: "File filter" });
+  await visit("/file");
+  fireEvent.change(filter, { target: { value: "kept" } });
+  await act(async () => vi.advanceTimersByTimeAsync(300));
+  expect(location.search).toBe("?q=kept");
 });
 
 it("retains a list without background effects, shortcuts or filter writes to another route", async () => {
@@ -433,11 +450,26 @@ it("invalidates a burst once, including global search but keeping unrelated tabs
 
 it("drops preloaded settings when the device inventory or persisted preferences change", async () => {
   render(<App />);
-  await settle();
+  await visit("/podcasts");
+  const key = ["/api/settings"];
+  queryClient.setQueryData(key, { hotkey: "Ctrl+A" });
   receive({ type: "microphones_updated", apiVersion: "1", devices: [], favoriteMicRestored: false });
   expect(invalidateSettingsBootstrap).toHaveBeenCalledTimes(1);
+  expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
   receive({ type: "settings_updated", apiVersion: "1" });
   expect(invalidateSettingsBootstrap).toHaveBeenCalledTimes(2);
+  expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+});
+
+it("invalidates both settings caches on socket recovery even without an earlier open notification", async () => {
+  render(<App />);
+  await settle();
+  const key = ["/api/settings"];
+  queryClient.setQueryData(key, { hotkey: "Ctrl+A" });
+  expect(invalidateSettingsBootstrap).not.toHaveBeenCalled();
+  act(() => observed.reconnect!());
+  expect(invalidateSettingsBootstrap).toHaveBeenCalledOnce();
+  expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
 });
 
 it("keeps the real RuntimeShell route tree stable during checks but updates connectivity transitions", async () => {

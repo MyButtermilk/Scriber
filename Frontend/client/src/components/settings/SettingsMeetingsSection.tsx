@@ -494,6 +494,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 open={ctrl.isRecordingMeetingHotkey}
                 onOpenChange={ctrl.setIsRecordingMeetingHotkey}
                 value={ctrl.meetingHotkey}
+                draft={ctrl.meetingHotkeyDraft}
                 captureRef={ctrl.meetingHotkeyCaptureRef}
                 title={t("Meeting shortcut")}
                 description={t("Press the key combination that should open the meeting workspace.")}

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import math
 import os
@@ -5,10 +7,11 @@ import queue as _queue
 import threading
 import time
 from contextlib import suppress
+from functools import cached_property
+from typing import TYPE_CHECKING
 
 import numpy as np
 from loguru import logger
-from pipecat.frames.frames import EndFrame, InputAudioRawFrame, StartFrame
 
 from src.audio_devices import (
     build_input_endpoint_mappings,
@@ -41,14 +44,23 @@ except Exception:
     HAS_SOUNDDEVICE = False
     logger.warning("Sounddevice not available. Microphone input will be disabled.")
 
-try:
-    from pipecat.transports.base_input import BaseInputTransport
-    from pipecat.transports.base_transport import TransportParams
-except ImportError as exc:  # pragma: no cover - defensive fallback
-    raise ImportError(
-        "MicrophoneInput requires pipecat.transports.base_input.BaseInputTransport. "
-        "Upgrade pipecat to a version that includes BaseInputTransport."
-    ) from exc
+if TYPE_CHECKING:
+    from pipecat.frames.frames import EndFrame, StartFrame
+
+    from src.microphone_transport import MicrophoneTransport
+
+
+_DEFAULT_AUDIO_QUEUE_CAPACITY = 512
+
+
+def __getattr__(name: str):
+    # Keep the existing frame and transport exports lazy. Native capture must
+    # be able to open the frame pipe while the Pipecat import is still blocked.
+    if name in {"StartFrame", "EndFrame", "InputAudioRawFrame", "BaseInputTransport", "TransportParams"}:
+        from src import microphone_transport
+
+        return getattr(microphone_transport, name)
+    raise AttributeError(name)
 
 
 def _select_best_mono_channel(
@@ -252,7 +264,9 @@ def _rust_audio_device_selection_payload(
     return result
 
 
-class MicrophoneInput(BaseInputTransport):
+class MicrophoneInput:
+    """Own one native stream and its bounded queue across Pipecat setup."""
+
     def __init__(
         self,
         sample_rate=16000,
@@ -270,13 +284,6 @@ class MicrophoneInput(BaseInputTransport):
         on_capture_wav_artifact=None,
         fresh_device_resolver=None,
     ):
-        params = TransportParams(
-            audio_in_enabled=True,
-            audio_in_sample_rate=sample_rate,
-            audio_in_channels=channels,
-            audio_in_passthrough=True,
-        )
-        super().__init__(params=params)
         self._target_sample_rate = sample_rate
         self._target_channels = channels
         self._capture_channels = channels
@@ -308,6 +315,7 @@ class MicrophoneInput(BaseInputTransport):
         # the lock while calling back into _audio_callback.
         self._callback_lock = threading.RLock()
         self._stopped = asyncio.Event()
+        self._start_cancelled = threading.Event()
         # Visualizer gating (reduce noise-triggered movement)
         self._noise_floor_db = -70.0
         self._speech_active = False
@@ -318,6 +326,22 @@ class MicrophoneInput(BaseInputTransport):
         self._stream_claimed = False
         self._pre_started = False
         self._reset_capture_state(running=False)
+
+    @cached_property
+    def transport(self) -> MicrophoneTransport:
+        from src.microphone_transport import MicrophoneTransport
+
+        return MicrophoneTransport(self, self._target_sample_rate, self._target_channels)
+
+    def _create_audio_task(self):
+        self.transport._create_audio_task()
+        self._audio_in_queue = self.transport._audio_in_queue
+
+    async def push_audio_frame(self, frame):
+        await self.transport.push_audio_frame(frame)
+
+    async def push_frame(self, frame, direction):
+        await self.transport.push_frame(frame, direction)
 
     def _claim_active_stream(self) -> None:
         if self._stream_claimed:
@@ -379,6 +403,8 @@ class MicrophoneInput(BaseInputTransport):
             if source is None or source.stream is None:
                 source = self._create_frame_source()
                 self._frame_source = source
+                if self._start_cancelled.is_set():
+                    return
                 source.open(self._audio_callback)
             self._sync_frame_source_state()
             if not self.stream:
@@ -393,7 +419,7 @@ class MicrophoneInput(BaseInputTransport):
         except Exception as exc:
             reason = str(getattr(source, "fallback_reason", "") or type(exc).__name__)
             self._audio_engine_fallback_reason = f"rustCaptureFailed:{reason}"
-            logger.error(f"Rust audio capture failed; no Python fallback is available ({exc})")
+            logger.error("Rust audio capture failed ({})", type(exc).__name__)
             # ``MicrophoneInput.start`` owns failed-start reconciliation.  Keep
             # the cleanup at that async boundary so native stop and prewarm
             # rollback happen once, in order, and off the event loop.
@@ -420,27 +446,88 @@ class MicrophoneInput(BaseInputTransport):
             self._frame_source is not None and self.stream is not None and self._frame_source.stream is self.stream
         )
 
-    async def pre_start_capture(self) -> None:
+    def cancel_pending_start(self) -> None:
+        """Seal this session against late opens without interrupting an active drain."""
+        self._start_cancelled.set()
+        wake = getattr(self._frame_source, "cancel_pending_start", None)
+        if not self._native_capture_ready and callable(wake):
+            wake()
+
+    async def pre_start_capture(self, *, startup_buffer_ms: int = 0, recording_prebuffer_ms: int = 0) -> None:
         """Promote and start native WASAPI capture before Pipecat StartFrame.
 
         Allows Rust prewarm promotion (~5-10 ms) to overlap Pipecat pipeline
         wiring while buffering early frames in ``self._queue``.
         """
-        if self._pre_started:
+        if self._pre_started or self._start_cancelled.is_set():
             return
-        self._init_capture_runtime_state()
+        # Size by duration on cold startup. At 128 samples per block the
+        # normal 512 slots cover only 4.096 seconds, including idle audio.
+        capacity = _DEFAULT_AUDIO_QUEUE_CAPACITY
+        blocks_per_ms = self._target_sample_rate / (1000 * self.block_size)
+        if startup_buffer_ms:
+            idle_blocks = math.ceil(Config.MIC_PREBUFFER_MS * blocks_per_ms)
+            capacity = max(capacity, idle_blocks + 1 + math.ceil(startup_buffer_ms * blocks_per_ms))
+        if recording_prebuffer_ms:
+            # A manual cold start transfers a potentially full native ring
+            # in one burst. Keep the live queue available while Silero loads.
+            capacity += math.ceil(recording_prebuffer_ms * blocks_per_ms)
+        self._init_capture_runtime_state(queue_capacity=capacity)
         await self._open_capture_source_async()
-        self._pre_started = True
+        self._pre_started = not self._start_cancelled.is_set()
 
-    def _init_capture_runtime_state(self) -> None:
+    def require_intact_startup_audio(self) -> None:
+        """Do not activate a provider with truncated or interrupted audio."""
+        if self._capture_integrity_error:
+            raise RuntimeError(f"Rust audio capture start failed: {self._capture_integrity_error}")
+        if not self._pre_started or not self._accepting_audio or not getattr(self.stream, "active", False):
+            raise RuntimeError("Rust audio capture start failed: microphoneStartupCaptureInterrupted")
+
+    async def abort_start(self, *, resume_idle: bool) -> None:
+        """Return a live producer when the import or pipeline constructor fails."""
+        if not self._pre_started and not self._stream_claimed:
+            # Opening owns rollback on failure. An interrupted first-frame
+            # wait, however, can leave an opened producer for us to close.
+            return
+        manager = self.prewarm_manager
+        keep_warm = resume_idle and Config.MIC_ALWAYS_ON and manager is not None
+        demote = keep_warm and self.supports_in_place_prewarm_demotion()
+        try:
+            if keep_warm and not demote:
+                # Preserve the normal overlap-first handoff on a fresh stream.
+                manager.detach_active_capture()
+                prepared = self.prepare_external_capture_handoff()
+                resumed = False
+                try:
+                    resumed = await to_thread_cancellation_barrier(manager.resume_after_active_capture)
+                finally:
+                    if prepared:
+                        if resumed:
+                            self.confirm_external_capture_handoff()
+                        else:
+                            self.cancel_external_capture_handoff()
+        finally:
+            try:
+                await self.stop(close_stream=True, demote_to_prewarm=demote)
+            finally:
+                self._pre_started = False
+                if manager is not None and (demote or not keep_warm):
+                    demoted_id, payload = self.demoted_prewarm_handoff()
+                    if not demoted_id or not await to_thread_cancellation_barrier(
+                        manager.adopt_demoted_prewarm, demoted_id, payload=payload
+                    ):
+                        manager.detach_active_capture()
+
+    def _init_capture_runtime_state(self, *, queue_capacity: int = _DEFAULT_AUDIO_QUEUE_CAPACITY) -> None:
         self._consumer_loop = asyncio.get_running_loop()
         self._queue_wakeup = asyncio.Event()
-        self._reset_capture_state(running=True)
+        self._reset_capture_state(running=True, queue_capacity=queue_capacity)
 
-    def _reset_capture_state(self, *, running: bool) -> None:
-        self._queue = _queue.Queue(maxsize=512)
+    def _reset_capture_state(self, *, running: bool, queue_capacity: int = _DEFAULT_AUDIO_QUEUE_CAPACITY) -> None:
+        self._queue = _queue.Queue(maxsize=queue_capacity)
         self._dropped_chunks = 0
         self._drained_chunks = 0
+        self._native_capture_ready = False
         self._max_queue_depth = 0
         self._consumer_error = ""
         self._capture_integrity_error = ""
@@ -482,9 +569,12 @@ class MicrophoneInput(BaseInputTransport):
 
     async def start(self, frame: StartFrame):
         """Start audio capture and feed frames into the transport queue."""
+        if self._start_cancelled.is_set():
+            return
         logger.debug(f"MicrophoneInput.start() called, device={self.device}")
-        await super().start(frame)
         pre_started = self._pre_started
+        if pre_started:
+            self.require_intact_startup_audio()
         self._pre_started = False
         if not pre_started:
             self._init_capture_runtime_state()
@@ -499,9 +589,11 @@ class MicrophoneInput(BaseInputTransport):
 
     async def _open_capture_source_async(self) -> None:
         try:
-            cancel_requested = threading.Event()
+            cancel_requested = self._start_cancelled
 
             def open_capture_sequence() -> None:
+                if cancel_requested.is_set():
+                    return
                 if self.keep_alive and self.prewarm_manager is not None:
                     adopted = None
                     self._prewarm_adoption_skipped_reason = ""
@@ -547,9 +639,13 @@ class MicrophoneInput(BaseInputTransport):
                         try:
                             self.prewarm_manager.pause_for_active_capture()
                         except Exception as exc:
-                            logger.debug(f"Could not pause idle mic prewarm before Rust capture: {exc}")
+                            raise RuntimeError("Rust audio capture start failed: idle prewarm pause failed") from exc
                         if cancel_requested.is_set():
                             return
+                        # The pause return value only says whether an idle
+                        # stream existed. A lost stop receipt still owns it.
+                        if getattr(self.prewarm_manager, "capture_pause_settled", False) is not True:
+                            raise RuntimeError("Rust audio capture start failed: idle prewarm stop was not confirmed")
                         if callable(self._fresh_device_resolver):
                             self.device = self._fresh_device_resolver()
                         if cancel_requested.is_set():
@@ -559,6 +655,8 @@ class MicrophoneInput(BaseInputTransport):
                     if cancel_requested.is_set():
                         return
                     self._open_and_start_frame_source()
+                    if self.stream is None:
+                        return
                     self._stream_started_at = time.monotonic()
                     self._claim_active_stream()
 
@@ -589,6 +687,9 @@ class MicrophoneInput(BaseInputTransport):
             )
             if pending_cancel is not None:
                 raise pending_cancel
+            if cancel_requested.is_set():
+                await self._rollback_prewarm_adoption_after_failed_start()
+                return
             device_index = getattr(self._frame_source, "device_index", None)
             source_diagnostics = (
                 self._frame_source.diagnostic_snapshot()
@@ -606,32 +707,53 @@ class MicrophoneInput(BaseInputTransport):
                 source_diagnostics.get("firstLiveFrameWaitMs"),
             )
             logger.info(f"Microphone stream started (device={'default' if device_index is None else device_index})")
-            # Signal that microphone is ready and capturing audio
-            if self.on_ready:
-                try:
-                    self.on_ready()
-                except Exception as e:
-                    logger.warning(f"on_ready callback error: {e}")
+            self._native_capture_ready = True
+            self._notify_ready_if_streaming()
         except asyncio.CancelledError:
             logger.debug("Microphone start cancelled; reconciling native audio ownership")
             try:
-                await self.stop(frame=EndFrame(), close_stream=True)
+                await self.stop(close_stream=True)
             except Exception as cleanup_error:
                 logger.debug(f"Microphone cancellation cleanup failed: {cleanup_error}")
             finally:
                 await self._rollback_prewarm_adoption_after_failed_start()
             raise
         except Exception as e:
-            logger.error(f"Microphone error: {e}")
+            logger.error("Microphone startup failed ({})", type(e).__name__)
             try:
-                await self.stop(frame=EndFrame(), close_stream=True)
+                await self.stop(close_stream=True)
             finally:
                 await self._rollback_prewarm_adoption_after_failed_start()
             # Re-raise to notify the pipeline that microphone initialization failed
             raise RuntimeError(f"Microphone initialization failed: {e}") from e
 
+    def _notify_ready_if_streaming(self) -> None:
+        # Either event can arrive first. A pre-started mic owns a native
+        # queue before Pipecat exists. A direct open can already be feeding
+        # Pipecat while the native first-live acknowledgement is in flight.
+        if (
+            not self._native_capture_ready
+            or not self._drained_chunks
+            or self._start_cancelled.is_set()
+            or self._capture_integrity_error
+            or self._consumer_task is None
+            or self._consumer_task.done()
+        ):
+            return
+        if self.on_ready:
+            try:
+                self.on_ready()
+            except Exception as exc:
+                logger.warning(f"on_ready callback error: {exc}")
+
     async def _rollback_prewarm_adoption_after_failed_start(self) -> None:
         if not self._rust_prewarm_id or self.prewarm_manager is None:
+            return
+        if callable(getattr(self._frame_source, "native_audio_stop_confirmed", None)) and (
+            self.native_audio_stop_confirmed() is not True or getattr(self._frame_source, "sidecar_start_count", 0)
+        ):
+            # Only rejected opens can still have a valid idle lease. Once the
+            # shell returned a stream, its Stop owns retirement, even on retry.
             return
         rollback_adoption = getattr(
             self.prewarm_manager,
@@ -1086,6 +1208,7 @@ class MicrophoneInput(BaseInputTransport):
         """
 
         logger.warning(f"Microphone capture stop requested by pipeline error ({reason})")
+        self.cancel_pending_start()
         self._running = False
         self._accepting_audio = False
         self._signal_queue_wakeup()
@@ -1179,6 +1302,8 @@ class MicrophoneInput(BaseInputTransport):
                     await wakeup.wait()
 
     async def _drain_queue(self):
+        from src.microphone_transport import InputAudioRawFrame
+
         # Ensure audio queue exists (BaseInputTransport creates it in _create_audio_task)
         if not hasattr(self, "_audio_in_queue") or self._audio_in_queue is None:
             self._create_audio_task()
@@ -1201,6 +1326,8 @@ class MicrophoneInput(BaseInputTransport):
                     )
                     await self.push_audio_frame(frame)
                     self._drained_chunks += 1
+                    if self._drained_chunks == 1:
+                        self._notify_ready_if_streaming()
                 finally:
                     self._queue.task_done()
             if self._capture_integrity_error:
@@ -1245,7 +1372,7 @@ class MicrophoneInput(BaseInputTransport):
 
     async def stop(
         self,
-        frame: EndFrame,
+        frame: EndFrame | None = None,
         *,
         close_stream: bool | None = None,
         demote_to_prewarm: bool = False,
@@ -1261,7 +1388,8 @@ class MicrophoneInput(BaseInputTransport):
             except TimeoutError:
                 self._capture_integrity_error = "microphoneDownstreamDrainTimeout"
                 self._consumer_error = "RuntimeError: microphoneDownstreamDrainTimeout"
-        await super().stop(frame)
+        if frame is not None or "transport" in vars(self):
+            await self.transport.stop_transport(frame)
         if self._capture_integrity_error:
             raise RuntimeError(self._capture_integrity_error)
 
@@ -1279,6 +1407,7 @@ class MicrophoneInput(BaseInputTransport):
         task cancellation.
         """
 
+        stop_error: Exception | None = None
         with get_device_guard_lock():
             source = self._frame_source
             source_stream = source.stream if source is not None else None
@@ -1288,7 +1417,6 @@ class MicrophoneInput(BaseInputTransport):
                 source is not None and (self.stream is None or source_stream is self.stream)
             )
             if source_owns_partial_open:
-                stop_error: Exception | None = None
                 try:
                     if demote_to_prewarm:
                         source.stop(close=close_stream, demote_to_prewarm=True)
@@ -1298,10 +1426,6 @@ class MicrophoneInput(BaseInputTransport):
                     stop_error = exc
                 finally:
                     self._sync_frame_source_state()
-                if stop_error is not None:
-                    error_code = str(getattr(source, "terminal_integrity_error", "") or "microphoneCaptureStopFailed")
-                    self._release_active_stream()
-                    raise RuntimeError(error_code) from stop_error
             elif self.stream:
                 try:
                     self.stream.stop()
@@ -1312,6 +1436,20 @@ class MicrophoneInput(BaseInputTransport):
                     self._release_active_stream()
                     raise RuntimeError("microphoneCaptureStopFailed") from exc
             self._release_active_stream()
+
+        if (
+            source_owns_partial_open
+            and self._rust_prewarm_id
+            and not self._native_capture_ready
+            and getattr(source, "sidecar_start_count", 0)
+            and self.native_audio_stop_confirmed() is True
+        ):
+            # Release the device guard before taking the prewarm state lock.
+            # A confirmed Stop can return a demotion even after an EOS error.
+            self.prewarm_manager.rollback_active_capture(self._rust_prewarm_id, consumed=True)
+        if stop_error is not None:
+            error_code = str(getattr(source, "terminal_integrity_error", "") or "microphoneCaptureStopFailed")
+            raise RuntimeError(error_code) from stop_error
 
     async def stop_capture_for_finalization(
         self,
@@ -1330,6 +1468,7 @@ class MicrophoneInput(BaseInputTransport):
         # Stop watchdog/restart work immediately, but keep accepting callback
         # frames and keep the consumer open until native Stop has drained and
         # the Rust frame reader has observed its terminal EOS.
+        self.cancel_pending_start()
         self._running = False
 
         # OPTIMIZED: Always stop stream to prevent CPU usage and buffer overflow
@@ -1379,6 +1518,11 @@ class MicrophoneInput(BaseInputTransport):
                 if not self._capture_integrity_error:
                     self._capture_integrity_error = "microphoneQueueConsumerFailed"
                 logger.debug(f"Microphone queue consumer cleanup warning: {exc}")
+        elif self._consumer_last_state == "not_started":
+            # A stopped/failed startup may have buffered PCM before Pipecat
+            # attached. Even a retained native cleanup owner must drop it.
+            with self._callback_lock:
+                self._queue = _queue.Queue(maxsize=self._queue.maxsize)
 
         self._stopped.set()
         await self._deliver_capture_wav_artifact()

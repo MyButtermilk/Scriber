@@ -6,6 +6,7 @@ import asyncio
 import re
 import sqlite3
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +63,7 @@ class _MeetingCaptureOwnership:
     resume_prewarm: bool = False
     loss_requested: bool = False
     cleanup_complete: bool = False
+    capture_start_ns: int = field(default_factory=time.monotonic_ns, init=False, repr=False)
     identity_settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     setup_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     cleanup_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
@@ -74,13 +76,17 @@ class _MeetingCaptureOwnership:
         self, command: Literal["audioMeetingStart", "audioMeetingResume"], payload: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any], asyncio.CancelledError | None]:
         """Under setup_lock, remember a late native success before propagating cancellation."""
+        requested_ns = time.monotonic_ns()
         response, pending_cancel = await await_with_delayed_cancellation(
             asyncio.to_thread(_wa().call_shell_ipc, command, payload, timeout_seconds=4.0)
         )
         native = response.get("payload") if isinstance(response.get("payload"), dict) else {}
         if response.get("success"):
-            self.native_capture_started = True
+            # A resumed native producer may reuse its capture id. Device events
+            # received before its start still belong to the previous producer.
+            self.capture_start_ns = requested_ns
             self.capture_id = str(native.get("captureId") or "")
+            self.native_capture_started = True
         return response, native, pending_cancel
 
 
@@ -774,8 +780,8 @@ class _MeetingRecorderCallbacks:
     meeting_id: str
     transcriber: Any | None = None
 
-    def on_pcm(self, source: str, pcm: bytes, _header: Any) -> None:
-        self.controller.on_meeting_pcm(self.meeting_id, self.transcriber, source, pcm)
+    def on_pcm(self, source: str, pcm: bytes, _header: Any, start_ms: float) -> None:
+        self.controller.on_meeting_pcm(self.meeting_id, self.transcriber, source, pcm, start_ms)
 
     def on_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         self.controller.on_meeting_checkpoint(self.meeting_id, checkpoint)

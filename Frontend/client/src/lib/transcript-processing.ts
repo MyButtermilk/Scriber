@@ -24,6 +24,11 @@ export function localizedProcessingStep(
   formatNumber: ReturnType<typeof useI18n>["formatNumber"],
 ): string {
   const source = String(value || fallback).trim();
+  // Older history included the provider retry budget on local work.
+  const localRetry = /^Retrying local completion in (\d+)s(?: \(\d+\/\d+\))?$/.exec(source);
+  if (localRetry) {
+    return t("Retrying local completion in {{seconds}}s", { seconds: formatNumber(Number(localRetry[1])) });
+  }
   const retry = /^Retrying (audio download )?in ([\d.,]+)s \((\d+)\/(\d+)\)$/.exec(source);
   if (retry) {
     const [, audio, delay, attempt, total] = retry;

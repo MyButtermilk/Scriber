@@ -19,7 +19,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { toast } from "@/hooks/use-toast";
 import { onTranscriptDeleted } from "@/lib/transcript-cache";
 import { createLiveTranscript } from "@/components/live-mic/live-transcript-store";
@@ -42,8 +42,8 @@ import {
 } from "@/lib/transcription-options";
 import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
 import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period";
-import { useLiveMicCommand } from "@/contexts/LiveMicContext";
-import { createLiveMicSnapshotFence } from "@/lib/runtime-message-state";
+import { useLiveMicCommand, useMicActivity, useMicCaptureId } from "@/contexts/LiveMicContext";
+import { createLiveMicSnapshotFence, isLiveMicCaptureStatus, liveMicSessionId } from "@/lib/runtime-message-state";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { liveSign } from "@/signs/catalog";
 import { createSoundSource } from "@/signs/level";
@@ -55,6 +55,19 @@ import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 type LiveRecordingState = "idle" | "initializing" | "recording" | "finalizing" | "completed" | "failed";
 type WebSocketStateMessage = Extract<ScriberWebSocketMessage, { type: "state" }>;
 type BackendLiveStateSnapshot = BackendStateResponse | WebSocketStateMessage;
+type SnapshotFence = ReturnType<typeof createLiveMicSnapshotFence>;
+type PreviewPhase = "open" | "finalizing" | "idle" | "closed";
+
+function acceptsWords(phase: PreviewPhase) {
+  return phase === "open" || phase === "finalizing";
+}
+
+function matchingRecording(state: BackendLiveStateSnapshot) {
+  const recordId = state.current?.id;
+  return state.sessionId && recordId != null && String(recordId) !== state.sessionId
+    ? { ...state, current: null }
+    : state;
+}
 
 function coerceRecordingState(value: unknown, fallback: LiveRecordingState = "idle"): LiveRecordingState {
   switch (value) {
@@ -179,10 +192,16 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   }, [model]);
   const [failure, setFailure] = useState<DictationHelp | null>(null);
   const meeting = useActiveMeeting();
-  const [recordingState, setRecordingState] = useState<LiveRecordingState>("idle");
+  // The shared controls already know about a hotkey press on another page.
+  // Keep Stop available and ignore earlier finalizers during navigation.
+  const activity = useMicActivity();
+  const captureId = useMicCaptureId();
+  const [recordingState, setRecordingState] = useState<LiveRecordingState>(
+    activity === "recording" ? "recording" : activity === "preparing" ? "initializing" : "idle",
+  );
   const isRecording = recordingState === "recording";
-  const [micStartPending, setMicStartPending] = useState(false);
-  const [nativeCleanupPending, setNativeCleanupPending] = useState(false);
+  const [micStartPending, setMicStartPending] = useState(activity === "queued");
+  const [nativeCleanupPending, setNativeCleanupPending] = useState(activity === "cleanup");
   const [elapsed, setElapsed] = useState(0);
   const [status, setStatus] = useState<string>("Stopped");
   const [inputWarning, setInputWarning] = useState("");
@@ -209,14 +228,15 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   }, [isRecording]);
   const isPreparing = recordingState === "initializing";
   const isTranscribing = recordingState === "finalizing";
-  // Finishing, deleting or reconnecting must not let an older provider own the preview.
-  const previewRef = useRef<{ sessionId: string | null; transcriptId: string; closed: boolean }>({
-    sessionId: null,
-    transcriptId: "",
-    closed: false,
+  // Several socket events can arrive before React commits the next render.
+  // Decide which session owns the preview synchronously, in delivery order.
+  const previewRef = useRef<{ sessionId: string | null; transcriptId: string; phase: PreviewPhase }>({
+    sessionId: captureId,
+    transcriptId: captureId ?? "",
+    phase: "open",
   });
   const beginPreview = useCallback((sessionId: string | null) => {
-    previewRef.current = { sessionId, transcriptId: sessionId ?? "", closed: false };
+    previewRef.current = { sessionId, transcriptId: sessionId ?? "", phase: "open" };
     setFailure(null);
     recordingStartedAtMsRef.current = null;
     setElapsed(0);
@@ -230,31 +250,37 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     },
     [stream],
   );
+  const pendingSnapshotRef = useRef<SnapshotFence | null>(null);
   useEffect(
     () =>
       onTranscriptDeleted(queryClient, (id) => {
+        const buffered = pendingSnapshotRef.current?.forget(id);
+        if (buffered && !previewRef.current.sessionId) {
+          previewRef.current = { sessionId: id, transcriptId: id, phase: "closed" };
+        }
         if (previewRef.current.transcriptId !== id) return;
-        previewRef.current.closed = true;
+        previewRef.current.phase = "closed";
         setFailure(null);
         stream.clear();
       }),
     [queryClient, stream],
   );
-  const pendingSnapshotRef = useRef<ReturnType<typeof createLiveMicSnapshotFence> | null>(null);
+  const syncElapsed = useCallback((current?: BackendLiveStateSnapshot["current"]) => {
+    if (current) {
+      const startedAt = Date.parse(String(current.processingStartedAt || current.createdAt || ""));
+      if (Number.isFinite(startedAt)) recordingStartedAtMsRef.current = startedAt;
+    }
+    const now = Date.now();
+    recordingStartedAtMsRef.current ??= now;
+    setElapsed(Math.max(0, Math.floor((now - recordingStartedAtMsRef.current) / 1000)));
+  }, []);
 
   useEffect(() => {
     if (!isRecording) return;
-    if (recordingStartedAtMsRef.current === null) {
-      recordingStartedAtMsRef.current = Date.now();
-    }
-    const syncElapsed = () => {
-      const startedAt = recordingStartedAtMsRef.current ?? Date.now();
-      setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-    };
     syncElapsed();
     const interval = window.setInterval(syncElapsed, 500);
     return () => window.clearInterval(interval);
-  }, [isRecording]);
+  }, [isRecording, syncElapsed]);
 
   const applyInputWarning = useCallback((message: unknown, code: unknown, actions: unknown) => {
     if (typeof message !== "string" || !message.trim()) {
@@ -274,43 +300,54 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   }, []);
 
   const applyBackendStateSnapshot = useCallback(
-    (state: BackendLiveStateSnapshot, { preserveFinalText = false, preserveInterimText = false } = {}) => {
-      const sessionId = state.sessionId || String(state.current?.id ?? "") || null;
-      const newSession = sessionId !== null && sessionId !== previewRef.current.sessionId;
+    (state: BackendLiveStateSnapshot, fence?: SnapshotFence | null) => {
+      const sessionId = liveMicSessionId(state);
+      const nextState = coerceRecordingState(state.recordingState, state.listening ? "recording" : "idle");
+      const active = nextState === "recording" || nextState === "initializing";
+      const preview = previewRef.current;
+      // Recording IDs are never reused. A delayed snapshot cannot reopen a
+      // retired recording. An anonymous legacy capture can still start afresh.
+      if (active && sessionId && sessionId === preview.sessionId && preview.phase !== "open") return;
+      const newSession = sessionId ? sessionId !== preview.sessionId : active && preview.phase !== "open";
       if (newSession) beginPreview(sessionId);
 
-      const nextState = coerceRecordingState(state.recordingState, state.listening ? "recording" : "idle");
       setMicStartPending(state.micStartPending === true);
       setNativeCleanupPending(state.nativeCleanupPending === true);
       setRecordingState(nextState);
-      if (nextState === "recording") {
-        const current = state.current as Record<string, unknown> | null | undefined;
-        const rawStartedAt = String(current?.processingStartedAt || current?.createdAt || "");
-        const startedAtMs = Date.parse(rawStartedAt);
-        if (Number.isFinite(startedAtMs)) {
-          recordingStartedAtMsRef.current = startedAtMs;
-        } else if (recordingStartedAtMsRef.current === null) {
-          recordingStartedAtMsRef.current = Date.now();
-        }
-      }
-      if (nextState !== "recording") {
-        updateLevel(0);
-      }
+      if (nextState === "recording") syncElapsed(state.current);
+      else updateLevel(0);
       setStatus(liveStatus(state.status));
-      applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
-      if (previewRef.current.closed) return;
-      if (nextState === "failed" || state.current?.status === "failed") {
-        if (newSession) stream.clear();
+      if (!fence?.hasNewerWarning(sessionId)) {
+        applyInputWarning(state.inputWarning, state.inputWarningCode, state.inputWarningActions);
+      }
+      if (previewRef.current.phase === "closed") return;
+      if (nextState === "finalizing") previewRef.current.phase = "finalizing";
+      const pending = fence?.wordsFor(sessionId);
+      if (!state.current && !state.listening && (nextState === "idle" || nextState === "completed")) {
+        if (newSession) stream.restore("", { newSession, pending });
+        previewRef.current.phase = "idle";
+        stream.retire();
+        return;
+      }
+      const failed = nextState === "failed" || state.current?.status === "failed";
+      const content = state.current?.content;
+      if (newSession || pending?.length || (!failed && typeof content === "string")) {
+        stream.restore(failed && isFailureOnlyContent("failed", content) ? "" : (content ?? ""), {
+          finalSequence: state.current?.finalSequence,
+          pending,
+          newSession,
+        });
+      }
+      if (failed) {
+        previewRef.current.phase = "idle";
         const issue = dictationTranscriptHelp(state.current ?? {}, {
           model: currentModel.current,
           offline: navigator.onLine === false,
         });
-        finishFailedPreview(issue, preserveFinalText ? undefined : state.current?.content);
-      } else if (typeof state.current?.content === "string" || newSession) {
-        stream.restore(state.current?.content ?? "", { preserveFinalText, preserveInterimText });
+        finishFailedPreview(issue, pending?.length ? undefined : content);
       }
     },
-    [applyInputWarning, beginPreview, finishFailedPreview, stream, updateLevel],
+    [applyInputWarning, beginPreview, finishFailedPreview, stream, syncElapsed, updateLevel],
   );
 
   const handleInputWarningAction = useCallback(
@@ -338,35 +375,61 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const handleWsMessage = useCallback(
     (msg: ScriberWebSocketMessage) => {
       if (!msg || typeof msg !== "object") return;
-      const msgSessionId = typeof msg.sessionId === "string" ? msg.sessionId : null;
+      const msgSessionId = liveMicSessionId(msg);
       const preview = previewRef.current;
-      const activeSessionId = preview.closed ? null : preview.sessionId;
-      if (
-        msg.type === "status" &&
-        msgSessionId &&
-        !activeSessionId &&
-        preview.sessionId !== msgSessionId &&
-        (msg.listening || msg.recordingState === "initializing" || msg.recordingState === "recording")
-      ) {
-        // A tab can open after session_started but before the initial state read completes.
-        beginPreview(msgSessionId);
-        stream.clear();
-      } else if (msg.type !== "state" && msg.type !== "session_started" && msg.type !== "settings_updated") {
-        if (msgSessionId && preview.sessionId && msgSessionId !== preview.sessionId) return;
-        if (
-          preview.closed &&
-          (msg.type === "transcript" ||
-            msg.type === "session_finished" ||
-            msg.type === "transcribing" ||
-            (msg.type === "status" && msg.listening && !msg.nativeCleanupPending))
-        )
-          return;
+      if (msg.type === "session_started" && msgSessionId && msgSessionId === preview.sessionId) return;
+      const activeSessionId = acceptsWords(preview.phase) ? preview.sessionId : null;
+      const differentSession = msgSessionId && preview.sessionId && msgSessionId !== preview.sessionId;
+      const fence = pendingSnapshotRef.current;
+      if (msg.type === "transcript") {
+        // A previous finalizer can finish first. Keep each recording's words
+        // separate until the initial state identifies the current capture.
+        fence?.observe(msg);
+        if (!acceptsWords(preview.phase) || differentSession) return;
+        if (!preview.sessionId && msgSessionId) {
+          if (fence) return;
+          beginPreview(msgSessionId);
+          stream.clear();
+        }
+        stream.receive(msg);
+        return;
       }
-      pendingSnapshotRef.current?.observe(msg);
+      if (
+        (!activeSessionId || preview.phase === "finalizing") &&
+        (preview.sessionId !== msgSessionId || (!msgSessionId && preview.phase !== "open")) &&
+        ((msg.type === "status" && isLiveMicCaptureStatus(msg)) ||
+          (msg.type === "audio_level" && msgSessionId && fence?.recognizeMeter(msgSessionId)))
+      ) {
+        // Only a live producer emits meter samples. A matching sample and
+        // transcript can identify it while an earlier finalizer is finishing.
+        beginPreview(msgSessionId);
+        stream.restore("", { newSession: true, pending: fence?.wordsFor(msgSessionId) });
+        if (msg.type === "audio_level") setRecordingState("recording");
+      } else if (msg.type !== "state" && msg.type !== "session_started" && msg.type !== "settings_updated") {
+        if (differentSession) return;
+        if (preview.phase === "closed" && msg.type === "session_finished") return;
+        if (!acceptsWords(preview.phase) && (msg.type === "transcribing" || msg.type === "audio_level")) return;
+        if (
+          !preview.sessionId &&
+          msgSessionId &&
+          (msg.type === "session_finished" ||
+            msg.type === "transcribing" ||
+            msg.type === "error" ||
+            (msg.type === "status" && msg.recordingState === "failed"))
+        ) {
+          // A stop or failure can be the first event to identify a partial transcript.
+          beginPreview(msgSessionId);
+          const pending = fence?.wordsFor(msgSessionId);
+          if (pending?.length) stream.restore("", { newSession: true, pending });
+        }
+      }
+      fence?.observe(msg);
 
       switch (msg.type) {
         case "state":
-          applyBackendStateSnapshot(msg);
+          applyBackendStateSnapshot(matchingRecording(msg), fence);
+          fence?.release();
+          pendingSnapshotRef.current = null;
           break;
         case "status":
           {
@@ -377,8 +440,17 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             if (typeof msg.nativeCleanupPending === "boolean") {
               setNativeCleanupPending(msg.nativeCleanupPending);
             }
+            if (!acceptsWords(previewRef.current.phase) && nextState !== "failed") return;
+            if (previewRef.current.phase === "finalizing" && isLiveMicCaptureStatus(msg)) return;
             setRecordingState(nextState);
-            if (nextState === "failed" && !preview.closed) finishFailedPreview(dictationNotice("failed"));
+            if (nextState === "finalizing") previewRef.current.phase = "finalizing";
+            if (nextState === "failed" && previewRef.current.phase !== "closed") {
+              previewRef.current.phase = "idle";
+              finishFailedPreview(dictationNotice("failed"));
+            } else if (msg.recordingState === "idle" || msg.recordingState === "completed") {
+              previewRef.current.phase = "idle";
+              stream.retire();
+            }
             if (nextState !== "recording") {
               updateLevel(0);
             }
@@ -396,27 +468,29 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             applyInputWarning("", "", []);
           }
           break;
-        case "transcript":
-          stream.receive(msg);
-          break;
-        case "session_started":
+        case "session_started": {
+          const pending = fence?.wordsFor(msgSessionId, { newStart: true });
+          fence?.release();
+          pendingSnapshotRef.current = null;
           beginPreview(msgSessionId);
           updateLevel(0);
           setMicStartPending(false);
           setRecordingState("initializing");
           setStatus("Preparing microphone...");
           applyInputWarning("", "", []);
-          stream.clear();
+          stream.restore("", { newSession: true, pending });
           break;
+        }
         case "transcribing":
+          previewRef.current.phase = "finalizing";
           updateLevel(0);
           setRecordingState("finalizing");
           setStatus("Transcribing...");
           break;
         case "session_finished": {
           const { id, status, content } = msg.session;
-          const transcriptId = String(id ?? msgSessionId ?? activeSessionId ?? "");
-          previewRef.current = { sessionId: msgSessionId ?? activeSessionId, transcriptId, closed: true };
+          const transcriptId = String(id ?? msgSessionId ?? preview.sessionId ?? "");
+          previewRef.current = { sessionId: msgSessionId ?? preview.sessionId, transcriptId, phase: "closed" };
           updateLevel(0);
           setRecordingState("idle");
           setStatus("Stopped");
@@ -432,22 +506,22 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           break;
         }
         case "error":
-          if (msgSessionId && preview.closed && stream.getSnapshot().outcome !== "failed") break;
+          if (msgSessionId && preview.phase === "closed" && stream.getSnapshot().outcome !== "failed") break;
           showRecordingErrorToast(toast, msg);
-          if (!msgSessionId && activeSessionId) {
+          if (!msgSessionId && (activeSessionId || isMicCaptureActive || micStartPending)) {
             // Sessionless errors are rejected starts; the displayed session,
             // for example a transcript still finalizing, is unaffected.
             break;
           }
           setFailure(dictationHelp({ ...msg, model, offline: navigator.onLine === false }));
-          if (msgSessionId && !preview.closed) stream.finish("", undefined, "failed");
+          if (msgSessionId && previewRef.current.phase !== "closed") {
+            previewRef.current.phase = "idle";
+            stream.finish("", undefined, "failed");
+          }
           updateLevel(0);
           setRecordingState("idle");
           setStatus("Stopped");
           applyInputWarning("", "", []);
-          break;
-        case "settings_updated":
-          void queryClient.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
           break;
         default:
           break;
@@ -458,10 +532,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       applyInputWarning,
       beginPreview,
       finishFailedPreview,
+      isMicCaptureActive,
+      micStartPending,
       stream,
       updateLevel,
       onSessionFinished,
-      queryClient,
       model,
     ],
   );
@@ -469,34 +544,65 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   // PERFORMANCE: Uses singleton WebSocket connection (shared across all pages)
   const { isConnected } = useSharedWebSocket(handleWsMessage, "audio_level");
 
-  useEffect(() => {
-    // Route navigation does not reconnect the shared socket or replay its
-    // initial state. Hydrate once; later WebSocket events stay authoritative.
-    const controller = new AbortController();
-    const snapshotFence = createLiveMicSnapshotFence();
-    pendingSnapshotRef.current = snapshotFence;
-    void (async () => {
-      try {
-        const res = await fetchWithTimeout(
-          apiUrl("/api/state"),
-          { credentials: "include", signal: controller.signal },
-          5_000,
-        );
-        if (!res.ok) return;
-        const state = (await res.json()) as BackendStateResponse;
-        if (controller.signal.aborted || !snapshotFence.acceptsSnapshot(state)) return;
-        applyBackendStateSnapshot(state, snapshotFence.newerText(state.sessionId));
-      } catch {
-        // The shared socket and disconnected-session reconciliation can recover.
-      } finally {
-        if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
+  const readSnapshot = useCallback(
+    async (fence: SnapshotFence) => {
+      const response = await fetchJsonWithTimeout<BackendStateResponse>(
+        apiUrl("/api/state"),
+        { credentials: "include", signal: fence.signal },
+        5_000,
+      );
+      if (fence.signal.aborted || pendingSnapshotRef.current !== fence) return;
+      const state = matchingRecording(response);
+      const sessionId = liveMicSessionId(state);
+      if (fence.acceptsSnapshot(state)) {
+        applyBackendStateSnapshot(state, fence);
+      } else if (
+        sessionId === previewRef.current.sessionId &&
+        state.recordingState === "recording" &&
+        state.current?.status !== "failed" &&
+        typeof state.current?.content === "string"
+      ) {
+        if (previewRef.current.phase === "open" && fence.acceptsPrefix(sessionId)) {
+          syncElapsed(state.current);
+          stream.restore(state.current.content, {
+            finalSequence: state.current.finalSequence,
+            pending: fence.wordsFor(sessionId),
+          });
+        } else if (sessionId) {
+          stream.recoverPrefix(state.current.content, state.current.finalSequence, fence.wordsFor(sessionId));
+        }
       }
-    })();
-    return () => {
-      controller.abort();
-      if (pendingSnapshotRef.current === snapshotFence) pendingSnapshotRef.current = null;
+    },
+    [applyBackendStateSnapshot, stream, syncElapsed],
+  );
+
+  useEffect(() => {
+    // Route navigation does not reconnect the shared socket. A failed
+    // initial read gets one retry, retaining only this page's pending words.
+    const fence = createLiveMicSnapshotFence();
+    pendingSnapshotRef.current = fence;
+    let retry: number | undefined;
+    const hydrate = async () => {
+      if (fence.signal.aborted) return;
+      if (retry !== undefined) fence.beginRetry();
+      try {
+        await readSnapshot(fence);
+      } catch {
+        if (!fence.signal.aborted && retry === undefined) {
+          retry = window.setTimeout(hydrate, 750);
+          return;
+        }
+      }
+      fence.release();
+      if (pendingSnapshotRef.current === fence) pendingSnapshotRef.current = null;
     };
-  }, [applyBackendStateSnapshot]);
+    void hydrate();
+    return () => {
+      window.clearTimeout(retry);
+      fence.cancel();
+      if (pendingSnapshotRef.current === fence) pendingSnapshotRef.current = null;
+    };
+  }, [readSnapshot]);
 
   useEffect(() => {
     // The shared WebSocket sends an authoritative state snapshot on connect
@@ -507,38 +613,31 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       return;
     }
 
-    let cancelled = false;
-    let requestInFlight = false;
-    const controller = new AbortController();
+    let inFlight: SnapshotFence | null = null;
     const reconcileBackendState = async () => {
-      if (requestInFlight) return;
-      requestInFlight = true;
+      if (pendingSnapshotRef.current) return;
+      const fence = createLiveMicSnapshotFence();
+      pendingSnapshotRef.current = fence;
+      inFlight = fence;
       try {
-        const res = await fetchWithTimeout(
-          apiUrl("/api/state"),
-          { credentials: "include", signal: controller.signal },
-          5_000,
-        );
-        if (!res.ok) return;
-        const state = (await res.json()) as BackendStateResponse;
-        if (cancelled) return;
-        applyBackendStateSnapshot(state);
+        await readSnapshot(fence);
       } catch {
         // WebSocket remains authoritative; this repairs missed terminal states and reconnect gaps.
       } finally {
-        requestInFlight = false;
+        if (pendingSnapshotRef.current === fence) pendingSnapshotRef.current = null;
+        if (inFlight === fence) inFlight = null;
       }
     };
 
     const firstCheck = window.setTimeout(reconcileBackendState, 750);
     const interval = window.setInterval(reconcileBackendState, 2000);
     return () => {
-      cancelled = true;
-      controller.abort();
+      inFlight?.cancel();
+      if (pendingSnapshotRef.current === inFlight) pendingSnapshotRef.current = null;
       window.clearTimeout(firstCheck);
       window.clearInterval(interval);
     };
-  }, [applyBackendStateSnapshot, hasActiveSession, isConnected]);
+  }, [readSnapshot, hasActiveSession, isConnected]);
 
   const formatTime = (seconds: number) => {
     const hours = Math.floor(seconds / 3600);

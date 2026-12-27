@@ -27,6 +27,7 @@ from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_
 from src.web_api_meeting_helpers import _MeetingCaptureOwnership
 
 if TYPE_CHECKING:
+    from src.data.job_store import JobRecord
     from src.web_api import SummaryStatus, TranscriptStatus, TranscriptType
 
 
@@ -69,8 +70,15 @@ class TranscriptRecord:
     _youtube_prefer_captions: bool | None = None
     _youtube_stt_provider_used: str = ""
     _persistence_failed: bool = False
+    _queued_retry: tuple[str, int] | None = field(default=None, repr=False, compare=False)
+    _job_claim_lost: bool = field(default=False, init=False, repr=False, compare=False)
+    _job_claim: tuple[str, int] | None = field(default=None, init=False, repr=False, compare=False)
+    _queued_stop: JobRecord | None = field(default=None, init=False, repr=False, compare=False)
     # Kept outside to_public(), which is also used for durable parent writes.
     _media_progress: MediaProgress = field(default_factory=MediaProgress, repr=False, compare=False)
+    # Submission acknowledgement only. A later history read uses the reconciled job.
+    admission_pending: bool = field(default=False, init=False, repr=False, compare=False)
+    live_final_sequence: int = field(default=0, init=False, repr=False, compare=False)
 
     @property
     def media_progress_active(self) -> bool:
@@ -86,6 +94,13 @@ class TranscriptRecord:
             self.content = "\n\n".join([self.content, *parts] if self.content else parts)
             self._pending_content_segments.clear()
         return self.content
+
+    def to_submission(self) -> dict[str, Any]:
+        """File and YouTube acknowledgements can precede durable job reconciliation."""
+        result = self.to_public(include_content=True)
+        if self.admission_pending:
+            result["admissionPending"] = True
+        return result
 
     def to_public(self, *, include_content: bool) -> dict[str, Any]:
         # Dynamically calculate date label based on created_at to ensure
@@ -218,6 +233,10 @@ class TranscriptRecord:
 
     def reset_transcription_attempt(self) -> None:
         """Discard provider output that belongs to an unsuccessful attempt."""
+        self._queued_retry = None
+        self._job_claim_lost = False
+        self._job_claim = None
+        self._queued_stop = None
         self._media_progress = MediaProgress()
         self.media_error = ""
         self.replace_content("")
@@ -228,6 +247,10 @@ class TranscriptRecord:
         self.summary_updated_at = ""
         self._youtube_stt_provider_used = ""
         self._persistence_failed = False
+
+
+class TranscriptProjectionConflict(RuntimeError):
+    """A competing durable transition made this history write obsolete."""
 
 
 class TranscriptPersistenceError(RuntimeError):

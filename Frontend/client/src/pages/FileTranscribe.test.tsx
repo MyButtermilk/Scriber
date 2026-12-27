@@ -21,7 +21,7 @@ const { history, request, navigate, toast, view, historyInputs } = vi.hoisted(()
 }));
 
 vi.mock("@/hooks/use-toast", () => ({ toast }));
-vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
+vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path, isTauriRuntime: () => false }));
 vi.mock("@/lib/fetch-with-timeout", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/fetch-with-timeout")>()),
   fetchWithTimeout: request,
@@ -108,6 +108,43 @@ describe("File transcription recovery", () => {
       json: async () => ({ id: "failed-file", episode: null, type: "file", status: "failed", resumeAvailable: false }),
     });
   });
+
+  it.each(["file", "folder"])(
+    "reports a dropped selection containing an unreadable %s without exposing its path",
+    async (kind) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      toast.mockClear();
+      mount({ status: "completed" });
+      const file = new File(["sample"], "ok.wav", { type: "audio/wav" });
+      const bad = {
+        kind: "file",
+        type: file.type,
+        getAsFile: () => null,
+        webkitGetAsEntry: () =>
+          kind === "file"
+            ? null
+            : {
+                isDirectory: true,
+                createReader: () => ({
+                  readEntries: (_read: unknown, fail: (error: Error) => void) =>
+                    fail(new DOMException("private-folder", "NotReadableError")),
+                }),
+              },
+      };
+      await act(async () => {
+        fireEvent.drop(screen.getByRole("region", { name: "File import" }), {
+          dataTransfer: {
+            items: [{ kind: "file", type: file.type, getAsFile: () => file }, bad],
+            files: [file],
+            types: ["Files"],
+          },
+        });
+      });
+      expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Unable to read the selected files" }));
+      expect(JSON.stringify(toast.mock.calls)).not.toContain("private-folder");
+      expect(log).not.toHaveBeenCalled();
+    },
+  );
 
   it("copy feedback preserves the row model and avoids rescanning 10,000 loaded records", async () => {
     let statusReads = 0;

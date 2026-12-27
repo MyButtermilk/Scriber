@@ -333,8 +333,10 @@ npm test
 npm run build
 ```
 
-`npm ci` installs the pinned Bun 1.4.3 package locally; these npm scripts do
-not require a global Bun installation. Node.js 26.12.1 remains the runtime for
+`npm ci` installs the pinned Bun 1.4.3 package locally. When npm skips the Bun
+postinstall, the launcher can use its matching native `@oven` dependency from
+the same installation. Both paths check the local package version. No global
+Bun installation is required. Node.js 26.12.1 remains the runtime for
 Vite and npm command orchestration. `package-lock.json` remains the canonical
 dependency lock, and an exact release `node_modules` cache hit already skips
 installation. Bun and pnpm are faster installers in the separate comparisons;
@@ -345,9 +347,9 @@ Bun/pnpm locks in the separate experiments.
 | --- | --- |
 | `npm run check:app` | `bun --check --tsconfig-override tsconfig.json` checks application sources, excluding test files. |
 | `npm run check:tests` | `bun --check --tsconfig-override tsconfig.tests.json` checks both `.test.ts` and `.test.tsx` files plus `vitest.setup.ts`, with the test declarations enabled. |
-| `npm run test:lib` | The Node wrapper discovers and sorts every `client/src/**/*.test.ts` file, then runs the local Bun executable with `test --isolate --parallel=4`. The current suite contains 35 files and 142 tests. |
-| `npm run test:components` | Node runs Vitest/jsdom in the `vmThreads` pool through `vitest.components.config.ts`: currently 49 files and 253 tests. Up to four workers (at least two) persist and load jsdom once; every file still receives its own VM context, jsdom window, storage and Vitest-managed module graph. |
-| `npm run test:tooling` | Node runs the logic-launcher regression tests with small owned fixtures. This separate CI gate covers runner failures and cancellation without changing the application test inventories. |
+| `npm run test:lib` | The Node wrapper discovers and sorts every `client/src/**/*.test.ts` file, then runs the local Bun executable with `test --isolate --parallel=4`. |
+| `npm run test:components` | Node runs Vitest/jsdom in the `vmThreads` pool through `vitest.components.config.ts`. Two to four workers persist and load jsdom once. Every file receives its own VM context, jsdom window, storage and Vitest-managed module graph. |
+| `npm run test:tooling` | Node exercises launcher discovery, cancellation, version checks, missing native binaries and the Vite startup dependency graph with isolated fixtures. |
 | `npm run lint` | ESLint checks the full scope with zero warnings allowed and `--cache --cache-strategy content --cache-location node_modules/.cache/eslint`. Use `npm exec -- eslint . --max-warnings 0` for a full uncached pass. |
 
 `npm run check` runs both type projects; `npm test` runs both behavior suites.

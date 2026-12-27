@@ -302,6 +302,26 @@ async def test_local_polishing_routes_are_token_protected_and_do_not_expose_cred
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("current_operation", [None, "replacement"])
+async def test_progress_observer_stops_when_its_operation_is_gone_or_replaced(current_operation):
+    controller = SimpleNamespace(
+        _shutting_down=False,
+        _local_polishing_watch_tasks={},
+        _local_polishing_model_snapshot=lambda variant: {
+            "variant": variant,
+            "operationId": current_operation,
+            "status": "downloading" if current_operation else "not_installed",
+        },
+        broadcast=AsyncMock(),
+    )
+    task = asyncio.create_task(ScriberWebController._watch_local_polishing_operation(controller, "old", "qad_q4_0"))
+    controller._local_polishing_watch_tasks["old"] = task
+    await asyncio.wait_for(task, 1)
+    controller.broadcast.assert_not_awaited()
+    assert not controller._local_polishing_watch_tasks
+
+
+@pytest.mark.asyncio
 async def test_install_is_idempotent_anonymous_and_broadcasts_authoritative_progress(
     monkeypatch,
     tmp_path,
@@ -649,9 +669,11 @@ async def test_duplicate_qad_prewarm_is_coalesced_and_retired_variants_are_ignor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["protected_value_mismatch", "deadline_exceeded"])
 async def test_live_controller_passes_local_engine_and_keeps_raw_fallback(
     monkeypatch,
     tmp_path,
+    reason,
 ):
     class RejectingPolisher:
         async def polish(self, transcript, variant):
@@ -666,17 +688,31 @@ async def test_live_controller_passes_local_engine_and_keeps_raw_fallback(
                 runtime_backend="fixture-cpu",
             )
 
-    async def cloud_must_not_run(*_args, **_kwargs):
-        raise AssertionError("the controller must not fall through to cloud post-processing")
-
     monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
     monkeypatch.setattr(Config, "POST_PROCESSING_ENGINE", "local", raising=False)
     monkeypatch.setattr(Config, "LOCAL_POLISHING_VARIANT", "qad_q4_0", raising=False)
-    monkeypatch.setattr("src.post_processing.generate_live_mic_text", cloud_must_not_run)
+    cloud = AsyncMock(side_effect=AssertionError("local polishing must remain offline"))
+    monkeypatch.setattr("src.post_processing.generate_live_mic_text", cloud)
+    manager = None
+    if reason == "deadline_exceeded":
+        deadline = asyncio.timeout(None)
+
+        async def hanging_generation(*_args, **_kwargs):
+            deadline.reschedule(asyncio.get_running_loop().time())
+            await asyncio.Event().wait()
+
+        manager = _manager(tmp_path, _AnonymousDownloader({}))
+        operation = await manager.install("qad_q4_0")
+        assert (await manager.wait_for_operation(operation)).status == "ready"
+        assert await manager.prewarm("qad_q4_0")
+        monkeypatch.setattr(_Runtime, "complete", hanging_generation)
+        monkeypatch.setattr(
+            "src.local_polishing.manager.asyncio", SimpleNamespace(**(vars(asyncio) | {"timeout": lambda _: deadline}))
+        )
     controller = ScriberWebController(
         asyncio.get_running_loop(),
-        local_polisher=RejectingPolisher(),  # type: ignore[arg-type]
+        local_polisher=manager or RejectingPolisher(),  # type: ignore[arg-type]
     )
     controller.broadcast = AsyncMock()  # type: ignore[method-assign]
     controller._inject_live_transcript_text = AsyncMock(return_value=True)  # type: ignore[method-assign]
@@ -691,25 +727,34 @@ async def test_live_controller_passes_local_engine_and_keeps_raw_fallback(
         content="Unveränderter Rohtext",
     )
 
-    await controller._post_process_and_inject_live_transcript(
-        record,
-        session_id="local-fallback",
-        provider="soniox",
-    )
+    try:
+        async with asyncio.timeout(5):
+            await controller._post_process_and_inject_live_transcript(
+                record,
+                session_id="local-fallback",
+                provider="soniox",
+            )
+    finally:
+        if manager is not None:
+            await manager.close()
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        controller.shutdown()
+        controller.close_persistence_stores()
 
+    cloud.assert_not_awaited()
     assert record.content_text() == "Unveränderter Rohtext"
     controller._inject_live_transcript_text.assert_awaited_once()
+    assert controller._inject_live_transcript_text.await_args.args == ("Unveränderter Rohtext",)
     assert controller._inject_live_transcript_text.await_args.kwargs["post_processed"] is False
     diagnostic = controller.get_post_processing_diagnostics()["latest"]
     assert diagnostic["engine"] == "local"
     assert diagnostic["model"] == "local:qad_q4_0"
     assert diagnostic["status"] == "original_fallback"
     assert diagnostic["fallbackToRaw"] is True
-    assert diagnostic["reasonCodes"] == ["protected_value_mismatch"]
+    assert diagnostic["reasonCodes"] == [reason]
     assert all(
         call.args[0].get("type") != "post_processing_fallback_used" for call in controller.broadcast.await_args_list
     )
-    controller.shutdown()
 
 
 @pytest.mark.asyncio

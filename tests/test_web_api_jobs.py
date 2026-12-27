@@ -393,13 +393,13 @@ async def test_file_enqueue_adoption_excludes_resume_scan_and_runs_job_once(monk
         assert allow_enqueue_return.wait(timeout=15.0)
         return job
 
-    def observed_list_pending(*, limit=100):
+    def observed_list_pending(*, limit=100, excluded_transcript_ids=()):
         scan_started.set()
-        return real_list_pending(limit=limit)
+        return real_list_pending(limit=limit, excluded_transcript_ids=excluded_transcript_ids)
 
-    def observed_mark_running(job_id):
+    def observed_mark_running(job_id, **kwargs):
         mark_running_calls.append(job_id)
-        return real_mark_running(job_id)
+        return real_mark_running(job_id, **kwargs)
 
     def observed_register_task(transcript_id, task):
         registered_tasks.append(task)
@@ -605,6 +605,9 @@ async def test_uncertain_youtube_enqueue_confirmed_absent_removes_admission(monk
 
     rec = await ctl.start_youtube_transcription({"url": "https://www.youtube.com/watch?v=J_RxOz_ddgs"})
     assert rec.status == "processing"
+    assert rec.admission_pending
+    assert rec.to_submission() == {**rec.to_public(include_content=True), "admissionPending": True}
+    assert "admissionPending" not in rec.to_public(include_content=True)
     assert [record.id for record in ctl._history] == [rec.id]
 
     monkeypatch.setattr(store, "get", real_get)
@@ -689,13 +692,13 @@ async def test_youtube_enqueue_adoption_excludes_resume_scan_and_runs_job_once(m
         assert allow_enqueue_return.wait(timeout=15.0)
         return job
 
-    def observed_list_pending(*, limit=100):
+    def observed_list_pending(*, limit=100, excluded_transcript_ids=()):
         scan_started.set()
-        return real_list_pending(limit=limit)
+        return real_list_pending(limit=limit, excluded_transcript_ids=excluded_transcript_ids)
 
-    def observed_mark_running(job_id):
+    def observed_mark_running(job_id, **kwargs):
         mark_running_calls.append(job_id)
-        return real_mark_running(job_id)
+        return real_mark_running(job_id, **kwargs)
 
     def observed_register_task(transcript_id, task):
         registered_tasks.append(task)
@@ -776,6 +779,9 @@ async def test_uncertain_file_enqueue_confirmed_absent_cleans_all_ownership(monk
 
     transcript_id = rec.id
     assert rec.status == "processing"
+    assert rec.admission_pending
+    assert rec.to_submission() == {**rec.to_public(include_content=True), "admissionPending": True}
+    assert "admissionPending" not in rec.to_public(include_content=True)
     assert sample_file.exists()
     monkeypatch.setattr(store, "get", real_get)
     await ctl.resume_pending_jobs()
@@ -814,6 +820,7 @@ async def test_uncertain_file_enqueue_committed_row_is_adopted_by_exact_id_once(
 
     transcript_id = rec.id
     assert rec.status == "processing"
+    assert rec.admission_pending
     monkeypatch.setattr(store, "get", real_get)
     await ctl.resume_pending_jobs()
     job = real_get(transcript_id)
@@ -914,9 +921,10 @@ async def test_no_runner_cancel_observes_repeated_cancellation_before_exact_adop
     registered_tasks: list[asyncio.Task] = []
     real_register_task = ctl._register_task
 
-    async def blocked_ensure(_record):
+    async def blocked_ensure(_job):
         ensure_started.set()
         await release_ensure.wait()
+        return True
 
     def observed_register(transcript_id, task):
         registered_tasks.append(task)
@@ -928,7 +936,7 @@ async def test_no_runner_cancel_observes_repeated_cancellation_before_exact_adop
         provider="soniox",
         language="auto",
     )
-    monkeypatch.setattr(ctl, "_ensure_artifact_transcript_row", blocked_ensure)
+    monkeypatch.setattr(ctl, "_is_current_admission", blocked_ensure)
     monkeypatch.setattr(ctl, "_register_task", observed_register)
     monkeypatch.setattr(ctl, "_load_or_freeze_background_route", AsyncMock(return_value=route))
     monkeypatch.setattr(ctl, "_run_youtube_transcription", provider_work)
@@ -1158,24 +1166,24 @@ async def test_uncertain_file_cancel_store_outage_never_reschedules(monkeypatch,
         },
     )
     ctl._add_to_history(rec)
-    _install_durable_parent_harness(monkeypatch, ctl, rec)
+    web_api.db.save_transcript(rec)
     ctl._job_ids_by_transcript[rec.id] = job.id
     ctl._uncertain_job_commits[rec.id] = job.id
     real_mark_terminal = store.mark_terminal_projection_pending
     store_available = False
 
-    def mark_terminal(job_id, *, status, last_error=""):
+    def mark_terminal(job_id, *, status, last_error="", **kwargs):
         if not store_available:
             raise OSError("job store unavailable")
-        return real_mark_terminal(job_id, status=status, last_error=last_error)
+        return real_mark_terminal(job_id, status=status, last_error=last_error, **kwargs)
 
     provider_work = AsyncMock()
     monkeypatch.setattr(store, "mark_terminal_projection_pending", mark_terminal)
     monkeypatch.setattr(web_api, "_validate_provider_ready", lambda _provider: None)
     monkeypatch.setattr(ctl, "_run_file_transcription", provider_work)
-    monkeypatch.setattr(ctl, "_save_transcript_to_db_async", AsyncMock(return_value=True))
 
     assert await ctl.cancel_transcript(rec.id) is True
+    assert web_api.db.get_transcript_or_raise(rec.id)["status"] == "stopped"
     assert rec.status == "stopped"
     assert source.exists()
     assert store.get(job.id).status == JobStatus.QUEUED
@@ -1216,23 +1224,23 @@ async def test_uncertain_youtube_cancel_store_outage_never_reschedules(monkeypat
         payload={"url": rec.source_url},
     )
     ctl._add_to_history(rec)
-    _install_durable_parent_harness(monkeypatch, ctl, rec)
+    web_api.db.save_transcript(rec)
     ctl._job_ids_by_transcript[rec.id] = job.id
     ctl._uncertain_job_commits[rec.id] = job.id
     real_mark_terminal = store.mark_terminal_projection_pending
     store_available = False
 
-    def mark_terminal(job_id, *, status, last_error=""):
+    def mark_terminal(job_id, *, status, last_error="", **kwargs):
         if not store_available:
             raise OSError("job store unavailable")
-        return real_mark_terminal(job_id, status=status, last_error=last_error)
+        return real_mark_terminal(job_id, status=status, last_error=last_error, **kwargs)
 
     provider_work = AsyncMock()
     monkeypatch.setattr(store, "mark_terminal_projection_pending", mark_terminal)
     monkeypatch.setattr(ctl, "_run_youtube_transcription", provider_work)
-    monkeypatch.setattr(ctl, "_save_transcript_to_db_async", AsyncMock(return_value=True))
 
     assert await ctl.cancel_transcript(rec.id) is True
+    assert web_api.db.get_transcript_or_raise(rec.id)["status"] == "stopped"
     assert rec.status == "stopped"
     assert store.get(job.id).status == JobStatus.QUEUED
     assert ctl._uncertain_job_commits[rec.id] == job.id
@@ -1401,7 +1409,7 @@ async def test_cancel_mark_outage_persists_intent_and_never_replays_after_restar
         step="Queued",
         source_url=source_url,
     )
-    parent = rec.to_public(include_content=True)
+    web_api.db.save_transcript(rec)
     job = store.enqueue(
         transcript_id=transcript_id,
         job_id=transcript_id,
@@ -1412,24 +1420,6 @@ async def test_cancel_mark_outage_persists_intent_and_never_replays_after_restar
     first._add_to_history(rec)
     first._remember_job_id(transcript_id, job.id)
 
-    def get_parent(value):
-        return dict(parent) if value == transcript_id else None
-
-    async def transition_parent(record):
-        if parent["status"] != "processing":
-            return False
-        parent["status"] = record.status
-        parent["step"] = record.step
-        parent["updatedAt"] = record.updated_at
-        return True
-
-    monkeypatch.setattr(web_api.db, "get_transcript", get_parent)
-    monkeypatch.setattr(
-        first,
-        "_transition_terminal_parent_to_db_async",
-        transition_parent,
-        raising=False,
-    )
     real_mark_terminal = store.mark_terminal_projection_pending
     monkeypatch.setattr(
         store,
@@ -1438,17 +1428,11 @@ async def test_cancel_mark_outage_persists_intent_and_never_replays_after_restar
     )
 
     assert await first.cancel_transcript(transcript_id) is True
-    assert parent["status"] == "stopped"
+    assert web_api.db.get_transcript_or_raise(transcript_id)["status"] == "stopped"
     assert store.get(job.id).status == JobStatus.QUEUED
 
     monkeypatch.setattr(store, "mark_terminal_projection_pending", real_mark_terminal)
     restarted = ScriberWebController(asyncio.get_running_loop(), job_store=store)
-    monkeypatch.setattr(
-        restarted,
-        "_transition_terminal_parent_to_db_async",
-        transition_parent,
-        raising=False,
-    )
     provider_work = AsyncMock()
     monkeypatch.setattr(restarted, "_run_youtube_transcription", provider_work)
 
@@ -1458,7 +1442,7 @@ async def test_cancel_mark_outage_persists_intent_and_never_replays_after_restar
     assert persisted_job is not None
     assert persisted_job.status == JobStatus.CANCELED
     assert persisted_job.terminal_projection_pending is False
-    assert parent["status"] == "stopped"
+    assert web_api.db.get_transcript_or_raise(transcript_id)["status"] == "stopped"
     provider_work.assert_not_awaited()
 
 
@@ -1588,50 +1572,36 @@ async def test_cancel_without_any_durable_proof_retries_without_provider_replay(
         payload={"url": rec.source_url},
     )
     ctl = ScriberWebController(asyncio.get_running_loop(), job_store=store)
-    parents = _install_durable_parent_harness(monkeypatch, ctl, rec)
+    web_api.db.save_transcript(rec)
     ctl._add_to_history(rec)
     ctl._remember_job_id(transcript_id, job.id)
-    parent_available = False
-    job_available = False
-
-    async def transition_parent(record):
-        if not parent_available:
-            return False
-        return await parents.transition(record)
-
-    real_mark = store.mark_terminal_projection_pending
-
-    def mark_terminal(*args, **kwargs):
-        if not job_available:
-            raise OSError("job store unavailable")
-        return real_mark(*args, **kwargs)
-
-    monkeypatch.setattr(ctl, "_transition_terminal_parent_to_db_async", transition_parent)
-    monkeypatch.setattr(store, "mark_terminal_projection_pending", mark_terminal)
     provider_work = AsyncMock()
     monkeypatch.setattr(ctl, "_run_youtube_transcription", provider_work)
 
-    with pytest.raises(web_api.CancellationPersistenceUnavailable):
-        await ctl.cancel_transcript(transcript_id)
+    def unavailable(*args, **kwargs):
+        raise OSError("store unavailable")
 
-    assert rec.status == "processing"
-    assert store.get(job.id).status == JobStatus.QUEUED
-    assert parents.get(transcript_id)["status"] == "processing"
+    with monkeypatch.context() as outage:
+        outage.setattr(store, "mark_terminal_projection_pending", unavailable)
+        outage.setattr(store, "cancel_pending_transcript", unavailable)
+        outage.setattr(web_api.db, "stop_queued_parent", unavailable)
+        with pytest.raises(web_api.CancellationPersistenceUnavailable):
+            await ctl.cancel_transcript(transcript_id)
+        assert rec.status == "processing"
+        assert store.get(job.id).status == JobStatus.QUEUED
+        assert web_api.db.get_transcript_or_raise(transcript_id)["status"] == "processing"
+        assert await ctl.resume_pending_jobs() == 0
+        assert rec.status == "processing"
+        assert rec.step == "Cancellation pending"
+        assert store.get(job.id).status == JobStatus.QUEUED
+        assert ctl._pending_retry_cancels[rec.id] == (job.id, job.attempts, job.updated_at)
+        provider_work.assert_not_awaited()
 
-    await ctl.resume_pending_jobs()
-
-    assert rec.status == "processing"
-    assert rec.step == "Cancellation pending"
-    assert store.get(job.id).status == JobStatus.QUEUED
-    assert rec.id in ctl._uncertain_job_commits
-    provider_work.assert_not_awaited()
-
-    parent_available = True
-    job_available = True
     await ctl.resume_pending_jobs()
 
     assert store.get(job.id).status == JobStatus.CANCELED
-    assert parents.get(transcript_id)["status"] == "stopped"
+    assert web_api.db.get_transcript_or_raise(transcript_id)["status"] == "stopped"
+    assert rec.id not in ctl._pending_retry_cancels
     provider_work.assert_not_awaited()
 
 
@@ -2445,9 +2415,9 @@ async def test_delete_serializes_exact_job_commit_with_resume_scan(monkeypatch, 
         assert release_exact_read.wait(timeout=5)
         return real_get_by_transcript_id(value)
 
-    def observed_list_pending(*, limit):
+    def observed_list_pending(*, limit, excluded_transcript_ids=()):
         pending_scanned.set()
-        return real_list_pending(limit=limit)
+        return real_list_pending(limit=limit, excluded_transcript_ids=excluded_transcript_ids)
 
     monkeypatch.setattr(store, "get_by_transcript_id", blocked_exact_read)
     monkeypatch.setattr(store, "list_pending", observed_list_pending)
@@ -2501,10 +2471,10 @@ async def test_terminal_job_cas_observes_repeated_cancellation_before_source_cle
     release_cas = threading.Event()
     real_mark_terminal = store.mark_terminal_projection_pending
 
-    def blocked_mark_terminal(job_id, *, status, last_error=""):
+    def blocked_mark_terminal(job_id, *, status, last_error="", **kwargs):
         cas_started.set()
         assert release_cas.wait(timeout=5)
-        return real_mark_terminal(job_id, status=status, last_error=last_error)
+        return real_mark_terminal(job_id, status=status, last_error=last_error, **kwargs)
 
     monkeypatch.setattr(store, "mark_terminal_projection_pending", blocked_mark_terminal)
     monkeypatch.setattr(ctl, "_save_transcript_to_db_async", AsyncMock(return_value=True))
@@ -2621,7 +2591,8 @@ async def test_delete_intent_write_observes_repeated_cancellation_and_settles_ow
     job_deletes: list[str] = []
     real_delete = store.delete_by_transcript_id
 
-    async def blocked_intent_save(_record):
+    async def blocked_intent_save(_record, *, deletion_revision):
+        assert deletion_revision == rec.updated_at
         nonlocal save_calls
         save_calls += 1
         if save_calls == 1:
@@ -2708,10 +2679,10 @@ async def test_file_terminal_mark_outage_recovers_same_runtime_without_provider_
     store_available = False
     real_mark = store.mark_terminal_projection_pending
 
-    def flaky_mark(job_id, *, status, last_error=""):
+    def flaky_mark(job_id, *, status, last_error="", **kwargs):
         if not store_available:
             raise OSError("job store unavailable")
-        return real_mark(job_id, status=status, last_error=last_error)
+        return real_mark(job_id, status=status, last_error=last_error, **kwargs)
 
     monkeypatch.setattr(store, "mark_terminal_projection_pending", flaky_mark)
     monkeypatch.setattr(ctl, "_load_or_freeze_background_route", AsyncMock(return_value=route))
@@ -2784,10 +2755,10 @@ async def test_youtube_terminal_mark_outage_recovers_without_provider_replay(
     store_available = False
     real_mark = store.mark_terminal_projection_pending
 
-    def flaky_mark(job_id, *, status, last_error=""):
+    def flaky_mark(job_id, *, status, last_error="", **kwargs):
         if not store_available:
             raise OSError("job store unavailable")
-        return real_mark(job_id, status=status, last_error=last_error)
+        return real_mark(job_id, status=status, last_error=last_error, **kwargs)
 
     monkeypatch.setattr(store, "mark_terminal_projection_pending", flaky_mark)
     monkeypatch.setattr(ctl, "_load_or_freeze_background_route", AsyncMock(return_value=route))
@@ -3635,8 +3606,10 @@ async def test_delete_running_transcript_waits_for_cancellation_before_storage_d
         run_started.set()
         await asyncio.sleep(10)
 
-    async def _save(record):
+    async def _save(record, *, deletion_revision=None):
         nonlocal persisted_parent
+        if record.step == "Deleting":
+            assert deletion_revision == persisted_parent["updatedAt"]
         events.append(f"save:{record.status}")
         persisted_parent = record.to_public(include_content=True)
 
@@ -3705,6 +3678,7 @@ async def test_delete_transcript_keeps_history_when_storage_delete_fails(monkeyp
         language="auto",
     )
     ctl._add_to_history(rec)
+    web_api.db.save_transcript(rec)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda _transcript_id: False)
 
     with patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()) as broadcast_mock:
@@ -3803,18 +3777,29 @@ async def test_delete_waits_for_inflight_save_and_blocks_later_resurrection(monk
     save_started = threading.Event()
     release_save = threading.Event()
     events: list[str] = []
+    persist = web_api.db.save_transcript
+    save_intent = web_api.db.save_media_control
+    delete = web_api.db.delete_transcript
 
     def _save(_snapshot):
         events.append("save-started")
         save_started.set()
         assert release_save.wait(timeout=15.0)
+        persist(_snapshot)
         events.append("save-finished")
+
+    def _intent(*args, **kwargs):
+        events.append("save-started")
+        result = save_intent(*args, **kwargs)
+        events.append("save-finished")
+        return result
 
     def _delete(_transcript_id):
         events.append("deleted")
-        return True
+        return delete(_transcript_id)
 
     monkeypatch.setattr(web_api.db, "save_transcript", _save)
+    monkeypatch.setattr(web_api.db, "save_media_control", _intent)
     monkeypatch.setattr(web_api.db, "delete_transcript", _delete)
     with patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()):
         save_task = asyncio.create_task(ctl._save_transcript_to_db_async(rec))
@@ -3838,6 +3823,7 @@ async def test_delete_waits_for_inflight_save_and_blocks_later_resurrection(monk
         "deleted",
     ]
     assert rec.id in ctl._deleted_transcript_ids
+    assert web_api.db.get_transcript_or_raise(rec.id) is None
 
 
 @pytest.mark.asyncio
@@ -3972,6 +3958,7 @@ async def test_delete_transcript_cancels_active_summary(monkeypatch, tmp_path):
         content="Transcript",
     )
     ctl._add_to_history(rec)
+    web_api.db.save_transcript(rec)
     summary_task = asyncio.create_task(asyncio.sleep(10))
     assert ctl._register_summary_task(rec.id, summary_task)
     monkeypatch.setattr(web_api.db, "delete_transcript", lambda _transcript_id: True)
@@ -4457,7 +4444,7 @@ async def test_transcript_list_clamps_extreme_offset(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_delete_transcript_supports_database_only_history(monkeypatch):
+async def test_delete_transcript_supports_database_only_history():
     ctl = ScriberWebController(asyncio.get_running_loop())
     persisted = {
         "id": "database-only",
@@ -4471,12 +4458,13 @@ async def test_delete_transcript_supports_database_only_history(monkeypatch):
         "createdAt": "2026-01-01T00:00:00",
         "updatedAt": "2026-01-01T00:00:00",
     }
-    monkeypatch.setattr(web_api.db, "get_transcript", lambda _id: persisted)
-    monkeypatch.setattr(web_api.db, "delete_transcript", lambda _id: True)
+    web_api.db.save_transcript(persisted)
+    assert not ctl.has_transcript_record("database-only")
     with patch.object(ctl, "_broadcast_history_updated", new=AsyncMock()):
         status, deleted = await ctl.delete_transcript_record("database-only")
 
     assert status == "deleted"
+    assert web_api.db.get_transcript_or_raise("database-only") is None
     assert deleted is not None
     assert deleted.id == "database-only"
 

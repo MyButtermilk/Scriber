@@ -17,6 +17,8 @@ from src.podcasts.processor import PodcastProcessor
 from src.podcasts.service import PodcastService
 from src.podcasts.store import PodcastStore
 
+pytestmark = pytest.mark.usefixtures("controller_database")
+
 EPISODES = "/api/podcasts/episodes"
 
 
@@ -31,7 +33,9 @@ def _feed(title: str, *episodes: str) -> PodcastFeed:
 @asynccontextmanager
 async def _library(root: Path):
     transport = Mock(spec=PodcastHttp)
-    processor = Mock(spec=PodcastProcessor)
+    # These tests seed episode states directly. The transcript filter reads
+    # its own deliberately minimal history, independently of any worker.
+    processor = Mock(spec=PodcastProcessor, history_path=None)
     service = PodcastService(root, processor, transport=transport, startup_delay=600)
     app = web.Application()
     register_podcast_routes(app, factory=lambda: service)
@@ -39,6 +43,8 @@ async def _library(root: Path):
         yield client, service._store
     assert transport.method_calls == [call.close()]
     assert processor.method_calls == []
+    assert service._store._writer is None
+    assert not service._store._read_connections
 
 
 @pytest.mark.asyncio
@@ -191,10 +197,11 @@ async def test_library_unread_filter_preserves_independent_read_and_played_marke
 
 
 def test_large_library_pages_are_stable_even_when_all_dates_tie(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     monkeypatch.setattr("src.podcasts.store.now_iso", lambda: "2026-01-01T00:00:00+00:00")
     store = PodcastStore(tmp_path / "subscriptions.db")
+    request.addfinalizer(store.close)
     store.initialize()
     store.add(
         "https://feeds.example/0",

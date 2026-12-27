@@ -266,6 +266,38 @@ class RustAudioPrewarmManager:
             return bool(self._prewarm_id or self._pending_stop_prewarm_id)
 
     @property
+    def start_pending(self) -> bool:
+        """A native idle start may own an input before returning its lease."""
+        return not self._start_settled.is_set()
+
+    @property
+    def requires_capture_cleanup(self) -> bool:
+        """A recording-only buffer and a retiring producer cannot become idle."""
+        with self._lock:
+            return bool(self._pending_stop_prewarm_id or (self._recording_prebuffer and self._prewarm_id))
+
+    def idle_work_guard(self, current: Callable[[], bool], *, expiring: bool = False) -> Callable[[], bool]:
+        """Bind deferred idle work to the controller request and, for expiry, its lease.
+
+        Call the returned check under the state lock immediately before each
+        mutation. The native IPC itself must stay outside the lock.
+        """
+        with self._lock:
+            generation, lease = self._start_generation, self._prewarm_id
+
+        def allowed() -> bool:
+            if not current() or self._active_capture_attached or self._recording_prebuffer:
+                return False
+            return not expiring or (
+                not Config.MIC_ALWAYS_ON
+                and self._start_generation == generation
+                and (not lease or self._prewarm_id == lease)
+                and (self._temporary_idle_prewarm or self._start_in_progress)
+            )
+
+        return allowed
+
+    @property
     def capture_pause_settled(self) -> bool:
         """A pending native stop still needs the idle watchdog's retry."""
         with self._lock:
@@ -421,14 +453,15 @@ class RustAudioPrewarmManager:
         *,
         temporary: bool = False,
         prebuffer_ms: int | None = None,
+        idle_guard: Callable[[], bool] | None = None,
     ) -> bool:
         if not Config.MIC_ALWAYS_ON and not temporary:
-            self.stop(reason="disabled")
+            self.stop(reason="disabled", idle_guard=idle_guard)
             return False
         with self._lock:
             if self._paused_for_active_capture or self._paused_for_device_refresh or self._route_restart_in_progress:
                 return False
-        return self.start(temporary=temporary, prebuffer_ms=prebuffer_ms)
+        return self.start(temporary=temporary, prebuffer_ms=prebuffer_ms, idle_guard=idle_guard)
 
     def start(
         self,
@@ -436,11 +469,14 @@ class RustAudioPrewarmManager:
         temporary: bool = False,
         prebuffer_ms: int | None = None,
         expected_generation: int | None = None,
+        idle_guard: Callable[[], bool] | None = None,
     ) -> bool:
         # A cold hotkey start explicitly requests a prebuffer while Pipecat
         # loads. It is part of the recording, unlike a post-dictation timer.
         recording_start = temporary and prebuffer_ms is not None
         with self._lock:
+            if idle_guard is not None and not idle_guard():
+                return False
             if expected_generation is not None and self._start_generation != expected_generation:
                 return False
             if not recording_start and not Config.MIC_ALWAYS_ON and self.webcam_mic:
@@ -681,6 +717,10 @@ class RustAudioPrewarmManager:
             return False
         finally:
             with self._lock:
+                # A rejected recording start owns no ring. Leaving its flag
+                # set would suppress even a later explicit Always On enable.
+                if not self._prewarm_id and not self._pending_stop_prewarm_id:
+                    self._recording_prebuffer = False
                 self._start_in_progress = False
                 self._start_settled.set()
 
@@ -907,6 +947,7 @@ class RustAudioPrewarmManager:
         sample_rate: int,
         target_channels: int,
         block_size: int,
+        wait_for_start: bool = False,
     ) -> str | None:
         """Return the already-resolved PortAudio preference for this warm route.
 
@@ -915,6 +956,11 @@ class RustAudioPrewarmManager:
         ``attach_active_capture`` call remains the ownership boundary and Rust
         still validates the actual native endpoint before exposing audio.
         """
+
+        # A cold start can arrive while the backend is still opening its
+        # first idle client. Only the off-loop caller may join that start.
+        if wait_for_start and not self._start_settled.wait(timeout=3.0):
+            raise RuntimeError("Rust audio capture start failed: initial microphone prewarm did not settle")
 
         with self._lock:
             if not Config.MIC_ALWAYS_ON and not self._temporary_idle_prewarm:
@@ -944,6 +990,16 @@ class RustAudioPrewarmManager:
                 return None
             return self._normalized_device_preference(signature.get("device_preference"))
 
+    def _consume_adopted_lease_locked(self, prewarm_id: str) -> None:
+        # A capture can consume the idle ID before the first live frame.
+        # Its confirmed Stop may still return a new ID on the same route.
+        if self._prewarm_id == prewarm_id:
+            self._last_committed_prewarm_payload = dict(self._prewarm_payload)
+            self._last_committed_stream_signature = dict(self._stream_signature)
+            self._prewarm_id = ""
+            self._prewarm_payload = {}
+            self._stream_signature = {}
+
     def commit_active_capture(self, prewarm_id: str) -> bool:
         """Commit a leased prewarm only after native capture returned ready.
 
@@ -954,12 +1010,7 @@ class RustAudioPrewarmManager:
         with self._lock:
             if not prewarm_id or self._pending_adoption_prewarm_id != prewarm_id:
                 return False
-            if self._prewarm_id == prewarm_id:
-                self._last_committed_prewarm_payload = dict(self._prewarm_payload)
-                self._last_committed_stream_signature = dict(self._stream_signature)
-                self._prewarm_id = ""
-                self._prewarm_payload = {}
-                self._stream_signature = {}
+            self._consume_adopted_lease_locked(prewarm_id)
             self._pending_adoption_prewarm_id = ""
             self._adoption_commit_count += 1
             self._record_transition_locked("adoption_committed", "active_capture")
@@ -1046,14 +1097,16 @@ class RustAudioPrewarmManager:
             self._stop_owned_prewarm(normalized_id, reason="demoted_prewarm_rejected")
         return False
 
-    def rollback_active_capture(self, prewarm_id: str) -> bool:
-        """Release a failed adoption while retaining the session for validation."""
+    def rollback_active_capture(self, prewarm_id: str, *, consumed: bool = False) -> bool:
+        """Validate a rejected open, or retire a consumed lease after confirmed Stop."""
         with self._lock:
             if not prewarm_id or self._pending_adoption_prewarm_id != prewarm_id:
                 return False
+            if consumed:
+                self._consume_adopted_lease_locked(prewarm_id)
             self._pending_adoption_prewarm_id = ""
             self._active_capture_attached = False
-            self._paused_for_active_capture = False
+            self._paused_for_active_capture = consumed
             self._adoption_rollback_count += 1
             self._record_transition_locked("adoption_rolled_back", "capture_start_failed")
             self._record_event_locked(
@@ -1061,6 +1114,10 @@ class RustAudioPrewarmManager:
                 "capture_start_failed",
                 prewarmIdHash=_hash_diagnostic_hint(prewarm_id),
             )
+        if consumed:
+            # The stop owner adopts the returned idle ID or resumes policy
+            # after cleanup. Never replace that stream from the watchdog.
+            return False
         # The shell may have consumed the prewarm before its capture response was
         # lost. Querying through the normal health boundary either keeps a still
         # active session or clears/restarts a consumed one.
@@ -1071,8 +1128,10 @@ class RustAudioPrewarmManager:
         _callback: Callable[[Any, int, Any, Any], None] | None = None,
     ) -> bool:
         with self._lock:
+            if self._pending_adoption_prewarm_id:
+                # Only this provisional capture can confirm its Stop.
+                return False
             self._active_capture_attached = False
-            self._pending_adoption_prewarm_id = ""
             self._last_active_capture_detach_at = time.monotonic()
             self._record_event_locked("detached_active_capture", "active_capture")
             return bool(self._prewarm_id)
@@ -1182,15 +1241,17 @@ class RustAudioPrewarmManager:
         *,
         temporary: bool = False,
         prebuffer_ms: int | None = None,
+        idle_guard: Callable[[], bool] | None = None,
     ) -> bool:
         with self._lock:
+            if idle_guard is not None and not idle_guard():
+                return False
             # A queued idle resume or a route update cannot override a
             # Meeting's pause, including its device test and paused state.
-            if self._meeting_capture_reserved:
+            if self._meeting_capture_reserved or self._pending_adoption_prewarm_id:
                 return False
             self._paused_for_active_capture = False
             self._active_capture_attached = False
-            self._pending_adoption_prewarm_id = ""
             self._active_capture_resume_count += 1
             self._last_active_capture_resume_attempt_at = time.monotonic()
             self._pending_active_capture_resume_attempt_at = self._last_active_capture_resume_attempt_at
@@ -1199,6 +1260,7 @@ class RustAudioPrewarmManager:
         started = self.start_if_enabled(
             temporary=temporary,
             prebuffer_ms=prebuffer_ms,
+            idle_guard=idle_guard,
         )
         if not started:
             with self._lock:
@@ -1264,7 +1326,7 @@ class RustAudioPrewarmManager:
             return False
         return self.start(expected_generation=generation)
 
-    def restart_for_route_change(self) -> bool:
+    def restart_for_route_change(self, *, idle_guard: Callable[[], bool] | None = None) -> bool:
         """Settle an old idle start before publishing the changed Settings route.
 
         DeviceMonitor resumes on its own thread while the controller restores
@@ -1276,6 +1338,8 @@ class RustAudioPrewarmManager:
             request_generation = self._route_restart_cancel_generation
         with self._route_restart_lock:
             with self._lock:
+                if idle_guard is not None and not idle_guard():
+                    return False
                 if self._route_restart_cancel_generation != request_generation:
                     return False
                 # The controller checked idle before entering its worker. A
@@ -1286,7 +1350,7 @@ class RustAudioPrewarmManager:
                 self._route_restart_in_progress = True
                 generation = self._start_generation + 1
             try:
-                self.stop(reason="settings_route_changed")
+                self.stop(reason="settings_route_changed", **({"idle_guard": idle_guard} if idle_guard else {}))
                 if not self._start_settled.wait(timeout=3.0):
                     return False
                 with self._lock:
@@ -1297,7 +1361,7 @@ class RustAudioPrewarmManager:
                     self._route_restart_in_progress = False
             if not Config.MIC_ALWAYS_ON:
                 return False
-            return self.start(expected_generation=generation)
+            return self.start(expected_generation=generation, idle_guard=idle_guard)
 
     def ensure_healthy(
         self,
@@ -1578,8 +1642,10 @@ class RustAudioPrewarmManager:
             logger.debug(f"Rust mic prewarm stop failed ({reason}): {exc}")
             return False
 
-    def stop(self, *, reason: str = "stop") -> None:
+    def stop(self, *, reason: str = "stop", idle_guard: Callable[[], bool] | None = None) -> None:
         with self._lock:
+            if idle_guard is not None and not idle_guard():
+                return
             # Disabling idle prewarm must not stop an already attached capture.
             # Its pending adoption still needs to commit (or roll back) even
             # when Always-on is toggled off during native startup.

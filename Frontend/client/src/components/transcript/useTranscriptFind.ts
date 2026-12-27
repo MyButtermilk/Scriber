@@ -7,12 +7,17 @@ import {
   type TranscriptBlock,
 } from "@/lib/transcript-content";
 import type { BlockMatches } from "./TranscriptBlocksView";
-import { useTranscriptHighlights } from "./useTranscriptHighlights";
+import { useTranscriptHighlights, type TranscriptMark, type TranscriptScrollArea } from "./useTranscriptHighlights";
 
 const EMPTY = { query: "", steps: 0 };
-const NO_MARKS: ReadonlyMap<number, BlockMatches> = new Map();
+const NO_MARKS: BlockMatches = new Map();
 
-export function useTranscriptFind(blocks: TranscriptBlock[], enabled: boolean, reveal: () => void) {
+export function useTranscriptFind(
+  blocks: TranscriptBlock[],
+  enabled: boolean,
+  reveal: () => void,
+  scrollArea: TranscriptScrollArea,
+) {
   const contentRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
@@ -27,22 +32,29 @@ export function useTranscriptFind(blocks: TranscriptBlock[], enabled: boolean, r
   const deferredQuery = useDeferredValue(request.query);
   const pending = open && deferredQuery !== request.query;
   const query = open ? deferredQuery.trim() : "";
-  const searching = Boolean(query);
-  const index = useMemo(() => (searching ? prepareTranscriptSearchIndex(blocks) : []), [searching, blocks]);
-  const matches = useMemo(() => findPreparedTranscriptMatches(index, query), [index, query]);
+  // Build lazily, then reuse the index even if the reader clears the query.
+  const search = useMemo(() => {
+    let index: ReturnType<typeof prepareTranscriptSearchIndex> | undefined;
+    return (term: string) => {
+      if (!term) return [];
+      index ??= prepareTranscriptSearchIndex(blocks);
+      return findPreparedTranscriptMatches(index, term);
+    };
+  }, [blocks]);
+  const matches = useMemo(() => search(query), [search, query]);
   const current = pending ? -1 : wrappedMatchIndex(request.steps, matches.length);
-  const native = useTranscriptHighlights(contentRef, matches, current, blocks.length);
+  const { native, marks, paragraphRefs } = useTranscriptHighlights(contentRef, matches, current, blocks, scrollArea);
   const skipMarks = native && !selectedSpeaker;
   const matchesByBlock = useMemo(() => {
-    if (skipMarks || !matches.length) return NO_MARKS;
-    const grouped = new Map<number, BlockMatches>();
-    matches.forEach((match, offset) => {
+    if (skipMarks || !marks.length) return NO_MARKS;
+    const grouped = new Map<number, TranscriptMark[]>();
+    for (const match of marks) {
       const entry = grouped.get(match.blockIndex);
-      if (entry) entry.matches.push(match);
-      else grouped.set(match.blockIndex, { offset, matches: [match] });
-    });
+      if (entry) entry.push(match);
+      else grouped.set(match.blockIndex, [match]);
+    }
     return grouped;
-  }, [matches, skipMarks]);
+  }, [marks, skipMarks]);
 
   function show() {
     reveal();
@@ -64,13 +76,6 @@ export function useTranscriptFind(blocks: TranscriptBlock[], enabled: boolean, r
     }
   }, [open, focusRequest]);
 
-  useEffect(() => {
-    if (native || current < 0) return;
-    const mark = contentRef.current?.querySelector<HTMLElement>('mark[data-active="true"]');
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    mark?.scrollIntoView?.({ block: "center", inline: "nearest", behavior: reduced ? "auto" : "smooth" });
-  }, [current, matches, native]);
-
   return {
     open,
     show,
@@ -90,7 +95,7 @@ export function useTranscriptFind(blocks: TranscriptBlock[], enabled: boolean, r
     },
     results: {
       native,
-      activeMatch: native ? -1 : current,
+      paragraphRefs,
       matchesByBlock,
       selectedSpeaker,
       onSelectSpeaker,

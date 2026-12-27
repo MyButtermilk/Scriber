@@ -31,10 +31,11 @@ from src.core.provider_errors import ProviderTransportError
 from src.gladia_stt import transcribe_with_gladia_pre_recorded
 from src.pipeline import ScriberPipeline, _AnalyzerCache
 from src.pipeline_processors import _delete_soniox_resources
-from src.runtime import capture_time_encoder
+from src.runtime import capture_time_encoder, provider_http
 from src.runtime.capture_time_encoder import CaptureTimeFfmpegEncoder
 from src.runtime.ffmpeg_commands import mp3_capture_args, mp3_transcode_args
 from src.runtime.media_tools import find_media_tool
+from src.runtime.provider_http import ProviderHttpTransport
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _GEMINI_FILE = {"name": "files/x", "uri": "u", "state": "ACTIVE", "mimeType": "audio/mpeg"}
@@ -51,9 +52,21 @@ class _Provider:
 
     def __init__(self, *, fails=False):
         self.fails = fails
+        self.closed = False
+        self.close_finished = asyncio.Event()
         self.deleted = []
         self.delete_started = asyncio.Event()
         self.release = asyncio.Event()
+
+    async def close(self):
+        self.closed = True
+        self.close_finished.set()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.close()
 
     def _answer(self, payload, headers=None):
         body = json.dumps(payload).encode()
@@ -89,6 +102,8 @@ class _Provider:
     async def delete(self, url, **_kwargs):
         self.delete_started.set()
         await self.release.wait()
+        if self.closed:
+            raise RuntimeError("session already closed")
         self.deleted.append(url.rsplit("/", 1)[1])
         yield SimpleNamespace(status=204)
 
@@ -135,6 +150,271 @@ async def test_a_copy_is_deleted_inline_when_nothing_can_own_the_deletion(provid
     session.release.set()
     await asyncio.wait_for(result, 10)
     assert len(session.deleted) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supervised", [False, True])
+@pytest.mark.parametrize("provider", _DELETING_PROVIDERS)
+async def test_cancellation_during_submit_response_close_still_deletes_the_known_copy(provider, supervised):
+    closing = asyncio.Event()
+
+    class _ClosingResponse(_Provider):
+        @contextlib.asynccontextmanager
+        async def post(self, url, **kwargs):
+            async with super().post(url, **kwargs) as response:
+                yield response
+                # aiohttp can still be joining its writer after we parsed the ID.
+                if url.endswith(("/transcript", "/pre-recorded", "/jobs/", "/session")):
+                    closing.set()
+                    await asyncio.Event().wait()
+
+    session = _ClosingResponse()
+    session.release.set()
+    tasks = AsyncTaskSupervisor(owner="test") if supervised else None
+    result = _transcribe(provider, session, tasks)
+    await asyncio.wait_for(closing.wait(), 5)
+    result.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await result
+    if tasks is not None:
+        assert await tasks.close(timeout_seconds=5) == 0
+    assert session.deleted == ["x" if provider == "gemini" else "job"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "deleted"), [("files/known", ["known"]), ("", []), ("files/../other", []), ("models/other", [])]
+)
+async def test_gemini_releases_only_a_named_file_even_if_the_upload_response_lacks_a_uri(name, deleted):
+    class _MissingUri(_Provider):
+        def post(self, url, **kwargs):
+            if url.endswith("/session"):
+                return self._answer({"file": {"name": name}})
+            return super().post(url, **kwargs)
+
+    session = _MissingUri()
+    session.release.set()
+    with pytest.raises(ProviderTransportError, match="missing_file_uri"):
+        await _transcribe("gemini", session, None)
+    assert session.deleted == deleted
+
+
+@pytest.mark.asyncio
+async def test_cancelling_an_inline_gemini_delete_still_closes_the_local_spool(monkeypatch):
+    session = _Provider()
+    spool = io.BytesIO(b"audio")
+    monkeypatch.setattr(cloud_async_stt, "_spool_gemini_audio_source", lambda _source: (spool, 5))
+    result = asyncio.create_task(
+        transcribe_with_gemini_audio(
+            session=session, api_key="fixture", audio_source=object(), language="de", **_DELETING_PROVIDERS["gemini"][1]
+        )
+    )
+    await asyncio.wait_for(session.delete_started.wait(), 5)
+    result.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await result
+    assert spool.closed
+
+
+@pytest.mark.asyncio
+async def test_a_processor_that_opens_its_own_session_must_finish_the_delete_before_exit(monkeypatch):
+    session = _Provider()
+    monkeypatch.setattr(buffered_stt.aiohttp, "ClientSession", lambda: session)
+    tasks = AsyncTaskSupervisor(owner="test")
+    processor = SpeechmaticsAsyncProcessor(api_key="fixture", language="de", base_url="https://provider.invalid")
+    processor.prepare_for_dictation(cleanup_tasks=tasks)
+    result = asyncio.create_task(processor._transcribe(io.BytesIO(b"audio"), "audio.wav", "audio/wav"))
+    try:
+        await asyncio.wait_for(session.delete_started.wait(), 5)
+        assert not result.done()
+        assert not session.closed
+    finally:
+        session.release.set()
+        await asyncio.wait_for(result, 5)
+        assert await tasks.close(timeout_seconds=5) == 0
+    assert session.deleted == ["job"]
+    assert session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", _DELETING_PROVIDERS)
+async def test_a_late_dictation_delete_keeps_its_session_after_the_shutdown_drain(provider):
+    transport = ProviderHttpTransport()
+    transport._session = session = _Provider()
+    tasks = AsyncTaskSupervisor(owner="test")
+    view = await transport.session_view(provider=provider)
+    # A slow finalizer can hand off the delete after the regular bounded
+    # supervisor drain and immediately before the controller closes its pool.
+    assert await tasks.drain(timeout_seconds=0) == 0
+    assert await _transcribe(provider, view, tasks)
+    await asyncio.wait_for(session.delete_started.wait(), 5)
+    closes = [asyncio.create_task(transport.close()) for _ in range(2)]
+    try:
+        done, _ = await asyncio.wait(closes, timeout=0.02, return_when=asyncio.FIRST_COMPLETED)
+        assert not done
+        assert not session.closed
+    finally:
+        session.release.set()
+        assert await tasks.drain(timeout_seconds=5) == 0
+        assert await asyncio.wait_for(asyncio.gather(*closes), 5) == [True, True]
+    assert session.deleted == ["x" if provider == "gemini" else "job"]
+    assert session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", _DELETING_PROVIDERS)
+async def test_shutdown_during_the_first_upload_keeps_the_session_until_the_delete(provider):
+    submitting, finish_submit = asyncio.Event(), asyncio.Event()
+
+    class _SlowUpload(_Provider):
+        @contextlib.asynccontextmanager
+        async def post(self, url, **kwargs):
+            submitting.set()
+            await finish_submit.wait()
+            async with super().post(url, **kwargs) as response:
+                yield response
+
+    transport = ProviderHttpTransport()
+    transport._session = session = _SlowUpload()
+    tasks = AsyncTaskSupervisor(owner="test")
+    view = await transport.session_view(provider=provider)
+    result = _transcribe(provider, view, tasks)
+    try:
+        await asyncio.wait_for(submitting.wait(), 5)
+        assert await transport.close() is False
+        assert not session.closed
+        finish_submit.set()
+        await asyncio.wait_for(session.delete_started.wait(), 5)
+        # A late shutdown must not put a slow DELETE back on the text path.
+        assert await asyncio.wait_for(asyncio.shield(result), 5)
+        assert not session.closed
+        session.release.set()
+        # No second call to close() should be needed to finish teardown.
+        await asyncio.wait_for(session.close_finished.wait(), 5)
+    finally:
+        finish_submit.set()
+        session.release.set()
+        await asyncio.gather(result, return_exceptions=True)
+        assert await tasks.drain(timeout_seconds=5) == 0
+        assert await transport.close()
+    assert session.deleted == ["x" if provider == "gemini" else "job"]
+    assert session.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", [None, "dispatch", "writer"])
+async def test_late_stalled_deletes_share_one_deadline_and_join_before_caller_cancellation(monkeypatch, stall):
+    monkeypatch.setattr(provider_http, "_LATE_DELETE_GRACE_SECONDS", 0.05)
+    cancelled_before_close = []
+    stalled = asyncio.Event()
+
+    class _Stalled(_Provider):
+        @contextlib.asynccontextmanager
+        async def delete(self, url, **kwargs):
+            try:
+                async with super().delete(url, **kwargs) as response:
+                    yield response
+            except asyncio.CancelledError:
+                # The regular supervisor also handles a transport that eats
+                # one cancellation while it waits for its writer to stop.
+                if url.endswith("/files/x"):
+                    if stall == "writer":
+                        stalled.set()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self.release.wait()
+                cancelled_before_close.append(not self.closed)
+                raise
+
+    transport = ProviderHttpTransport()
+    transport._session = session = _Stalled()
+    tasks = AsyncTaskSupervisor(owner="test")
+    for provider in _DELETING_PROVIDERS:
+        view = await transport.session_view(provider=provider)
+        assert await _transcribe(provider, view, tasks)
+    assert tasks.pending_count == len(_DELETING_PROVIDERS)
+    loop = asyncio.get_running_loop()
+    now = loop.time
+    deletes = tuple(transport._pending_deletes)
+
+    def clock():
+        # Simulate starvation longer than the 250 ms budget, either between
+        # cancel() and delivery or inside the first cancellation handler.
+        if stall == "dispatch" and any(task.cancelling() for task in deletes):
+            stalled.set()
+        return now() + (0.32 if stalled.is_set() else 0.0)
+
+    monkeypatch.setattr(loop, "time", clock)
+    close = asyncio.create_task(transport.close())
+    await asyncio.sleep(0)
+    close.cancel()
+    await asyncio.sleep(0)
+    close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close, 5)
+    try:
+        assert stalled.is_set() == (stall is not None)
+        assert session.closed
+        assert tasks.pending_count == 0
+        assert cancelled_before_close == [True] * len(_DELETING_PROVIDERS)
+        assert await transport.close()
+    finally:
+        session.release.set()
+        await tasks.close(timeout_seconds=1, cancel=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_controller_drains_a_live_provider_delete_before_closing_http(
+    monkeypatch, controller_database, offline_audio_inventory, stalled
+):
+    from src import web_api
+
+    supervisor = AsyncTaskSupervisor(owner="test")
+    monkeypatch.setattr(_AnalyzerCache, "_cleanup_task_supervisor", supervisor)
+    monkeypatch.setattr(web_api, "ScriberPipeline", ScriberPipeline)
+    transport = ProviderHttpTransport()
+    transport._session = session = _Provider()
+    controller = web_api.ScriberWebController(
+        asyncio.get_running_loop(), provider_http_transport=transport, local_polisher=SimpleNamespace(close=AsyncMock())
+    )
+    try:
+        view = await transport.session_view(provider="gladia_async")
+        assert await _transcribe("gladia", view, supervisor)
+        await asyncio.wait_for(session.delete_started.wait(), 5)
+        if not stalled:
+            asyncio.get_running_loop().call_later(0.02, session.release.set)
+        pending = await controller.drain_background_tasks_for_shutdown(timeout_seconds=0.05 if stalled else 1)
+        assert pending == int(stalled)
+        assert session.deleted == ([] if stalled else ["job"])
+        assert session.closed
+        assert supervisor.pending_count == 0
+    finally:
+        session.release.set()
+        await supervisor.close(timeout_seconds=1, cancel=True)
+        await transport.close()
+        controller.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", _DELETING_PROVIDERS)
+@pytest.mark.parametrize("supervised", [True, False])
+async def test_delete_timeout_does_not_replace_a_transcript_or_trigger_a_second_request(provider, supervised):
+    redirects = []
+
+    class _Timeout(_Provider):
+        def delete(self, url, **kwargs):
+            self.deleted.append(url.rsplit("/", 1)[1])
+            redirects.append(kwargs.get("allow_redirects"))
+            raise TimeoutError("provider detail")
+
+    session = _Timeout()
+    tasks = AsyncTaskSupervisor(owner="test") if supervised else None
+    payload = await _transcribe(provider, session, tasks)
+    if tasks is not None:
+        assert await tasks.close(timeout_seconds=5) == 0
+    assert payload.get("output_text", payload.get("text")) == "finished"
+    assert session.deleted == ["x" if provider == "gemini" else "job"]
+    assert redirects == [False]
 
 
 # ID3v2 with an empty body, one MPEG-2 Layer III header, then the PCM for comparison.

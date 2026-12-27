@@ -2,6 +2,7 @@ import { transcriptHistoryStatus, type TranscriptHistoryStatus } from "@/lib/tra
 import { TranscriptProgressDisplay } from "@/components/media-progress";
 import { useCallback, useEffect, memo, useMemo, useRef, useSyncExternalStore } from "react";
 import { useDropzone } from "react-dropzone";
+import { toast } from "@/hooks/use-toast";
 import { AlertCircle, FolderOpen, FileAudio, FileVideoCamera, XCircle, Square } from "lucide-react";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { FileImportQueue } from "@/components/file-import-queue";
@@ -265,6 +266,15 @@ const FileIntake = memo(function FileIntake({
 
   const { getRootProps, getInputProps, open, isDragActive, fileRejections } = useDropzone({
     onDropAccepted: uploadFiles,
+    onError: () => {
+      // The OS error can contain private paths. No files are admitted when
+      // the browser cannot enumerate the selection.
+      toast({
+        title: t("Unable to read the selected files"),
+        description: t("Choose the files again. If a folder cannot be opened, select individual files."),
+        variant: "destructive",
+      });
+    },
     accept: ACCEPTED_MEDIA,
     multiple: true,
     noClick: true,

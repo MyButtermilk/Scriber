@@ -350,6 +350,12 @@ fn select_backend_port(current_port: u16) -> u16 {
 }
 
 fn start_managed_backend(state: &mut BackendState, port: u16, message: &str) -> BackendStatus {
+    if state.control.shutdown_reason().is_some() || state.terminating.is_some() {
+        return status_from_state(state, false);
+    }
+    // Unexpected exits skip explicit termination. A fresh launch still
+    // invalidates old probes, even if Windows reuses the same PID and port.
+    state.advance_session();
     let Some(config) = state.launch_config.as_ref() else {
         return status_from_state(state, false);
     };
@@ -474,19 +480,48 @@ fn acquire_single_instance_guard_with_youtube_request(
     name: &str,
     youtube_request: Option<&YoutubeDeepLinkRequest>,
 ) -> Result<SingleInstanceGuard, String> {
+    acquire_single_instance_guard_with_handoff(name, youtube_request, || {})
+}
+
+#[cfg(windows)]
+fn acquire_single_instance_guard_with_handoff(
+    name: &str,
+    youtube_request: Option<&YoutubeDeepLinkRequest>,
+    after_first_open: impl FnOnce(),
+) -> Result<SingleInstanceGuard, String> {
+    use windows_sys::Win32::{Foundation::WAIT_ABANDONED, System::Threading::ResetEvent};
     let started_at_ms = timestamp_millis();
     let wide_name = wide_null(name);
     let wide_show_event_name = wide_null(&format!("{name}.ShowMainWindow"));
+    let wide_restart_name = wide_null(&format!("{name}.RestartPending"));
     unsafe {
+        // Pin the restart signal first. If the predecessor exits between
+        // opens, a mutex handle alone would keep the old mutex alive while
+        // the signaled event disappeared with its last handle.
+        let restart_event = CreateEventW(std::ptr::null(), 1, 0, wide_restart_name.as_ptr());
+        if restart_event.is_null() {
+            return Err("single-instance restart event creation failed".into());
+        }
+        after_first_open();
         let handle = CreateMutexW(std::ptr::null(), 1, wide_name.as_ptr());
         if handle.is_null() {
-            return Err(format!(
-                "single-instance mutex creation failed: {}",
-                std::io::Error::last_os_error()
-            ));
+            let error = std::io::Error::last_os_error();
+            let _ = CloseHandle(restart_event);
+            return Err(format!("single-instance mutex creation failed: {error}"));
         }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
 
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        // A normal second launch still signals the existing window at once.
+        // A restart successor must actually acquire the same mutex. A process
+        // exit can release ownership as WAIT_ABANDONED instead of WAIT_OBJECT_0.
+        let inherited = existing
+            && WaitForSingleObject(restart_event, 0) == WAIT_OBJECT_0
+            && matches!(
+                WaitForSingleObject(handle, 5_000),
+                WAIT_OBJECT_0 | WAIT_ABANDONED
+            );
+        if existing && !inherited {
+            let _ = CloseHandle(restart_event);
             let _ = CloseHandle(handle);
             let handoff = youtube_request
                 .map(|request| enqueue_single_instance_deep_link(name, request))
@@ -527,9 +562,11 @@ fn acquire_single_instance_guard_with_youtube_request(
             };
         }
 
+        let _ = ResetEvent(restart_event);
         let show_event = CreateEventW(std::ptr::null(), 0, 0, wide_show_event_name.as_ptr());
         if show_event.is_null() {
             let error = std::io::Error::last_os_error();
+            let _ = CloseHandle(restart_event);
             let _ = ReleaseMutex(handle);
             let _ = CloseHandle(handle);
             return Err(format!(
@@ -540,6 +577,7 @@ fn acquire_single_instance_guard_with_youtube_request(
         Ok(SingleInstanceGuard {
             handle,
             show_event,
+            restart_event,
             started_at_ms,
         })
     }
@@ -874,6 +912,7 @@ impl DesktopHotkeyState {
             remote: Mutex::new(None),
             inner: Mutex::new(DesktopHotkeyStateInner {
                 registered_hotkey: None,
+                remote_degraded: false,
                 registered_hotkey_id: None,
                 post_processing_hotkey: None,
                 post_processing_hotkey_id: None,
@@ -885,6 +924,9 @@ impl DesktopHotkeyState {
                 message: "Global hotkey not initialized".to_string(),
                 last_dispatched_at: None,
                 capture_suspended: false,
+                capture_requested: false,
+                capture_owner: HotkeyCaptureOwner::default(),
+                capture_generation: 0,
                 push_to_talk_gesture: None,
                 push_to_talk_revision: 0,
             }),
@@ -900,7 +942,14 @@ impl DesktopHotkeyState {
             post_processing_hotkey: state.post_processing_hotkey.clone().unwrap_or_default(),
             meeting_hotkey: state.meeting_hotkey.clone().unwrap_or_default(),
             mode: state.mode.clone(),
-            message: state.message.clone(),
+            message: if state.remote_degraded && state.registered_hotkey.is_some() {
+                format!(
+                    "{}; Remote Desktop does not support one or more local shortcuts",
+                    state.message
+                )
+            } else {
+                state.message.clone()
+            },
             capture_suspended: state.capture_suspended,
         }
     }
@@ -920,6 +969,7 @@ impl DesktopHotkeyState {
             && post_processing_hotkey != hotkey;
         state.registered_hotkey_id = shortcut_id_for_hotkey(&hotkey);
         state.registered_hotkey = Some(hotkey.clone());
+        state.remote_degraded = false;
         state.post_processing_hotkey_id = if post_processing_enabled {
             shortcut_id_for_hotkey(&post_processing_hotkey)
         } else {
@@ -987,21 +1037,54 @@ impl DesktopHotkeyState {
     fn set_unregistered(&self, mode: String, available: bool, message: String) {
         self.stop_remote();
         let mut state = lock_unpoisoned(&self.inner);
-        state.registered_hotkey = None;
-        state.registered_hotkey_id = None;
-        state.post_processing_hotkey = None;
-        state.post_processing_hotkey_id = None;
-        state.post_processing_enabled = false;
-        state.meeting_hotkey = None;
-        state.meeting_hotkey_id = None;
+        state.clear_bindings();
         state.mode = mode;
         state.available = available;
         state.message = message;
-        state.last_dispatched_at = None;
     }
 
     fn is_capture_suspended(&self) -> bool {
         lock_unpoisoned(&self.inner).capture_suspended
+    }
+
+    fn capture_renderer(&self) -> u64 {
+        lock_unpoisoned(&self.inner).capture_owner.renderer
+    }
+
+    /// Retire the renderer even if the asynchronous enable command has not
+    /// started yet. A reopened document may restart its own dialog counter.
+    fn retire_capture_renderer(&self) -> (u64, Option<u64>) {
+        let mut state = lock_unpoisoned(&self.inner);
+        let renderer = state.capture_owner.renderer;
+        state.capture_owner = HotkeyCaptureOwner {
+            renderer: renderer.wrapping_add(1),
+            capture: 0,
+        };
+        (renderer, Self::queue_capture_transition(&mut state, false))
+    }
+
+    fn request_capture_transition(&self, owner: HotkeyCaptureOwner, active: bool) -> Option<u64> {
+        let mut state = lock_unpoisoned(&self.inner);
+        // A release can overtake its enable. Remember the completed dialog
+        // even if no suspension was ever applied by the worker.
+        if owner.renderer != state.capture_owner.renderer
+            || owner.capture == 0
+            || owner.capture < state.capture_owner.capture
+            || (active && owner.capture == state.capture_owner.capture)
+        {
+            return None;
+        }
+        state.capture_owner = owner;
+        Self::queue_capture_transition(&mut state, active)
+    }
+
+    fn queue_capture_transition(state: &mut DesktopHotkeyStateInner, active: bool) -> Option<u64> {
+        if !active && !state.capture_requested && !state.capture_suspended {
+            return None;
+        }
+        state.capture_requested = active;
+        state.capture_generation = state.capture_generation.wrapping_add(1);
+        Some(state.capture_generation)
     }
 
     fn set_capture_suspended(&self, suspended: bool, message: String) {
@@ -1013,14 +1096,7 @@ impl DesktopHotkeyState {
         state.available = true;
         state.message = message;
         if suspended {
-            state.registered_hotkey = None;
-            state.registered_hotkey_id = None;
-            state.post_processing_hotkey = None;
-            state.post_processing_hotkey_id = None;
-            state.post_processing_enabled = false;
-            state.meeting_hotkey = None;
-            state.meeting_hotkey_id = None;
-            state.last_dispatched_at = None;
+            state.clear_bindings();
         }
     }
 
@@ -1039,7 +1115,7 @@ impl DesktopHotkeyState {
         #[cfg(windows)]
         {
             let status = self.status();
-            let shortcuts = if enabled && status.registered && !status.capture_suspended {
+            let mut shortcuts = if enabled && status.registered && !status.capture_suspended {
                 [status.hotkey, status.post_processing_hotkey]
                     .into_iter()
                     .filter(|s| !s.is_empty())
@@ -1047,6 +1123,11 @@ impl DesktopHotkeyState {
             } else {
                 Vec::new()
             };
+            // A locally valid shortcut can be outside the supported RDP
+            // subset. Keep it local, and retain every supported binding.
+            let configured = shortcuts.len();
+            shortcuts.retain(|shortcut| remote_hotkey::supports(shortcut));
+            lock_unpoisoned(&self.inner).remote_degraded = shortcuts.len() != configured;
             let mut remote = lock_unpoisoned(&self.remote);
             if remote
                 .as_ref()
@@ -1227,6 +1308,10 @@ fn handle_shortcut_id_event<R: Runtime>(
     let benchmark_callback_qpc = app
         .try_state::<BenchmarkHotkeyState>()
         .and_then(|state| state.callback_qpc_snapshot());
+    // Count presses before admitting the gesture and through HTTP completion.
+    let Ok(dispatch) = desktop_update::begin_shortcut(app, event_state) else {
+        return;
+    };
     let Some(action) = app
         .try_state::<DesktopHotkeyState>()
         .and_then(|state| state.action_for_event(shortcut_id, event_state, Instant::now()))
@@ -1277,6 +1362,7 @@ fn handle_shortcut_id_event<R: Runtime>(
     let action_id = Uuid::new_v4();
     let received_at = Instant::now();
     std::thread::spawn(move || {
+        let _dispatch = dispatch;
         // Reveal/recreate the main WebView off the synchronous Windows shortcut
         // callback so close-to-tray recreation cannot deadlock the event loop.
         if let Some(workspace_path) = workspace_path_for_hotkey_action(path) {

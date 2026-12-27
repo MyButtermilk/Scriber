@@ -45,10 +45,7 @@ def test_tauri_default_capability_is_minimal() -> None:
     assert updates["windows"] == ["main", "tray-panel"]
     assert updates["permissions"] == [
         "core:resources:allow-close",
-        "process:allow-restart",
         "updater:allow-check",
-        "updater:allow-download",
-        "updater:allow-install",
     ]
 
     denied_permissions = {
@@ -59,12 +56,15 @@ def test_tauri_default_capability_is_minimal() -> None:
         "opener:allow-reveal-item-in-dir",
         "process:default",
         "process:allow-exit",
+        "process:allow-restart",
         "shell:default",
         "shell:allow-execute",
         "shell:allow-spawn",
         "updater:default",
-        # A combined call could restart without checking for a new recording
-        # after a slow download.
+        # Only the shell can bind downloads to activity and File generations
+        # and roll back a failed installer launch after the WebView closes.
+        "updater:allow-download",
+        "updater:allow-install",
         "updater:allow-download-and-install",
     }
     for profile in (capability, updates):

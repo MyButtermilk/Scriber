@@ -4,6 +4,9 @@ import type { MediaRecoveryText } from "@/lib/media-recovery";
 
 export const dictationHelpDe = {
   "Open microphone settings": "Mikrofoneinstellungen öffnen",
+  "Speechmatics STT Streaming requires a language": "Speechmatics STT Streaming benötigt eine feste Sprache",
+  "Select the spoken language in Settings. For automatic language detection, choose Speechmatics Batch.":
+    "Wähle in den Einstellungen die gesprochene Sprache aus. Für die automatische Spracherkennung nutze Speechmatics Batch.",
   "Copy the visible text before starting another recording.": "Kopiere den sichtbaren Text vor einer neuen Aufnahme.",
   "Wait for the local service to reconnect. If it stays disconnected, reopen Scriber.":
     "Warte, bis der lokale Dienst wieder verbunden ist. Bleibt die Verbindung unterbrochen, öffne Scriber erneut.",

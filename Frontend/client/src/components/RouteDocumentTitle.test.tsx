@@ -31,6 +31,9 @@ describe("RouteDocumentTitle", () => {
     expect(routeTitleSource("/")).toBe("Live Mic");
     expect(routeTitleSource("/meetings/42")).toBe("Meetings");
     expect(routeTitleSource("/transcript/42")).toBe("Transcript");
+    expect(routeTitleSource("/TransCript/AbC/?source=mic")).toBe("Transcript");
+    expect(routeTitleSource("/Settings/#providers")).toBe("Settings");
+    expect(routeTitleSource("/meetings/42/extra")).toBe("Page not found");
     expect(routeTitleSource("/missing")).toBe("Page not found");
   });
 

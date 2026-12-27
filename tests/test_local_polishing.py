@@ -5,14 +5,17 @@ import hashlib
 import json
 import os
 import socket
+import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+import src.local_polishing.manager as local_manager
 import src.local_polishing.runtime as local_runtime
 from src.local_polishing import (
     DEFAULT_CATALOG,
@@ -241,6 +244,452 @@ class FakeRuntimeFactory:
         if self.fail:
             raise RuntimeError("fixture backend unavailable")
         return self.runtime
+
+
+def _qad_manager(tmp_path, factory):
+    payloads: dict[str, bytes] = {}
+    return LocalPolishing(
+        root=tmp_path,
+        catalog=_qad_plain_catalog(payloads),
+        downloader=FakeDownloader(payloads),
+        token_provider=lambda: "read-token",
+        runtime_factories=(factory,),
+    )
+
+
+async def _installed_qad_manager(tmp_path, factory):
+    manager = _qad_manager(tmp_path, factory)
+    operation = await manager.install("qad_q4_0")
+    assert (await manager.wait_for_operation(operation)).status == "ready"
+    return manager
+
+
+@pytest.fixture
+def expire_deadline(monkeypatch):
+    """Trigger the manager's real asyncio timeout at a deterministic await."""
+    deadlines: dict[float, asyncio.Timeout] = {}
+
+    class ControlledAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        def timeout(self, seconds):
+            deadlines[seconds] = asyncio.timeout(None)
+            return deadlines[seconds]
+
+    monkeypatch.setattr(local_manager, "asyncio", ControlledAsyncio())
+
+    def expire(seconds=7.0):
+        deadlines[seconds].reschedule(asyncio.get_running_loop().time())
+
+    return expire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_request", [False, True])
+async def test_hung_generation_is_evicted_before_slow_teardown_and_never_retried(
+    tmp_path: Path, expire_deadline, cancel_request: bool
+) -> None:
+    generating = asyncio.Event()
+    closing = asyncio.Event()
+    release_close = asyncio.Event()
+
+    class HungRuntime(FakeRuntime):
+        async def complete(self, prompt, *, max_new_tokens):
+            generating.set()
+            await asyncio.Event().wait()
+
+        async def close(self):
+            closing.set()
+            await release_close.wait()
+            await super().close()
+
+    first = HungRuntime()
+    second = FakeRuntime(output="Hallo Welt.")
+    factory = FakeRuntimeFactory(first)
+    manager = await _installed_qad_manager(tmp_path, factory)
+    try:
+        assert await manager.prewarm("qad_q4_0")
+        factory.runtime = second
+        raw = "  Rohtext bleibt vollständig.  "
+        request = asyncio.create_task(manager.polish(raw, "qad_q4_0"))
+        await asyncio.wait_for(generating.wait(), 5)
+        if cancel_request:
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 5)
+        else:
+            expire_deadline()
+            outcome = await asyncio.wait_for(request, 5)
+            assert outcome.status == "original_fallback"
+            assert (outcome.text, outcome.reason_codes) == (raw, ("deadline_exceeded",))
+        await asyncio.wait_for(closing.wait(), 5)
+        assert not first.closed
+        state = manager.state().models[0]
+        assert not state["active"] and not state["runtimeReady"]
+        assert factory.calls == 1
+        release_close.set()
+        assert (await manager.polish("Hallo welt.", "qad_q4_0")).status == "accepted"
+        assert first.closed and factory.calls == 2
+        assert len(second.prompts) == 1
+    finally:
+        release_close.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prewarm", [False, True])
+async def test_polishing_deadline_preserves_cold_start_without_late_generation(
+    tmp_path: Path, expire_deadline, prewarm: bool
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class ColdFactory(FakeRuntimeFactory):
+        async def create(self, **kwargs):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return await super().create(**kwargs)
+
+    runtime = FakeRuntime(output="Hallo Welt.")
+    factory = ColdFactory(runtime)
+    manager = await _installed_qad_manager(tmp_path, factory)
+    warm_task = None
+    try:
+        if prewarm:
+            warm_task = asyncio.create_task(manager.prewarm("qad_q4_0"))
+            await asyncio.wait_for(started.wait(), 5)
+        async with asyncio.timeout(5):
+            request = asyncio.create_task(manager.polish("Erster Text.", "qad_q4_0"))
+            await started.wait()
+            while not manager._inference_lock.locked():
+                await asyncio.sleep(0)
+            expire_deadline()
+            outcome = await request
+        assert started.is_set() and not cancelled.is_set()
+        assert (outcome.text, outcome.reason_codes) == ("Erster Text.", ("deadline_exceeded",))
+        release.set()
+        if warm_task:
+            assert await warm_task
+        assert (await manager.polish("Hallo welt.", "qad_q4_0")).status == "accepted"
+        assert factory.calls == 1
+        assert len(runtime.prompts) == 1 and "Hallo welt." in runtime.prompts[0]
+    finally:
+        release.set()
+        if warm_task:
+            await warm_task
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unload", [False, True])
+async def test_preserved_cold_start_stops_on_shutdown_or_unload(tmp_path: Path, expire_deadline, unload: bool) -> None:
+    cancelled = asyncio.Event()
+
+    class ColdFactory(FakeRuntimeFactory):
+        async def create(self, **kwargs):
+            self.calls += 1
+            expire_deadline()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    factory = ColdFactory()
+    manager = await _installed_qad_manager(tmp_path, factory)
+    try:
+        outcome = await asyncio.wait_for(manager.polish("Erster Text.", "qad_q4_0"), 5)
+        assert outcome.reason_codes == ("deadline_exceeded",)
+        assert not cancelled.is_set()
+        if unload:
+            await asyncio.wait_for(manager.unload(), 5)
+            assert cancelled.is_set()
+    finally:
+        await asyncio.wait_for(manager.close(), 5)
+    assert cancelled.is_set()
+    assert not await manager.prewarm("qad_q4_0")
+    assert (await manager.polish("Zweiter Text.", "qad_q4_0")).reason_codes == ("closed",)
+    assert factory.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_request", [False, True])
+async def test_shutdown_during_cold_start_preserves_dictation_unless_caller_cancelled(
+    tmp_path: Path, cancel_request: bool
+) -> None:
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class StartingFactory(FakeRuntimeFactory):
+        async def create(self, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    manager = await _installed_qad_manager(tmp_path, StartingFactory())
+    raw = "  Der vollständige Rohtext.  "
+    request = asyncio.create_task(manager.polish(raw, "qad_q4_0"))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        if cancel_request:
+            request.cancel()
+        await asyncio.wait_for(manager.close(), 5)
+        assert stopped.is_set()
+        if cancel_request:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, 5)
+        else:
+            outcome = await asyncio.wait_for(request, 5)
+            assert outcome.status == "original_fallback"
+            assert (outcome.text, outcome.reason_codes) == (raw, ("closed",))
+        assert manager.state().current_variant is None
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_unload_during_policy_check_keeps_raw_without_restarting_old_model(tmp_path: Path, monkeypatch):
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    factory = FakeRuntimeFactory()
+    manager = await _installed_qad_manager(tmp_path, factory)
+    original = manager._verify_policy_cached
+
+    async def pause(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        ready.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(manager, "_verify_policy_cached", pause)
+    try:
+        assert await manager.prewarm("qad_q4_0")
+        request = asyncio.create_task(manager.polish("Unverändert.", "qad_q4_0"))
+        await asyncio.wait_for(ready.wait(), 5)
+        await asyncio.wait_for(manager.unload(), 5)
+        release.set()
+        outcome = await asyncio.wait_for(request, 5)
+        assert (outcome.status, outcome.text) == ("original_fallback", "Unverändert.")
+        assert factory.calls == 1 and not factory.runtime.prompts
+        assert manager.state().current_variant is None
+        await manager.remove("qad_q4_0")
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_prewarm_queued_while_unloading_cannot_restart_a_retired_model(tmp_path: Path):
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    class SlowRuntime(FakeRuntime):
+        async def close(self):
+            closing.set()
+            await release.wait()
+            await super().close()
+
+    factory = FakeRuntimeFactory(SlowRuntime())
+    manager = await _installed_qad_manager(tmp_path, factory)
+    try:
+        assert await manager.prewarm("qad_q4_0")
+        unloading = asyncio.create_task(manager.unload())
+        await asyncio.wait_for(closing.wait(), 5)
+        stale = asyncio.create_task(manager.prewarm("qad_q4_0"))
+        await asyncio.sleep(0)
+        assert not stale.done()
+        release.set()
+        await unloading
+        assert not await stale
+        assert factory.calls == 1 and manager.state().current_variant is None
+        factory.runtime = FakeRuntime()
+        assert await manager.prewarm("qad_q4_0")
+        assert factory.calls == 2
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_prewarm_does_not_wake_a_new_candidate(tmp_path: Path):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class PausedFactory(FakeRuntimeFactory):
+        async def create(self, **kwargs):
+            started.set()
+            await release.wait()
+            return await super().create(**kwargs)
+
+    factory = PausedFactory()
+    manager = await _installed_qad_manager(tmp_path, factory)
+    warm = asyncio.create_task(manager.prewarm("qad_q4_0"))
+    await asyncio.wait_for(started.wait(), 5)
+    shutdown = asyncio.create_task(manager.close())
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(shutdown, 5)
+    assert not await warm
+    assert factory.runtime.closed and not factory.runtime.wake_calls
+
+
+@pytest.mark.asyncio
+async def test_repair_installation_retires_runtime_bound_to_previous_model_path(tmp_path: Path):
+    paths = []
+
+    class RecordingFactory(FakeRuntimeFactory):
+        async def create(self, **kwargs):
+            paths.append(kwargs["model_path"])
+            self.runtime = FakeRuntime(output="Hallo Welt.")
+            return await super().create(**kwargs)
+
+    factory = RecordingFactory()
+    manager = await _installed_qad_manager(tmp_path, factory)
+    try:
+        assert await manager.prewarm("qad_q4_0")
+        old = factory.runtime
+        paths[0].write_bytes(b"x" * paths[0].stat().st_size)
+        install = await manager.install("qad_q4_0")
+        assert (await manager.wait_for_operation(install)).status == "ready"
+        assert await manager.prewarm("qad_q4_0")
+        assert (await manager.polish("Hallo welt.", "qad_q4_0")).status == "accepted"
+        assert len(paths) == 2 and paths[0] != paths[1]
+        assert manager._installed_dir("qad_q4_0") in paths[1].parents
+        assert old.closed and not old.prompts and manager.state().models[0]["runtimeReady"]
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookup", ["pointer", "policy"])
+async def test_abandoned_preflight_releases_dictation_but_removal_waits_for_the_open_file(
+    tmp_path: Path, monkeypatch, expire_deadline, lookup: str
+) -> None:
+    variant = "qad_q4_0"
+    manager = await _installed_qad_manager(tmp_path, FakeRuntimeFactory())
+    target = manager._activation_path(variant)
+    if lookup == "policy":
+        target = manager._installed_dir(variant) / manager.catalog.variants[variant].protection_policy_relative_path
+    attribute = "read_text" if lookup == "pointer" else "read_bytes"
+    read = getattr(Path, attribute)
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    first = True
+
+    def held_read(path, *args, **kwargs):
+        nonlocal first
+        if first and path == target:
+            first = False
+            with path.open("rb"):
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, attribute, held_read)
+    try:
+        request = asyncio.create_task(manager.polish("Rohtext.", variant))
+        await asyncio.wait_for(started.wait(), 5)
+        expire_deadline()
+        outcome = await asyncio.wait_for(request, 2)
+        assert (outcome.text, outcome.reason_codes) == ("Rohtext.", ("deadline_exceeded",))
+        removal = asyncio.create_task(manager.remove(variant))
+        await asyncio.wait((removal,), timeout=0.05)
+        was_pending = not removal.done()
+        release.set()
+        await asyncio.wait_for(removal, 5)
+        assert was_pending and not target.exists()
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_inference_pointer_and_model_metadata_are_checked_off_the_event_loop(tmp_path: Path, monkeypatch):
+    binary, _model = _spawn_fixture(tmp_path)
+    manager = await _installed_qad_manager(tmp_path, LlamaServerRuntimeFactory(binary))
+    pointer = manager._installed_dir
+    metadata = local_manager._check_file_metadata
+    checks = {}
+
+    def tracked(function):
+        def record(*args, **kwargs):
+            checks.setdefault(function.__name__, set()).add(threading.get_ident())
+            return function(*args, **kwargs)
+
+        return record
+
+    monkeypatch.setattr(manager, "_installed_dir", tracked(pointer))
+    monkeypatch.setattr(local_manager, "_check_file_metadata", tracked(metadata))
+    monkeypatch.setattr(local_manager, "_safe_artifact_path", tracked(local_manager._safe_artifact_path))
+    monkeypatch.setattr(local_runtime, "_child_environment", tracked(local_runtime._child_environment))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError("stop")))
+    try:
+        assert (await manager.polish("Hallo.", "qad_q4_0")).status == "original_fallback"
+        assert set(checks) == {"_installed_dir", "_check_file_metadata", "_safe_artifact_path", "_child_environment"}
+        assert all(threading.get_ident() not in ids for ids in checks.values())
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_and_repeated_manager_close_join_the_same_runtime_teardown(tmp_path: Path) -> None:
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    closes = 0
+
+    class SlowRuntime(FakeRuntime):
+        async def close(self):
+            nonlocal closes
+            closes += 1
+            closing.set()
+            await release.wait()
+            await super().close()
+
+    runtime = SlowRuntime()
+    manager = await _installed_qad_manager(tmp_path, FakeRuntimeFactory(runtime))
+    assert await manager.prewarm("qad_q4_0")
+    first = asyncio.create_task(manager.close())
+    await asyncio.wait_for(closing.wait(), 5)
+    repeat = asyncio.create_task(manager.close())
+    try:
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        await asyncio.sleep(0)
+        assert not first.done() and not repeat.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(repeat, 5)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+    assert runtime.closed and closes == 1
+
+
+@pytest.mark.asyncio
+async def test_prewarm_timeout_evicts_a_stuck_wake_without_retrying(tmp_path: Path, expire_deadline) -> None:
+    class StuckRuntime(FakeRuntime):
+        async def wake(self):
+            expire_deadline(15.0)
+            await asyncio.Event().wait()
+
+    runtime = StuckRuntime()
+    factory = FakeRuntimeFactory(runtime)
+    manager = await _installed_qad_manager(tmp_path, factory)
+    try:
+        assert not await asyncio.wait_for(manager.prewarm("qad_q4_0"), 5)
+        assert runtime.closed
+        assert manager.state().current_variant is None
+        assert factory.calls == 1
+    finally:
+        await manager.close()
 
 
 @pytest.mark.asyncio
@@ -750,6 +1199,148 @@ async def test_successful_install_activates_only_after_all_artifacts_verify(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_action", ["retry", "remove"])
+async def test_cancel_during_verification_joins_open_file_before_returning(
+    tmp_path: Path, monkeypatch, next_action: str
+) -> None:
+    manager = _qad_manager(tmp_path, FakeRuntimeFactory())
+    hashing = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    real_hash = local_manager._sha256_file
+
+    def held_hash(path):
+        if not release.is_set():
+            with path.open("rb"):
+                loop.call_soon_threadsafe(hashing.set)
+                assert release.wait(5)
+        return real_hash(path)
+
+    monkeypatch.setattr(local_manager, "_sha256_file", held_hash)
+    try:
+        operation = await manager.install("qad_q4_0")
+        await asyncio.wait_for(hashing.wait(), 5)
+        cancel = asyncio.create_task(manager.cancel(operation))
+        await asyncio.wait((cancel,), timeout=0.05)
+        assert not cancel.done()
+        release.set()
+        assert (await asyncio.wait_for(cancel, 5)).status == "cancelled"
+        if next_action == "remove":
+            await manager.remove("qad_q4_0")
+            assert not manager._stage_dir("qad_q4_0").exists()
+        else:
+            retry = await manager.install("qad_q4_0")
+            assert (await manager.wait_for_operation(retry)).status == "ready"
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("foreign", [False, True])
+async def test_activation_retry_recognizes_only_its_own_staging_manifest(
+    tmp_path: Path, monkeypatch, foreign: bool
+) -> None:
+    manager = _qad_manager(tmp_path, FakeRuntimeFactory())
+    stage = manager._stage_dir("qad_q4_0")
+    real_replace = os.replace
+
+    def fail_activation(src, dest):
+        if src == stage:
+            raise PermissionError("synthetic sharing violation")
+        real_replace(src, dest)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", fail_activation)
+            operation = await manager.install("qad_q4_0")
+            assert (await manager.wait_for_operation(operation)).status == "error"
+        manifest = stage / "installation.json"
+        assert manifest.is_file()
+        if foreign:
+            manifest.write_bytes(b'{"unrelated":true}')
+        retry = await manager.install("qad_q4_0")
+        result = await manager.wait_for_operation(retry)
+        if foreign:
+            assert result.error_code == "unexpected_artifact"
+            assert manifest.read_bytes() == b'{"unrelated":true}'
+        else:
+            assert result.status == "ready"
+            assert not stage.exists()
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", ["remove", "verification"])
+async def test_close_rejects_install_waiting_for_other_file_work(tmp_path: Path, monkeypatch, block: str) -> None:
+    manager = await _installed_qad_manager(tmp_path, FakeRuntimeFactory())
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    downloader = manager._downloader
+    downloader.calls.clear()
+    removal = None
+
+    def blocked(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        if block == "verification":
+            raise LocalPolishingError("artifact_hash_mismatch", "reinstall needed")
+        return real_remove(*args)
+
+    try:
+        if block == "remove":
+            real_remove = local_manager.shutil.rmtree
+            monkeypatch.setattr(local_manager.shutil, "rmtree", blocked)
+            removal = asyncio.create_task(manager.remove("qad_q4_0"))
+            await asyncio.wait_for(started.wait(), 5)
+        else:
+            monkeypatch.setattr(manager, "_verify_installation", blocked)
+        install = asyncio.create_task(manager.install("qad_q4_0"))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), 5)
+        assert not install.done()
+        close = asyncio.create_task(manager.close())
+        await asyncio.sleep(0)
+        release.set()
+        if removal:
+            await removal
+        await close
+        with pytest.raises(LocalPolishingError) as error:
+            await install
+        assert error.value.code == "closed"
+        assert not downloader.calls
+    finally:
+        release.set()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_first_download_tick_finishes_the_operation_and_allows_retry(tmp_path: Path) -> None:
+    payloads: dict[str, bytes] = {}
+    downloader = FakeDownloader(payloads)
+    manager = LocalPolishing(
+        root=tmp_path,
+        catalog=_qad_plain_catalog(payloads),
+        downloader=downloader,
+        token_provider=lambda: "read-token",
+    )
+    try:
+        operation = await manager.install("qad_q4_0")
+        cancelled = await manager.cancel(operation)
+        assert cancelled.status == "cancelled"
+        assert (await manager.wait_for_operation(operation)).status == "cancelled"
+        assert manager.state().models[0]["status"] == "cancelled"
+        assert not downloader.calls
+        retry = await manager.install("qad_q4_0")
+        assert retry != operation
+        assert (await manager.wait_for_operation(retry)).status == "ready"
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_install_preserves_staging_metadata_and_resumes(tmp_path: Path) -> None:
     payloads: dict[str, bytes] = {}
     catalog = _catalog(payloads)
@@ -1077,9 +1668,11 @@ async def test_llama_runtime_rejects_health_from_a_listener_not_owned_by_its_chi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stuck_health", [False, True, "final_owner_check"])
 async def test_llama_runtime_checks_owned_listener_before_authenticated_health(
     monkeypatch,
     tmp_path: Path,
+    stuck_health: bool | str,
 ) -> None:
     server = tmp_path / "llama-server.exe"
     model = tmp_path / "model.gguf"
@@ -1108,10 +1701,13 @@ async def test_llama_runtime_checks_owned_listener_before_authenticated_health(
         return RunningProcess()
 
     ownership_checks = 0
+    release_owner = threading.Event()
 
     def owns_listener(*_args) -> bool:
         nonlocal ownership_checks
         ownership_checks += 1
+        if ownership_checks == 2 and stuck_health == "final_owner_check":
+            release_owner.wait(0.35)
         return True
 
     monkeypatch.setattr(local_runtime.asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
@@ -1129,14 +1725,23 @@ async def test_llama_runtime_checks_owned_listener_before_authenticated_health(
         nonlocal health_calls
         health_calls += 1
         assert ownership_checks >= 1
+        if stuck_health is True:
+            await asyncio.Event().wait()
         return {"status": "ok"}
 
     monkeypatch.setattr(runtime, "_request", health)
-    await runtime.start()
-
-    assert health_calls == 1
-    assert ownership_checks == 2
-    await runtime.close()
+    try:
+        if stuck_health:
+            with pytest.raises(local_runtime.LlamaRuntimeError, match="startup timed out"):
+                await asyncio.wait_for(runtime.start(), 2)
+            assert runtime._process is None and runtime._runtime_snapshot is None
+        else:
+            await runtime.start()
+            assert ownership_checks == 2
+        assert health_calls == 1
+    finally:
+        release_owner.set()
+        await runtime.close()
 
 
 @pytest.mark.asyncio
@@ -1189,6 +1794,64 @@ async def test_authenticated_runtime_request_sink_rejects_unowned_listener(
         await runtime._request("GET", "/health")
     assert session.request_calls == 0
     await runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["redirect", "chunked", "declared"])
+async def test_local_request_rejects_redirects_and_oversized_replies_without_waiting_for_eof(
+    tmp_path: Path, monkeypatch, reply: str
+) -> None:
+    paths: list[str] = []
+    release = asyncio.Event()
+
+    async def respond(request):
+        paths.append(request.path)
+        if request.path != "/completion":
+            return web.json_response({"unexpected": "redirect"})
+        if reply == "redirect":
+            raise web.HTTPTemporaryRedirect("/other")
+        response = web.StreamResponse()
+        if reply == "declared":
+            response.content_length = 128
+        await response.prepare(request)
+        if reply == "chunked":
+            await response.write(b"x" * 65)
+        await release.wait()
+        return response
+
+    app = web.Application()
+    app.router.add_route("*", "/{name}", respond)
+    binary, model = _spawn_fixture(tmp_path)
+    runtime = local_runtime.LlamaServerRuntime(
+        binary=binary, model_path=model, model_sha256=_sha(b"model"), launch_spec=LlamaServerLaunchSpec()
+    )
+    monkeypatch.setattr(local_runtime, "_process_owns_loopback_listener", lambda *_args: True)
+    async with TestServer(app) as server:
+        runtime._port = server.port
+        runtime._process = SimpleNamespace(pid=4242, returncode=None)
+        runtime._session = local_runtime.ClientSession(trust_env=False)
+
+        class InvalidReply(FakeRuntime):
+            async def complete(self, prompt, *, max_new_tokens):
+                return await runtime._request("POST", "/completion", body={}, limit=64)
+
+        factory = FakeRuntimeFactory(InvalidReply())
+        manager = await _installed_qad_manager(tmp_path, factory)
+        try:
+            expected = "HTTP 307" if reply == "redirect" else "exceeded its limit"
+            with pytest.raises(local_runtime.LlamaRuntimeError, match=expected):
+                await asyncio.wait_for(runtime._request("POST", "/completion", body={}, limit=64), 5)
+            assert paths == ["/completion"]
+            paths.clear()
+            outcome = await asyncio.wait_for(manager.polish("Rohtext.", "qad_q4_0"), 5)
+            assert (outcome.status, outcome.text) == ("original_fallback", "Rohtext.")
+            assert factory.calls == 1 and paths == ["/completion"]
+            assert factory.runtime.closed
+        finally:
+            release.set()
+            await manager.close()
+            runtime._process = None
+            await runtime.close()
 
 
 @pytest.mark.asyncio
@@ -1410,6 +2073,263 @@ def _spawn_fixture(tmp_path: Path, name: str = "cpu") -> tuple[RuntimeBinary, Pa
     return RuntimeBinary(name, server, _sha(b"server"), device, layers, specs), model
 
 
+class _ControlledProcess:
+    pid = 1234
+
+    def __init__(self, *, deny_terminate=False, deny_kill=False, delay_kill=False):
+        self.deny_terminate = deny_terminate
+        self.deny_kill = deny_kill
+        self.delay_kill = delay_kill
+        self.returncode = None
+        self.stderr = asyncio.StreamReader()
+        self.communicating = asyncio.Event()
+        self.waiting = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.kills = 0
+
+    async def spawn(self, *_args, **kwargs):
+        self.workspace = Path(kwargs["cwd"]).parent
+        return self
+
+    async def communicate(self):
+        self.communicating.set()
+        await self.finished.wait()
+        return b"", b""
+
+    def terminate(self):
+        if self.deny_terminate:
+            raise PermissionError("synthetic termination failure")
+
+    def kill(self):
+        self.kills += 1
+        if self.deny_kill:
+            raise PermissionError("synthetic forced termination failure")
+        if not self.delay_kill:
+            self.exit()
+
+    def exit(self):
+        self.returncode = 1
+        self.stderr.feed_eof()
+        self.finished.set()
+
+    async def wait(self):
+        self.waiting.set()
+        await self.finished.wait()
+        return self.returncode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["vulkan", "cpu"])
+async def test_cancellation_between_spawn_and_handle_delivery_retains_process_ownership(
+    tmp_path: Path, monkeypatch, backend
+):
+    child = _ControlledProcess(deny_terminate=True)
+    binary, model = _spawn_fixture(tmp_path, backend)
+    launched = asyncio.Event()
+    release_handle = asyncio.Event()
+
+    async def delayed_spawn(*args, **kwargs):
+        await child.spawn(*args, **kwargs)
+        launched.set()
+        await release_handle.wait()
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed_spawn)
+    task = asyncio.create_task(LlamaServerRuntimeFactory(binary).create(model_path=model, model_sha256=_sha(b"model")))
+    try:
+        await asyncio.wait_for(launched.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release_handle.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert child.kills == 1 and child.returncode is not None
+        assert not child.workspace.exists()
+    finally:
+        release_handle.set()
+        child.exit()
+        await asyncio.gather(task, return_exceptions=True)
+        local_runtime._remove_runtime_snapshot(child.workspace)
+
+
+@pytest.mark.asyncio
+async def test_repeated_shutdown_retries_an_unconfirmed_exit(tmp_path: Path):
+    runtime = FakeRuntime()
+    manager = await _installed_qad_manager(tmp_path, FakeRuntimeFactory(runtime))
+    assert await manager.prewarm("qad_q4_0")
+    runtime.close = AsyncMock(side_effect=[PermissionError("still active"), None])
+    with pytest.raises(LocalPolishingError, match="has not stopped"):
+        await manager.close()
+    await manager.close()
+    await manager.close()
+    assert runtime.close.await_count == 2
+    assert manager.state().current_variant is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [True, False])
+async def test_double_cancellation_waits_for_probe_or_server_exit_before_cleanup(tmp_path: Path, monkeypatch, probe):
+    child = _ControlledProcess(delay_kill=probe)
+    binary, model = _spawn_fixture(tmp_path, "vulkan" if probe else "cpu")
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", child.spawn)
+    monkeypatch.setattr(local_runtime, "_process_owns_loopback_listener", lambda *_args: False)
+    monkeypatch.setattr(local_runtime, "_loopback_listener_present", lambda *_args: True)
+    monkeypatch.setattr(local_runtime, "_PROCESS_EXIT_TIMEOUT_SECONDS", 0.3, raising=False)
+    task = asyncio.create_task(LlamaServerRuntimeFactory(binary).create(model_path=model, model_sha256=_sha(b"model")))
+    try:
+        if probe:
+            await asyncio.wait_for(child.communicating.wait(), 5)
+            task.cancel()
+        await asyncio.wait_for(child.waiting.wait(), 5)
+        task.cancel()
+        await asyncio.wait((task,), timeout=0.05)
+        assert not task.done() and child.workspace.is_dir()
+        if probe:
+            child.exit()
+        # A cancelled server wait must still escalate from terminate to kill.
+        await asyncio.wait((task,), timeout=2)
+        assert task.done() and task.cancelled()
+        assert child.kills == 1 and child.returncode is not None
+        assert not child.workspace.exists()
+    finally:
+        child.exit()
+        await asyncio.gather(task, return_exceptions=True)
+        local_runtime._remove_runtime_snapshot(child.workspace)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["termination", "both", "partial_start", "wait_timeout"])
+async def test_new_runtime_requires_confirmed_exit_of_the_previous_child(tmp_path: Path, monkeypatch, failure):
+    binary, _model = _spawn_fixture(tmp_path)
+    old = _ControlledProcess(
+        deny_terminate=True,
+        deny_kill=failure in {"both", "partial_start"},
+        delay_kill=failure == "wait_timeout",
+    )
+    new = _ControlledProcess()
+    launches = []
+
+    async def spawn(*args, **kwargs):
+        process = new if launches else old
+        launches.append((process, old.returncode))
+        return await process.spawn(*args, **kwargs)
+
+    async def request(runtime, _method, path, **_kwargs):
+        if path == "/health":
+            return {"status": "ok"}
+        if path == "/tokenize":
+            return {"tokens": []}
+        if runtime._process is old:
+            raise local_runtime.LlamaRuntimeError("broken connection")
+        return {"content": "Hallo Welt.", "tokens_predicted": 3, "stop": True, "stop_type": "eos", "truncated": False}
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(local_runtime.LlamaServerRuntime, "_request", request)
+    monkeypatch.setattr(
+        local_runtime,
+        "_process_owns_loopback_listener",
+        lambda *_args: failure != "partial_start" or old.finished.is_set(),
+    )
+    monkeypatch.setattr(local_runtime, "_loopback_listener_present", lambda *_args: True)
+    monkeypatch.setattr(local_runtime, "_PROCESS_EXIT_TIMEOUT_SECONDS", 0.05, raising=False)
+    factory = LlamaServerRuntimeFactory(binary)
+    manager = await _installed_qad_manager(tmp_path, factory)
+    manager._runtime_factories = (factory, factory)
+    previous_runtime = None
+    try:
+        if failure != "partial_start":
+            assert await manager.prewarm("qad_q4_0")
+            previous_runtime = manager._runtime
+        outcome = await asyncio.wait_for(manager.polish("Hallo welt.", "qad_q4_0"), 5)
+        if failure == "termination":
+            assert old.kills == 1
+            assert outcome.status == "accepted"
+        else:
+            assert (outcome.status, outcome.text) == ("original_fallback", "Hallo welt.")
+            assert not await manager.prewarm("qad_q4_0")
+            assert len(launches) == 1 and old.workspace.is_dir()
+            if previous_runtime is not None:
+                assert previous_runtime._process is old
+            old.exit()
+            assert await manager.prewarm("qad_q4_0")
+        assert launches == [(old, None), (new, 1)]
+        assert not old.workspace.exists()
+    finally:
+        old.exit()
+        new.exit()
+        await manager.close()
+        if previous_runtime is not None:
+            await previous_runtime.close()
+        for child, _ in launches:
+            local_runtime._remove_runtime_snapshot(child.workspace)
+
+
+@pytest.mark.asyncio
+async def test_failure_cleanup_waits_for_snapshot_removal_even_if_cancelled(tmp_path: Path, monkeypatch):
+    binary, model = _spawn_fixture(tmp_path)
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    remove = local_runtime._remove_runtime_snapshot
+    folders = []
+
+    def held_cleanup(path):
+        folders.append(path)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        remove(path)
+
+    monkeypatch.setattr(local_runtime, "_remove_runtime_snapshot", held_cleanup)
+    request = asyncio.create_task(
+        LlamaServerRuntimeFactory(binary).create(model_path=model, model_sha256=_sha(b"wrong"))
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        request.cancel()
+        await asyncio.wait((request,), timeout=0.05)
+        assert not request.done() and folders[0].is_dir()
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
+    assert request.cancelled() and not folders[0].exists()
+
+
+@pytest.mark.asyncio
+async def test_packaged_factory_rejects_changed_gguf_before_launch_and_skips_backend_retry(
+    tmp_path: Path, monkeypatch
+) -> None:
+    binary, _model = _spawn_fixture(tmp_path)
+    factory = LlamaServerRuntimeFactory(binary)
+    manager = await _installed_qad_manager(tmp_path, factory)
+    manager._runtime_factories = (factory, factory)
+    installation = manager._installed_dir("qad_q4_0")
+    assert installation is not None
+    model = installation / manager.catalog.variants["qad_q4_0"].model_relative_path
+    model.write_bytes(b"x" * model.stat().st_size)
+    spawn = AsyncMock(side_effect=AssertionError("corrupt model must never launch"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    calls = 0
+    real_hash = local_runtime._file_sha256
+
+    def track_model_hash(path):
+        nonlocal calls
+        if path == model:
+            calls += 1
+        return real_hash(path)
+
+    monkeypatch.setattr(local_runtime, "_file_sha256", track_model_hash)
+    try:
+        outcome = await manager.polish("Unverändert.", "qad_q4_0")
+        assert outcome.reason_codes == ("artifact_hash_mismatch",)
+        assert outcome.text == "Unverändert."
+        assert manager.state().models[0]["runtimeError"] == "artifact_hash_mismatch"
+        assert calls == 1
+        spawn.assert_not_awaited()
+    finally:
+        await manager.close()
+
+
 @pytest.mark.asyncio
 async def test_runtime_start_checks_snapshot_and_model_once_directly_before_the_spawn(
     tmp_path: Path, monkeypatch
@@ -1434,7 +2354,47 @@ async def test_runtime_start_checks_snapshot_and_model_once_directly_before_the_
     with pytest.raises(OSError, match="stop here"):
         await runtime.start()
 
-    assert events == [*(f"runtime/{item.name}" for item in binary.runtime_files), "model", "spawn"]
+    assert events[-2:] == ["model", "spawn"]
+    assert sorted(events[:-2]) == sorted(f"runtime/{item.name}" for item in binary.runtime_files)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_after_hash", [False, True])
+async def test_runtime_rejects_late_changes_to_same_size_model(tmp_path: Path, monkeypatch, replace_after_hash):
+    binary, model = _spawn_fixture(tmp_path)
+    original = model.stat()
+    hashed = threading.Event()
+    verify = local_runtime._verify_runtime_snapshot
+    digest = local_runtime._file_sha256
+
+    def replace_model():
+        replacement = tmp_path / "replacement.gguf"
+        replacement.write_bytes(b"other")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(replacement, model)
+
+    def during_snapshot(snapshot):
+        verify(snapshot)
+        if not replace_after_hash:
+            # A parallel model check would already have approved the old file.
+            hashed.wait(0.1)
+            replace_model()
+
+    def model_digest(path):
+        result = digest(path)
+        if path == model:
+            hashed.set()
+            if replace_after_hash:
+                replace_model()
+        return result
+
+    spawn = AsyncMock(side_effect=AssertionError("changed model was admitted"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(local_runtime, "_verify_runtime_snapshot", during_snapshot)
+    monkeypatch.setattr(local_runtime, "_file_sha256", model_digest)
+    with pytest.raises(local_runtime.ModelHashMismatchError):
+        await LlamaServerRuntimeFactory(binary).create(model_path=model, model_sha256=_sha(b"model"))
+    spawn.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1474,6 +2434,18 @@ async def test_runtime_start_rejects_changes_made_after_the_copy(tmp_path: Path,
         await runtime.start()
     assert len(workspaces) == 1
     assert not workspaces[0].exists()
+
+
+def test_runtime_copy_hashes_only_the_filled_bytes_of_the_last_block(tmp_path: Path) -> None:
+    source = tmp_path / "source.bin"
+    destination = tmp_path / "snapshot.bin"
+    content = b"x" * (1024 * 1024) + b"short tail"
+    source.write_bytes(content)
+    spec = local_runtime.RuntimeFile(source.name, len(content), _sha(content))
+
+    local_runtime._copy_verified_runtime_file(source, destination, spec)
+
+    assert destination.read_bytes() == content
 
 
 @pytest.mark.parametrize("change", ("content", "size", "hard_link", "missing_file"))
@@ -1536,6 +2508,126 @@ async def test_vulkan_probes_share_one_snapshot_that_is_checked_before_each_spaw
     assert events == (["verify", "spawn", "verify"] if tampered else ["verify", "spawn", "verify", "spawn"])
     assert len(set(folders)) == 1
     assert not folders[0].parent.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tamper_after_probe", [False, True])
+async def test_cold_prewarm_uses_one_private_copy_and_rechecks_it_before_the_server(
+    tmp_path: Path, monkeypatch, tamper_after_probe: bool
+) -> None:
+    binary, _model = _spawn_fixture(tmp_path, "vulkan")
+    payloads: dict[str, bytes] = {}
+    manager = LocalPolishing(
+        root=tmp_path / "models",
+        catalog=_qad_plain_catalog(payloads),
+        downloader=FakeDownloader(payloads),
+        token_provider=lambda: "read-token",
+        runtime_factories=(LlamaServerRuntimeFactory(binary, disable_bfloat16_on_first_launch=True),),
+    )
+    operation = await manager.install("qad_q4_0")
+    assert (await manager.wait_for_operation(operation)).status == "ready"
+    events: list[str] = []
+    folders: list[Path] = []
+    server_environment: dict[str, str] = {}
+
+    def track_model_read(hash_file):
+        def record(path):
+            if path.suffix == ".gguf":
+                events.append("model")
+            return hash_file(path)
+
+        return record
+
+    real_verify = local_runtime._verify_runtime_snapshot
+
+    def record_verify(snapshot):
+        events.append("verify")
+        real_verify(snapshot)
+
+    class Probe:
+        returncode = 0
+
+        async def communicate(self):
+            if tamper_after_probe and len(folders) == 2:
+                library = folders[-1] / "ggml.dll"
+                os.chmod(library, 0o600)
+                library.write_bytes(b"LIBRARY")
+            return b"Available devices:\n  Vulkan0: NVIDIA synthetic (8 MiB, 7 MiB free)\n", b""
+
+    async def fake_spawn(*args, **kwargs):
+        folders.append(Path(kwargs["cwd"]))
+        if "--list-devices" in args:
+            events.append("probe")
+            return Probe()
+        events.append("server")
+        server_environment.update(kwargs["env"])
+        raise OSError("stop before launching the server")
+
+    monkeypatch.setattr(local_manager, "_sha256_file", track_model_read(local_manager._sha256_file))
+    monkeypatch.setattr(local_runtime, "_file_sha256", track_model_read(local_runtime._file_sha256))
+    monkeypatch.setattr(local_runtime, "_verify_runtime_snapshot", record_verify)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_spawn)
+    try:
+        assert not await manager.prewarm("qad_q4_0")
+        assert events[:4] == ["verify", "probe", "verify", "probe"]
+        assert events[4:] == (["verify"] if tamper_after_probe else ["verify", "model", "server"])
+        if not tamper_after_probe:
+            assert server_environment["GGML_VK_VISIBLE_DEVICES"] == "0"
+            assert server_environment["GGML_VK_DISABLE_BFLOAT16"] == "1"
+        assert len(set(folders)) == 1
+        assert not folders[0].parent.exists()
+    finally:
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_only", [True, False])
+async def test_cancellation_during_runtime_copy_does_not_orphan_the_private_folder(
+    tmp_path: Path, monkeypatch, probe_only: bool
+) -> None:
+    binary, model = _spawn_fixture(tmp_path, "vulkan" if probe_only else "cpu")
+    created = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    workspaces: list[Path] = []
+    loop = asyncio.get_running_loop()
+    real_copy = local_runtime._create_runtime_snapshot
+
+    def block_after_copy(binary):
+        snapshot = real_copy(binary)
+        workspaces.append(snapshot.workspace)
+        loop.call_soon_threadsafe(created.set)
+        try:
+            assert release.wait(5)
+            return snapshot
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    async def forbidden_spawn(*_args, **_kwargs):
+        pytest.fail("the cancelled launch must not run a process")
+
+    monkeypatch.setattr(local_runtime, "_create_runtime_snapshot", block_after_copy)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_spawn)
+    if probe_only:
+        task = asyncio.create_task(local_runtime.select_preferred_vulkan_device(binary))
+    else:
+        task = asyncio.create_task(
+            LlamaServerRuntimeFactory(binary).create(model_path=model, model_sha256=_sha(b"model"))
+        )
+    try:
+        await asyncio.wait_for(created.wait(), 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.wait_for(finished.wait(), 5)
+        assert len(workspaces) == 1 and not workspaces[0].exists()
+    finally:
+        release.set()
+        for workspace in workspaces:
+            local_runtime._remove_runtime_snapshot(workspace)
 
 
 @pytest.mark.asyncio

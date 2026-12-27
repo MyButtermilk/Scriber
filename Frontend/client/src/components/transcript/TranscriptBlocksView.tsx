@@ -11,26 +11,17 @@ import {
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/i18n";
-import {
-  countWords,
-  genericSpeakerNumber,
-  speakerColorIndex,
-  type TranscriptBlock,
-  type TranscriptMatch,
-} from "@/lib/transcript-content";
+import { countWords, genericSpeakerNumber, speakerColorIndex, type TranscriptBlock } from "@/lib/transcript-content";
+import type { TranscriptMark } from "./useTranscriptHighlights";
 
 const SPEAKER_TONES = ["blue", "petrol", "ochre", "slate", "clay", "moss"];
 function speakerTone(speaker: string | undefined) {
   return speaker ? SPEAKER_TONES[speakerColorIndex(speaker, SPEAKER_TONES.length)] : undefined;
 }
 
-const EMPTY_MATCHES: readonly TranscriptMatch[] = [];
+const EMPTY_MATCHES: readonly TranscriptMark[] = [];
 
-export interface BlockMatches {
-  /** Global index of this block's first match. */
-  offset: number;
-  matches: TranscriptMatch[];
-}
+export type BlockMatches = ReadonlyMap<number, readonly TranscriptMark[]>;
 
 interface SpeakerTurnGroup {
   speaker: string | undefined;
@@ -72,20 +63,27 @@ function laterTurn(turn: number, blocks: readonly TranscriptBlock[], labelAbove:
     needs every final height first. */
 function useRemainingTurns(blocks: readonly TranscriptBlock[], searching: boolean) {
   const list = useRef<HTMLDivElement>(null);
+  const completed = useRef<readonly TranscriptBlock[] | null>(null);
   useLayoutEffect(() => {
-    if (!searching) return;
-    list.current?.querySelectorAll<HTMLElement>("[data-transcript-later]").forEach((turn) => {
+    if (completed.current === blocks) return;
+    completed.current = null;
+    if (!searching || !list.current || blocks.length <= FIRST_TURNS) return;
+    list.current.querySelectorAll<HTMLElement>("[data-transcript-later]").forEach((turn) => {
       turn.style.contentVisibility = "visible";
     });
+    completed.current = blocks;
   }, [blocks, searching]);
   useEffect(() => {
+    if (completed.current === blocks || blocks.length <= FIRST_TURNS) return;
     if (!list.current || typeof requestIdleCallback === "undefined") return;
     const turns = list.current.querySelectorAll<HTMLElement>("[data-transcript-later]");
     let next = 0;
     const step = () => {
+      if (completed.current === blocks) return;
       const end = Math.min(next + TURNS_PER_STEP, turns.length);
       for (; next < end; next += 1) turns[next].style.contentVisibility = "visible";
       if (next < turns.length) handle = requestIdleCallback(step, { timeout: 200 });
+      else completed.current = blocks;
     };
     let handle = requestIdleCallback(step, { timeout: 200 });
     return () => cancelIdleCallback(handle);
@@ -102,25 +100,19 @@ function formatSpeakerDisplayName(
   return speakerNumber !== null ? t("Speaker {{number}}", { number: formatNumber(speakerNumber) }) : speaker;
 }
 
-function highlightedText(text: string, matches: readonly TranscriptMatch[], activeMatch: number): ReactNode {
+function highlightedText(text: string, matches: readonly TranscriptMark[]): ReactNode {
   if (!matches.length) return text;
   const parts: ReactNode[] = [];
   let cursor = 0;
-  matches.forEach((match, index) => {
+  for (const match of matches) {
     if (match.start > cursor) parts.push(text.slice(cursor, match.start));
-    const active = index === activeMatch;
     parts.push(
-      <mark
-        key={`${match.start}-${match.end}`}
-        className="transcript-find-match"
-        data-active={active ? "true" : undefined}
-        aria-current={active ? "true" : undefined}
-      >
+      <mark ref={match.ref} key={`${match.start}-${match.end}`} className="transcript-find-match">
         {text.slice(match.start, match.end)}
       </mark>,
     );
     cursor = match.end;
-  });
+  }
   if (cursor < text.length) parts.push(text.slice(cursor));
   return parts;
 }
@@ -129,13 +121,13 @@ function highlightedText(text: string, matches: readonly TranscriptMatch[], acti
 // editorial timestamp-gutter layout for single-speaker / undiarized recordings.
 const TranscriptBlockView = memo(function TranscriptBlockView({
   block,
+  paragraphRef,
   matches,
-  activeMatch,
   turn,
 }: {
   block: TranscriptBlock;
-  matches: readonly TranscriptMatch[];
-  activeMatch: number;
+  paragraphRef?: RefObject<HTMLParagraphElement | null>;
+  matches: readonly TranscriptMark[];
   /** Position of a block that stands alone, without a speaker's turn around it. */
   turn?: number;
 }) {
@@ -163,8 +155,8 @@ const TranscriptBlockView = memo(function TranscriptBlockView({
         </div>
       )}
       {block.text && (
-        <p className="max-w-[70ch] whitespace-pre-wrap break-words leading-[1.75]">
-          {highlightedText(block.text, matches, activeMatch)}
+        <p ref={paragraphRef} className="max-w-[70ch] whitespace-pre-wrap break-words leading-[1.75]">
+          {highlightedText(block.text, matches)}
         </p>
       )}
     </div>
@@ -173,15 +165,15 @@ const TranscriptBlockView = memo(function TranscriptBlockView({
 
 export const TranscriptBlocksView = memo(function TranscriptBlocksView({
   blocks,
+  paragraphRefs,
   matchesByBlock,
-  activeMatch,
   native,
   selectedSpeaker,
   onSelectSpeaker,
 }: {
   blocks: readonly TranscriptBlock[];
-  matchesByBlock: ReadonlyMap<number, BlockMatches>;
-  activeMatch: number;
+  paragraphRefs: readonly RefObject<HTMLParagraphElement | null>[];
+  matchesByBlock: BlockMatches;
   native: boolean;
   selectedSpeaker: string | null;
   onSelectSpeaker: (speaker: string | null) => void;
@@ -211,22 +203,15 @@ export const TranscriptBlocksView = memo(function TranscriptBlocksView({
       ? selectedSpeaker
       : null;
 
-  const renderBlock = (block: TranscriptBlock, index: number) => {
-    const entry = matchesByBlock.get(index);
-    const localActive =
-      entry && activeMatch >= entry.offset && activeMatch < entry.offset + entry.matches.length
-        ? activeMatch - entry.offset
-        : -1;
-    return (
-      <TranscriptBlockView
-        key={index}
-        block={block}
-        matches={native ? EMPTY_MATCHES : (entry?.matches ?? EMPTY_MATCHES)}
-        activeMatch={localActive}
-        turn={hasSpeakers ? undefined : index}
-      />
-    );
-  };
+  const renderBlock = (block: TranscriptBlock, index: number) => (
+    <TranscriptBlockView
+      key={index}
+      block={block}
+      paragraphRef={paragraphRefs[index]}
+      matches={native ? EMPTY_MATCHES : (matchesByBlock.get(index) ?? EMPTY_MATCHES)}
+      turn={hasSpeakers ? undefined : index}
+    />
+  );
 
   return (
     <div ref={list} className="space-y-4">
@@ -330,6 +315,12 @@ export function TranscriptFindBar({
       aria-label={t("Find in transcript")}
       className="ml-auto flex items-center gap-0.5"
       data-transcript-find-bar=""
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}
     >
       <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
       <input
@@ -342,10 +333,6 @@ export function TranscriptFindBar({
           if (event.key === "Enter") {
             event.preventDefault();
             onStep(event.shiftKey ? -1 : 1);
-          } else if (event.key === "Escape") {
-            event.preventDefault();
-            event.stopPropagation();
-            onClose();
           }
         }}
         placeholder={t("Search transcript")}

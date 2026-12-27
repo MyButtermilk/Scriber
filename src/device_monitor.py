@@ -51,6 +51,11 @@ _NATIVE_HINT_STRING_LIMIT = 128
 _DEVICE_STATE_CHANGED_DEBOUNCE_SECONDS = 3.0
 
 
+def is_default_input_change(reason: str) -> bool:
+    """Only capture-default callbacks and their deferred retries can switch a Meeting input."""
+    return reason.removesuffix("_stream_idle") in {"default_device_changed", "native_default_device_changed"}
+
+
 def get_device_guard_lock() -> threading.RLock:
     return _DEVICE_GUARD_LOCK
 
@@ -207,6 +212,9 @@ class DeviceMonitor:
         self._last_event_refresh_at = 0.0
         self._last_devices_changed_at = 0.0
         self._last_devices_changed_reason = ""
+        self._last_default_input_change_ns = 0
+        self._startup_refresh_pending = False
+        self._last_change_completed_startup = False
         self._last_native_hint_at = 0.0
         self._last_native_hint: dict[str, object] | None = None
 
@@ -241,6 +249,15 @@ class DeviceMonitor:
     def last_devices_changed_reason(self) -> str:
         with self._state_lock:
             return self._last_devices_changed_reason
+
+    def last_default_input_change_ns(self) -> int:
+        """Local observation time before debounce or PortAudio deferral."""
+        with self._state_lock:
+            return self._last_default_input_change_ns
+
+    def last_change_completed_startup(self) -> bool:
+        with self._state_lock:
+            return self._last_change_completed_startup
 
     def on_portaudio_refresh_quiesce(
         self,
@@ -409,13 +426,17 @@ class DeviceMonitor:
             debounce_seconds = max(debounce_seconds, _DEVICE_STATE_CHANGED_DEBOUNCE_SECONDS)
         due_at = now if immediate else now + debounce_seconds
         scheduled = False
+        default_changed = is_default_input_change(reason)
         with self._state_lock:
+            if default_changed:
+                self._last_default_input_change_ns = time.monotonic_ns()
             if self._refresh_deferred_until_idle:
+                if default_changed:
+                    self._deferred_refresh_trigger = reason
                 return
             current = self._pending_refresh_at
             if current <= 0.0 or due_at < current:
                 self._pending_refresh_at = due_at
-                self._pending_refresh_reason = reason
                 scheduled = True
             elif (
                 not immediate
@@ -427,6 +448,10 @@ class DeviceMonitor:
                 # Treat these as a trailing debounce so one settled refresh handles
                 # the burst instead of logging/scheduling each intermediate state.
                 self._pending_refresh_at = due_at
+            # The earliest deadline and the reason a Meeting must reconnect
+            # can come from different events in the same hotplug burst.
+            if default_changed or (scheduled and not is_default_input_change(self._pending_refresh_reason)):
+                self._pending_refresh_reason = reason
             if force_portaudio_refresh:
                 self._pending_refresh_requires_portaudio = True
         if scheduled:
@@ -437,11 +462,17 @@ class DeviceMonitor:
     def _defer_refresh_until_idle(self, *, trigger: str) -> None:
         should_log = False
         with self._state_lock:
+            # A hint can arrive while quiescing streams, before we know that
+            # PortAudio must wait. Fold it into the same idle refresh.
+            if self._pending_refresh_at > 0.0:
+                pending_reason, _ = self._consume_pending_refresh_locked()
+                if is_default_input_change(pending_reason):
+                    trigger = pending_reason
             if not self._refresh_deferred_until_idle:
                 self._refresh_deferred_until_idle = True
                 self._deferred_refresh_trigger = trigger
                 should_log = True
-            elif not self._deferred_refresh_trigger:
+            elif not self._deferred_refresh_trigger or is_default_input_change(trigger):
                 self._deferred_refresh_trigger = trigger
         if should_log:
             logger.debug(f"[DeviceMonitor] refresh deferred until active stream stops ({trigger})")
@@ -456,7 +487,7 @@ class DeviceMonitor:
             trigger = self._deferred_refresh_trigger or "deferred"
             self._refresh_deferred_until_idle = False
             self._deferred_refresh_trigger = ""
-        return f"{trigger}_stream_idle"
+        return f"{trigger.removesuffix('_stream_idle')}_stream_idle"
 
     def _clear_deferred_refresh(self) -> None:
         with self._state_lock:
@@ -468,12 +499,15 @@ class DeviceMonitor:
         with self._state_lock:
             if self._pending_refresh_at <= 0.0 or now < self._pending_refresh_at:
                 return None
-            reason = self._pending_refresh_reason or "event"
-            requires_portaudio = self._pending_refresh_requires_portaudio
-            self._pending_refresh_at = 0.0
-            self._pending_refresh_reason = ""
-            self._pending_refresh_requires_portaudio = False
-            return reason, requires_portaudio
+            return self._consume_pending_refresh_locked()
+
+    def _consume_pending_refresh_locked(self) -> tuple[str, bool]:
+        reason = self._pending_refresh_reason or "event"
+        requires_portaudio = self._pending_refresh_requires_portaudio
+        self._pending_refresh_at = 0.0
+        self._pending_refresh_reason = ""
+        self._pending_refresh_requires_portaudio = False
+        return reason, requires_portaudio
 
     def _schedule_endpoint_refresh(self, *, reason: str, device_id, immediate: bool) -> None:
         if self._endpoint_is_capture_or_unknown(device_id):
@@ -548,7 +582,9 @@ class DeviceMonitor:
             if trigger == "poll":
                 self._poll_refresh_count += 1
                 self._last_poll_refresh_at = now
-            elif trigger != "startup":
+            elif trigger == "startup":
+                self._startup_refresh_pending = True
+            else:
                 self._event_refresh_count += 1
                 self._last_event_refresh_at = now
             if refresh_portaudio:
@@ -567,17 +603,23 @@ class DeviceMonitor:
         # or its paired idle-stream resume after a hotplug event.
         devices = _enumerate_microphones(sample_rate=self._sample_rate, channels=self._channels)
         signature = self._signature_for(devices)
-        changed = False
         with self._state_lock:
-            if force or signature != self._signature:
-                changed = True
+            # Startup can be deferred and subsequently share a refresh with
+            # a different trigger. A passive poll cannot complete it.
+            startup = refresh_portaudio and self._startup_refresh_pending
+            # Friendly labels need not change with the endpoint, and an
+            # intervening passive poll may already have seen the new list.
+            changed = force or startup or signature != self._signature or is_default_input_change(trigger)
             self._devices = devices
             self._signature = signature
-
-        if changed:
-            with self._state_lock:
+            if changed:
                 self._last_devices_changed_at = now
                 self._last_devices_changed_reason = trigger
+                self._last_change_completed_startup = startup
+                if startup:
+                    self._startup_refresh_pending = False
+
+        if changed:
             logger.info(f"[DeviceMonitor] microphone list updated via {trigger}")
             self._notify_callbacks(devices)
         if refresh_portaudio:

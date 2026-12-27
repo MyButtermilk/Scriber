@@ -79,7 +79,7 @@ def _upload_event(
 
 
 class PublicRecordPort(Protocol):
-    def to_public(self, *, include_content: bool) -> dict[str, Any]: ...
+    def to_submission(self) -> dict[str, Any]: ...
 
 
 class FileProviderUnavailable(RuntimeError):
@@ -625,12 +625,11 @@ async def transcribe_file(request: web.Request) -> web.Response:
             transcript_id=correlation_id,
             import_source=source,
         )
-        response = web.json_response(
-            record.to_public(include_content=True), headers={_CORRELATION_HEADER: correlation_id}
-        )
+        result = record.to_submission()
+        response = web.json_response(result, headers={_CORRELATION_HEADER: correlation_id})
         status = response.status
-        outcome = "success"
-        _upload_event("handoff", "success", started=phase_started)
+        outcome = "pending" if result.get("admissionPending") else "success"
+        _upload_event("handoff", outcome, started=phase_started)
         return response
     except (DuplicateImport, DuplicateCheckUnavailable) as exc:
         response = duplicate_response(exc) if isinstance(exc, DuplicateImport) else check_unavailable()

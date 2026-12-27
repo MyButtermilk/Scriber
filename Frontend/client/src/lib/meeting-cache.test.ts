@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { QueryClient, QueryObserver, type InfiniteData } from "@tanstack/react-query";
+import { advanceBackendSession } from "./backend-session";
 
 import {
   REST_API_VERSION,
@@ -14,16 +15,19 @@ import {
   type MeetingSpeakerAssignmentsResponse,
   type MeetingState,
   type MeetingSummary,
+  type MeetingTranscriptCheckpoint,
   type MeetingsResponse,
 } from "./api-types";
 import {
   applyMeetingActionItem,
+  applyMeetingCheckpointEvent,
   applyMeetingNoteEvent,
   applyMeetingProgressEvent,
   applyMeetingSpeakerAssignment,
   applyMeetingSpeakerProfileSplit,
   applySavedVoiceName,
   applyMeetingSummaryEvent,
+  applyMeetingTranscriptEditedEvent,
   createLiveSegmentBatch,
   deferClosedMeetingUpdate,
   isMeetingWebSocketReconnect,
@@ -33,6 +37,7 @@ import {
   mergeMeetingProcessingProgress,
   MEETING_HISTORY_QUERY_KEY,
   MEETING_LIST_QUERY_KEY,
+  readMeetingDetail,
   refreshAllMeetingSpeakerIdentityCaches,
   refreshMeetingCollections,
   refreshMeetingDetail,
@@ -94,6 +99,119 @@ function actionItem(meetingId: string, text: string): MeetingActionItem {
     updatedAt: "2026-07-12T10:00:00.000Z",
   };
 }
+
+test("the first detail read keeps overlapping corrections by row without replacing newer text or speaker data", async () => {
+  const client = new QueryClient();
+  const segment = (id: string, editVersion: number, text: string) =>
+    ({
+      id,
+      meetingId: "a",
+      revision: "canonical",
+      editVersion,
+      text,
+      speakerLabel: "Current speaker",
+    }) as MeetingSegment;
+  const first = segment("first", 1, "First from GET");
+  const second = segment("second", 0, "Original");
+  const detail = { ...meeting("a"), transcriptEditVersion: 1, segments: [first, second] } as MeetingDetail;
+  const pending = readMeetingDetail(client, "a", async () => detail);
+  applyMeetingTranscriptEditedEvent(
+    client,
+    "a",
+    { ...second, text: "Confirmed", editVersion: 1, speakerLabel: "Old" },
+    2,
+  );
+  applyMeetingTranscriptEditedEvent(client, "a", { ...first, text: "Old", editVersion: 0 }, 1);
+  applyMeetingTranscriptEditedEvent(client, "b", { ...first, meetingId: "b", text: "Other", editVersion: 4 }, 8);
+  applyMeetingTranscriptEditedEvent(client, "a", segment("removed", 6, "Previous transcript"), 9);
+  const result = await pending;
+  assert.equal(result.transcriptEditVersion, 2);
+  assert.deepEqual(
+    result.segments.map((row) => row.text),
+    ["First from GET", "Confirmed"],
+  );
+  assert.equal(result.segments[1].speakerLabel, "Current speaker");
+  assert.equal(second.text, "Original");
+});
+
+test("a mismatched detail response cannot become the selected meeting", async () => {
+  const client = new QueryClient();
+  await assert.rejects(readMeetingDetail(client, "a", async () => meeting("b") as MeetingDetail));
+});
+
+test("late abort and batch cleanup cannot restore old words into a new backend session", async () => {
+  const client = new QueryClient();
+  const key = ["/api/meetings", "a"];
+  const first = { ...meeting("a", "recording"), segments: [] as MeetingSegment[] } as MeetingDetail;
+  const controller = new AbortController();
+  const pending = readMeetingDetail(client, "a", async () => first, controller.signal);
+  const batch = createLiveSegmentBatch(client, "a");
+  const segment = { id: "1", meetingId: "a", revision: "live", text: "Old session" } as MeetingSegment;
+  batch.add(segment);
+  advanceBackendSession(false);
+  const next = { ...first, title: "Next session" };
+  client.setQueryData(key, next);
+  controller.abort();
+  batch.flush();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(client.getQueryData(key), next);
+  assert.equal(client.getQueryState(key)?.isInvalidated, false);
+});
+
+test("the detail read respects sub-millisecond note timestamps from the store and keeps confirmed deletions", async () => {
+  const client = new QueryClient();
+  const note: MeetingNote = {
+    id: "workspace",
+    meetingId: "a",
+    body: "old",
+    atMs: null,
+    createdAt: "2026-07-12T10:00:00Z",
+    updatedAt: "2026-07-12T10:00:00.123400Z",
+  };
+  const deleted = { ...note, body: "", updatedAt: "2026-07-12T10:00:00.123700Z" };
+  const pending = readMeetingDetail(client, "a", async () => ({ ...meeting("a"), notes: [note] }) as MeetingDetail);
+  applyMeetingNoteEvent(client, "a", deleted);
+  applyMeetingNoteEvent(client, "a", note);
+  assert.deepEqual((await pending).notes, [deleted]);
+  const restored = { ...note, body: "new", updatedAt: "2026-07-12T10:00:00.123900Z" };
+  const newer = readMeetingDetail(client, "a", async () => ({ ...meeting("a"), notes: [restored] }) as MeetingDetail);
+  applyMeetingNoteEvent(client, "a", deleted);
+  assert.deepEqual((await newer).notes, [restored]);
+});
+
+test("an overlapping detail poll retains checkpoints, progress and an edited action item", async () => {
+  const client = new QueryClient();
+  const detail = {
+    ...meeting("a", "finalizing"),
+    actionItems: [actionItem("a", "old")],
+    transcriptCheckpoints: [{ id: "early", commitOrdinal: 1 }],
+  } as MeetingDetail;
+  const pending = readMeetingDetail(client, "a", async () => detail);
+  const progress: MeetingProcessingProgress = {
+    phase: "finalize",
+    progress: 0.73,
+    status: "Writing",
+    updatedAt: detail.updatedAt,
+  };
+  applyMeetingProgressEvent(client, "a", progress);
+  applyMeetingProgressEvent(client, "a", { ...progress, progress: 0.1 });
+  applyMeetingActionItem(client, "a", { ...actionItem("a", "new"), updatedAt: detail.updatedAt });
+  for (const ordinal of [3, 2]) {
+    applyMeetingCheckpointEvent(client, "a", {
+      id: "checkpoint-" + ordinal,
+      meetingId: "a",
+      commitOrdinal: ordinal,
+      updatedAt: detail.updatedAt,
+    } as MeetingTranscriptCheckpoint);
+  }
+  const result = await pending;
+  assert.equal(result.actionItems[0].text, "new");
+  assert.deepEqual(result.processingProgress, progress);
+  assert.deepEqual(
+    result.transcriptCheckpoints.map((item) => item.commitOrdinal),
+    [1, 2, 3],
+  );
+});
 
 test("meeting websocket updates preserve paginated history and reflow a new first item", () => {
   const client = new QueryClient();

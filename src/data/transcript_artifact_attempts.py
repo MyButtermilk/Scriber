@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping, Sequence
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,8 @@ from src.data.transcript_artifact_models import (
     _validate_safe_persisted_json,
 )
 
+ArtifactWriteGuard = Callable[[Path, sqlite3.Connection], AbstractContextManager[None]]
+
 
 class _TranscriptArtifactAttemptsMixin:
     """Mixin owning attempt state transitions, leases, route snapshots, and recovery queries."""
@@ -55,6 +57,16 @@ class _TranscriptArtifactAttemptsMixin:
 
     def _fault(self, name: str, conn: sqlite3.Connection) -> None:
         raise NotImplementedError
+
+    @contextmanager
+    def _artifact_writer(self, guard: ArtifactWriteGuard | None) -> Iterator[sqlite3.Connection]:
+        # Release a separate jobs reservation only after the history commit.
+        with ExitStack() as locks, self._connect() as conn:
+            if guard is None:
+                conn.execute("BEGIN IMMEDIATE")
+            else:
+                locks.enter_context(guard(self._db_path, conn))
+            yield conn
 
     @staticmethod
     def _attempt_from_row(row: sqlite3.Row) -> AttemptRecord:
@@ -437,14 +449,14 @@ class _TranscriptArtifactAttemptsMixin:
         owner: str,
         expected_version: int,
         ttl_seconds: float = 60.0,
+        write_guard: ArtifactWriteGuard | None = None,
     ) -> AttemptRecord:
         owner = _safe_scalar(owner, field_name="lease owner")
         if ttl_seconds <= 0 or ttl_seconds > 86_400:
             raise ValueError("ttl_seconds must be greater than zero and at most one day.")
         now = _now()
         expires_at = (now + timedelta(seconds=float(ttl_seconds))).isoformat()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._artifact_writer(write_guard) as conn:
             row = self._attempt_row(conn, attempt_id)
             current = self._attempt_from_row(row)
             if current.state in TERMINAL_ATTEMPT_STATES:
@@ -572,6 +584,7 @@ class _TranscriptArtifactAttemptsMixin:
         owner: str,
         expected_version: int,
         ttl_seconds: float = 60.0,
+        write_guard: ArtifactWriteGuard | None = None,
     ) -> RecoveryBundle:
         """CAS-claim persisted provider evidence; it never invokes a provider."""
         leased = self.acquire_attempt_lease(
@@ -579,6 +592,7 @@ class _TranscriptArtifactAttemptsMixin:
             owner=owner,
             expected_version=expected_version,
             ttl_seconds=ttl_seconds,
+            write_guard=write_guard,
         )
         bundle = self.get_recovery_bundle(attempt_id)
         if bundle.attempt.state_version != leased.state_version:

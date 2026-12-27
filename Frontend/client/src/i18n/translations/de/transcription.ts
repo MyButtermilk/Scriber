@@ -1,6 +1,9 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const transcriptionTranslations = {
+  "Unable to read the selected files": "Die ausgewählten Dateien konnten nicht gelesen werden",
+  "Choose the files again. If a folder cannot be opened, select individual files.":
+    "Wähle die Dateien erneut aus. Wenn sich ein Ordner nicht öffnen lässt, wähle einzelne Dateien aus.",
   "Some uploads need attention": "Einige Importe brauchen deine Aufmerksamkeit",
   "Resume anyway": "Trotzdem fortsetzen",
   "A matching entry exists. Your saved progress will be reused. You may be charged for the remaining work.":
@@ -347,6 +350,7 @@ export const transcriptionTranslations = {
   "Recent videos": "Letzte Videos",
   "Restarting transcription": "Transkription wird neu gestartet",
   "Retrying in {{seconds}}s ({{attempt}}/{{total}})": "Neuer Versuch in {{seconds}} s ({{attempt}}/{{total}})",
+  "Retrying local completion in {{seconds}}s": "Lokale Verarbeitung wird in {{seconds}} s fortgesetzt",
   "Retry failed": "Erneuter Versuch fehlgeschlagen",
   "Retry started": "Erneuter Versuch gestartet",
   "Retry started, but no transcript ID was returned.":

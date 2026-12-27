@@ -7,12 +7,14 @@ mod desktop_update;
 mod diagnostic_logging;
 mod dictation_target;
 mod export_dialog;
+mod file_import;
 mod native_overlay;
 mod outlook_config;
 mod redaction;
 #[cfg(windows)]
 mod remote_hotkey;
 mod shell_ipc;
+mod shutdown_endpoint;
 mod win32_overlay;
 mod win32_overlay_lanes;
 mod win32_overlay_render;
@@ -210,8 +212,15 @@ struct BenchmarkHotkeyState {
     run_id: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+struct HotkeyCaptureOwner {
+    renderer: u64,
+    capture: u64,
+}
+
 struct DesktopHotkeyStateInner {
     registered_hotkey: Option<String>,
+    remote_degraded: bool,
     registered_hotkey_id: Option<u32>,
     post_processing_hotkey: Option<String>,
     post_processing_hotkey_id: Option<u32>,
@@ -223,11 +232,26 @@ struct DesktopHotkeyStateInner {
     message: String,
     last_dispatched_at: Option<Instant>,
     capture_suspended: bool,
+    capture_requested: bool,
+    capture_owner: HotkeyCaptureOwner,
+    capture_generation: u64,
     push_to_talk_gesture: Option<(u32, String)>,
     push_to_talk_revision: u64,
 }
 
 impl DesktopHotkeyStateInner {
+    fn clear_bindings(&mut self) {
+        self.registered_hotkey = None;
+        self.registered_hotkey_id = None;
+        self.post_processing_hotkey = None;
+        self.post_processing_hotkey_id = None;
+        self.post_processing_enabled = false;
+        self.meeting_hotkey = None;
+        self.meeting_hotkey_id = None;
+        self.last_dispatched_at = None;
+        // A release still owns its UUID until action_for_event consumes it.
+    }
+
     fn push_to_talk_intent(&mut self, gesture_id: String) -> PushToTalkIntent {
         // QPC is shared across Windows processes, so restarting only the shell
         // cannot make a new gesture older than an in-flight request. The local
@@ -359,6 +383,16 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .on_menu_event(|app, event| {
             handle_shell_menu_event(app, event.id().as_ref());
         })
+        .on_page_load(|view, payload| {
+            // A reload replaces the document without destroying its native window.
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                desktop_update::release_window(view.app_handle(), view.label());
+                if view.label() == MAIN_WINDOW_LABEL {
+                    file_import::discard_document(view.app_handle());
+                    release_hotkey_capture_of_destroyed_window(view.app_handle(), view.label());
+                }
+            }
+        })
         .on_window_event(|window, event| {
             if window.label() == native_overlay::OVERLAY_WINDOW_LABEL {
                 native_overlay::record_window_event(event);
@@ -367,21 +401,15 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
                 desktop_update::release_window(window.app_handle(), window.label());
                 release_hotkey_capture_of_destroyed_window(window.app_handle(), window.label());
             }
-            if should_hide_window_instead_of_closing(window.label())
-                && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                        // Destroy the main WebView2 when closed to the tray so tray-idle
-                        // holds zero Chromium renderer/GPU processes. `RunEvent::ExitRequested`
-                        // keeps the shell process alive until explicit Quit, and `show_main_window`
-                        // recreates the WebView lazily on demand.
-                        write_shell_log(
-                            "main window close requested; destroying WebView2 to tray (lazy recreate on show)",
-                        );
+            if should_hide_window_instead_of_closing(window.label()) {
+                file_import::main_window_event(window, event);
             }
         })
         .manage(single_instance_guard)
         .manage(BenchmarkHotkeyState::from_env())
         .manage(DesktopHotkeyState::new())
         .manage(PendingNavigationState::default())
+        .manage(file_import::FileImportState::default())
         .manage(TrayState::default())
         .manage(UiLocaleState::default())
         .manage(native_device_events)
@@ -449,13 +477,16 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
             navigation_listener_ready,
             acknowledge_navigation,
             refresh_global_hotkey,
+            hotkey_capture_renderer,
             set_global_hotkey_capture_active,
+            file_import::file_import_document,
+            file_import::set_file_import_active,
             initialize_desktop_window_frame,
             set_ui_locale,
             tray_status,
             set_tray_update_status,
-            desktop_update::begin_desktop_update_install,
-            desktop_update::finish_desktop_update_install,
+            desktop_update::install_desktop_update,
+            desktop_update::confirm_desktop_update_install,
             set_tray_recording_state,
             hide_tray_panel,
             tray_action,
@@ -470,30 +501,49 @@ pub fn run_with_context(context: tauri::Context<tauri::Wry>) {
         .build(context)
         .expect("failed to build Scriber desktop shell");
 
-    app.run(|_app_handle, event| match event {
+    app.run(|app, event| match event {
         tauri::RunEvent::ExitRequested { code, api, .. } => {
-            if code.is_none() && !EXPLICIT_SHELL_EXIT_REQUESTED.load(Ordering::SeqCst) {
+            if code.is_none() {
+                // Closing the last WebView is a tray action. Explicit exits
+                // (including request_restart) supply an exit code.
                 api.prevent_exit();
                 return;
             }
-            _app_handle.state::<DesktopHotkeyState>().stop_remote();
-            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellExit");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) during shell exit"
-                ));
+            shutdown_shell(app);
+            #[cfg(windows)]
+            if code == Some(tauri::RESTART_EXIT_CODE) {
+                app.state::<SingleInstanceGuard>().announce_restart();
             }
         }
-        tauri::RunEvent::Exit => {
-            _app_handle.state::<DesktopHotkeyState>().stop_remote();
-            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellExit");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) during shell exit"
-                ));
-            }
-        }
+        tauri::RunEvent::Exit => shutdown_shell(app),
         _ => {}
+    });
+}
+
+fn shutdown_shell<R: Runtime>(app: &AppHandle<R>) {
+    app.state::<DesktopHotkeyState>().stop_remote();
+    app.state::<BackendManager>()
+        .shutdown(BackendShutdown::Exit);
+}
+
+fn request_shell_exit<R: Runtime>(app: &AppHandle<R>, restart: bool) {
+    if EXPLICIT_SHELL_EXIT_REQUESTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Keep the dispatcher available for shell IPC while Python drains work.
+    // The RunEvent fallback shares the same shutdown and absolute deadline.
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        shutdown_shell(&app);
+        if restart {
+            // request_restart can fall back to an immediate process restart
+            // without delivering RunEvent::ExitRequested.
+            #[cfg(windows)]
+            app.state::<SingleInstanceGuard>().announce_restart();
+            app.request_restart();
+        } else {
+            app.exit(0);
+        }
     });
 }
 
@@ -662,16 +712,7 @@ fn handle_shell_menu_event<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
                 refresh_tray_menu_for_app(&app, "manual refresh");
             });
         }
-        MENU_ITEM_QUIT => {
-            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellQuit");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) before shell quit"
-                ));
-            }
-            app.exit(0);
-        }
+        MENU_ITEM_QUIT => request_shell_exit(app, false),
         _ => {}
     }
 }
@@ -744,26 +785,12 @@ fn handle_tray_action<R: Runtime>(app: &AppHandle<R>, action: &str) -> Result<()
             hide_tray_panel_for_app(app)
         }
         "restart_app" => {
-            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellRestartApp");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) before shell app restart"
-                ));
-            }
             write_shell_log("application restart requested from tray panel");
-            app.request_restart();
+            request_shell_exit(app, true);
             Ok(())
         }
         "quit" => {
-            EXPLICIT_SHELL_EXIT_REQUESTED.store(true, Ordering::SeqCst);
-            let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("shellQuit");
-            if stopped > 0 {
-                write_shell_log(&format!(
-                    "stopped {stopped} audio sidecar(s) before shell quit"
-                ));
-            }
-            app.exit(0);
+            request_shell_exit(app, false);
             Ok(())
         }
         "hide" => hide_tray_panel_for_app(app),
@@ -793,7 +820,7 @@ fn status_from_state(state: &BackendState, ready: bool) -> BackendStatus {
     // that lifecycle: report it as a managed backend that is (re)starting, so
     // callers wait instead of treating the port as free or external.
     let terminating = state.terminating.is_some();
-    let ready = ready && !terminating;
+    let ready = ready && !terminating && state.control.shutdown_reason().is_none();
     BackendStatus {
         base_url: state.base_url.clone(),
         running: ready || state.child.is_some() || terminating,
@@ -811,13 +838,15 @@ fn status_from_state(state: &BackendState, ready: bool) -> BackendStatus {
     }
 }
 
-fn refresh_child_state(state: &mut BackendState) {
-    if let Some(child) = state.child.as_mut() {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let pid = child.id();
-                let pid_hash = diagnostic_process_id_hash(pid);
-                let launch_kind = state.launch_kind.clone();
+fn drain_after_unexpected_exit(mut termination: ManagedBackendTermination) {
+    if let Some((launch_kind, outcome)) = termination.unexpected.take() {
+        let Some(mut child) = termination.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        let pid_hash = diagnostic_process_id_hash(pid);
+        match outcome {
+            Ok(status) => {
                 write_backend_exit_metadata(pid, &launch_kind, &status.to_string());
                 let stopped = audio_sidecar_client::shutdown_all_audio_sidecars(
                     "managedBackendExitedUnexpectedly",
@@ -825,18 +854,8 @@ fn refresh_child_state(state: &mut BackendState) {
                 write_shell_log(&format!(
                     "stopped {stopped} audio sidecar(s) after unexpected backend exit pid_hash={pid_hash}"
                 ));
-                state.message = format!("Managed backend exited with {status}");
-                state.child = None;
-                state.job = None;
-                state.started_at = None;
-                state.unhealthy_since = None;
-                state.launch_kind = "none".to_string();
             }
-            Ok(None) => {}
             Err(err) => {
-                let pid = child.id();
-                let pid_hash = diagnostic_process_id_hash(pid);
-                let launch_kind = state.launch_kind.clone();
                 write_backend_exit_metadata(pid, &launch_kind, &format!("inspect failed: {err}"));
                 let stopped = audio_sidecar_client::shutdown_all_audio_sidecars(
                     "managedBackendInspectionFailed",
@@ -844,12 +863,10 @@ fn refresh_child_state(state: &mut BackendState) {
                 write_shell_log(&format!(
                     "stopped {stopped} audio sidecar(s) after backend inspection failure pid_hash={pid_hash}"
                 ));
-                state.message = format!("Failed to inspect backend process: {err}");
-                state.child = None;
-                state.job = None;
-                state.started_at = None;
-                state.unhealthy_since = None;
-                state.launch_kind = "none".to_string();
+                // The handle is ours but we could not verify its liveness.
+                // Do not probe a potentially reused port with the token.
+                let _ = child.kill();
+                let _ = wait_for_child_exit(&mut child, BACKEND_TERMINATE_TIMEOUT);
             }
         }
     }
@@ -863,11 +880,13 @@ fn begin_managed_termination(
     message: &str,
 ) -> (ManagedBackendTermination, u64) {
     debug_assert!(state.terminating.is_none(), "one termination at a time");
-    state.termination_generation = state.termination_generation.wrapping_add(1);
-    let generation = state.termination_generation;
+    let generation = state.advance_session();
     state.terminating = Some(generation);
     state.message = message.to_string();
     let termination = ManagedBackendTermination {
+        unexpected: None,
+        python_redirector: state.launch_kind == "python-module",
+        shutdown: state.control.shutdown_reason(),
         child: state.child.take(),
         job: state.job.take(),
         access: BackendAccess {
@@ -895,7 +914,24 @@ fn finish_managed_termination(state: &mut BackendState, generation: u64) {
 /// Lock-free phase 2: the blocking stop. Audio drains before the backend is
 /// asked to stop and again after it exited (or exhausted the kill path).
 fn terminate_managed_child(termination: ManagedBackendTermination) {
-    let stopped = audio_sidecar_client::shutdown_all_audio_sidecars("managedBackendReplacement");
+    if termination.unexpected.is_some() {
+        return drain_after_unexpected_exit(termination);
+    }
+    terminate_managed_child_with_audio(
+        termination,
+        audio_sidecar_client::shutdown_all_audio_sidecars,
+    );
+}
+
+fn terminate_managed_child_with_audio(
+    termination: ManagedBackendTermination,
+    drain_audio: impl Fn(&str) -> usize,
+) {
+    let stopped = drain_audio(match termination.shutdown {
+        Some(BackendShutdown::Exit) => "shellExit",
+        Some(BackendShutdown::Update(_)) => "desktopUpdateInstall",
+        None => "managedBackendReplacement",
+    });
     if stopped > 0 {
         write_shell_log(&format!(
             "stopped {stopped} audio sidecar(s) before managed backend replacement"
@@ -905,15 +941,37 @@ fn terminate_managed_child(termination: ManagedBackendTermination) {
         child,
         mut job,
         access,
+        python_redirector,
+        ..
     } = termination;
     if let Some(mut child) = child {
         let pid = child.id();
         let pid_hash = diagnostic_process_id_hash(pid);
-        let graceful_requested = match request_backend_shutdown(&access) {
-            Ok(()) => {
+        let redirector_job = job.as_ref().filter(|_| python_redirector);
+        let request = if matches!(termination.shutdown, Some(BackendShutdown::Update(_))) {
+            // The conditional update request already woke run_server. Its
+            // listener can be closed while persistence is still draining.
+            // Give it the normal grace interval without a second POST.
+            if let Ok((_, port)) = parse_loopback_backend_url(&access.base_url) {
+                clear_pooled_backend_streams(port);
+            }
+            Ok(ShutdownAck::Confirmed)
+        } else {
+            request_backend_shutdown(
+                &access,
+                || matches!(child.try_wait(), Ok(None)),
+                |stream| shutdown_endpoint::owned_by_backend(stream, pid, redirector_job),
+            )
+        };
+        let graceful_requested = match request {
+            Ok(ShutdownAck::Confirmed) => {
                 write_shell_log(&format!(
                     "graceful managed backend shutdown requested pid_hash={pid_hash}"
                 ));
+                true
+            }
+            Ok(ShutdownAck::Unconfirmed) => {
+                write_shell_log("backend shutdown sent without confirmation; allowing cleanup");
                 true
             }
             Err(err) => {
@@ -929,7 +987,7 @@ fn terminate_managed_child(termination: ManagedBackendTermination) {
             write_shell_log(&format!(
                 "managed backend exited gracefully pid_hash={pid_hash}"
             ));
-        } else {
+        } else if !matches!(child.try_wait(), Ok(Some(_))) {
             write_shell_log(&format!("terminating managed backend pid_hash={pid_hash}"));
             if let Err(err) = child.kill() {
                 write_shell_log(&format!(
@@ -954,8 +1012,7 @@ fn terminate_managed_child(termination: ManagedBackendTermination) {
     // shutdown window can complete afterward. Drain once more only after the managed process has
     // exited or exhausted the kill path. The lifecycle epoch rejects the old generation while a
     // genuinely new generation remains free to start after this barrier.
-    let stopped =
-        audio_sidecar_client::shutdown_all_audio_sidecars("managedBackendReplacementFinal");
+    let stopped = drain_audio("managedBackendReplacementFinal");
     if stopped > 0 {
         write_shell_log(&format!(
             "stopped {stopped} audio sidecar(s) after managed backend replacement"
@@ -985,6 +1042,73 @@ fn format_registry_error(operation: &str, status: u32) -> String {
     )
 }
 
+fn unregister_global_shortcuts<R: Runtime>(
+    app: &AppHandle<R>,
+    hotkeys: &DesktopHotkeyState,
+) -> Result<(), String> {
+    let ui_app = app.clone();
+    unregister_shortcuts(
+        hotkeys,
+        |id| handle_shortcut_id_event(app, id, ShortcutState::Released, || None),
+        |task| app.run_on_main_thread(task).map_err(|err| err.to_string()),
+        move || {
+            ui_app
+                .global_shortcut()
+                .unregister_all()
+                .map_err(|err| err.to_string())
+        },
+        Duration::from_secs(3),
+    )
+}
+
+/// The caller owns the registration lock until the UI operation completes.
+fn unregister_shortcuts(
+    hotkeys: &DesktopHotkeyState,
+    release: impl FnOnce(u32),
+    dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> Result<(), String>,
+    unregister: impl FnOnce() -> Result<(), String> + Send + 'static,
+    queue_timeout: Duration,
+) -> Result<(), String> {
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+
+    // The plugin filters releases against its current map. Close admission
+    // before tearing it down, then finish the held gesture through the usual
+    // release path. A racing physical or RDP release consumes the same UUID
+    // at most once. Neither dispatch nor joining the RDP thread may own inner.
+    let held = {
+        let mut state = lock_unpoisoned(&hotkeys.inner);
+        state.clear_bindings();
+        state.push_to_talk_gesture.as_ref().map(|(id, _)| *id)
+    };
+    if let Some(id) = held {
+        release(id);
+    }
+    hotkeys.stop_remote();
+
+    // global-shortcut 2.4.1 holds its map while waiting for the UI thread.
+    // WM_HOTKEY also locks that map on the UI thread. Run the entire plugin
+    // call there so Wry executes its nested UI operation inline.
+    let (tx, rx) = sync_channel(1);
+    let queued = Arc::new(AtomicBool::new(true));
+    let pending = Arc::clone(&queued);
+    dispatch(Box::new(move || {
+        if pending.swap(false, Ordering::AcqRel) {
+            let _ = tx.send(unregister());
+        }
+    }))?;
+    match rx.recv_timeout(queue_timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) if queued.swap(false, Ordering::AcqRel) => {
+            Err("Global shortcut removal timed out in the UI queue".into())
+        }
+        // Once started, wait for the OS result. An abandoned operation must
+        // never clear a newer registration after the worker releases its lock.
+        Err(_) => rx
+            .recv()
+            .map_err(|_| "Global shortcut removal was cancelled".to_string())?,
+    }
+}
+
 fn refresh_global_hotkey_for_app<R: Runtime>(
     app: &AppHandle<R>,
 ) -> Result<DesktopHotkeyStatus, String> {
@@ -997,27 +1121,47 @@ fn refresh_global_hotkey_for_app_locked<R: Runtime>(
     app: &AppHandle<R>,
     hotkey_state: &DesktopHotkeyState,
 ) -> Result<DesktopHotkeyStatus, String> {
+    let manager = app.state::<BackendManager>();
+    let session = {
+        let state = lock_unpoisoned(&manager.state);
+        if state.terminating.is_some() || manager.shutdown_reason().is_some() {
+            return Err("Backend is stopping".into());
+        }
+        state.session()
+    };
+    let result = apply_global_hotkey_config(app, hotkey_state, &manager, session);
+    if !manager.finish_hotkey_refresh(session, result.is_ok()) {
+        return Err("Backend changed during global hotkey registration".into());
+    }
+    result
+}
+
+fn apply_global_hotkey_config<R: Runtime>(
+    app: &AppHandle<R>,
+    hotkey_state: &DesktopHotkeyState,
+    manager: &BackendManager,
+    session: BackendSession,
+) -> Result<DesktopHotkeyStatus, String> {
     if !tauri_global_hotkey_enabled() {
-        let _ = app.global_shortcut().unregister_all();
+        let cleared = unregister_global_shortcuts(app, hotkey_state);
         hotkey_state.set_unregistered(
             "toggle".to_string(),
             false,
             format!("Global hotkey disabled via {TAURI_GLOBAL_HOTKEY_ENV}"),
         );
+        cleared?;
         return Ok(hotkey_state.status());
     }
 
     if hotkey_state.is_capture_suspended() {
-        let _ = app.global_shortcut().unregister_all();
-        hotkey_state.set_capture_suspended(
-            true,
-            "Global hotkey suspended while recording a new shortcut".to_string(),
-        );
+        // Capture already unregistered the shortcuts under this same lock.
         return Ok(hotkey_state.status());
     }
 
-    let manager = app.state::<BackendManager>();
     let status = manager.ensure_started();
+    if !lock_unpoisoned(&manager.state).owns_session(session) {
+        return Err("Backend changed while checking global hotkey readiness".into());
+    }
     if !status.ready {
         let message = format!(
             "Backend is not ready for global hotkey registration: {}",
@@ -1029,9 +1173,13 @@ fn refresh_global_hotkey_for_app_locked<R: Runtime>(
 
     let access = manager.access();
     let config = fetch_backend_hotkey_config(&access)?;
+    if !lock_unpoisoned(&manager.state).owns_session(session) {
+        return Err("Backend changed while reading global hotkey settings".into());
+    }
     if config.hotkey.is_empty() {
-        let _ = app.global_shortcut().unregister_all();
+        let cleared = unregister_global_shortcuts(app, hotkey_state);
         hotkey_state.set_unregistered(config.mode, true, "No global hotkey configured".to_string());
+        cleared?;
         return Ok(hotkey_state.status());
     }
 
@@ -1046,13 +1194,14 @@ fn refresh_global_hotkey_for_app_locked<R: Runtime>(
         return Ok(hotkey_state.status());
     }
 
-    hotkey_state.stop_remote();
-    if let Err(err) = app.global_shortcut().unregister_all() {
+    // A malformed saved binding must not unregister working shortcuts.
+    let primary = parse_global_shortcut(&config.hotkey)?;
+    if let Err(err) = unregister_global_shortcuts(app, hotkey_state) {
         let message = format!("Could not clear previous global shortcuts: {err}");
         hotkey_state.set_unregistered(config.mode, true, message.clone());
         return Err(message);
     }
-    if let Err(err) = app.global_shortcut().register(config.hotkey.as_str()) {
+    if let Err(err) = app.global_shortcut().register(primary) {
         let message = format!(
             "Could not register global hotkey '{}': {err}",
             config.hotkey
@@ -1068,7 +1217,7 @@ fn refresh_global_hotkey_for_app_locked<R: Runtime>(
         errors: registration_errors,
     } = register_optional_hotkeys(&config, |hotkey| {
         app.global_shortcut()
-            .register(hotkey)
+            .register(parse_global_shortcut(hotkey)?)
             .map_err(|err| err.to_string())
     });
     let post_hotkey_registered = !post_processing_hotkey.is_empty();
@@ -1481,4 +1630,11 @@ include!("lib_backend_http.rs");
 #[cfg(test)]
 mod tests {
     include!("tests/lib_test.rs");
+    #[cfg(windows)]
+    #[path = "restart_handoff_test.rs"]
+    mod restart_handoff;
+    #[path = "shell_lifecycle_test.rs"]
+    mod shell_lifecycle;
+    #[path = "shortcut_dispatch_test.rs"]
+    mod shortcut_dispatch;
 }

@@ -14,14 +14,10 @@ const native = vi.hoisted(() => ({
   invoke: vi.fn(),
   install: vi.fn(),
   download: vi.fn(),
-  relaunch: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "1.0.0" }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: native.relaunch }));
-vi.mock("@tauri-apps/plugin-updater", () => ({
-  check: async () => ({ version: "1.0.1", download: native.download, install: native.install, close: async () => {} }),
-}));
+vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn() }));
 vi.mock("@/i18n", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 
 const idle = {
@@ -65,12 +61,10 @@ let finishDownload: () => void;
 
 beforeEach(async () => {
   vi.useFakeTimers();
-  vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native.invoke });
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke: native.invoke, transformCallback: () => 1 });
   vi.stubGlobal("WebSocket", Socket);
   vi.stubGlobal("fetch", async (url: string) => {
     switch (new URL(url).pathname) {
-      case "/api/runtime/update-readiness":
-        return Response.json({ apiVersion: "1", idle: true, revision: "a".repeat(64) });
       case "/api/runtime/frontend-ready":
         return Response.json({ ready: true, apiVersion: "1" });
       default:
@@ -78,9 +72,20 @@ beforeEach(async () => {
     }
   });
   access = { baseUrl: "http://127.0.0.1:8765", sessionToken: "fixture" };
-  native.invoke.mockImplementation(async (command: string) => {
+  const approvals = new Set<string>();
+  native.invoke.mockImplementation(async (command: string, args) => {
     if (command === "get_backend_access") return access;
     if (command === "ensure_backend_running") return { baseUrl: access.baseUrl, ready: true };
+    if (command === "confirm_desktop_update_install" && args.accepted) approvals.add(args.challenge);
+    if (command === "install_desktop_update") {
+      args.onEvent.onmessage({ event: "download", challenge: "before", version: "1.0.1" });
+      if (!approvals.has("before")) return Promise.reject("changed");
+      await native.download();
+      args.onEvent.onmessage({ event: "install", challenge: "after", downloadedBytes: 100 });
+      if (!approvals.has("after")) return Promise.reject("changed");
+      await native.install();
+      return "installed";
+    }
     return true;
   });
   native.download.mockImplementation(
@@ -104,7 +109,8 @@ beforeEach(async () => {
   expect(desktopUpdateActivity()).toBe("idle");
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await vi.dynamicImportSettled();
   cleanup();
   client.clear();
   sockets.length = 0;
@@ -138,22 +144,46 @@ it("installs after focus and two 30-second health checks with the same desktop s
   expect(sockets).toHaveLength(1);
   expect(sockets[0].close).not.toHaveBeenCalled();
   expect(native.install).toHaveBeenCalledOnce();
-  expect(native.relaunch).toHaveBeenCalledOnce();
+  expect(native.invoke).toHaveBeenCalledWith(
+    "confirm_desktop_update_install",
+    { challenge: "after", accepted: true },
+    undefined,
+  );
 });
 
+it.each([{ sessionToken: "rotated" }, { baseUrl: "http://127.0.0.1:8787" }])(
+  "invalidates a download on a real access change even after idle returns (%j)",
+  async (change) => {
+    const { result } = await startDownload();
+    Object.assign(access, change);
+    await refocus();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0].close).toHaveBeenCalledOnce();
+    expect(desktopUpdateActivity()).toBe("unconfirmed");
+    expect(new URL(sockets[1].url).port).toBe(new URL(access.baseUrl).port);
+    expect(new URL(sockets[1].url).searchParams.get("scriberToken")).toBe(access.sessionToken);
+    sockets[1].connect();
+    expect(desktopUpdateActivity()).toBe("idle");
+    finishDownload();
+    await expect(result).rejects.toThrow(/activity changed/);
+    expect(native.install).not.toHaveBeenCalled();
+    expect(native.invoke).toHaveBeenCalledWith(
+      "confirm_desktop_update_install",
+      { challenge: "after", accepted: false },
+      undefined,
+    );
+  },
+);
+
 it.each([
-  { sessionToken: "rotated" },
-  { baseUrl: "http://127.0.0.1:8787" },
-])("invalidates a download on a real access change even after idle returns (%j)", async (change) => {
+  { apiVersion: "1", type: "state", recordingState: "recording", listening: true },
+  { ...idle, micStartPending: true },
+  { ...idle, backgroundProcessing: true },
+])("vetoes a short capture or background task during download (%j)", async (busy) => {
   const { result } = await startDownload();
-  Object.assign(access, change);
-  await refocus();
-  expect(sockets).toHaveLength(2);
-  expect(sockets[0].close).toHaveBeenCalledOnce();
-  expect(desktopUpdateActivity()).toBe("unconfirmed");
-  expect(new URL(sockets[1].url).port).toBe(new URL(access.baseUrl).port);
-  expect(new URL(sockets[1].url).searchParams.get("scriberToken")).toBe(access.sessionToken);
-  sockets[1].connect();
+  act(() => sockets[0].onmessage?.({ data: JSON.stringify(busy) }));
+  expect(desktopUpdateActivity()).toBe("busy");
+  act(() => sockets[0].onmessage?.({ data: JSON.stringify(idle) }));
   expect(desktopUpdateActivity()).toBe("idle");
   finishDownload();
   await expect(result).rejects.toThrow(/activity changed/);

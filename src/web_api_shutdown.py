@@ -17,6 +17,8 @@ def _wa() -> Any:
 class _WebApiShutdownMixin:
     """Controller shutdown drain, teardown, and persistence store closure."""
 
+    _live_mic_start_close_task: asyncio.Task[int] | None = None
+
     def begin_shutdown(self) -> None:
         """Close admission to new work before the asynchronous drain."""
         self._shutting_down = True
@@ -26,6 +28,29 @@ class _WebApiShutdownMixin:
         self._cancel_pending_live_mic_start()
         self._cancel_live_mic_start_transition()
         self._retry_scheduler.cancel(cancel_running=True)
+
+    def _close_audio_after_live_mic_start(self, timeout_seconds: float) -> asyncio.Task[int]:
+        """Seal immediately and retain one close across timed-out or cancelled drains."""
+        owner = _wa()._audio_admission_owner(self)
+        owner.seal()
+
+        async def close_after_start() -> int:
+            # Startup rolls back its claim under this lock. Entering loss
+            # first would block that release while the loss handler itself
+            # waits for the lock. Cross the transition without holding the
+            # lock during close, including any retry of an unconfirmed stop.
+            async with _wa()._audio_admission_lock(self):
+                pass
+            return await owner.close(task_drain_timeout_seconds=timeout_seconds)
+
+        def observe(task: asyncio.Task[int]) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                _wa().logger.warning("Deferred native-audio close failed: {}", type(error).__name__)
+
+        task = self._loop.create_task(close_after_start(), name="live_mic_start_shutdown")
+        task.add_done_callback(observe)
+        self._live_mic_start_close_task = task
+        return task
 
     async def drain_background_tasks_for_shutdown(
         self,
@@ -45,6 +70,13 @@ class _WebApiShutdownMixin:
         ):
             self._admit_live_mic_finalizer()
         self._live_mic_finalizer_supervisor.seal()
+        audio_timeout = max(0.0, min(2.0, float(timeout_seconds)))
+        startup_close = self._live_mic_start_close_task
+        if startup_close is not None and startup_close.done():
+            # A later drain can retry a failed close on the retained claim.
+            self._live_mic_start_close_task = startup_close = None
+        if startup_close is None and self._live_mic_start_in_progress_generation is not None:
+            startup_close = self._close_audio_after_live_mic_start(audio_timeout)
         replay_execution, self._provider_replay_execution = (
             self._provider_replay_execution,
             None,
@@ -57,6 +89,7 @@ class _WebApiShutdownMixin:
             )
         current = asyncio.current_task()
         maintenance_task = self._meeting_retention_task
+        start_task = getattr(self, "_live_mic_start_task", None)
         tasks = {
             task
             for task in (
@@ -71,13 +104,14 @@ class _WebApiShutdownMixin:
                 self._device_change_task,
                 self._meeting_detection_task,
                 self._meeting_retention_task,
-                getattr(self, "_live_mic_start_task", None),
+                start_task,
             )
             if task is not None
             if task is not current and not task.done()
         }
         for task in tasks:
-            task.cancel()
+            if task is not start_task or not task.cancelling():
+                task.cancel()
 
         async def close_polisher_after_live_finalizers() -> None:
             finalizers = tuple(task for task in self._live_mic_finalizer_tasks if task is not current)
@@ -99,6 +133,8 @@ class _WebApiShutdownMixin:
         # commit after it has lowered ``_is_listening``; a second shutdown stop
         # is therefore an idempotent no-op and cannot replace this join.
         wait_tasks = set(tasks)
+        if startup_close is not None:
+            wait_tasks.add(startup_close)
         if local_polishing_close_task is not current:
             wait_tasks.add(local_polishing_close_task)
         background_stop_task = getattr(self, "_background_stop_task", None)
@@ -204,11 +240,13 @@ class _WebApiShutdownMixin:
             # Native producer stop belongs to admission loss handler. Run it
             # before generic reader drains so no producer can write into a
             # recorder that shutdown already joined.
-            audio_admission_pending = (
-                await _wa()
-                ._audio_admission_owner(self)
-                .close(task_drain_timeout_seconds=max(0.0, min(2.0, float(timeout_seconds))))
-            )
+            if startup_close is None:
+                audio_admission_pending = (
+                    await _wa()._audio_admission_owner(self).close(task_drain_timeout_seconds=audio_timeout)
+                )
+            elif startup_close.done():
+                audio_admission_pending = startup_close.result()
+            # Otherwise the bounded wait above already counted this close.
         except Exception as exc:
             audio_admission_error = exc
             _wa().logger.warning(
@@ -346,7 +384,7 @@ class _WebApiShutdownMixin:
         if self._control_broadcast_task is not None:
             self._control_broadcast_task.cancel()
             self._control_broadcast_task = None
-        self._pending_device_change_devices = None
+        self._pending_device_change = None
         if self._device_change_task is not None:
             self._device_change_task.cancel()
             self._device_change_task = None

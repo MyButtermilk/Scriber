@@ -207,7 +207,7 @@ def test_three_tracks_round_trip_complete_or_fragmented_packets(monkeypatch, tmp
         store,
         chunk_seconds=1,
         reader_factory=open_pipe,
-        on_pcm=lambda source, payload, header: delivered[source].append((header.sequence, payload)),
+        on_pcm=lambda source, payload, header, start_ms: delivered[source].append((header.sequence, payload, start_ms)),
     )
     try:
         recorder.start(sources)
@@ -220,7 +220,7 @@ def test_three_tracks_round_trip_complete_or_fragmented_packets(monkeypatch, tmp
             assert snapshot[source]["audioFrames"] == 16_000
             assert snapshot[source]["payloadBytes"] == 32_000
             assert snapshot[source]["errorCode"] == ""
-            assert delivered[source] == list(enumerate(pipe.pcm))
+            assert delivered[source] == [(i, pcm, i * 10) for i, pcm in enumerate(pipe.pcm)]
             if fragment == 356:
                 assert pipe.reads == 101
             (row,) = store.audio_chunks(meeting_id, source)

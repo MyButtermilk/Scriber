@@ -26,37 +26,29 @@ end-to-end verification of real press/release races remains outstanding. The
 observed local user configuration uses toggle mode, so this was never evidence
 for the reported popup symptom.
 
-## Code sweep of 2026-12-22
+## Follow-up to the 2026-12-22 review (2026-12-26 UTC)
 
-A multi-agent source sweep ended early. Confirmed defects with a contained fix
-were fixed together with regression tests. The items below remain open.
+The local changes cover the following cases with offline regression tests.
+Installed Windows and live-service checks remain separate release work.
 
-Confirmed by a second reader, not implemented:
-
-- Local polishing has no overall deadline. A hung `llama-server` can hold back a
-  dictation for minutes. The limit must not cancel a cold start or cache a hung
-  runtime (`src/local_polishing/manager.py`).
-- AssemblyAI, Gladia, Speechmatics and Gemini wait for the provider-side DELETE
-  before they return a finished transcript. Deletion needs a supervised task that
-  shutdown still joins.
-- Speechmatics transcribes with English when the language is set to auto-detect.
-- Each local-polishing cold start copies and hashes the runtime up to three
-  times.
-- Live preview timestamps of a Meeting are early by the connection time.
-
-Reported by one reader, not yet confirmed:
-
-- With Always On, the first dictation after a backend start can lose words spoken
-  while Pipecat loads.
-- Coalesced device events can lose the "default device changed" reason, so a
-  running Meeting keeps the old microphone.
-- MP3 splitting trusts an estimated duration and can drop the end of a file.
-- Deleting a transcript during its podcast summary ends that podcast worker.
-- One inaccessible shared calendar fails the complete Outlook sync.
-- Quit, restart and update end the Python backend without its graceful shutdown.
-- A failed hotkey refresh outside the supervisor is not retried.
-- Opening Live Mic during a dictation can hide earlier text in the preview.
-- Closing to the tray discards queued file imports.
+- [Microphone](contracts/microphone.md) startup retains the beginning of a
+  warm recording during imports. Coalescing preserves a default-device change.
+  Live Mic restores finalized text when opened mid-recording. Meeting preview
+  uses the captured audio timeline and drains confirmed words on disconnect.
+- [Providers and media](contracts/providers-and-media.md) bound local polishing
+  to seven seconds with the raw dictation as fallback. Cold preparation avoids
+  repeated verification passes. Supervised dictation cleanup owns remote IDs
+  through cancellation. File and short-lived callers can still wait for
+  deletion, and shutdown cannot guarantee removal at an unreachable provider.
+  Speechmatics batch passes language identification explicitly. A live model
+  that requires a fixed language reports the conflict before capture.
+- [Long recordings](PERFORMANCE_AND_PACKAGING.md#mp3-duration-and-split-planning-2026-12-26-utc)
+  use verified MP3 coverage. Damaged files can take longer to check. Deleting
+  a transcript during a podcast summary leaves the worker available.
+- [Outlook and desktop](contracts/desktop-and-api.md) isolate unavailable
+  optional calendars, retry failed shortcut registration, preserve pending
+  imports while hidden in the tray and request orderly shutdown of an owned
+  backend. Verify these paths with the installed shell before release.
 
 ## Azure MAI-2 native diarization availability
 

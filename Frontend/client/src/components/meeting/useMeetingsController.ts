@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useIsMutating, useMutation } from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useIsMutating, useMutation, useMutationState } from "@tanstack/react-query";
 import { useMeetingControl } from "./useMeetingControl";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingMutation } from "./useMeetingSession";
 import { useMeetingPlayback, type SampleSource } from "./useMeetingPlayback";
 import { meetingDefault, testSignal } from "./meeting-audio";
 import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
 import { apiJson } from "@/lib/api-json";
+import { ApiRequestError } from "@/lib/request-errors";
 import { toast } from "@/hooks/use-toast";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { openMeetingExport, revealMeetingExport, saveMeetingExport } from "@/lib/meeting-export";
@@ -25,14 +28,17 @@ import {
   refreshMeetingCapabilities,
   refreshMeetingCollections,
   refreshMeetingDetail,
+  requireMeetingSession,
 } from "@/lib/meeting-cache";
 import { mergeMeetingImportProgress, upsertMeetingImportJob } from "@/lib/meeting-import-cache";
-import { saveWorkspaceMeetingNote, useMeetingNotesAutosave } from "@/components/meeting/useMeetingNotesAutosave";
+import { discardMeetingNotes } from "./meeting-note-sessions";
+import { saveWorkspaceMeetingNote, useMeetingNotesAutosave } from "./useMeetingNotesAutosave";
 import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
 import type { MeetingReviewTimelineMarker } from "./MeetingReviewToolbar";
 import type { DisplayMeetingSegment } from "@/lib/meeting-segment-display";
 import type {
   MeetingActionItem,
+  MeetingDetail,
   MeetingDeviceTestResponse,
   MeetingImportJob,
   MeetingNote,
@@ -42,8 +48,15 @@ import type {
 } from "@/lib/api-types";
 import { formatImportDuration, waitForRouteCommit, type MeetingReprocessMode } from "./meeting-helpers";
 import { useMeetingsState } from "./useMeetingsState";
+import {
+  canCorrectTranscript,
+  sameCorrectionTarget,
+  useMeetingCorrection,
+  type MeetingCorrection,
+} from "./useMeetingCorrection";
 
 export function useMeetingsController(selectedId: string) {
+  const session = getBackendSession();
   const state = useMeetingsState(selectedId);
   const {
     t,
@@ -102,7 +115,7 @@ export function useMeetingsController(selectedId: string) {
   function actionError(title: string, error: Error) {
     toast({ variant: "destructive", title, description: t(error.message) });
   }
-  const startMutation = useMutation({
+  const startMutation = useMeetingMutation({
     mutationFn: () =>
       apiJson<MeetingSummary>("POST", "/api/meetings", {
         title,
@@ -131,9 +144,10 @@ export function useMeetingsController(selectedId: string) {
     },
     onError: (error) => actionError(t("Meeting could not start"), error),
   });
-  const deviceTestPending = useIsMutating({ mutationKey: ["meeting-device-test"] }) > 0;
-  const deviceTestMutation = useMutation({
-    mutationKey: ["meeting-device-test"],
+  const deviceTestKey = ["meeting-device-test", session.revision];
+  const deviceTestPending = useIsMutating({ mutationKey: deviceTestKey }) > 0;
+  const deviceTestMutation = useMeetingMutation({
+    mutationKey: deviceTestKey,
     mutationFn: ({
       request,
     }: {
@@ -152,22 +166,48 @@ export function useMeetingsController(selectedId: string) {
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["/api/meetings/detection"] }),
     onError: (error) => actionError(t("Suggestion could not be dismissed"), error),
   });
-  const webhookPreviewMutation = useMutation({
-    mutationFn: ({ id, url }: { id: string; url: string }) =>
-      apiJson<NonNullable<typeof state.webhookPreview>>("POST", `/api/meetings/${id}/deliveries/preview`, { url }),
+  // The same meeting can be reopened before an earlier action finishes. Its
+  // download may still complete, but only the initiating view owns the result.
+  const visit = useMemo(() => ({ id: selectedId }), [selectedId]);
+  const activeVisit = useRef<typeof visit | null>(null);
+  useLayoutEffect(() => {
+    activeVisit.current = visit;
+    return () => {
+      activeVisit.current = null;
+    };
+  }, [visit]);
+  const isCurrentVisit = (id: string) => activeVisit.current === visit && visit.id === id;
+  const noteAutosave = useMeetingNotesAutosave({
+    scope: queryClient,
+    initialBody: detail?.notes.find((item) => item.id === "workspace")?.body ?? "",
+    meetingId: detail?.id ?? "",
+    saveNote: saveWorkspaceMeetingNote,
+    onSaved: (savedNote, meetingId) => applyMeetingNoteEvent(queryClient, meetingId, savedNote),
+    onError: (error) => actionError(t("Note was not saved"), error),
+  });
+  const webhookPreviewMutation = useMeetingMutation({
+    mutationKey: ["meeting-webhook-preview", selectedId],
+    mutationFn: async ({ id, url }: { id: string; url: string }) => {
+      await noteAutosave.flush();
+      requireMeetingSession(session);
+      return apiJson<NonNullable<typeof state.webhookPreview>>("POST", `/api/meetings/${id}/deliveries/preview`, {
+        url,
+      });
+    },
     onSuccess: (preview, variables) => {
-      if (variables.id !== selectedId) return;
+      if (!isCurrentVisit(variables.id) || state.webhookUrl.trim() !== variables.url) return;
       setWebhookPreview(preview);
       setWebhookConfirmed(false);
     },
     onError: (error, variables) => {
-      if (variables.id === selectedId) {
+      if (isCurrentVisit(variables.id)) {
         actionError(t("Webhook preview failed"), error);
       }
     },
   });
-  const webhookDeliveryMutation = useMutation({
-    mutationFn: ({
+  const webhookDeliveryMutation = useMeetingMutation({
+    mutationKey: ["meeting-webhook-delivery", selectedId],
+    mutationFn: async ({
       id,
       url,
       secret,
@@ -179,24 +219,27 @@ export function useMeetingsController(selectedId: string) {
       secret: string;
       previewHash: string;
       confirmed: boolean;
-    }) =>
-      apiJson("POST", `/api/meetings/${id}/deliveries`, {
+    }) => {
+      await noteAutosave.flush();
+      requireMeetingSession(session);
+      return apiJson("POST", `/api/meetings/${id}/deliveries`, {
         url,
         secret,
         previewHash,
         confirmed,
-      }),
+      });
+    },
     onSuccess: (_payload, variables) => {
-      if (variables.id === selectedId) {
+      if (isCurrentVisit(variables.id)) {
         setWebhookSecret("");
         setWebhookConfirmed(false);
         setWebhookPreview(null);
+        toast({ title: t("Webhook delivered") });
       }
       void queryClient.invalidateQueries({ queryKey: ["/api/meetings", variables.id, "deliveries"] });
-      toast({ title: t("Webhook delivered") });
     },
     onError: (error, variables) => {
-      if (variables.id === selectedId) {
+      if (isCurrentVisit(variables.id)) {
         actionError(t("Webhook delivery failed"), error);
       }
     },
@@ -354,7 +397,7 @@ export function useMeetingsController(selectedId: string) {
 
   const controlMutation = useMeetingControl();
 
-  const deleteMeetingMutation = useMutation({
+  const deleteMeetingMutation = useMeetingMutation({
     mutationFn: async (id: string) => {
       await apiRequest("DELETE", `/api/meetings/${id}`);
       return id;
@@ -363,6 +406,7 @@ export function useMeetingsController(selectedId: string) {
       const restoreSelectedMeeting = selectedId === id;
       if (restoreSelectedMeeting) {
         await queryClient.cancelQueries({ queryKey: ["/api/meetings", id] });
+        requireMeetingSession(session);
         setLocation("/meetings");
         await waitForRouteCommit();
       }
@@ -370,6 +414,7 @@ export function useMeetingsController(selectedId: string) {
     },
     onSuccess: (id) => {
       setMeetingPendingDelete(null);
+      discardMeetingNotes(queryClient, id);
       queryClient.removeQueries({ queryKey: ["/api/meetings", id] });
       void refreshMeetingCollections(queryClient);
       void refreshMeetingCapabilities(queryClient);
@@ -384,12 +429,18 @@ export function useMeetingsController(selectedId: string) {
     },
   });
 
-  const exportMutation = useMutation({
-    mutationFn: async ({ path, fallbackName }: { path: string; fallbackName: string }) =>
-      saveMeetingExport(path, fallbackName),
+  const exportMutation = useMeetingMutation({
+    mutationKey: ["meeting-export", selectedId],
+    mutationFn: async ({ path, fallbackName }: { path: string; fallbackName: string }) => {
+      // Documents and email attachments are built from the persisted notes.
+      // The audio file and plain email body do not include workspace notes.
+      if (!path.endsWith("/export/audio") && !path.endsWith("/export-email")) await noteAutosave.flush();
+      requireMeetingSession(session);
+      return saveMeetingExport(path, fallbackName);
+    },
     onSuccess: (result) => {
-      if (result.status === "cancelled") return;
-      setLastExport(result);
+      if (result.status === "cancelled" || !isCurrentVisit(selectedId)) return;
+      setLastExport({ ...result, meetingId: selectedId });
       setEmailDialogOpen(false);
       if (!result.desktop) {
         toast({
@@ -398,12 +449,14 @@ export function useMeetingsController(selectedId: string) {
         });
       }
     },
-    onError: (error) => actionError(t("Export failed"), error),
+    onError: (error) => {
+      if (isCurrentVisit(selectedId)) actionError(t("Export failed"), error);
+    },
   });
 
   const runSavedExportAction = useCallback(
     async (action: "open" | "reveal") => {
-      if (!lastExport?.desktop) return;
+      if (!lastExport?.desktop || session !== getBackendSession()) return;
       try {
         if (action === "open") await openMeetingExport(lastExport.token);
         else await revealMeetingExport(lastExport.token);
@@ -415,39 +468,23 @@ export function useMeetingsController(selectedId: string) {
         });
       }
     },
-    [lastExport, t],
+    [lastExport, session, t],
   );
 
   const composeEmailBody = useCallback(async () => {
     const preview = emailPreviewQuery.data;
-    if (!preview) return;
+    if (!preview || session !== getBackendSession()) return;
     const recipients = preview.recipients.map((item) => item.address).join(",");
     const url = `mailto:${recipients}?subject=${encodeURIComponent(preview.subject)}&body=${encodeURIComponent(preview.body)}`;
     try {
       const { openUrl } = await import("@tauri-apps/plugin-opener");
-      await openUrl(url);
+      if (session === getBackendSession()) await openUrl(url);
     } catch {
-      window.location.href = url;
+      if (session === getBackendSession()) window.location.href = url;
     }
-  }, [emailPreviewQuery.data]);
+  }, [emailPreviewQuery.data, session]);
 
-  const workspaceNoteBody = detail?.notes.find((item) => item.id === "workspace")?.body ?? "";
-  const noteAutosave = useMeetingNotesAutosave({
-    initialBody: workspaceNoteBody,
-    meetingId: selectedId,
-    saveNote: saveWorkspaceMeetingNote,
-    onSaved: (savedNote, meetingId) => {
-      applyMeetingNoteEvent(queryClient, meetingId, savedNote);
-    },
-    onError: (error) => {
-      toast({
-        variant: "destructive",
-        title: t("Note was not saved"),
-        description: t(error.message),
-      });
-    },
-  });
-  const bookmarkMutation = useMutation({
+  const bookmarkMutation = useMeetingMutation({
     mutationFn: ({ meetingId, atMs }: { meetingId: string; atMs: number }) =>
       apiJson<MeetingNote>("POST", `/api/meetings/${meetingId}/notes`, { body: t("Bookmark"), atMs }),
     onSuccess: (savedNote) => {
@@ -456,8 +493,8 @@ export function useMeetingsController(selectedId: string) {
     },
     onError: (error) => actionError(t("Bookmark could not be saved"), error),
   });
-  const actionItemMutation = useMutation({
-    scope: { id: "meeting-action-item-updates" },
+  const actionItemMutation = useMeetingMutation({
+    scope: { id: "meeting-action-item-updates-" + session.revision },
     mutationFn: ({ id, itemId, changes }: { id: string; itemId: string; changes: Record<string, unknown> }) =>
       apiJson<MeetingActionItem>("PATCH", `/api/meetings/${id}/action-items/${itemId}`, changes),
     onSuccess: (item, variables) => {
@@ -465,7 +502,7 @@ export function useMeetingsController(selectedId: string) {
     },
     onError: (error) => actionError(t("Action item was not saved"), error),
   });
-  const analysisMutation = useMutation({
+  const analysisMutation = useMeetingMutation({
     mutationFn: (id: string) => apiJson<MeetingSummary>("POST", `/api/meetings/${id}/analyze`),
     onSuccess: (meeting) => {
       applyMeetingSummaryEvent(queryClient, meeting);
@@ -476,9 +513,20 @@ export function useMeetingsController(selectedId: string) {
     },
     onError: (error) => actionError(t("Analysis could not start"), error),
   });
-  const segmentEditMutation = useMutation({
-    mutationKey: ["meeting-transcript-edit", selectedId],
-    mutationFn: ({ segment, action, text }: { segment: MeetingSegment; action: "edit" | "undo"; text?: string }) => {
+  const correctionEditor = useMeetingCorrection(detail?.id, detail?.transcriptEditVersion);
+  const segmentEditMutation = useMeetingMutation({
+    mutationKey: ["meeting-transcript-edit", session.revision, selectedId],
+    mutationFn: ({
+      segment,
+      action,
+      expectedEditVersion,
+      text,
+    }: {
+      segment: MeetingSegment;
+      action: "edit" | "undo";
+      expectedEditVersion: number;
+      text?: string;
+    }) => {
       const path =
         action === "undo"
           ? `/api/meetings/${segment.meetingId}/segments/${segment.id}/undo`
@@ -489,7 +537,7 @@ export function useMeetingsController(selectedId: string) {
         transcriptEditVersion: number;
         outputsStale: boolean;
       }>(action === "undo" ? "POST" : "PATCH", path, {
-        expectedEditVersion: detail?.transcriptEditVersion ?? 0,
+        expectedEditVersion,
         ...(action === "edit" ? { text: text ?? "" } : {}),
       });
     },
@@ -502,29 +550,66 @@ export function useMeetingsController(selectedId: string) {
           : t("Search, playback links, and new exports now use the correction."),
       });
     },
-    onError: (error) =>
-      toast({
-        variant: "destructive",
-        title: t("Transcript correction was not saved"),
-        description: t(error.message),
-      }),
-  });
-  const mutateSegment = segmentEditMutation.mutate;
-  const changeSegment = useCallback(
-    (segment: DisplayMeetingSegment, action: "edit" | "undo", text?: string, onSaved?: () => void) => {
-      // The version counter belongs to the whole transcript, not the individual row.
-      if (queryClient.isMutating({ mutationKey: ["meeting-transcript-edit", segment.meetingId] })) return;
-      mutateSegment({ segment, action, text }, { onSuccess: onSaved });
+    onError: async (error, { segment }) => {
+      actionError(t("Transcript correction was not saved"), error);
+      // apiRequest keeps the HTTP error as the cause of the user-facing one.
+      if ([error, error.cause].some((reason) => reason instanceof ApiRequestError && reason.httpStatus === 409)) {
+        await refreshMeetingDetail(queryClient, segment.meetingId);
+      }
     },
-    [mutateSegment, queryClient],
+  });
+  // The mutation observer follows the selected meeting. A request can still
+  // be in flight when the user returns to its editor.
+  const pendingEdits = useMutationState({
+    filters: { mutationKey: ["meeting-transcript-edit", session.revision], status: "pending" },
+    select: ({ state }) => (state.variables as typeof segmentEditMutation.variables)?.segment,
+  });
+  const savingSegmentId = pendingEdits.find((segment) => segment?.meetingId === selectedId)?.id ?? "";
+  const mutateSegment = segmentEditMutation.mutateAsync;
+  const changeSegment = useCallback(
+    (
+      segment: DisplayMeetingSegment,
+      action: "edit" | "undo",
+      baseVersion?: number,
+      text?: string,
+      onSaved?: () => void,
+    ) => {
+      if (queryClient.isMutating({ mutationKey: ["meeting-transcript-edit", session.revision, segment.meetingId] }))
+        return;
+      const snapshot = queryClient.getQueryState<MeetingDetail>(["/api/meetings", segment.meetingId]);
+      const current = snapshot?.data;
+      if (
+        !current ||
+        snapshot.isInvalidated ||
+        !canCorrectTranscript(current.state) ||
+        segment.revision !== "canonical"
+      ) {
+        return;
+      }
+      const expectedEditVersion = current.transcriptEditVersion ?? 0;
+      // Other rows advance the same counter. Only adopt that version after
+      // checking the target against a complete snapshot, before dispatch.
+      if (action === "undo" || expectedEditVersion !== baseVersion) {
+        const latest = current.segments.find((row) => row.id === segment.id);
+        if (!latest || !sameCorrectionTarget(segment, latest)) return;
+      }
+      // Changing meetings detaches per-call mutation callbacks. The original
+      // promise still settles for its own draft. onError handles failures above.
+      void mutateSegment({ segment, action, text, expectedEditVersion }).then(onSaved, () => undefined);
+    },
+    [mutateSegment, queryClient, session.revision],
   );
   const saveSegment = useCallback(
-    (segment: DisplayMeetingSegment, text: string, onSaved: () => void) =>
-      changeSegment(segment, "edit", text, onSaved),
+    ({ segment, expectedEditVersion, draft }: MeetingCorrection, text: string, onSaved: () => void) => {
+      const submitted = draft.get();
+      changeSegment(segment, "edit", expectedEditVersion, text, () => {
+        if (draft.get() === submitted) onSaved();
+      });
+    },
     [changeSegment],
   );
   const undoSegment = useCallback((segment: DisplayMeetingSegment) => changeSegment(segment, "undo"), [changeSegment]);
-  const recoveryMutation = useMutation({
+  const recoveryMutation = useMeetingMutation({
     mutationFn: ({ id, action, finalProvider }: { id: string; action: "retry" | "discard"; finalProvider?: string }) =>
       apiJson<MeetingSummary>(
         "POST",
@@ -534,11 +619,14 @@ export function useMeetingsController(selectedId: string) {
     onSuccess: (meeting, variables) => {
       applyMeetingSummaryEvent(queryClient, meeting);
       invalidateMeetingImports();
-      if (variables.action === "discard") setLocation("/meetings");
+      if (variables.action === "discard") {
+        discardMeetingNotes(queryClient, variables.id);
+        setLocation("/meetings");
+      }
     },
     onError: (error) => actionError(t("Meeting could not be recovered"), error),
   });
-  const reprocessMutation = useMutation({
+  const reprocessMutation = useMeetingMutation({
     mutationFn: ({ id, mode }: { id: string; mode: MeetingReprocessMode }) =>
       apiJson<{
         apiVersion: string;
@@ -572,8 +660,8 @@ export function useMeetingsController(selectedId: string) {
         description: t(error.message),
       }),
   });
-  const splitSpeakerKey = ["/api/meetings", selectedId, "split-profile"];
-  const splitSpeakerMutation = useMutation({
+  const splitSpeakerKey = ["/api/meetings", selectedId, "split-profile", session.revision];
+  const splitSpeakerMutation = useMeetingMutation({
     mutationKey: splitSpeakerKey,
     mutationFn: ({ id, speakerId }: { id: string; speakerId: string }) =>
       apiJson<{
@@ -590,16 +678,17 @@ export function useMeetingsController(selectedId: string) {
     },
     onError: () => toast({ variant: "destructive", title: t("Speaker could not be separated") }),
   });
-  const chatMutation = useMutation({
+  const chatMutation = useMeetingMutation({
+    mutationKey: ["meeting-chat", selectedId],
     mutationFn: ({ id, question }: { id: string; question: string }) =>
       apiJson<{ message: { content: string; citations: string[] } }>("POST", `/api/meetings/${id}/chat`, { question }),
     onSuccess: (payload, variables) => {
-      if (variables.id !== selectedId) return;
+      if (!isCurrentVisit(variables.id)) return;
       setChatAnswer(payload.message);
-      chatQuestionStore.set("");
+      if (chatQuestionStore.get() === variables.question) chatQuestionStore.set("");
     },
     onError: (error, variables) => {
-      if (variables.id === selectedId) {
+      if (isCurrentVisit(variables.id)) {
         actionError(t("Meeting chat failed"), error);
       }
     },
@@ -971,7 +1060,8 @@ export function useMeetingsController(selectedId: string) {
     bookmarkMutation,
     actionItemMutation,
     analysisMutation,
-    segmentEditMutation,
+    correctionEditor,
+    savingSegmentId,
     saveSegment,
     undoSegment,
     recoveryMutation,
@@ -1022,7 +1112,7 @@ export function useMeetingsController(selectedId: string) {
     outputsStale,
     generateAnalysis,
     hasPlayableAudio,
-    playNote: hasPlayableAudio && detail?.segments.length ? playFrom : undefined,
+    playNote: hasPlayableAudio ? playFrom : undefined,
     activePlaybackSegmentId,
     playbackMixEndMs,
     savedTimelineMarkers,

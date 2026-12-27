@@ -5226,3 +5226,137 @@ two-hour/1-GiB hard ceiling; product routing initially limits local fallback to
 60 minutes pending a real multilingual 60-minute soak. Long jobs run as durable
 background work, and the parent must drain stdout/stderr concurrently to avoid
 pipe backpressure deadlocks on large turn lists.
+
+## MP3 duration and split planning (2026-12-26 UTC)
+
+These are median local wall times on Windows with synthetic recordings and
+FFmpeg Profile B. Host load varied. The comparisons exclude persistence, HTTP
+and provider processing. Each comparison has its own baseline.
+
+On a 4,208.40-second variable-bitrate MP3, the old estimate stopped at
+2,044.08 seconds. The corrected planner covered all 175,350 packets with a
+maximum boundary offset of 23 ms. With the full duration in both variants,
+using local frame sizes instead of the average bitrate eliminated seven trial
+copies. Across three interleaved pairs, planning fell from 2,808 to 803 ms
+and planning plus copying fell from 4,090 to 2,164 ms. Both produced five parts.
+
+Without prepared audio, the full checks took longer in all five cases.
+The control used the splitter from `b4107066`. Each row covers five alternating
+pairs including planning, reopening and all local copies. Unrecognized
+trailing bytes require counting decoded samples twice.
+
+| Direct splitter input | Archived | Full checks |
+| --- | ---: | ---: |
+| 1 min, constant bitrate | 237 ms | 269 ms |
+| 30 min, constant bitrate | 229 ms | 250 ms |
+| 90 min, constant bitrate | 216 ms | 266 ms |
+| 3 h, constant bitrate | 4,727 ms | 4,808 ms |
+| 30 min, unrecognized trailing bytes | 350 ms | 2,709 ms |
+
+For prepared originals, both variants used the corrected duration. Six
+alternating pairs per row included both source duration checks, preparation,
+manifest planning, serialization and reopening the file for upload.
+Checking SHA-256 allowed reuse of the complete probe within one request.
+All 24 pairs preserved the request options, manifest and upload bounds.
+
+| Prepared MP3 | Repeated probes | Verified reuse | Media process launches |
+| --- | ---: | ---: | ---: |
+| 1 min, OpenRouter | 835 ms | 329 ms | 3 to 1 |
+| 30 min, OpenRouter | 491 ms | 265 ms | 3 to 1 |
+| 90 min, Azure | 542 ms | 312 ms | 3 to 1 |
+| 30 min, unrecognized trailing bytes | 6,780 ms | 3,523 ms | 8 to 4 |
+
+Reuse was faster in 22 of 24 pairs. Both slower runs involved trailing bytes,
+which still required three full decodes. Verifying an original took four
+hash passes. On warm local storage one pass took
+9.49 ms at 30 minutes and 27.77 ms at 90 minutes. To limit extra reads,
+reuse applies up to 18,746,928 bytes on OpenRouter and 64 MiB on Azure.
+The [provider upload limits](contracts/providers-and-media.md#provider-requests-and-media-processing)
+remain unchanged.
+
+## 2026-12-27 Windows startup, dictation and recovery measurements
+
+These are paired local observations against `b4107066`. Each row uses its
+own fixture. Times are medians, in milliseconds. There was no remote provider
+traffic, microphone capture, installed application startup or model inference
+in these benchmarks.
+
+### Overlapping the end of dictation with database writes
+
+The Windows Pipecat fixture delivered 31 PCM blocks per stop, including three
+late blocks. All 576 stops across 288 pairs retained the exact bytes in order.
+The synthetic provider took 120 ms after receiving the end of the stream in
+the cases below. Each row has 32 alternating pairs. A second fixture used a
+local WebSocket peer and the Gemini adapter, intercepting the insertion call
+before touching the clipboard.
+
+| End point | SQLite writer held | Baseline | Revised |
+| --- | ---: | ---: | ---: |
+| Audio released and result ready | 0 ms | 135.41 | 135.68 |
+| Audio released and result ready | 100 ms | 260.88 | 136.00 |
+| Audio released and result ready | 250 ms | 447.20 | 323.06 |
+| Insertion requested | 0 ms | 129.29 | 129.60 |
+| Insertion requested | 100 ms | 255.93 | 131.09 |
+| Result saved | 100 ms | 368.13 | 243.72 |
+
+Sending the end of the stream no longer waits for the audio admission release
+to commit. A later recording still awaits ownership. The idle-writer cases
+show no meaningful speedup. Input delivery was checked separately in a
+disposable Chrome profile.
+
+### Recovery while a writer is busy
+
+Two runs of 11 pairs held a WAL writer for 250 ms with one runnable job and
+the default 25 slots. The baseline medians were 141 and 314 queue scans,
+or 702 and 1,566 SELECTs. Both revised runs needed one scan and five SELECTs.
+The early scan count depends on machine load. In the two-slot control with a
+second ready job the revised scheduler dispatched both jobs. The idle control
+remained at one scan and five reads. This measures repeated work during the
+lock, not the time needed to release that lock.
+
+### Local polishing preparation
+
+Nine alternating pairs after warmup used a synthetic runtime and model with
+process creation intercepted. In the Vulkan fallback scenario preparation
+took 659.15 ms before and 356.99 ms after the change. The three launch checks
+were preserved. CPU preparation took 475.67 ms and 278.12 ms respectively.
+The fallback shares one private runtime copy. Both paths verify model bytes
+once before launch. The experiment measures preparation cost only.
+
+### Browser startup
+
+The two pinned Node 26.12.1 production builds alternated in Chrome 159 on
+Windows. Each German session started with a fresh browser cache, a 1,240 by
+820 viewport, a local synthetic backend and 120 history entries. After warmup
+each condition used 15 pairs. The timer sampled element appearance plus two
+animation frames. It approximates presentation, with no GPU paint trace.
+Desktop startup, service initialization and hardware discovery are outside
+the measurement. The second condition delays only the frontend-ready response.
+
+| First visible element | Added delay | Baseline | Revised | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Live Mic | 0 ms | 176.8 | 164.7 | 11 of 15 |
+| History rows | 0 ms | 249.7 | 244.7 | 10 of 15 |
+| Live Mic | 400 ms | 589.6 | 150.8 | 15 of 15 |
+| History rows | 400 ms | 676.4 | 232.1 | 15 of 15 |
+
+Across all 30 starts the settings GET and frontend-ready POST each fell from
+two requests to one. The health check remained at one. Authenticated health
+permits rendering while the diagnostic acknowledgment is in flight.
+Both builds were measured with another headless browser suite active during
+the final run. A separate earlier run with the previous UI revision measured
+178.2 to 160.1 ms without the delay and 572.0 to 153.8 ms with it. Treat the
+small difference in the normal case as machine-sensitive.
+
+The following byte counts walk the actual imports and include German
+translations. They exclude CSS, compression and speculative idle loads.
+The common startup graph is smaller at the cost of extra JavaScript on
+direct entry to the two routes that need the full language catalog.
+
+| Entry | Baseline JS bytes | Revised JS bytes |
+| --- | ---: | ---: |
+| Live Mic | 936,742 | 852,050 |
+| File | 1,024,351 | 937,099 |
+| YouTube | 1,049,769 | 961,743 |
+| Meetings | 1,189,971 | 1,210,225 |
+| Settings | 1,201,928 | 1,223,161 |

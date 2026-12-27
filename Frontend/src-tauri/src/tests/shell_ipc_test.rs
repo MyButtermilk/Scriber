@@ -935,6 +935,20 @@ fn parse_audio_capture_start_options_rejects_and_redacts_unknown_preparation_fie
         .contains("must-not-cross-the-sidecar-boundary"));
 }
 
+// Test the IPC contract independently of an installed worker, real input
+// hardware and the process-wide shutdown epoch exercised by parallel tests.
+fn start_reply(error: Option<&str>, payload: serde_json::Value) -> super::AudioSidecarCallResult {
+    super::AudioSidecarCallResult {
+        success: error.is_none(),
+        error_code: error.map(String::from),
+        fallback_reason: None,
+        payload,
+        executable_available: error.is_none(),
+        executable_path_hash: None,
+        pid: None,
+    }
+}
+
 #[test]
 fn shell_ipc_audio_capture_start_returns_explicit_unavailable() {
     let request = json!({
@@ -953,7 +967,12 @@ fn shell_ipc_audio_capture_start_returns_explicit_unavailable() {
     })
     .to_string();
 
-    let response = handle_shell_ipc_request(&request, "secret");
+    let response =
+        super::handle_shell_ipc_request_unchecked(&request, "secret", |command, args| {
+            assert_eq!(command, "captureStart");
+            assert_eq!(args["prewarmId"], "prewarm-adopt-1");
+            start_reply(Some("audioCaptureUnavailable"), json!({}))
+        });
     let value: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
 
     assert_eq!(value["requestId"], "r-audio-start");
@@ -987,44 +1006,43 @@ fn shell_ipc_audio_prewarm_start_returns_explicit_status() {
     })
     .to_string();
 
-    let response = handle_shell_ipc_request(&request, "secret");
-    let value: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
-
-    assert_eq!(value["requestId"], "r-audio-prewarm-start");
-    let success = value["success"].as_bool().unwrap_or(false);
-    if success {
-        assert!(
-            value
-                .get("errorCode")
-                .is_none_or(|code| code.as_str().unwrap_or_default().is_empty()),
-            "successful prewarm start should not return an error code: {}",
-            value["errorCode"]
+    for error in [
+        None,
+        Some("audioPrewarmUnavailable"),
+        Some("unknownCommand"),
+        Some("audioLifecycleStartInvalidated"),
+    ] {
+        let response =
+            super::handle_shell_ipc_request_unchecked(&request, "secret", |command, args| {
+                assert_eq!(command, "prewarmStart");
+                assert_eq!(args["prebufferMs"], 400);
+                if error.is_none() {
+                    start_reply(
+                        None,
+                        json!({"prewarmAvailable": true, "prewarmId": "warm-1"}),
+                    )
+                } else {
+                    start_reply(error, json!({}))
+                }
+            });
+        let value: serde_json::Value = serde_json::from_str(response.trim()).unwrap();
+        assert_eq!(value["requestId"], "r-audio-prewarm-start");
+        assert_eq!(value["success"], error.is_none());
+        assert_eq!(
+            value["errorCode"].as_str().unwrap_or_default(),
+            error.unwrap_or_default()
         );
-        assert_eq!(value["payload"]["prewarmAvailable"], true);
-        assert!(
-            value["payload"]["prewarmId"]
-                .as_str()
-                .is_some_and(|prewarm_id| !prewarm_id.is_empty()),
-            "successful prewarm start must return a prewarm id: {}",
-            value["payload"]
-        );
-        crate::audio_sidecar_client::shutdown_all_audio_sidecars("test");
-    } else {
-        assert!(
-            matches!(
-                value["errorCode"].as_str(),
-                Some("audioPrewarmUnavailable" | "unknownCommand")
-            ),
-            "unexpected prewarm start error: {}",
-            value["errorCode"]
+        if error.is_none() {
+            assert_eq!(value["payload"]["prewarmAvailable"], true);
+            assert_eq!(value["payload"]["prewarmId"], "warm-1");
+        }
+        assert_eq!(value["payload"]["engine"], "rust-wasapi");
+        assert_eq!(value["payload"]["requestedFormat"]["prebufferMs"], 400);
+        assert_eq!(
+            value["payload"]["frameProtocol"]["sampleFormat"],
+            "pcm_i16_le"
         );
     }
-    assert_eq!(value["payload"]["engine"], "rust-wasapi");
-    assert_eq!(value["payload"]["requestedFormat"]["prebufferMs"], 400);
-    assert_eq!(
-        value["payload"]["frameProtocol"]["sampleFormat"],
-        "pcm_i16_le"
-    );
 }
 
 #[test]

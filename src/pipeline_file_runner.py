@@ -951,6 +951,7 @@ class _ScriberPipelineFileRunnerMixin:
                     filename=path.name,
                     content_type=content_type,
                     language=self._execution_language(),
+                    language_is_frozen=True,
                     custom_vocab=self._execution_custom_vocab(),
                     diarize=self.direct_file_speaker_diarization,
                     on_progress=self.on_progress,

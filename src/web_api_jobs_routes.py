@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
+import os
 import re
+import sqlite3
 import sys
-from collections.abc import Awaitable, Callable
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +28,14 @@ from src.core.provider_audio_formats import (
     speechmatics_realtime_endpoint_is_custom,
 )
 from src.core.provider_errors import ProviderTransportError, provider_user_error
-from src.data.job_store import PROVIDER_REQUEST_MAY_BE_COMMITTED, PROVIDER_REQUEST_RESULT_DURABLE, JobStatus, JobType
+from src.data.job_store import (
+    PROVIDER_REQUEST_MAY_BE_COMMITTED,
+    PROVIDER_REQUEST_RESULT_DURABLE,
+    JobClaimLost,
+    JobRecord,
+    JobStatus,
+    JobType,
+)
 from src.data.transcript_artifact_store import AttemptState, CanonicalArtifact, RecoveryBundle
 from src.data.transcription_part_store import DurableTranscriptionCheckpoint
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
@@ -39,6 +52,68 @@ from src.web_api_models import (
 
 def _wa() -> Any:
     return sys.modules["src.web_api"]
+
+
+class _UnverifiedClaim(TranscriptPersistenceError):
+    """A claim read or write failed before this runner could prove ownership."""
+
+
+# One empty sidecar per history, including when the queue lives in a separate
+# database. Never unlink the file: another process may already have it open.
+# POSIX record locks belong to the process, and closing ANY descriptor for the
+# same file drops them all. Share one descriptor until the last local release.
+_admission_files: dict[Path, tuple[int, set[int]]] = {}
+_admission_mutex = threading.Lock()
+
+
+def _lock_admission_byte(fd: int, slot: int, *, acquire: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, slot, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK if acquire else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB if acquire else fcntl.LOCK_UN, 1, slot)
+
+
+def _reserve_admission(history: Path, transcript_id: str) -> Callable[[], None] | None:
+    """Try one kernel-owned lock. A crash releases it without an age limit."""
+    history = history.resolve()
+    path = history.with_name(f"{history.name}.admissions.lock")
+    # Byte-range locks work beyond EOF. A hash collision only denies the
+    # reservation, never ownership of someone else's parent or upload.
+    digest = hashlib.sha256(transcript_id.casefold().encode()).digest()
+    slot = int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+    with _admission_mutex:
+        if path not in _admission_files:
+            _admission_files[path] = (os.open(path, os.O_CREAT | os.O_RDWR, 0o600), set())
+        fd, held = _admission_files[path]
+        if slot in held:
+            return None
+        try:
+            _lock_admission_byte(fd, slot, acquire=True)
+        except OSError as exc:
+            if not held:
+                del _admission_files[path]
+                os.close(fd)
+            if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                return None
+            raise
+        held.add(slot)
+
+    def release() -> None:
+        with _admission_mutex:
+            held.remove(slot)
+            try:
+                _lock_admission_byte(fd, slot, acquire=False)
+            finally:
+                if not held:
+                    del _admission_files[path]
+                    os.close(fd)
+
+    return release
 
 
 class _WebApiJobsRoutesMixin:
@@ -176,6 +251,39 @@ class _WebApiJobsRoutesMixin:
             oldest = next(iter(self._deleted_transcript_ids))
             self._deleted_transcript_ids.pop(oldest, None)
 
+    @asynccontextmanager
+    async def _background_admission_guard(self, transcript_id: str) -> AsyncIterator[bool]:
+        """Fence the provisional parent through enqueue or rollback against peer startup."""
+
+        def reserve() -> Callable[[], None] | None:
+            try:
+                return _reserve_admission(_wa().db._DB_PATH, transcript_id)
+            except OSError as exc:
+                _wa().logger.warning("Could not reserve background admission (error_type={})", type(exc).__name__)
+                return None
+
+        release, pending_cancel = await await_with_delayed_cancellation(asyncio.to_thread(reserve))
+        if release is None:
+            # Report contention before cancellation. Otherwise a cancelling
+            # File caller would remove the other owner's upload on its way out.
+            try:
+                yield False
+            finally:
+                if pending_cancel is not None:
+                    raise pending_cancel
+            return
+        try:
+            if pending_cancel is not None:
+                raise pending_cancel
+            yield True
+        finally:
+            # Unlock the empty file without yielding between publishing the
+            # admission and giving up the controller's resume lock.
+            try:
+                release()
+            except OSError as exc:
+                _wa().logger.warning("Could not release background admission (error_type={})", type(exc).__name__)
+
     def _enqueue_background_job(
         self,
         rec: TranscriptRecord,
@@ -241,6 +349,7 @@ class _WebApiJobsRoutesMixin:
 
         self._remember_job_id(rec.id, outcome.job_id)
         if outcome.commit_state == "unknown":
+            rec.admission_pending = True
             self._uncertain_job_commits[rec.id] = outcome.job_id
             self._uncertain_job_reconcile_attempts[rec.id] = 0
             if pending_cancel is not None:
@@ -254,34 +363,78 @@ class _WebApiJobsRoutesMixin:
             raise pending_cancel
         return outcome.job_id
 
-    def _set_job_running(self, transcript_id: str) -> bool:
+    def _set_job_running(self, transcript_id: str) -> tuple[str, int] | None:
         job_id = self._job_ids_by_transcript.get(transcript_id)
         if not job_id:
             raise TranscriptPersistenceError("Background job is missing persisted lifecycle state")
+        claim = None
+
+        def reserve(path: Path, conn: sqlite3.Connection, job: JobRecord) -> AbstractContextManager[bool]:
+            # mark_running increments attempts once in this same transaction.
+            # Reading it back after commit could instead observe the next owner.
+            nonlocal claim
+            claim = (job.id, job.attempts + 1)
+            return _wa().db.dispatch_parent_guard(path, conn, job, transcript_id=transcript_id)
+
         try:
-            updated = self._job_store.mark_running(job_id)
+            updated = self._job_store.mark_running(job_id, dispatch_guard=reserve)
         except Exception as exc:
             _wa().logger.error("Failed to mark job running {} (error_type={})", transcript_id, type(exc).__name__)
-            raise TranscriptPersistenceError("Failed to start persisted transcription job") from exc
+            raise _UnverifiedClaim("Failed to start persisted transcription job") from exc
         if updated:
-            return True
+            return claim
         try:
             persisted = self._job_store.get(job_id)
         except Exception as exc:
-            raise TranscriptPersistenceError("Failed to verify persisted transcription job ownership") from exc
+            raise _UnverifiedClaim("Failed to verify persisted transcription job ownership") from exc
         if persisted is None:
             raise TranscriptPersistenceError("Background job lifecycle record no longer exists")
         if persisted.transcript_id != transcript_id:
             raise TranscriptPersistenceError("Background job lifecycle ownership does not match its transcript")
-        if persisted.status != JobStatus.QUEUED:
-            # Another idempotent scheduler already won the QUEUED -> RUNNING
-            # compare-and-set, or the row became terminal. This worker owns no
-            # provider work and exits quietly.
-            return False
-        raise TranscriptPersistenceError("Failed to claim persisted transcription job")
+        # A competing owner, a new retry deadline or a terminal parent
+        # invalidated this scheduling decision. Never rewrite its winner.
+        return None
 
-    async def _set_job_running_async(self, transcript_id: str) -> bool:
-        return await asyncio.to_thread(self._set_job_running, transcript_id)
+    async def _set_job_running_async(self, transcript_id: str) -> tuple[str, int] | None:
+        try:
+            claimed, pending_cancel = await await_with_delayed_cancellation(
+                asyncio.to_thread(self._set_job_running, transcript_id)
+            )
+        except _UnverifiedClaim:
+            # A failed claim is not ownership. Even a fresh read of RUNNING
+            # cannot tell us whether we or another process claimed the job.
+            self._back_off_blocked_recovery(transcript_id)
+            claimed, pending_cancel = None, None
+        if not claimed:
+            # A losing controller must not serve a stale active row, nor
+            # may a later delete use that row to cancel the winning runner.
+            self._remove_from_history(transcript_id)
+            self._job_ids_by_transcript.pop(transcript_id, None)
+        elif pending_cancel is not None:
+            rec = self._get_history_record(transcript_id)
+            if rec is not None:
+                rec._job_claim = claimed
+            raise pending_cancel
+        return claimed
+
+    def _discard_job_claim(self, rec: TranscriptRecord) -> None:
+        rec._job_claim_lost = True
+        if self._get_history_record(rec.id) is rec:
+            self._remove_from_history(rec.id)
+            self._job_ids_by_transcript.pop(rec.id, None)
+
+    def _job_claim_matches(self, rec: TranscriptRecord, job: JobRecord | None) -> bool:
+        if rec._job_claim is None:
+            return True
+        if (
+            job is not None
+            and job.transcript_id == rec.id
+            and job.status == JobStatus.RUNNING
+            and rec._job_claim == (job.id, job.attempts)
+        ):
+            return True
+        self._discard_job_claim(rec)
+        return False
 
     async def _mark_job_provider_request_may_be_committed(
         self,
@@ -363,18 +516,49 @@ class _WebApiJobsRoutesMixin:
         job_id = self._job_ids_by_transcript.get(rec.id)
         return bool(job_id and await asyncio.to_thread(self._job_store.has_transcription_checkpoint, job_id))
 
+    async def _reopen_checkpoint_parent(self, rec: TranscriptRecord, job_id: str) -> bool:
+        previous_status, previous_updated_at = rec.status, rec.updated_at
+        rec.reset_transcription_attempt()
+        rec.status = "processing"
+        rec.step = "Queued (resume missing parts)"
+        rec.updated_at = _wa().datetime.now().isoformat()
+        async with self._transcript_persistence_lock(rec.id):
+            return await to_thread_cancellation_barrier(
+                self._job_store.project_checkpoint_resume,
+                job_id,
+                transcript_id=rec.id,
+                kind=rec.type,
+                previous_status=previous_status,
+                previous_updated_at=previous_updated_at,
+                save_parent=partial(
+                    _wa().db.reopen_checkpoint_parent,
+                    record=rec.to_public(include_content=True),
+                    previous_status=previous_status,
+                    previous_updated_at=previous_updated_at,
+                ),
+            )
+
     async def resume_checkpointed_transcription(self, transcript_id: str, *, check_duplicates: bool = False) -> bool:
         """Explicitly resume one failed job without replaying any unknown request."""
         from src.data.transcription_part_store import source_sha256
 
         async with self._resume_jobs_lock:
-            if transcript_id in self._running_tasks or transcript_id in self._deleted_transcript_ids:
+            if (
+                transcript_id in self._running_tasks
+                or transcript_id in self._deleted_transcript_ids
+                or transcript_id in self._deleting_transcript_ids
+            ):
                 return False
             job = await asyncio.to_thread(self._job_store.get_by_transcript_id, transcript_id)
             if job is None or job.status not in {JobStatus.FAILED, JobStatus.CANCELED}:
                 return False
             persisted = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
-            if not persisted or persisted.get("status") not in {"failed", "stopped"}:
+            if (
+                not persisted
+                or persisted.get("status") not in {"failed", "stopped"}
+                or persisted.get("step") == "Deleting"
+                or persisted.get("type") != job.job_type.value
+            ):
                 return False
             if not await asyncio.to_thread(self._job_store.checkpoint_resume_available, job.id):
                 raise ValueError("This transcription has an unresolved provider request and cannot be resumed safely")
@@ -395,6 +579,7 @@ class _WebApiJobsRoutesMixin:
                     job.id,
                     source_digest=digest,
                     expected_attempt=job.attempts,
+                    expected_parent=(rec.status, rec.updated_at),
                     duplicate_guard=_wa().db.resume_duplicate_guard if check_duplicates else None,
                 )
             )
@@ -402,17 +587,30 @@ class _WebApiJobsRoutesMixin:
                 if pending_cancel is not None:
                     raise pending_cancel
                 raise ValueError("The transcription source or job ownership changed")
-            # The durable marker lets startup reconstruct this parent projection
-            # if cancellation or process exit interrupts the following save.
-            rec.reset_transcription_attempt()
-            rec.status = "processing"
-            rec.step = "Queued (resume missing parts)"
-            rec.updated_at = _wa().datetime.now().isoformat()
-            self._add_to_history(rec)
+            # The bound marker also allows startup to finish an interrupted
+            # parent transition. A later stop must supersede this request.
             self._schedule_retry_scan(0.0)
+            try:
+                reopened, reopen_cancel = await await_with_delayed_cancellation(
+                    self._reopen_checkpoint_parent(rec, job.id)
+                )
+            except Exception as exc:
+                # The queue commit is the acceptance point. Reporting a
+                # failed POST here would invite a second submission even
+                # though the restart scan can already complete this request.
+                _wa().logger.warning("Queued checkpoint parent pending (error_type={})", type(exc).__name__)
+                reopened, reopen_cancel = True, None
+            # The dispatcher reloads the durable parent if it gets a slot.
+            # Until then a peer can claim, stop or delete this request, even
+            # if we missed the acknowledgement of a successful projection.
+            self._remove_from_history(transcript_id)
+            self._job_ids_by_transcript.pop(transcript_id, None)
+            pending_cancel = reopen_cancel or pending_cancel
             if pending_cancel is not None:
                 raise pending_cancel
-            await self._save_transcript_to_db_async(rec, require_success=True)
+            if not reopened:
+                await self._broadcast_history_updated()
+                return True
         await self.resume_pending_jobs()
         self._emit_workflow_event(
             message="Checkpointed transcription resume accepted",
@@ -423,7 +621,7 @@ class _WebApiJobsRoutesMixin:
             outcome="queued",
             meta={"attempt": job.attempts, "resume": True},
         )
-        await self._broadcast_history_updated(record=rec, reason="resumed")
+        await self._broadcast_history_updated(record=self._get_history_record(transcript_id), reason="resumed")
         return True
 
     async def _mark_job_provider_request_safe_to_retry(
@@ -478,6 +676,7 @@ class _WebApiJobsRoutesMixin:
         workload: str,
         provider: str,
         language: str,
+        language_is_frozen: bool = False,
         model: str | None = None,
         transport: str | None = None,
         provider_route: str | None = None,
@@ -533,6 +732,7 @@ class _WebApiJobsRoutesMixin:
             workload=workload,
             provider=provider,
             language=language,
+            language_is_frozen=language_is_frozen,
             model=model,
             transport=transport,
             provider_route=provider_route,
@@ -804,6 +1004,8 @@ class _WebApiJobsRoutesMixin:
         if not job_id:
             return None
         job = await asyncio.to_thread(self._job_store.get, job_id)
+        if not self._job_claim_matches(rec, job):
+            raise JobClaimLost("The paid result belongs to a newer worker")
         if (
             job is None
             or job.provider_request_attempt != job.attempts
@@ -852,14 +1054,22 @@ class _WebApiJobsRoutesMixin:
             )
             if claimed is None or claimed.attempt.id != attempt_id:
                 raise TranscriptPersistenceError("Exact provider-result recovery claim was not honored")
-            content = await self._commit_transcript_artifact_async(
-                rec,
-                attempt=attempt,
-                owner=owner,
-                transcript_text=claimed.stage_result.transcript_text,
-                units=claimed.stage_result.units,
-                evidence=claimed.stage_result.evidence,
-            )
+            try:
+                content = await self._commit_transcript_artifact_async(
+                    rec,
+                    attempt=attempt,
+                    owner=owner,
+                    transcript_text=claimed.stage_result.transcript_text,
+                    units=claimed.stage_result.units,
+                    evidence=claimed.stage_result.evidence,
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                # The durable stage survives. Release only this worker's
+                # lease so the next owner can finish it without a timeout.
+                await self._terminate_artifact_attempt_before_result_async(
+                    attempt, owner=owner, canceled=isinstance(exc, asyncio.CancelledError)
+                )
+                raise
         await self._record_job_executed_route(rec, route)
         return content
 
@@ -993,6 +1203,7 @@ class _WebApiJobsRoutesMixin:
                 workload=workload,
                 provider=provider,
                 language=str(persisted.get("language") or rec.language),
+                language_is_frozen=True,
                 model=model,
                 transport=str(persisted.get("transport") or "") or None,
                 provider_route=str(persisted.get("providerRoute") or "") or None,
@@ -1123,22 +1334,32 @@ class _WebApiJobsRoutesMixin:
 
     async def _schedule_next_retry_scan_from_store(self) -> None:
         try:
-            delay = await asyncio.to_thread(self._job_store.seconds_until_next_retry)
+            # Include tasks just registered by this scan. Completion wakes the
+            # scheduler, and uncertain commits have their own reconciliation timer.
+            delay = await asyncio.to_thread(
+                self._job_store.seconds_until_next_retry,
+                excluded_transcript_ids=(
+                    *self._running_tasks,
+                    *self._uncertain_job_commits,
+                    *self._pending_retry_cancels,
+                    *self._background_job_cancel_requests,
+                    *self._blocked_job_recovery,
+                ),
+            )
             if await asyncio.to_thread(self._job_store.list_soniox_cleanup, limit=1):
                 delay = min(delay, 60.0) if delay is not None else 60.0
         except Exception as exc:  # pragma: no cover - best effort
             _wa().logger.warning(f"Failed to query next retry delay: {exc}")
             return
-        if delay is None:
-            if self._uncertain_job_commits or self._startup_orphan_admissions:
-                # These retry sources live outside the queued-job due index.
-                # Their reconcilers have already armed the coalescing timer.
-                return
-            self._retry_scheduler.cancel()
-            return
-        self._schedule_retry_scan(delay)
+        # An empty store snapshot must not cancel a completion or
+        # reconciliation wake armed during this scan.
+        if delay is not None:
+            self._schedule_retry_scan(delay)
 
     async def _schedule_retry_if_allowed(self, rec: TranscriptRecord, error: Exception | str) -> bool:
+        if rec._job_claim_lost or isinstance(error, JobClaimLost):
+            self._discard_job_claim(rec)
+            return True
         persistence_retry = isinstance(error, TranscriptPersistenceError)
         job_id = self._job_ids_by_transcript.get(rec.id)
         if not job_id:
@@ -1148,6 +1369,8 @@ class _WebApiJobsRoutesMixin:
         except Exception as exc:
             _wa().logger.warning(f"Failed to load retry state for transcript {rec.id}: {exc}")
             return False
+        if not self._job_claim_matches(rec, job):
+            return True
         if not job:
             return False
         attempts = max(1, int(job.attempts))
@@ -1185,14 +1408,20 @@ class _WebApiJobsRoutesMixin:
                 self._job_store.queue_provider_result_recovery,
                 job_id,
                 retry_at=retry_at,
+                expected_job=job,
             )
             if not queued:
-                return False
+                # Another controller can finish or reclaim the same paid
+                # result while we calculate the retry. Its provider result
+                # id stays the same, but its job revision is different.
+                self._discard_job_claim(rec)
+                return True
             retry_label = round(delay_seconds)
             rec.status = "processing"
-            rec.step = f"Retrying local completion in {retry_label}s ({attempts}/{self._job_max_attempts})"
+            rec.step = f"Retrying local completion in {retry_label}s"
             rec.updated_at = _wa().datetime.now().isoformat()
             rec.reset_transcription_attempt()
+            rec._queued_retry = (job_id, job.attempts)
             self._publish_media_progress(rec, "retrying", eta_seconds=retry_label or None)
             rec._persistence_failed = persistence_retry
             self._schedule_retry_scan(delay_seconds)
@@ -1282,6 +1511,7 @@ class _WebApiJobsRoutesMixin:
         rec.step = f"Retrying in {retry_label}s ({attempts}/{self._job_max_attempts})"
         rec.updated_at = _wa().datetime.now().isoformat()
         rec.reset_transcription_attempt()
+        rec._queued_retry = (job_id, job.attempts)
         self._publish_media_progress(rec, "retrying", eta_seconds=retry_label or None)
         rec._persistence_failed = persistence_retry
         self._schedule_retry_scan(delay_seconds)

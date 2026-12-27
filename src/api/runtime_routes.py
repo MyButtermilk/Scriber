@@ -18,6 +18,7 @@ from aiohttp import web
 from loguru import logger
 
 from src.api.http_security import (
+    SESSION_TOKEN_HEADER,
     attachment_content_disposition,
     configured_session_token,
     is_loopback_request,
@@ -33,6 +34,7 @@ from src.core.rest_contracts import (
 from src.core.ws_contracts import frontend_performance_flush_event
 from src.runtime.debug_logs import clear_debug_logs, collect_debug_logs
 from src.runtime.support_bundle import create_support_bundle
+from src.runtime.update_admission import UpdateAdmission, update_admission_for
 
 
 class RuntimeControllerPort(Protocol):
@@ -75,6 +77,7 @@ class RuntimeRoutesService:
     """Dependencies the runtime domain needs from the surrounding app."""
 
     controller: RuntimeControllerPort
+    update_admission: UpdateAdmission
 
 
 APP_RUNTIME_SERVICE: web.AppKey[RuntimeRoutesService] = web.AppKey(
@@ -119,8 +122,76 @@ async def get_state(request: web.Request) -> web.Response:
 
 
 async def get_update_readiness(request: web.Request) -> web.Response:
-    snapshot = await _controller(request).get_update_readiness()
+    service = request.app[APP_RUNTIME_SERVICE]
+    generation = service.update_admission.idle_generation
+    snapshot = await service.controller.get_update_readiness() if generation is not None else None
+    if snapshot is None or service.update_admission.idle_generation != generation:
+        snapshot = {"idle": False, "revision": None}
     return web.json_response({"apiVersion": REST_API_VERSION, **snapshot}, headers={"Cache-Control": "no-store"})
+
+
+@web.middleware
+async def update_admission_middleware(request: web.Request, handler):
+    # Keep reads, telemetry and explicit Quit independent of the update. Count
+    # an entire mutation, including multipart reads, preparation, durable
+    # enqueue and cancellation cleanup, even after the WebView disconnects.
+    if request.method in {"GET", "HEAD", "OPTIONS"} or request.match_info.handler in (
+        shutdown_runtime,
+        reserve_update,
+        post_frontend_ready,
+        post_frontend_performance,
+    ):
+        return await handler(request)
+    async with request.app[APP_RUNTIME_SERVICE].update_admission.activity() as admitted:
+        if not admitted:
+            return web.json_response({"message": "Desktop update in progress"}, status=409)
+        return await handler(request)
+
+
+async def reserve_update(request: web.Request) -> web.Response:
+    """Commit a conditional managed shutdown. Older backends lack this route."""
+    token = configured_session_token()
+    if not is_loopback_request(request) or "Origin" in request.headers or not token:
+        return web.json_response({"message": "Managed desktop request required"}, status=403)
+    if not request.headers.get(SESSION_TOKEN_HEADER, "").strip() or not request_has_valid_session_token(request, token):
+        return web.json_response({"message": "Session token required"}, status=401)
+    stop = request.app.get(APP_SHUTDOWN_EVENT)
+    if not isinstance(stop, asyncio.Event):
+        return web.json_response({"message": "Runtime shutdown is not available"}, status=503)
+    if request.content_type != "application/json" or not 0 < (request.content_length or 0) <= 256:
+        return web.json_response({"message": "Expected update revision"}, status=400)
+    payload = await _json_object_body(request)
+    if isinstance(payload, web.Response):
+        return payload
+    revision = payload.get("revision")
+    if (
+        payload.get("apiVersion") != REST_API_VERSION
+        or not isinstance(revision, str)
+        or len(revision) != 64
+        or any(c not in "0123456789abcdef" for c in revision)
+    ):
+        return web.json_response({"message": "Invalid update revision"}, status=400)
+    service = request.app[APP_RUNTIME_SERVICE]
+    gate = service.update_admission
+    generation = gate.idle_generation
+    if generation is not None and not stop.is_set():
+        try:
+            async with asyncio.timeout(2):
+                snapshot = await service.controller.get_update_readiness()
+        except TimeoutError:
+            return web.json_response({"message": "Update readiness unavailable"}, status=503)
+        if (
+            snapshot.get("idle") is True
+            and snapshot.get("revision") == revision
+            and request.transport is not None
+            and not request.transport.is_closing()
+            and gate.commit_shutdown(generation, stop)
+        ):
+            return web.json_response(
+                {"apiVersion": REST_API_VERSION, "reserved": True, "revision": revision},
+                headers={"Cache-Control": "no-store"},
+            )
+    return web.json_response({"message": "Desktop activity changed"}, status=409)
 
 
 async def get_runtime(request: web.Request) -> web.Response:
@@ -313,12 +384,16 @@ async def get_hot_path_metrics(request: web.Request) -> web.Response:
 def register_runtime_routes(app: web.Application, *, controller: RuntimeControllerPort) -> None:
     """Register the runtime domain without web_api closure coupling."""
 
-    app[APP_RUNTIME_SERVICE] = RuntimeRoutesService(controller=controller)
+    app[APP_RUNTIME_SERVICE] = RuntimeRoutesService(
+        controller=controller, update_admission=update_admission_for(controller)
+    )
+    app.middlewares.append(update_admission_middleware)
 
     app.router.add_get("/api/health", health)
     app.router.add_get("/api/state", get_state)
     app.router.add_get("/api/runtime", get_runtime)
     app.router.add_get("/api/runtime/update-readiness", get_update_readiness)
+    app.router.add_post("/api/runtime/update-reservation", reserve_update)
     app.router.add_get("/api/runtime/frontend-ready", get_frontend_ready)
     app.router.add_post("/api/runtime/frontend-ready", post_frontend_ready)
     app.router.add_get("/api/runtime/frontend-performance", get_frontend_performance)

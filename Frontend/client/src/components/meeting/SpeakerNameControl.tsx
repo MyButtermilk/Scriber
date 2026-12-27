@@ -1,5 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingMutation } from "./useMeetingSession";
 import { Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -105,9 +107,9 @@ function MeetingNameForm({ meetingId, speakerId, ...editor }: Editor & { meeting
 function VoiceNameForm({ profileId, ...editor }: Editor & { profileId: string }) {
   const client = useQueryClient();
   const { t } = useI18n();
-  const mutationKey = ["/api/meetings/speaker-profiles", profileId];
+  const mutationKey = ["/api/meetings/speaker-profiles", profileId, getBackendSession().revision];
   const pending = useIsMutating({ mutationKey }) > 0;
-  const rename = useMutation({
+  const rename = useMeetingMutation({
     mutationKey,
     mutationFn: (displayName: string) =>
       apiJson<SavedVoiceName>("PATCH", `/api/meetings/speaker-profiles/${profileId}`, { displayName }),

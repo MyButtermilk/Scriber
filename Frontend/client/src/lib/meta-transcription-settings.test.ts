@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { settingsTranslations } from "@/i18n/translations/de/settings";
+import { workspaceGermanTranslations } from "@/i18n/translations/de/de-startup";
 import {
   META_MEETING_FINAL_STT_OPTION,
   META_TRANSCRIPTION_OPTIONS,
@@ -19,7 +19,7 @@ test("Meta offers separate realtime and async routes for one published model", (
     assert.equal(option.usdPerHour, 0.18);
     assert.equal(metaFrontendModelForService(option.service), option.value);
     assert.deepEqual(metaSettingsPatchForModel(option.value), { defaultSttService: option.service });
-    assert.ok(settingsTranslations[option.routeNote]);
+    assert.ok(workspaceGermanTranslations[option.routeNote]);
     if (option.value === "meta-realtime") {
       assert.equal("wordErrorRatePercent" in option && option.wordErrorRatePercent, 3.06);
     } else {
@@ -35,5 +35,5 @@ test("Meta Meeting option does not promise five-hour or word-level support", () 
   assert.equal(META_MEETING_FINAL_STT_OPTION.nativeDiarization, true);
   assert.equal(META_MEETING_FINAL_STT_OPTION.fiveHourSupported, false);
   assert.match(META_MEETING_FINAL_STT_OPTION.detail, /10 minutes/);
-  assert.ok(settingsTranslations[META_MEETING_FINAL_STT_OPTION.detail]);
+  assert.ok(workspaceGermanTranslations[META_MEETING_FINAL_STT_OPTION.detail]);
 });

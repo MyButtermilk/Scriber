@@ -160,6 +160,7 @@ function TextSettings({ ctrl }: PanelProps) {
               open={ctrl.isRecordingPostProcessingHotkey}
               onOpenChange={ctrl.setIsRecordingPostProcessingHotkey}
               value={ctrl.postProcessingHotkey}
+              draft={ctrl.postProcessingHotkeyDraft}
               captureRef={ctrl.postProcessingHotkeyCaptureRef}
               title={t("Post-processing hotkey")}
               description={t("Press the key combination for cleaned live dictation.")}
@@ -723,6 +724,7 @@ function RecordingSettings({ ctrl }: PanelProps) {
                 open={ctrl.isRecordingHotkey}
                 onOpenChange={ctrl.setIsRecordingHotkey}
                 value={hotkey}
+                draft={ctrl.hotkeyDraft}
                 captureRef={ctrl.hotkeyCaptureRef}
                 title={t("Record hotkey")}
                 description={t("Press the key combination you want to use as a shortcut.")}

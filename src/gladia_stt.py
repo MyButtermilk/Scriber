@@ -15,7 +15,7 @@ from src.core.provider_errors import provider_transport_error
 from src.core.provider_text import format_utterances, transcript_text
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import job_poll_delay, report_progress
-from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 _GLADIA_BASE_URL = "https://api.gladia.io/v2"
@@ -118,6 +118,7 @@ async def _delete_gladia_job(session: aiohttp.ClientSession, headers: dict[str, 
         async with session.delete(
             f"{_GLADIA_BASE_URL}/pre-recorded/{job_id}",
             headers=headers,
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=10),
         ) as response:
             if response.status not in (200, 202, 204, 404):
@@ -149,66 +150,71 @@ async def transcribe_with_gladia_pre_recorded(
 ) -> dict[str, Any]:
     """Transcribe complete audio with Gladia's pre-recorded REST API."""
     headers = _gladia_headers(api_key)
-    report_progress(on_progress, "Uploading audio...")
+    async with remote_copy(
+        session,
+        cleanup_tasks,
+        name="gladia_cleanup",
+        delete=lambda identifier: _delete_gladia_job(session, headers, identifier),
+    ) as remember:
+        report_progress(on_progress, "Uploading audio...")
 
-    form = aiohttp.FormData()
-    form.add_field(
-        "audio",
-        audio_source,
-        filename=filename,
-        content_type=content_type,
-    )
-    async with session.post(
-        f"{_GLADIA_BASE_URL}/upload",
-        data=form,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=min(timeout_secs, 300.0)),
-    ) as response:
-        raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-        if response.status >= 400:
-            raise provider_transport_error(
-                "gladia",
-                "upload",
-                status=response.status,
-                response_body=raw,
-            )
-        upload_payload = _parse_gladia_object(raw, "upload response")
+        form = aiohttp.FormData()
+        form.add_field(
+            "audio",
+            audio_source,
+            filename=filename,
+            content_type=content_type,
+        )
+        async with session.post(
+            f"{_GLADIA_BASE_URL}/upload",
+            data=form,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=min(timeout_secs, 300.0)),
+        ) as response:
+            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
+            if response.status >= 400:
+                raise provider_transport_error(
+                    "gladia",
+                    "upload",
+                    status=response.status,
+                    response_body=raw,
+                )
+            upload_payload = _parse_gladia_object(raw, "upload response")
 
-    audio_url = str(upload_payload.get("audio_url") or "").strip()
-    if not audio_url:
-        raise provider_transport_error("gladia", "upload response")
+        audio_url = str(upload_payload.get("audio_url") or "").strip()
+        if not audio_url:
+            raise provider_transport_error("gladia", "upload response")
 
-    report_progress(on_progress, "Processing transcription...")
-    submit_payload = _build_pre_recorded_payload(
-        audio_url=audio_url,
-        language=language,
-        custom_vocab=custom_vocab,
-        diarize=diarize,
-    )
-    async with session.post(
-        f"{_GLADIA_BASE_URL}/pre-recorded",
-        json=submit_payload,
-        headers=headers,
-        timeout=aiohttp.ClientTimeout(total=60),
-    ) as response:
-        raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-        if response.status >= 400:
-            raise provider_transport_error(
-                "gladia",
-                "transcription start",
-                status=response.status,
-                response_body=raw,
-            )
-        start_payload = _parse_gladia_object(raw, "transcription start response")
+        report_progress(on_progress, "Processing transcription...")
+        submit_payload = _build_pre_recorded_payload(
+            audio_url=audio_url,
+            language=language,
+            custom_vocab=custom_vocab,
+            diarize=diarize,
+        )
+        async with session.post(
+            f"{_GLADIA_BASE_URL}/pre-recorded",
+            json=submit_payload,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as response:
+            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
+            if response.status >= 400:
+                raise provider_transport_error(
+                    "gladia",
+                    "transcription start",
+                    status=response.status,
+                    response_body=raw,
+                )
+            start_payload = _parse_gladia_object(raw, "transcription start response")
+            job_id = remember(start_payload.get("id"))
 
-    job_id = str(start_payload.get("id") or "").strip()
-    if not job_id:
-        raise provider_transport_error("gladia", "transcription start response")
+        if not job_id:
+            raise provider_transport_error("gladia", "transcription start response")
 
-    done_statuses = {"done", "completed", "success", "succeeded"}
-    pending_statuses = {"queued", "processing", "running", "pending", "pre-recorded"}
-    started_at = asyncio.get_running_loop().time()
-    try:
+        done_statuses = {"done", "completed", "success", "succeeded"}
+        pending_statuses = {"queued", "processing", "running", "pending", "pre-recorded"}
+        started_at = asyncio.get_running_loop().time()
         while True:
             if asyncio.get_running_loop().time() - started_at > timeout_secs:
                 raise TimeoutError("Gladia transcription timed out")
@@ -247,7 +253,3 @@ async def transcribe_with_gladia_pre_recorded(
                 )
 
             await asyncio.sleep(job_poll_delay(asyncio.get_running_loop().time() - started_at, poll_interval_secs))
-    finally:
-        await delete_remote_copies(
-            lambda: _delete_gladia_job(session, headers, job_id), cleanup_tasks, name="gladia_cleanup"
-        )

@@ -96,10 +96,21 @@
   `Frontend/src-tauri/icons/windows-app-icon.svg`; both are emitted by the
   Windows icon generator so the boot shell, app header, taskbar, and tray share
   one vector-backed identity.
-- Closing the main window destroys its WebView2 renderer while the native
-  tray and shell stay alive. Tray and single-instance show actions recreate
-  the main window on demand. Explicit tray Quit and app exit still use the
-  bounded graceful backend/audio cleanup path.
+- Closing the main window normally destroys its WebView2 renderer. The native
+  tray and shell stay alive and recreate it on demand. During a File import,
+  hide the window so it retains queued files, local preparation and active
+  uploads. If still hidden when the queue drains, request close again. Recheck
+  for a reopen or another batch before destroying the renderer. Explicit Quit
+  and app exit still use the bounded graceful backend and audio cleanup path.
+- Only the main WebView may call `file_import_document` and
+  `set_file_import_active`. Require the current document and increasing
+  revisions. Wait for native admission before sending any files. A rejection
+  or three-second timeout blocks the batch. Release after all transfers
+  settle, including failures and cancellations. Browser imports skip this IPC.
+  Reload or destruction retires the document and marks interrupted work
+  unconfirmed. On the next main window, `initialize_desktop_window_frame`
+  returns any outstanding notice once. Carry only the `failed`, `unconfirmed`
+  and `duplicate` flags. Never persist file handles or replay the import.
 - The installed Windows app draws its tray panel in `win32_tray_panel.rs`
   and `win32_tray_panel_render.rs`. Its 344 logical pixel card and the Win32
   layered recording overlay work while the main WebView is closed. Fit the
@@ -146,6 +157,11 @@
   status delivery already reaches the tray and must not be duplicated.
   A failed or stalled opened-listener registration must still perform the
   initial shortcut/history read. Dispose timers and late listeners on unmount.
+- Validate the entire submitted shortcut set before changing Settings or
+  releasing a working registration. Keep Windows modifier aliases equivalent
+  across capture, save, readback and native registration. A numeric keypad
+  navigation event follows its logical key. Reject unsupported and ambiguous
+  keys, including `NumpadEqual` while the Windows plugin maps it to E.
 - Rust registers both live-mic shortcuts and the Meeting shortcut after the
   token-protected backend identity is ready. Fresh installs default to
   `Ctrl+Shift+D` for Live Mic, `Ctrl+Shift+F` for post-processing, and
@@ -163,6 +179,27 @@
   backend detection event is dispatched. Queue navigation by monotonic id until
   the WebView listener acknowledges it so an early startup hotkey cannot lose
   the route change.
+- Only the visible main window can obtain a `hotkey_capture_renderer` ID.
+  Send it as `owner.renderer` with an increasing `owner.capture` for each
+  dialog calling `set_global_hotkey_capture_active`.
+  Hide, reload and destruction retire that renderer ID. On hide, send
+  `scriber-hotkey-capture-cancelled` with the retired ID. Release shortcuts
+  off the UI thread. A late release or cancellation must leave a newer
+  dialog alone. Keep each draft separate from the confirmed shortcut.
+  Use the keyboard layout for letters and physical codes for the number
+  row and keypad. Block unsupported keys before saving.
+- For a lost single-shortcut PUT reply, serialize one uncached
+  `GET /api/settings` with the writes and bound it to ten seconds. Require
+  the requested binding to match the display value and any raw value in
+  the same backend session. Preserve unrelated drafts. An explicit rejection
+  or mismatch keeps the prior binding. Never repeat the PUT. Refresh native
+  shortcuts after confirmation even if the original dialog has closed.
+- The shell's loopback JSON client pools only bodyless GETs. A pooled GET
+  may retry once on a fresh socket if the old connection goes stale before
+  any response bytes arrive. Send each POST once on a fresh connection.
+  Losing the response to `/api/live-mic/toggle` or
+  `/api/live-mic/toggle-post-processing` can mean a stop already succeeded.
+  Replaying it could start another recording.
 - Python push-to-talk polling is replaceable lifecycle plumbing, not the owner
   of provider finalization. On key release it must schedule the controller's
   tracked background stop and shield that task from poller cancellation so
@@ -179,14 +216,44 @@
   checks on demand using the same Tauri plugin. Keep the native install
   action outside generic WebView tray IPC. The main and fallback tray WebViews
   share `desktop-updates.ts`. All three entry points use a single owner in
-  `TrayState`. Only the owner can release it. Destroying a WebView releases
-  that window's admission and leaves native progress intact. Both checked-in
-  and generated updater configs use quiet installation.
+  `TrayState`. WebViews can check for updates and close metadata resources.
+  Rust owns each download, signature check and installer launch. A WebView
+  must answer a one-use challenge from its own activity feed before download
+  and again after the final readiness check. Reload or destruction cancels
+  its pending download. An installer already launching stays under Rust
+  ownership even if the WebView disappears. Keep the tray and windows intact
+  until the plugin exits. A launch failure can resume only its own backend
+  shutdown. An explicit quit always wins. Both checked-in and generated
+  updater configs use quiet installation.
   The authenticated, uncached `GET /api/runtime/update-readiness` returns
   `apiVersion`, `idle` and an opaque `revision` (null when busy). Compare
   two confirmed idle snapshots around the verified download. A backend
   restart, even a short audio claim, missing confirmation or ongoing work
-  prevents handoff. No transcript or meeting content belongs in this route.
+  prevents handoff. Check the shell's File import generation too. A transfer
+  can start and finish before a durable job appears. Allow imports during
+  download and reserve the unchanged idle generation through installer launch.
+  Count a pending HTTP upload from before the first multipart read through
+  durable handoff or cancellation cleanup, even after a client timeout.
+  An uncertain queue commit remains busy until reconciliation resolves its
+  exact job identity, even when no worker is running.
+  Count a native shortcut press before accepting its gesture and through
+  HTTP completion. A pending press prevents the final reservation. Once
+  reserved, reject new presses before assigning a gesture or showing a
+  preview. Always deliver an existing push-to-talk release. Failure must
+  leave the next press free to start a new gesture.
+  After joining standby, the shell sends one conditional
+  `POST /api/runtime/update-reservation` to the verified managed listener.
+  Require loopback, the session header, no browser Origin, `apiVersion` and
+  the exact idle `revision`. Any overlapping mutation, direct microphone
+  start, queue recovery or podcast admission wins, including work that ends
+  during the final storage read. Close new admissions and signal shutdown
+  together on the server loop. Reads and explicit Quit remain available.
+  Require a matching acknowledgement and confirmed managed process exit
+  before calling the updater. An older backend, lost reply or timeout must
+  veto launch and leave supervision able to recover. Never retry this POST.
+  Keep the reservations through verification, extraction and launch. The
+  plugin's pre-exit hook cannot veto an installer launch.
+  No transcript or meeting content belongs in either update route.
   Do not add a Python update poll. Re-reading unchanged backend access on
   focus or a health check must leave the socket and its activity guard alone.
   A real access change still requires a new live snapshot. Report download
@@ -432,6 +499,17 @@ Delivery never changes the clipboard or overlay.
   out. Preserve the old cadence until a client requests a mode. This controls
   only visual feedback. Keep recording, live speech and lifecycle events
   independent of the meter subscription.
+- On Live Mic entry, read `GET /api/state` even if the shared socket is
+  already connected. Buffer incoming words by session during the read and
+  its one retry on failure. Cancel on unmount. Poll only while an active
+  session has lost its socket.
+- Snapshot `current.content` and `current.finalSequence` together. The
+  sequence starts at zero per recording and advances only when a final
+  phrase is appended. Its `transcript` event carries the same positive
+  `finalSequence`. Merge the snapshot and buffered finals by session and
+  sequence, never by matching words. Preserve newer interim text and
+  warnings. A late read can fill a known gap without reopening a stopped
+  session or replacing its successor. Accept older unsequenced events.
 - Use builders and validators in `src/core/ws_contracts.py` when adding events.
 - `GET /api/settings` reads the current runtime configuration under the same
   lock as `PUT /api/settings`. A GET can reconcile an unconfirmed change once
@@ -460,6 +538,11 @@ Delivery never changes the clipboard or overlay.
   check failed before a job was created. HTTP 400 with `onnx_model_missing`
   links to `/settings#setting-onnx`. A timeout or unusable success response
   still requires reconciliation. Never infer from it that no job was started.
+- File and YouTube submissions return `admissionPending` set to true when
+  the backend owns the request but cannot yet confirm the queue commit.
+  Even a 2xx reply with a valid transcript ID remains unconfirmed unless
+  the flag is absent or false. Check history before offering another start.
+  Never resubmit automatically. The flag belongs only to the initial reply.
 - `POST /api/youtube/channel` resolves a public `source` (handle, channel ID
   or supported HTTPS channel link) using the configured YouTube Data API key.
   The result contains `channelId`, `title`, `url` and up to 25 public videos in
@@ -722,6 +805,11 @@ Delivery never changes the clipboard or overlay.
   delta API does not support. Validate every pagination URL, stage every page,
   and commit events plus the final delta cursor atomically so a failed or
   interrupted multi-page sync cannot expose a partial day or advance its cursor.
+  Require a valid event array and keep continuation links bound to the same
+  account and calendar. A 403 or 404 confined to an additional calendar
+  discards that calendar's entire staged result, including earlier pages.
+  Keep the personal calendar available. Unrelated errors still abort the
+  transaction. Existing Meetings retain their frozen appointment snapshots.
 - Manual Outlook refresh uses a 70-second WebView request deadline in both
   Meetings and Settings. It must remain longer than the backend's bounded
   60-second Graph sync plus its final credential-backed status read; do not send

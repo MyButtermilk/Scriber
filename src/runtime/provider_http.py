@@ -34,6 +34,10 @@ _PROVIDER_LIMIT = 48
 _MARKER_LIMIT = 64
 # Renew an idle socket well before the pool drops it.
 _KEEP_WARM_FRACTION = 0.75
+# A late Live Mic finalizer can hand off a DELETE after the normal shutdown
+# drain. Give *all* such requests one last shared window before closing the pool.
+_LATE_DELETE_GRACE_SECONDS = 1.0
+_LATE_DELETE_CANCEL_SECONDS = 0.25
 
 
 def _keepalive_seconds_setting() -> float:
@@ -63,26 +67,28 @@ class _ProviderHttpSessionView:
         self,
         session: aiohttp.ClientSession,
         *,
+        owner: ProviderHttpTransport,
         provider: str,
         marker: Callable[..., None] | None,
     ) -> None:
         self._session = session
+        self._owner = owner
         self._provider = provider
         self._marker = marker
 
-    def _kwargs(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    def _kwargs(self, kwargs: Mapping[str, Any], *, notify: bool = True) -> dict[str, Any]:
         prepared = dict(kwargs)
         prepared.setdefault(
             "trace_request_ctx",
             ProviderHttpTransport.trace_request_context(
                 provider=self._provider,
-                marker=self._marker,
+                marker=self._marker if notify else None,
             ),
         )
         return prepared
 
     def request(self, method: str, url: Any, **kwargs: Any) -> Any:
-        return self._session.request(method, url, **self._kwargs(kwargs))
+        return self._session.request(method, url, **self._kwargs(kwargs, notify=method.upper() != "DELETE"))
 
     def get(self, url: Any, **kwargs: Any) -> Any:
         return self._session.get(url, **self._kwargs(kwargs))
@@ -97,7 +103,9 @@ class _ProviderHttpSessionView:
         return self._session.patch(url, **self._kwargs(kwargs))
 
     def delete(self, url: Any, **kwargs: Any) -> Any:
-        return self._session.delete(url, **self._kwargs(kwargs))
+        # A late cleanup must never move a completed transcription's request
+        # state back to request_started. Keep the redacted pool trace itself.
+        return self._session.delete(url, **self._kwargs(kwargs, notify=False))
 
     def head(self, url: Any, **kwargs: Any) -> Any:
         return self._session.head(url, **self._kwargs(kwargs))
@@ -167,7 +175,9 @@ class ProviderHttpTransport:
         self._active: dict[str, SimpleNamespace] = {}
         self._diagnostics_lock = threading.Lock()
         self._borrow_count = 0
+        self._pending_deletes: set[asyncio.Future[None]] = set()
         self._close_requested = False
+        self._close_task: asyncio.Task[bool] | None = None
         self._prewarmed_origins: dict[str, float] = {}
         self._keepalive_seconds = 0.0
 
@@ -370,9 +380,20 @@ class ProviderHttpTransport:
     ) -> Any:
         return _ProviderHttpSessionView(
             await self._session_for_borrow(borrow),
+            owner=self,
             provider=_bounded_label(provider, limit=_PROVIDER_LIMIT),
             marker=marker,
         )
+
+    @staticmethod
+    def owner_for_session(session: object) -> ProviderHttpTransport | None:
+        """Only views supplied by the app's pool can extend its lifetime."""
+        return session._owner if isinstance(session, _ProviderHttpSessionView) else None
+
+    def retain_delete(self, task: asyncio.Future[None]) -> None:
+        """Keep the session available until a supervised deletion settles."""
+        self._pending_deletes.add(task)
+        task.add_done_callback(self._pending_deletes.discard)
 
     @asynccontextmanager
     async def borrow(self) -> AsyncIterator[_ProviderHttpBorrow]:
@@ -380,8 +401,8 @@ class ProviderHttpTransport:
 
         A workflow may perform a primary request followed by a fallback.  App
         shutdown can request transport closure between those requests, so the
-        last active borrower owns the deferred close in its cancellation-safe
-        ``finally`` path.
+        last active borrower starts the deferred close. A finalizer handing
+        off a slow DELETE can still return its text immediately.
         """
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
@@ -398,9 +419,24 @@ class ProviderHttpTransport:
             borrow._active = False
             self._borrow_count -= 1
             if self._borrow_count == 0 and self._close_requested:
-                _closed, pending_cancel = await await_with_delayed_cancellation(self._close_session())
-                if pending_cancel is not None:
-                    raise pending_cancel
+                if self._pending_deletes:
+                    self._start_close().add_done_callback(self._observe_deferred_close)
+                else:
+                    await self.close()
+
+    def _start_close(self) -> asyncio.Task[bool]:
+        # Multiple shutdown callers must join the same pool teardown, including
+        # a late DELETE that was still running when the first caller arrived.
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_session(), name="provider_http_close")
+        return self._close_task
+
+    @staticmethod
+    def _observe_deferred_close(task: asyncio.Task[bool]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler(
+                {"message": f"Deferred provider session close failed ({type(error).__name__})"}
+            )
 
     async def close(self) -> bool:
         """Seal new work and close now, or defer closure to the last borrower."""
@@ -409,21 +445,48 @@ class ProviderHttpTransport:
         self._close_requested = True
         if self._borrow_count:
             return False
-        closed, pending_cancel = await await_with_delayed_cancellation(self._close_session())
+        closed, pending_cancel = await await_with_delayed_cancellation(self._start_close())
         if pending_cancel is not None:
             raise pending_cancel
         return bool(closed)
 
+    async def _drain_late_deletes(self) -> None:
+        _, pending = await asyncio.wait(self._pending_deletes, timeout=_LATE_DELETE_GRACE_SECONDS)
+        # Match the supervisor's repeated cancellation for a request writer
+        # that absorbs a first cancellation. Never restart the shutdown budget.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _LATE_DELETE_CANCEL_SECONDS
+        while pending:
+            for task in pending:
+                task.cancel()
+            # cancel() only queues delivery. Even a starved loop must dispatch
+            # it before closing the session. A zero timeout yields to ready
+            # handlers without giving the network another waiting period.
+            remaining = max(0.0, deadline - loop.time())
+            _, pending = await asyncio.wait(pending, timeout=min(remaining, 0.05))
+            if pending and loop.time() >= deadline:
+                # The writer may have absorbed the first cancellation during
+                # the stall. Give it one final delivery within the same bound.
+                for task in pending:
+                    task.cancel()
+                await asyncio.wait(pending, timeout=0)
+                break
+
     async def _close_session(self) -> bool:
-        session = self._session
-        self._session = None
         try:
-            if session is not None and not session.closed:
-                await session.close()
+            if self._pending_deletes:
+                await self._drain_late_deletes()
         finally:
-            self._loop = None
-            with self._diagnostics_lock:
-                self._active.clear()
+            # Loop teardown can cancel the deferred close itself during the
+            # grace period, even after the last borrower handed over its text.
+            session, self._session = self._session, None
+            try:
+                if session is not None and not session.closed:
+                    await session.close()
+            finally:
+                self._loop = None
+                with self._diagnostics_lock:
+                    self._active.clear()
         return True
 
     def diagnostics(self) -> dict[str, Any]:

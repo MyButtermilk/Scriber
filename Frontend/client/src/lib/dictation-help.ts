@@ -13,7 +13,7 @@ export interface DictationFailure {
 interface HelpText {
   title: string;
   guidance: string;
-  action?: "microphone" | "providers" | "localModels" | "keys";
+  action?: "microphone" | "providers" | "localModels" | "keys" | "language";
 }
 
 const help = {
@@ -82,6 +82,11 @@ const help = {
     title: "Check the transcription model",
     guidance: "Check the model and language in Settings before starting a new transcription.",
     action: "providers",
+  },
+  speechmaticsLanguage: {
+    title: "Speechmatics STT Streaming requires a language",
+    guidance: "Select the spoken language in Settings. For automatic language detection, choose Speechmatics Batch.",
+    action: "language",
   },
   missingKey: {
     title: "API key missing",
@@ -208,6 +213,7 @@ function classify(input: DictationFailure): Issue {
     return "localModel";
 
   if (code === "missing_api_key" || /missing api key|api key (?:is )?missing/.test(message)) return "missingKey";
+  if (code === "speechmatics_language_required") return "speechmaticsLanguage";
   if (
     category === "auth_expired" ||
     http === "402" ||

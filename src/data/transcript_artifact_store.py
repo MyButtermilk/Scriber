@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from src.data.transcript_artifact_attempts import _TranscriptArtifactAttemptsMixin
+from src.data.transcript_artifact_attempts import ArtifactWriteGuard, _TranscriptArtifactAttemptsMixin
 from src.data.transcript_artifact_models import (
     CANONICAL_SEGMENTS_FTS_SCHEMA_KEY as CANONICAL_SEGMENTS_FTS_SCHEMA_KEY,
     CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION as CANONICAL_SEGMENTS_FTS_SCHEMA_VERSION,
@@ -736,11 +736,11 @@ class TranscriptArtifactStore(ThreadLocalSQLiteStore, _TranscriptArtifactAttempt
         inputs: Iterable[ArtifactInputDraft] = (),
         lease_owner: str = "",
         artifact_id: str | None = None,
+        write_guard: ArtifactWriteGuard | None = None,
     ) -> CanonicalCommitResult:
         artifact_id = _safe_scalar(artifact_id or uuid4().hex, field_name="artifact_id")
         compatibility_duration = _safe_scalar(duration, field_name="duration")
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._artifact_writer(write_guard) as conn:
             attempt_row = self._attempt_row(conn, attempt_id)
             attempt = self._attempt_from_row(attempt_row)
             current_head = self._head_from_row(

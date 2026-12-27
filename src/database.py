@@ -5,12 +5,12 @@ Local SQLite database for persisting transcripts.
 import atexit
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator, Sequence
-from contextlib import ExitStack, closing, contextmanager
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
@@ -21,7 +21,7 @@ from src.data.import_identity import (
     ImportSource,
     youtube_key,
 )
-from src.data.job_store import ImportJobLookup, import_job_active
+from src.data.job_store import ImportJobLookup, JobRecord, JobStore, import_job_active
 from src.data.transcript_index import (
     sync_fts_row as _sync_fts_row,
     transcript_fts_query as _build_fts_query,
@@ -214,6 +214,14 @@ def init_database() -> None:
                 summary_updated_at TEXT DEFAULT '',
                 media_error TEXT DEFAULT '',
                 import_key BLOB
+            )
+        """)
+        # A retry may have a different File ID than the episode's original
+        # deterministic ID. Its private link lives only as long as that File.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS podcast_transcript_links (
+                episode_id TEXT PRIMARY KEY NOT NULL,
+                transcript_id TEXT NOT NULL UNIQUE REFERENCES transcripts(id) ON DELETE CASCADE
             )
         """)
         # Migration: add columns for existing databases.
@@ -424,17 +432,44 @@ def check_import_duplicate(source: ImportSource, *, job_lookup: ImportJobLookup 
         raise DuplicateCheckUnavailable() from None
 
 
+def _reserve_history_writer(job_path: Path, jobs: sqlite3.Connection, stack: ExitStack) -> sqlite3.Connection:
+    if job_path == _DB_PATH:
+        # JobStore already owns BEGIN IMMEDIATE on this database.
+        return jobs
+    history = stack.enter_context(_get_connection())
+    history.execute("BEGIN IMMEDIATE")
+    return history
+
+
+@contextmanager
+def dispatch_parent_guard(
+    job_path: Path, jobs: sqlite3.Connection, job: JobRecord, *, transcript_id: str
+) -> Iterator[bool]:
+    """Keep terminal parents authoritative until the queue claim commits."""
+    with ExitStack() as reservation:
+        if job.transcript_id != transcript_id:
+            yield False
+            return
+        history = _reserve_history_writer(job_path, jobs, reservation)
+        row = history.execute("SELECT type, status, step FROM transcripts WHERE id = ?", (transcript_id,)).fetchone()
+        # Older admissions can have a recoverable job but no parent. A
+        # checkpoint always belongs to an explicit, verified history row.
+        if row is None:
+            yield job.payload.get("checkpointResumeRequested") is not True
+            return
+        yield (
+            row["type"] == job.job_type.value
+            and row["step"] != "Deleting"
+            and (row["status"] == "processing" or (row["status"] == "failed" and job.has_durable_result))
+        )
+
+
 @contextmanager
 def resume_duplicate_guard(job_path: Path, jobs: sqlite3.Connection, transcript_id: str, kind: str) -> Iterator[None]:
     """Reserve history through checkpoint authorization without reading a transcript body."""
     with ExitStack() as reservation:
         try:
-            if job_path == _DB_PATH:
-                # JobStore already owns BEGIN IMMEDIATE on this database.
-                history = jobs
-            else:
-                history = reservation.enter_context(_get_connection())
-                history.execute("BEGIN IMMEDIATE")
+            history = _reserve_history_writer(job_path, jobs, reservation)
             parent = history.execute(
                 """
                 SELECT CASE WHEN type = 'youtube' THEN scriber_youtube_key(source_url) ELSE import_key END AS identity
@@ -465,10 +500,18 @@ def resume_duplicate_guard(job_path: Path, jobs: sqlite3.Connection, transcript_
         yield
 
 
+class TranscriptAlreadyExists(Exception):
+    """Another admission already owns this transcript identity."""
+
+
 def save_transcript(
-    record: Any, *, import_source: ImportSource | None = None, job_lookup: ImportJobLookup | None = None
+    record: Any,
+    *,
+    import_source: ImportSource | None = None,
+    job_lookup: ImportJobLookup | None = None,
+    create_only: bool = False,
 ) -> None:
-    """Save or update a transcript record."""
+    """Save a record, optionally reserving a new ID without replacing an existing parent."""
     try:
         data = record if isinstance(record, dict) else record.to_public(include_content=True)
         transcript_id = data.get("id")
@@ -495,7 +538,7 @@ def save_transcript(
                     raise
                 except Exception:
                     raise DuplicateCheckUnavailable() from None
-            conn.execute(
+            saved = conn.execute(
                 """
                 INSERT INTO transcripts
                 (id, title, date, duration, status, type, language, step,
@@ -525,20 +568,136 @@ def save_transcript(
                     media_error = excluded.media_error,
                     import_key = CASE WHEN transcripts.type = 'file' AND excluded.type = 'file'
                                       THEN transcripts.import_key ELSE excluded.import_key END
+                WHERE NOT ?
             """,
-                (transcript_id, *fields, import_key),
+                (transcript_id, *fields, import_key, create_only),
             )
+            if create_only and saved.rowcount != 1:
+                raise TranscriptAlreadyExists()
             if transcript_id:
                 _sync_fts_row(conn, transcript_id)
             conn.commit()
-    except DuplicateImport, DuplicateCheckUnavailable:
+    except DuplicateImport, DuplicateCheckUnavailable, TranscriptAlreadyExists:
         raise
     except Exception as e:
         logger.error("Failed to save transcript (error_type={})", type(e).__name__)
         raise
 
 
-def save_transcript_terminal_transition(record: Any) -> bool:
+def reopen_checkpoint_parent(
+    job_path: Path,
+    jobs: sqlite3.Connection,
+    *,
+    record: dict[str, Any],
+    previous_status: str,
+    previous_updated_at: str,
+) -> bool:
+    """Reopen only the revision selected by the user, preserving source identity."""
+    with ExitStack() as stack:
+        # With one database the job and parent commit together. With separate
+        # stores commit history first, so an interruption still preserves work.
+        history = jobs if job_path == _DB_PATH else stack.enter_context(_get_connection())
+        changed = history.execute(
+            """
+            UPDATE transcripts SET status = 'processing', step = ?, updated_at = ?,
+                content = '', preview = ?, media_error = '', summary = '', summary_format = 'markdown',
+                summary_status = 'idle', summary_error = '', summary_updated_at = ''
+            WHERE id = ? AND type = ? AND status = ? AND updated_at = ? AND COALESCE(step, '') <> 'Deleting'
+            """,
+            (
+                record["step"],
+                record["updatedAt"],
+                record["preview"],
+                record["id"],
+                record["type"],
+                previous_status,
+                previous_updated_at,
+            ),
+        )
+        if changed.rowcount != 1:
+            return False
+        _sync_fts_row(history, record["id"])
+        return True
+
+
+def stop_queued_parent(
+    job_path: Path,
+    jobs: sqlite3.Connection,
+    *,
+    transcript_id: str,
+    kind: str,
+    updated_at: str,
+) -> bool:
+    """Block dispatch when the queue status write failed but history is writable."""
+    with ExitStack() as stack:
+        history = _reserve_history_writer(job_path, jobs, stack)
+        changed = history.execute(
+            """
+            UPDATE transcripts SET status = 'stopped', step = 'Stopped by user', updated_at = ?
+            WHERE id = ? AND type = ? AND status = 'processing' AND COALESCE(step, '') <> 'Deleting'
+            """,
+            (updated_at, transcript_id, kind),
+        )
+        return changed.rowcount == 1
+
+
+def save_media_control(
+    job_path: Path,
+    jobs: sqlite3.Connection,
+    *,
+    record: dict[str, Any],
+    deletion_revision: str | None,
+) -> bool:
+    """Persist only a still-applicable control transition. Never insert an absent parent."""
+    with ExitStack() as stack:
+        history = _reserve_history_writer(job_path, jobs, stack)
+        if deletion_revision is not None:
+            # Keep complete text and summary intact even for a metadata-only
+            # cache entry. A concurrent resume or edit owns its new revision.
+            changed = history.execute(
+                """
+                UPDATE transcripts SET step = 'Deleting', updated_at = ?
+                WHERE id = ? AND type = ? AND status = ? AND updated_at = ?
+                    AND COALESCE(step, '') <> 'Deleting'
+                """,
+                (record["updatedAt"], record["id"], record["type"], record["status"], deletion_revision),
+            )
+            if changed.rowcount == 1:
+                return True
+            return (
+                history.execute(
+                    "SELECT 1 FROM transcripts WHERE id = ? AND step = 'Deleting' AND updated_at = ?",
+                    (record["id"], record["updatedAt"]),
+                ).fetchone()
+                is not None
+            )
+        changed = history.execute(
+            """
+            UPDATE transcripts SET step = ?, updated_at = ?, duration = ?,
+                content = '', preview = ?, media_error = '', summary = '', summary_format = 'markdown',
+                summary_status = 'idle', summary_error = '', summary_updated_at = ''
+            WHERE id = ? AND type = ? AND status = 'processing' AND COALESCE(step, '') <> 'Deleting'
+            """,
+            (
+                record["step"],
+                record["updatedAt"],
+                record["duration"],
+                record["preview"],
+                record["id"],
+                record["type"],
+            ),
+        )
+        if changed.rowcount != 1:
+            return False
+        _sync_fts_row(history, record["id"])
+        return True
+
+
+def save_transcript_terminal_transition(
+    record: Any,
+    *,
+    write_guard: Callable[[Path, sqlite3.Connection], AbstractContextManager[None]] | None = None,
+) -> bool:
     """CAS a complete active parent into one terminal state.
 
     A terminal winner is authoritative: an idempotent same-status call succeeds
@@ -554,7 +713,9 @@ def save_transcript_terminal_transition(record: Any) -> bool:
     if not transcript_id:
         raise ValueError("terminal transcript transition requires an id")
     fields = _transcript_fields(data, status)
-    with _get_connection() as conn:
+    with ExitStack() as reservations, _get_connection() as conn:
+        if write_guard is not None:
+            reservations.enter_context(write_guard(_DB_PATH, conn))
         cursor = conn.execute(
             """
             UPDATE transcripts
@@ -563,7 +724,7 @@ def save_transcript_terminal_transition(record: Any) -> bool:
                 thumbnail_url = ?, content = ?, preview = ?, created_at = ?,
                 updated_at = ?, summary = ?, summary_format = ?,
                 summary_status = ?, summary_error = ?, summary_updated_at = ?, media_error = ?
-            WHERE id = ? AND status = 'processing'
+            WHERE id = ? AND status = 'processing' AND COALESCE(step, '') <> 'Deleting'
             """,
             (*fields, transcript_id),
         )
@@ -636,23 +797,49 @@ def load_interrupted_imports() -> list[dict]:
 
 
 def _metadata_page(
-    matches: str, params: Sequence[Any], *, offset: int, limit: int, ranked: bool = False, include_preview: bool = False
+    matches: str, params: Sequence[Any], *, offset: int, limit: int, search: Literal["fts", "literal"] | None = None
 ) -> dict[str, Any]:
     """Pick the page from narrow keys, then read the list columns of those rows only.
 
-    ``matches`` selects type, created_at, id, rank and total; a NULL total is counted
-    separately if needed. SQL fragments are internal, values are bound.
+    ``matches`` selects type, created_at, id and rank. SQL fragments are internal,
+    values are bound.
     """
     offset = max(0, int(offset))
     limit = max(0, min(100, int(limit)))
     # Sort by rank only where it varies; a constant would keep SQLite from reading
     # the page in index order.
     order = "t.created_at DESC, t.id DESC"
-    if ranked:
+    if search == "fts":
         order = "rank, " + order
-    columns = _METADATA_COLUMNS
-    if include_preview:
-        columns += ", COALESCE(NULLIF(t.preview, ''), t.title) AS preview"
+    metadata = """
+        transcripts t INDEXED BY idx_transcripts_metadata
+          ON t.type = page.type AND t.created_at = page.created_at AND t.id = page.id
+    """
+    if search:
+        # Count the same narrow hit list. An offset can overshoot, so keep
+        # the count even without a page, but never return a missing parent.
+        join = "LEFT JOIN" if offset else "CROSS JOIN"
+        select = f"""
+            WITH matched AS MATERIALIZED ({matches}),
+            page AS MATERIALIZED (
+                SELECT * FROM matched t ORDER BY {order} LIMIT ? OFFSET ?
+            )
+            SELECT {_METADATA_COLUMNS}, totals.total AS _total
+            FROM (SELECT COUNT(*) AS total FROM matched) totals {join} page
+            {join} {metadata}
+            WHERE page.type IS NULL OR t.id IS NOT NULL
+        """
+    else:
+        # History can stop in index order after one page and skip the count
+        # for a short page. Never materialize the whole library for that case.
+        select = f"""
+            WITH page AS MATERIALIZED (
+                {matches} ORDER BY {order} LIMIT ? OFFSET ?
+            )
+            SELECT {_METADATA_COLUMNS}, COALESCE(NULLIF(t.preview, ''), t.title) AS preview,
+                   NULL AS _total
+            FROM page CROSS JOIN {metadata}
+        """
     try:
         with _get_connection() as conn:
             items = []
@@ -660,19 +847,14 @@ def _metadata_page(
             if limit:
                 items = _transcript_rows(
                     conn,
-                    f"""
-                    WITH page AS MATERIALIZED (
-                        {matches} ORDER BY {order} LIMIT ? OFFSET ?
-                    )
-                    SELECT {columns}, page.total AS _total
-                    FROM page CROSS JOIN transcripts t INDEXED BY idx_transcripts_metadata
-                      ON t.type = page.type AND t.created_at = page.created_at AND t.id = page.id
-                    ORDER BY page.rank, page.created_at DESC, page.id DESC
-                    """,
+                    f"{select} ORDER BY page.rank, page.created_at DESC, page.id DESC",
                     (*params, limit, offset),
                 )
                 for item in items:
                     total = item.pop("_total")
+                if items and items[0]["id"] is None:
+                    # The outer joins preserve just the total for an empty page.
+                    items.clear()
             if total is None:
                 # A short last page proves the total. An empty page beyond the
                 # first may have overshot, so still count in that case.
@@ -707,22 +889,30 @@ def load_transcript_metadata_page(
     if excluded:
         clauses.append(f"t.id NOT IN ({','.join('?' for _ in excluded)})")
         params.extend(excluded)
-    matches = "SELECT t.type, t.created_at, t.id, 0 AS rank, NULL AS total FROM transcripts t"
+    matches = "SELECT t.type, t.created_at, t.id, 0 AS rank FROM transcripts t"
     if clauses:
         matches += " WHERE " + " AND ".join(clauses)
-    return _metadata_page(matches, params, offset=offset, limit=limit, include_preview=True)
+    return _metadata_page(matches, params, offset=offset, limit=limit)
+
+
+def pending_cancellation_revision(store: JobStore, transcript_id: str) -> tuple[str, int, str] | None:
+    with _get_connection() as conn:
+        return store.pending_revision_from_history(_DB_PATH, conn, transcript_id)
+
+
+def get_transcript_or_raise(transcript_id: str) -> dict | None:
+    """Do not confuse an inaccessible history with a confirmed absence."""
+    with _get_connection() as conn:
+        rows = _transcript_rows(conn, f"SELECT {_DETAIL_COLUMNS} FROM transcripts t WHERE t.id = ?", (transcript_id,))
+        return rows[0] if rows else None
 
 
 def get_transcript(transcript_id: str) -> dict | None:
     """Get a single transcript by ID."""
     try:
-        with _get_connection() as conn:
-            rows = _transcript_rows(
-                conn, f"SELECT {_DETAIL_COLUMNS} FROM transcripts t WHERE t.id = ?", (transcript_id,)
-            )
-            return rows[0] if rows else None
+        return get_transcript_or_raise(transcript_id)
     except Exception as exc:
-        logger.error(f"Failed to get transcript: {exc}")
+        logger.error("Failed to get transcript (error_type={})", type(exc).__name__)
         return None
 
 
@@ -814,33 +1004,21 @@ def update_transcript_summary(
     transcript_id: str,
     summary: str,
     summary_format: str = "html",
+    *,
+    expected_summary: tuple[str, str] | None = None,
+    revision: str | None = None,
 ) -> bool:
-    """Update just the summary field of a transcript."""
-    try:
-        updated_at = datetime.now().isoformat()
-        normalized_format = (summary_format or "html").strip().lower()
-        if normalized_format not in {"html", "markdown"}:
-            normalized_format = "markdown"
-        with _get_connection() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE transcripts
-                SET summary = ?,
-                    summary_format = ?,
-                    summary_status = 'completed',
-                    summary_error = '',
-                    summary_updated_at = ?,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (summary, normalized_format, updated_at, updated_at, transcript_id),
-            )
-            _sync_fts_row(conn, transcript_id)
-            conn.commit()
-            return int(cursor.rowcount or 0) > 0
-    except Exception as e:
-        logger.error(f"Failed to update transcript summary: {e}")
-        raise
+    """Finish the same summary transition for a transcript outside the live cache."""
+    return update_transcript_summary_state(
+        transcript_id,
+        status="completed",
+        summary=summary,
+        summary_format=summary_format or "html",
+        step="Completed",
+        require_completed=True,
+        expected_summary=expected_summary,
+        revision=revision,
+    )
 
 
 def update_transcript_summary_state(
@@ -851,10 +1029,13 @@ def update_transcript_summary_state(
     summary: str | None = None,
     summary_format: str | None = None,
     step: str | None = None,
+    require_completed: bool = False,
+    expected_summary: tuple[str, str] | None = None,
+    revision: str | None = None,
 ) -> bool:
-    """Update persisted summary lifecycle state without changing transcription status."""
+    """Compare the authorized revision at admission and the owner's pending revision at completion."""
     try:
-        updated_at = datetime.now().isoformat()
+        updated_at = revision or datetime.now().isoformat()
         status = status if status in {"idle", "pending", "completed", "failed"} else "idle"
         with _get_connection() as conn:
             set_parts = [
@@ -877,11 +1058,20 @@ def update_transcript_summary_state(
                 set_parts.append("step = ?")
                 params.append(step)
             params.append(transcript_id)
+            where = "id = ?"
+            if require_completed or expected_summary is not None:
+                where += " AND status = 'completed' AND step IS NOT 'Deleting'"
+            if expected_summary is not None:
+                where += """ AND COALESCE(NULLIF(summary_status, ''), 'idle') = ?
+                             AND COALESCE(summary_updated_at, '') = ?"""
+                if status == "pending":
+                    where += " AND TRIM(COALESCE(summary, '')) = ''"
+                params.extend(expected_summary)
             cursor = conn.execute(
-                f"UPDATE transcripts SET {', '.join(set_parts)} WHERE id = ?",
+                f"UPDATE transcripts SET {', '.join(set_parts)} WHERE {where}",
                 params,
             )
-            if summary is not None or summary_format is not None:
+            if cursor.rowcount and (summary is not None or summary_format is not None):
                 _sync_fts_row(conn, transcript_id)
             conn.commit()
             return int(cursor.rowcount or 0) > 0
@@ -909,32 +1099,43 @@ def search_transcript_metadata(
     keys = "transcripts t INDEXED BY idx_transcripts_type_created_at"
     fts_query = _build_fts_query(q)
     if fts_query:
+        # A count-only request needs no per-document ranking.
+        rank = "bm25(transcripts_fts)" if int(limit) > 0 else "0"
         matches = f"""
             WITH hits AS MATERIALIZED (
-                SELECT rowid AS docid, bm25(transcripts_fts) AS rank
+                SELECT rowid AS docid, {rank} AS rank
                 FROM transcripts_fts WHERE transcripts_fts MATCH ?
             )
-            SELECT t.type, t.created_at, t.id, hits.rank, COUNT(*) OVER () AS total
+            SELECT t.type, t.created_at, t.id, hits.rank
             FROM {keys} CROSS JOIN hits ON hits.docid = t.rowid
             WHERE TRUE
         """
         params = [fts_query]
     else:
-        # Without word tokens there are no letters to case-fold. Match
-        # punctuation literally in the indexed visible text, which holds every
-        # field, and read the transcript itself only where that row is missing.
+        # A rowid lookup through the FTS5 virtual table runs a separate SELECT
+        # per transcript. Join its content table directly for literal searches.
+        # c0..c4 follow the declared column order of transcripts_fts. Only a
+        # missing or mismatched projection needs the original transcript.
+        # Check short fields before scanning the body. Byte offsets suffice
+        # for UTF-8 containment. In UTF-16 the same bytes can straddle code
+        # units, so keep text matching when an ASCII character takes two bytes.
         matches = f"""
-            SELECT t.type, t.created_at, t.id, 0 AS rank, COUNT(*) OVER () AS total
-            FROM {keys} LEFT JOIN transcripts_fts f ON f.rowid = t.rowid
-            WHERE CASE WHEN f.id = t.id THEN
-                instr(f.title, ?1) OR instr(f.content, ?1) OR instr(f.summary, ?1) OR instr(f.channel, ?1)
-            ELSE
-                instr(t.title, ?1) OR instr(t.content, ?1) OR
-                instr(scriber_summary_text(t.summary, t.summary_format), ?1) OR instr(t.channel, ?1)
+            SELECT t.type, t.created_at, t.id, 0 AS rank
+            FROM {keys} LEFT JOIN (
+                SELECT id AS docid, c0 AS id, c1 AS title, c2 AS content, c3 AS summary, c4 AS channel
+                FROM transcripts_fts_content
+            ) f ON f.docid = t.rowid AND f.id = t.id
+            WHERE CASE
+                WHEN f.docid IS NULL THEN
+                    instr(t.title, ?1) OR instr(t.content, ?1) OR
+                    instr(scriber_summary_text(t.summary, t.summary_format), ?1) OR instr(t.channel, ?1)
+                WHEN instr(f.title, ?1) OR instr(f.summary, ?1) OR instr(f.channel, ?1) THEN 1
+                WHEN length(CAST('x' AS BLOB)) = 1 THEN instr(CAST(f.content AS BLOB), CAST(?1 AS BLOB))
+                ELSE instr(f.content, ?1)
             END
         """
         params = [q]
     if transcript_type:
         matches += " AND t.type = ?"
         params.append(transcript_type)
-    return _metadata_page(matches, params, offset=offset, limit=limit, ranked=bool(fts_query))
+    return _metadata_page(matches, params, offset=offset, limit=limit, search="fts" if fts_query else "literal")

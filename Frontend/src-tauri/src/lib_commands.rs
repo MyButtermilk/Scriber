@@ -1,9 +1,8 @@
 impl Drop for BackendManagerInner {
     fn drop(&mut self) {
         let state = lock_unpoisoned(&self.state);
-        if state.terminating.is_some() {
-            // Unreachable while `&mut self` is held, but never start a second
-            // termination of an already detached child.
+        if self.shutdown_reason().is_some() || state.terminating.is_some() {
+            // Explicit cleanup already owns this lifecycle.
             return;
         }
         drop(self.stop_managed_child_outside_lock(state, "Managed backend is stopping"));
@@ -123,12 +122,29 @@ async fn refresh_global_hotkey(app: AppHandle) -> Result<DesktopHotkeyStatus, St
 }
 
 #[tauri::command]
+fn hotkey_capture_renderer(window: WebviewWindow) -> Result<u64, String> {
+    if window.label() != MAIN_WINDOW_LABEL || !window.is_visible().unwrap_or(false) {
+        return Err("Shortcut recording requires the visible main window".into());
+    }
+    Ok(window.state::<DesktopHotkeyState>().capture_renderer())
+}
+
+#[tauri::command]
 async fn set_global_hotkey_capture_active(
-    app: AppHandle,
+    window: WebviewWindow,
+    owner: HotkeyCaptureOwner,
     active: bool,
 ) -> Result<DesktopHotkeyStatus, String> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Err("Shortcut recording requires the main window".into());
+    }
+    let app = window.app_handle().clone();
+    let hotkeys = app.state::<DesktopHotkeyState>();
+    let Some(generation) = hotkeys.request_capture_transition(owner, active) else {
+        return Ok(hotkeys.status());
+    };
     run_blocking_desktop_command("set_global_hotkey_capture_active", move || {
-        set_global_hotkey_capture_active_blocking(&app, active)
+        set_global_hotkey_capture_active_blocking(&app, active, generation)
     })
     .await?
 }
@@ -136,13 +152,28 @@ async fn set_global_hotkey_capture_active(
 fn set_global_hotkey_capture_active_blocking<R: Runtime>(
     app: &AppHandle<R>,
     active: bool,
+    generation: u64,
 ) -> Result<DesktopHotkeyStatus, String> {
     let hotkey_state = app.state::<DesktopHotkeyState>();
     let _registration_guard = lock_unpoisoned(&hotkey_state.registration);
+    // A close and the renderer's effect cleanup may both request release.
+    // A late worker must never end capture in a reopened window.
+    let apply = {
+        let state = lock_unpoisoned(&hotkey_state.inner);
+        state.capture_generation == generation && state.capture_suspended != active
+    };
+    if !apply {
+        return Ok(hotkey_state.status());
+    }
     if active {
-        app.global_shortcut()
-            .unregister_all()
-            .map_err(|err| format!("Could not suspend global hotkey capture: {err}"))?;
+        let manager = app.state::<BackendManager>();
+        let session = lock_unpoisoned(&manager.state).session();
+        if let Err(err) = unregister_global_shortcuts(app, &hotkey_state) {
+            let message = format!("Could not suspend global hotkey capture: {err}");
+            hotkey_state.set_capture_suspended(false, message.clone());
+            manager.finish_hotkey_refresh(session, false);
+            return Err(message);
+        }
         let message = "Global hotkey suspended while recording a new shortcut".to_string();
         write_shell_log(&message);
         hotkey_state.set_capture_suspended(true, message);
@@ -156,17 +187,34 @@ fn set_global_hotkey_capture_active_blocking<R: Runtime>(
     refresh_global_hotkey_for_app_locked(app, &hotkey_state)
 }
 
-/// The shortcut recorder lives in the main window and normally ends its own
-/// suspension. When the window is destroyed first, nothing else would, and every
-/// hotkey would stay off until Scriber restarts.
+fn release_hotkey_capture_of_hidden_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
+    retire_hotkey_capture(app, label, true);
+}
+
 fn release_hotkey_capture_of_destroyed_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
-    if label != MAIN_WINDOW_LABEL || !app.state::<DesktopHotkeyState>().is_capture_suspended() {
+    retire_hotkey_capture(app, label, false);
+}
+
+/// Never wait for the registration lock on the UI thread. The renderer
+/// number also prevents a late hide event from closing a new dialog.
+fn retire_hotkey_capture<R: Runtime>(app: &AppHandle<R>, label: &str, hidden: bool) {
+    if label != MAIN_WINDOW_LABEL {
         return;
     }
+    let (renderer, transition) = app.state::<DesktopHotkeyState>().retire_capture_renderer();
+    if hidden {
+        let _ = app.emit_to(
+            MAIN_WINDOW_LABEL,
+            "scriber-hotkey-capture-cancelled",
+            renderer,
+        );
+    }
+    let Some(generation) = transition else {
+        return;
+    };
     let app = app.clone();
-    // Registration waits for the backend, so keep it off the window event loop.
     std::thread::spawn(move || {
-        if let Err(error) = set_global_hotkey_capture_active_blocking(&app, false) {
+        if let Err(error) = set_global_hotkey_capture_active_blocking(&app, false, generation) {
             write_shell_log(&format!(
                 "global hotkey refresh after window close failed: {error}"
             ));
@@ -175,12 +223,15 @@ fn release_hotkey_capture_of_destroyed_window<R: Runtime>(app: &AppHandle<R>, la
 }
 
 #[tauri::command]
-fn initialize_desktop_window_frame(app: AppHandle) -> Result<(), String> {
-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
-        return Err("main window not found".to_string());
-    };
+fn initialize_desktop_window_frame(
+    window: WebviewWindow,
+) -> Result<Option<file_import::ImportNotice>, String> {
+    if window.label() != MAIN_WINDOW_LABEL {
+        return Err("main window required".to_string());
+    }
     apply_desktop_window_frame(&window)?;
-    reveal_initial_main_window(&window)
+    reveal_initial_main_window(&window)?;
+    Ok(window.state::<file_import::FileImportState>().take_notice())
 }
 
 #[tauri::command]

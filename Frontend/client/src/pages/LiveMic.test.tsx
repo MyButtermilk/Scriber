@@ -8,8 +8,8 @@ import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { TranscriptionHistoryToolbar } from "@/components/transcription-history-toolbar";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import type { SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
-import { LiveMicCommandProvider } from "@/contexts/LiveMicContext";
+import type { BackendStateResponse, SettingsResponse, TranscriptHistoryItem } from "@/lib/api-types";
+import { LiveMicCommandProvider, LiveMicProvider } from "@/contexts/LiveMicContext";
 import { forgetTranscript } from "@/lib/transcript-cache";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { TRANSCRIPT_HISTORY_VIEW_MODE_STORAGE_KEY } from "@/lib/storage-keys";
@@ -22,18 +22,26 @@ const { start, stop, toast, socket, history, loadMore, recordingSettings } = vi.
   toast: vi.fn(),
   history: [] as TranscriptHistoryItem[],
   loadMore: vi.fn(),
-  socket: { listener: null as ((message: ScriberWebSocketMessage) => void) | null, connected: true },
+  socket: { listeners: new Map<(message: ScriberWebSocketMessage) => void, string | undefined>(), connected: true },
   recordingSettings: { value: null as SettingsResponse | null },
 }));
 vi.mock("@/hooks/use-recording-settings", () => ({
   useRecordingSettings: vi.fn(() => ({ ...recordingSettings.value })),
 }));
-vi.mock("@/contexts/WebSocketContext", () => ({
-  useSharedWebSocket: (listener: (message: ScriberWebSocketMessage) => void) => {
-    socket.listener = listener;
-    return { isConnected: socket.connected };
-  },
-}));
+vi.mock("@/contexts/WebSocketContext", async () => {
+  const { useEffect } = await import("react");
+  return {
+    useSharedWebSocket(listener: (message: ScriberWebSocketMessage) => void, stream?: string) {
+      useEffect(() => {
+        socket.listeners.set(listener, stream);
+        return () => {
+          socket.listeners.delete(listener);
+        };
+      }, [listener, stream]);
+      return { isConnected: socket.connected };
+    },
+  };
+});
 vi.mock("@/lib/live-mic-control", () => ({
   requestLiveMicStart: start,
   requestLiveMicStop: stop,
@@ -78,7 +86,11 @@ beforeEach(() => {
 type WsPayload<T> = T extends unknown ? Omit<T, "apiVersion"> : never;
 
 function send(message: WsPayload<ScriberWebSocketMessage>) {
-  act(() => socket.listener?.({ apiVersion: "1", ...message }));
+  act(() => {
+    for (const [listener, stream] of socket.listeners) {
+      if (message.type !== "audio_level" || stream === "audio_level") listener({ apiVersion: "1", ...message });
+    }
+  });
 }
 
 function state(overrides: Partial<Extract<ScriberWebSocketMessage, { type: "state" }>> = {}) {
@@ -113,6 +125,22 @@ function mount(
       </LocaleProvider>
     </QueryClientProvider>,
   );
+}
+
+function mountDuringRecording(client?: QueryClient) {
+  const pending = Promise.withResolvers<Response>();
+  vi.mocked(fetch).mockReturnValueOnce(pending.promise);
+  mount(false, client);
+  const sessionId = "running";
+  return {
+    sessionId,
+    snapshot(current: BackendStateResponse["current"], extra: Partial<BackendStateResponse> = {}) {
+      return act(async () =>
+        pending.resolve(Response.json({ sessionId, listening: true, recordingState: "recording", current, ...extra })),
+      );
+    },
+    fail: () => act(async () => pending.reject(new Error("state unavailable"))),
+  };
 }
 
 describe("Live Mic consecutive recordings", () => {
@@ -245,6 +273,54 @@ describe("Live Mic consecutive recordings", () => {
     expect(start).not.toHaveBeenCalled();
   });
 
+  it.each(["state", "status", "session_started"] as const)(
+    "keeps Stop available when entering Live Mic during push-to-talk after %s",
+    async (source) => {
+      const client = new QueryClient();
+      const page = (show: boolean) => (
+        <QueryClientProvider client={client}>
+          <LocaleProvider>
+            <LiveMicProvider>{show && <LiveMic />}</LiveMicProvider>
+          </LocaleProvider>
+        </QueryClientProvider>
+      );
+      recordingSettings.value = { mode: "push_to_talk" };
+      const view = render(page(false));
+      if (source === "state")
+        state({
+          sessionId: null,
+          current: { id: "held" },
+          listening: true,
+          recordingState: "recording",
+          status: "Listening",
+        });
+      else if (source === "status")
+        send({ type: "status", sessionId: "held", listening: true, recordingState: "recording", status: "Listening" });
+      else send({ type: "session_started", session: { id: "held" } });
+      const read = Promise.withResolvers<Response>();
+      vi.mocked(fetch).mockReturnValueOnce(read.promise);
+      view.rerender(page(true));
+      expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+      send({ type: "transcript", sessionId: "held", text: "Current words", isFinal: false });
+      send({ type: "transcribing", sessionId: "older" });
+      send({ type: "session_finished", session: { id: "older", content: "Old recording" } });
+      send({ type: "status", sessionId: "older", listening: false, recordingState: "idle", status: "Stopped" });
+      send({ type: "error", sessionId: "older", message: "Earlier provider failed" });
+      send({ type: "error", message: "Another start was rejected" });
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Current words$/);
+      expect(screen.queryByRole("alert")).toBeNull();
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop recording" })));
+      expect(stop).toHaveBeenCalledOnce();
+      expect(start).not.toHaveBeenCalled();
+      send({ type: "transcribing", sessionId: "held" });
+      expect(screen.getByRole("button", { name: "Start next recording" })).toBeEnabled();
+      await act(async () =>
+        read.resolve(Response.json({ sessionId: "held", listening: true, recordingState: "recording" })),
+      );
+      expect(screen.getByRole("button", { name: "Start next recording" })).toBeEnabled();
+    },
+  );
+
   it("clears old dictation when a reconnect snapshot identifies an empty new recording", () => {
     mount();
     state({ sessionId: "old", current: { content: "Old dictation" } });
@@ -259,6 +335,81 @@ describe("Live Mic consecutive recordings", () => {
     });
     expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Old dictation");
+  });
+
+  it.each(["state", "status"])("retires an idle %s but still accepts the eventual saved text", (source) => {
+    mount();
+    state({
+      sessionId: "old",
+      recordingState: "recording",
+      listening: true,
+      current: { content: "Confirmed", finalSequence: 1 },
+    });
+    send({ type: "transcript", sessionId: "old", text: "Speculative", isFinal: false });
+    if (source === "state") state({ sessionId: null, current: null, recordingState: "idle", transcribing: false });
+    else send({ type: "status", sessionId: "old", recordingState: "idle", listening: false, status: "Stopped" });
+    const output = screen.getByTestId("live-mic-transcript-output");
+    expect(output).toHaveTextContent(/^Confirmed$/);
+    send({ type: "transcript", sessionId: "old", text: "Queued", isFinal: false });
+    expect(output).toHaveTextContent(/^Confirmed$/);
+    send({ type: "session_finished", sessionId: "old", session: { id: "old", content: "Confirmed and saved" } });
+    send({ type: "status", sessionId: "old", recordingState: "finalizing", status: "Stopped", listening: false });
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
+    expect(output).toHaveTextContent(/^Confirmed and saved$/);
+    expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute("href", "/transcript/old");
+  });
+
+  it("keeps a recoverable partial on failure even when idle was announced first", () => {
+    mount();
+    send({ type: "session_started", sessionId: "A", session: {} });
+    send({ type: "transcript", sessionId: "A", text: "Recover me", isFinal: false });
+    state({ sessionId: null, current: null, recordingState: "idle" });
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    send({ type: "session_finished", sessionId: "A", session: { status: "failed", content: "" } });
+    expect(screen.getByRole("heading", { name: "Partial transcript" })).toBeVisible();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Recover me$/);
+  });
+
+  it("keeps the active prefix and interim through a duplicate opening and an unchanged reconnect", async () => {
+    const { sessionId, snapshot } = mountDuringRecording();
+    const current = { id: sessionId, content: "Opening", finalSequence: 1 };
+    send({ type: "status", sessionId, listening: true, recordingState: "recording", status: "Listening" });
+    send({ type: "transcript", sessionId, text: "Next", isFinal: false });
+    send({ type: "session_started", sessionId, session: current });
+    await snapshot(current);
+    state({ sessionId, current, listening: true, recordingState: "recording" });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Next$/);
+    send({ type: "transcript", sessionId, text: "Next", isFinal: true, finalSequence: 2 });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Next$/);
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+  });
+
+  it("keeps legacy speech within its own recording across anonymous and named starts", () => {
+    mount();
+    send({ type: "transcript", text: "Earlier words", isFinal: false });
+    send({ type: "session_started", sessionId: "named", session: {} });
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    send({ type: "session_finished", session: { id: "named", content: "Saved" } });
+    send({ type: "status", status: "Listening", listening: true });
+    send({ type: "transcript", text: "Legacy speech", isFinal: true });
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Legacy speech$/);
+  });
+
+  it.each([
+    { type: "status", sessionId: "running", listening: false, status: "Error", recordingState: "failed" },
+    { type: "error", sessionId: "running", message: "Input stopped" },
+    { type: "session_finished", session: { id: "running", content: "", status: "failed" } },
+  ] as const)("keeps only the matching partial if $type identifies a failure before hydration", async (event) => {
+    const { sessionId, snapshot } = mountDuringRecording();
+    send({ type: "transcript", sessionId: "older", text: "Other", isFinal: true });
+    send({ type: "transcript", sessionId, text: "Confirmed", isFinal: true, finalSequence: 1 });
+    send({ type: "transcript", sessionId, text: "Fragment", isFinal: false });
+    send(event);
+    await snapshot({ id: sessionId, content: "Stale", finalSequence: 1 }, { sessionId: null });
+    expect(screen.getByRole("heading", { name: "Partial transcript" })).toBeVisible();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Confirmed Fragment$/);
+    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
   });
 
   it("keeps a failed capture private after its record is deleted elsewhere", () => {
@@ -277,6 +428,17 @@ describe("Live Mic consecutive recordings", () => {
       session: { id: "failed-live", content: "Retained speech" },
     });
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Retained speech");
+  });
+
+  it("discards buffered speech and delayed results when the recording is deleted before hydration", async () => {
+    const client = new QueryClient();
+    const { sessionId, snapshot } = mountDuringRecording(client);
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+    act(() => forgetTranscript(client, sessionId));
+    await snapshot({ id: sessionId, content: "Opening", finalSequence: 1 });
+    send({ type: "session_finished", sessionId, session: { id: sessionId, content: "Saved" } });
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Open transcript" })).toBeNull();
   });
 
   it("accepts a new scoped capture after a finished one even if the opening event was missed", () => {
@@ -299,6 +461,28 @@ describe("Live Mic consecutive recordings", () => {
     send({ type: "session_finished", sessionId: "old", session: { id: "old", content: "Earlier words" } });
     expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Most recent dictation");
     expect(screen.getByRole("link", { name: "Open transcript" })).toHaveAttribute("href", "/transcript/new");
+  });
+
+  it("orders a rapid handoff by socket delivery even when React batches both recordings", () => {
+    mount();
+    state({ sessionId: "old", recordingState: "recording", listening: true, current: { content: "Earlier" } });
+    const listening = { type: "status", listening: true, recordingState: "recording", status: "Listening" } as const;
+    act(() => {
+      send({ type: "transcribing", sessionId: "old" });
+      send({ ...listening, sessionId: "next" });
+      send({ type: "transcript", sessionId: "next", isFinal: true, text: "Next" });
+    });
+    const output = screen.getByTestId("live-mic-transcript-output");
+    expect(output).toHaveTextContent(/^Next$/);
+    send({ type: "transcribing", sessionId: "next" });
+    act(() => {
+      send({ type: "session_started", sessionId: "latest", session: {} });
+      send({ ...listening, sessionId: "latest" });
+      send({ type: "transcript", sessionId: "latest", isFinal: true, text: "Latest" });
+      send({ ...listening, sessionId: "next" });
+    });
+    expect(output).toHaveTextContent(/^Latest$/);
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
   });
 
   it("keeps partial words after a provider failure but never shows a legacy error as spoken text", () => {
@@ -506,6 +690,26 @@ describe("Live Mic consecutive recordings", () => {
     expect(screen.getByTestId("live-mic-transcript-output")).not.toHaveTextContent("Old dictation");
   });
 
+  it.each(["state", "session_started", "unmount"])(
+    "cancels the state body immediately when superseded by %s",
+    async (source) => {
+      const body = Promise.withResolvers<unknown>();
+      const response = Response.json({});
+      const read = vi.spyOn(response, "json").mockReturnValue(body.promise);
+      vi.mocked(fetch).mockResolvedValueOnce(response);
+      const view = mount();
+      await waitFor(() => expect(read).toHaveBeenCalledOnce());
+      const signal = vi.mocked(fetch).mock.calls[0][1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      if (source === "unmount") view.unmount();
+      else if (source === "session_started") send({ type: "session_started", sessionId: "new", session: {} });
+      else state({ sessionId: "new", listening: true, recordingState: "recording" });
+      await act(async () => body.resolve({ sessionId: "old", current: { content: "Obsolete" } }));
+      expect(signal?.aborted).toBe(true);
+      expect(screen.queryByText("Obsolete")).toBeNull();
+    },
+  );
+
   it.each([
     { type: "transcribing", sessionId: "running" },
     { type: "session_finished", sessionId: "running", session: { content: "Finished words" } },
@@ -551,6 +755,264 @@ describe("Live Mic consecutive recordings", () => {
     );
     expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent("Saved prefix fresh continuation");
   });
+
+  it("does not expose a mix of two recordings while waiting for the current identity", async () => {
+    const { sessionId, snapshot } = mountDuringRecording();
+    send({ type: "transcript", sessionId: "older", text: "Older dictation", isFinal: true, finalSequence: 1 });
+    send({ type: "transcript", sessionId, text: "Next phrase", isFinal: true, finalSequence: 2 });
+    expect(screen.queryByRole("button", { name: "Copy visible text" })).toBeNull();
+    await snapshot({ id: sessionId, content: "Opening", finalSequence: 1 });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Next phrase$/);
+  });
+
+  it.each([
+    {
+      type: "status",
+      sessionId: "older",
+      listening: false,
+      status: "Stopped",
+      recordingState: "finalizing",
+      nativeCleanupPending: false,
+    },
+    { type: "error", message: "A separate start was rejected" },
+  ] as const)("still hydrates an unrelated active recording after $type", async (message) => {
+    const { sessionId, snapshot } = mountDuringRecording();
+    send(message);
+    send({ type: "transcript", sessionId, text: "Next phrase", isFinal: true, finalSequence: 2 });
+    await snapshot({ id: sessionId, content: "Opening", finalSequence: 1 });
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Next phrase$/);
+  });
+
+  it("recovers a missed start after the first read fails and an older session finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { sessionId, fail } = mountDuringRecording();
+      const retry = Promise.withResolvers<Response>();
+      vi.mocked(fetch).mockReturnValueOnce(retry.promise);
+      send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+      send({ type: "session_finished", sessionId: "older", session: { id: "older", content: "Earlier" } });
+      await fail();
+      send({ type: "transcript", sessionId, text: "Third", isFinal: true, finalSequence: 3 });
+      send({ type: "audio_level", sessionId, rms: 0.1 });
+      const output = screen.getByTestId("live-mic-transcript-output");
+      expect(output).toHaveTextContent(/^Second Third$/);
+      expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      await act(async () =>
+        retry.resolve(
+          Response.json({
+            sessionId,
+            recordingState: "recording",
+            listening: true,
+            current: { id: sessionId, content: "First Second", finalSequence: 2 },
+          }),
+        ),
+      );
+      expect(output).toHaveTextContent(/^First Second Third$/);
+      await act(async () => vi.advanceTimersByTimeAsync(20_000));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["micStartPending", "nativeCleanupPending"] as const)(
+    "never restores a cleared %s from an older sessionless response",
+    async (flag) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      send({ type: "status", sessionId, status: "Stopped", listening: false, recordingState: "idle", [flag]: false });
+      await snapshot(null, { sessionId: null, listening: false, recordingState: "idle", [flag]: true });
+      expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+    },
+  );
+
+  it("serializes disconnected reads and cancels an older response body when the socket supplies a new state", async () => {
+    vi.useFakeTimers();
+    try {
+      socket.connected = false;
+      const { sessionId, snapshot } = mountDuringRecording();
+      await snapshot({ id: sessionId, content: "Opening", finalSequence: 1 });
+      const body = Promise.withResolvers<unknown>();
+      const response = Response.json({});
+      vi.spyOn(response, "json").mockReturnValue(body.promise);
+      vi.mocked(fetch).mockResolvedValueOnce(response);
+      await act(async () => vi.advanceTimersByTimeAsync(3_200));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const signal = vi.mocked(fetch).mock.calls[1][1]?.signal;
+      expect(signal?.aborted).toBe(false);
+      socket.connected = true;
+      state({ sessionId: "new", recordingState: "recording", listening: true, current: { content: "Fresh" } });
+      await act(async () => body.resolve({ sessionId, recordingState: "recording", current: { content: "Delayed" } }));
+      expect(signal?.aborted).toBe(true);
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Fresh$/);
+      expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { finalSequence: 1, content: "Opening" },
+    { finalSequence: 2, content: "Opening\n\nSecond" },
+    { finalSequence: 3, content: "Opening\n\nSecond\n\nThird" },
+  ])("joins the saved prefix through final $finalSequence to in-flight deltas exactly once", async (current) => {
+    const { sessionId, snapshot } = mountDuringRecording();
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+    send({ type: "transcript", sessionId, text: "Third", isFinal: true, finalSequence: 3 });
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 4 });
+    send({ type: "transcript", sessionId, text: "pending", isFinal: false });
+    await snapshot(current);
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Second Third Second pending$/);
+  });
+
+  it("ignores delayed finals already included in a state snapshot and resets the sequence on a new recording", () => {
+    mount();
+    const sessionId = "running";
+    state({ sessionId, listening: true, recordingState: "recording", current: { content: "First", finalSequence: 1 } });
+    send({ type: "transcript", sessionId, text: "First", isFinal: true, finalSequence: 1 });
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+    const output = screen.getByTestId("live-mic-transcript-output");
+    expect(output).toHaveTextContent(/^First Second$/);
+    send({ type: "transcript", sessionId, text: "continuing", isFinal: false });
+    send({ type: "transcript", sessionId, text: "First", isFinal: true, finalSequence: 1 });
+    expect(output).toHaveTextContent(/^First Second continuing$/);
+    send({ type: "session_started", sessionId: "next", session: {} });
+    send({ type: "transcript", sessionId: "next", text: "New", isFinal: true, finalSequence: 1 });
+    expect(output).toHaveTextContent(/^New$/);
+  });
+
+  it.each(["before", "after"])(
+    "fills out-of-order finals %s hydration without clearing a newer interim",
+    async (order) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      const prefix = { id: sessionId, content: "First", finalSequence: 1 };
+      if (order === "after") await snapshot(prefix);
+      send({ type: "transcript", sessionId, isFinal: true, finalSequence: 3, text: "Third" });
+      send({ type: "transcript", sessionId, isFinal: false, text: "Fourth" });
+      const second = { type: "transcript", sessionId, isFinal: true, finalSequence: 2, text: "Second" } as const;
+      send(second);
+      send(second);
+      if (order === "before") await snapshot(prefix);
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^First Second Third Fourth$/);
+    },
+  );
+
+  it.each([
+    { event: { type: "transcribing", sessionId: "running" }, content: "Opening", finalSequence: 1 },
+    {
+      event: { type: "session_finished", sessionId: "running", session: { status: "failed", content: "" } },
+      content: "Opening Second",
+      finalSequence: 2,
+    },
+  ] as const)(
+    "fills a confirmed gap through final $finalSequence without reviving capture",
+    async ({ event, content, finalSequence }) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      send({ type: "transcript", sessionId, isFinal: true, finalSequence: 2, text: "Second" });
+      send({ type: "transcript", sessionId, isFinal: true, finalSequence: 3, text: "Third" });
+      send({ type: "transcript", sessionId, isFinal: false, text: "Fragment" });
+      send(event);
+      await snapshot({ id: sessionId, content, finalSequence });
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Second Third Fragment$/);
+      expect(screen.queryByRole("button", { name: "Stop recording" })).toBeNull();
+      if (event.type === "session_finished")
+        expect(screen.getByRole("heading", { name: "Partial transcript" })).toBeVisible();
+    },
+  );
+
+  it.each(["before", "after"])(
+    "retires the interim when its final arrives %s a snapshot that already contains it",
+    async (timing) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      send({ type: "transcript", sessionId, text: "Sec…", isFinal: false });
+      const final = { type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 } as const;
+      if (timing === "before") send(final);
+      await snapshot({ id: sessionId, content: "Opening\n\nSecond", finalSequence: 2 });
+      if (timing === "after") send(final);
+      const output = screen.getByTestId("live-mic-transcript-output");
+      expect(output).toHaveTextContent(/^Opening Second$/);
+      send({ type: "transcript", sessionId, text: "Next…", isFinal: false });
+      send(final);
+      expect(output).toHaveTextContent(/^Opening Second Next…$/);
+    },
+  );
+
+  it("restores the prefix and elapsed time after an active status update without reverting its warning", async () => {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const { sessionId, snapshot } = mountDuringRecording();
+    send({
+      type: "status",
+      sessionId,
+      listening: true,
+      recordingState: "recording",
+      status: "Listening",
+      nativeCleanupPending: false,
+      inputWarning: "Low level",
+      inputWarningCode: "mic_level_very_low",
+    });
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+    await snapshot({
+      id: sessionId,
+      content: "Opening",
+      finalSequence: 1,
+      createdAt: new Date(now - 73_000).toISOString(),
+    });
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Second$/);
+    expect(screen.getByRole("button", { name: "Open Input Volume" })).toBeVisible();
+    expect(screen.getByRole("timer")).toHaveTextContent("01:13");
+  });
+
+  it("keeps live words if an active status arrives and the initial state read fails", async () => {
+    const { sessionId, fail } = mountDuringRecording();
+    send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+    send({ type: "transcript", sessionId, text: "Next…", isFinal: false });
+    send({ type: "status", sessionId, listening: true, recordingState: "recording", status: "Listening" });
+    await fail();
+    expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Second Next…$/);
+  });
+
+  it.each([true, false])(
+    "preserves a newer input warning change (active=%s) while recovering the prefix",
+    async (active) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      send({ type: "input_warning", sessionId, active, message: "Low level", code: "mic_level_very_low" });
+      await snapshot(
+        { id: sessionId, content: "Opening", finalSequence: 1 },
+        { inputWarning: active ? "" : "Low level", inputWarningCode: active ? "" : "mic_level_very_low" },
+      );
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening$/);
+      expect(Boolean(screen.queryByRole("button", { name: "Open Input Volume" }))).toBe(active);
+    },
+  );
+
+  it.each(["before", "after"])(
+    "keeps active words if an older finalizer finishes %s the first live delta",
+    async (order) => {
+      const { sessionId, snapshot } = mountDuringRecording();
+      const finished = {
+        type: "session_finished",
+        sessionId: "older",
+        session: { id: "older", content: "Other final" },
+      } as const;
+      if (order === "before") send(finished);
+      send({ type: "transcript", sessionId, text: "Second", isFinal: true, finalSequence: 2 });
+      send({ type: "transcript", sessionId: "older", text: "Other final", isFinal: true, finalSequence: 20 });
+      send({ type: "transcript", sessionId, text: "pending", isFinal: false });
+      if (order === "after") send(finished);
+      await snapshot({ id: sessionId, content: "Opening", finalSequence: 1 });
+      expect(screen.getByTestId("live-mic-transcript-output")).toHaveTextContent(/^Opening Second pending$/);
+    },
+  );
 
   it.each(["running", "old-finalizer"])(
     "hydrates capture state while %s transcript events arrive during the read",

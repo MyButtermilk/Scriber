@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingMutation } from "./useMeetingSession";
 import { ChevronDown, ShieldCheck, Sparkles, Users } from "lucide-react";
 import type { SamplePlayback } from "./useMeetingPlayback";
 import { SpeakerAssignmentRow, type SpeakerDraft } from "./SpeakerAssignmentRow";
@@ -158,8 +160,8 @@ export function SpeakerAttendeeAssignments({
     };
   }, [focusReady, focusRequest, panelOpen]);
 
-  const suggestKey = ["/api/meetings", meetingId, "suggest-speakers"];
-  const suggestMutation = useMutation({
+  const suggestKey = ["/api/meetings", meetingId, "suggest-speakers", getBackendSession().revision];
+  const suggestMutation = useMeetingMutation({
     mutationKey: suggestKey,
     mutationFn: () =>
       apiJson<MeetingSpeakerAssignmentsResponse>("POST", `/api/meetings/${meetingId}/speaker-assignments/suggest`),

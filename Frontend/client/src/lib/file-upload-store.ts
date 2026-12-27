@@ -1,5 +1,6 @@
-import { apiUrl } from "@/lib/backend";
+import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { isScriberId, type ApiMessageResponse, type FileTranscribeResponse } from "@/lib/api-types";
+import { withPromiseTimeout } from "@/lib/fetch-with-timeout";
 import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "./media-recovery";
 import { translateNow, type TranslationValues } from "@/i18n";
 import { readMediaDuplicate, type MediaDuplicate } from "./media-duplicates";
@@ -74,8 +75,76 @@ let snapshot: FileUploadSnapshot = {
   updatedAt: 0,
 };
 let running = 0;
-const pending = new Map<string, { run: () => Promise<void>; cancel: () => void }>();
+const pending = new Map<string, { run: (blocked?: MediaRecovery) => Promise<void>; cancel: () => void }>();
 const listeners = new Set<() => void>();
+
+// Only this WebView owns the File objects. Keep it alive across a tray close
+// until all XHRs settle, including queued files and local audio preparation.
+export interface FileImportNotice {
+  failed: boolean;
+  unconfirmed: boolean;
+  duplicate: boolean;
+}
+
+interface DesktopAdmission {
+  document?: number;
+  blocked?: MediaRecovery;
+}
+
+let desktopAdmission: Promise<DesktopAdmission> | null = null;
+let desktopRevision = 0;
+async function admitDesktopImports(): Promise<DesktopAdmission> {
+  let document: number | undefined;
+  const revision = ++desktopRevision;
+  let expired = false;
+  const admit = async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const id = await invoke<number>("file_import_document");
+    if (expired || !Number.isSafeInteger(id) || id < 0) throw new Error("Invalid import document");
+    document = id;
+    await invoke("set_file_import_active", { document, revision, active: true });
+    return { document };
+  };
+  try {
+    return await withPromiseTimeout(admit(), 3_000, "File import");
+  } catch (error) {
+    // An installer may now own the app. A timeout is not permission to
+    // transfer, and a delayed admission must still be retired on drain.
+    const updating = error === "file_import_update_reserved";
+    return {
+      document: updating ? undefined : document,
+      blocked: {
+        kind: "importInterrupted",
+        title: updating ? "Installing update" : "Scriber service unavailable",
+        reason: "File import unsuccessful",
+        guidance: "Select the file again when you are ready to import it.",
+      },
+    };
+  } finally {
+    expired = true;
+  }
+}
+
+async function releaseDesktopImports(document: number) {
+  const revision = ++desktopRevision;
+  const notice: FileImportNotice = {
+    failed: snapshot.failedFiles > 0,
+    unconfirmed: snapshot.status === "unconfirmed",
+    duplicate: Boolean(snapshot.duplicateFiles),
+  };
+  const report = notice.failed || notice.unconfirmed || notice.duplicate;
+  try {
+    await withPromiseTimeout(
+      import("@tauri-apps/api/core").then(({ invoke }) =>
+        invoke("set_file_import_active", { document, active: false, revision, ...(report && { notice }) }),
+      ),
+      3_000,
+      "File import",
+    );
+  } catch {
+    console.debug("Desktop file import release unavailable.");
+  }
+}
 
 // Keep handles out of snapshots and batch results. A single timer releases
 // even the last selection when the user has left the File page.
@@ -151,11 +220,17 @@ class FileUploadError extends Error {
   }
 }
 
+// Only two transfers can be active. Rebuild their positions and the exact
+// total on membership or phase changes, never from a rounded percentage.
+const uploadPositions = new Map<string, number>();
+let transferred = 0;
+
 function publishItems(items: FileUploadQueueItem[]) {
   let completedFiles = 0;
   let failedFiles = 0;
   let duplicateFiles = 0;
-  let transferred = 0;
+  transferred = 0;
+  uploadPositions.clear();
   let active = false;
   let preparing = false;
   let unconfirmed = false;
@@ -183,6 +258,7 @@ function publishItems(items: FileUploadQueueItem[]) {
         preparing = true;
         break;
       default:
+        if (item.status === "uploading") uploadPositions.set(item.id, index);
         active = true;
     }
   }
@@ -210,12 +286,18 @@ function publishItems(items: FileUploadQueueItem[]) {
 }
 
 function updateQueueItem(id: string, patch: Partial<FileUploadQueueItem>) {
-  const index = snapshot.items.findIndex((item) => item.id === id);
+  const index = uploadPositions.get(id) ?? snapshot.items.findIndex((item) => item.id === id);
   if (index < 0) return;
   const item = snapshot.items[index];
   if (Object.entries(patch).every(([key, value]) => item[key as keyof FileUploadQueueItem] === value)) return;
   const items = snapshot.items.slice();
   items[index] = { ...item, ...patch };
+  if (item.status === "uploading" && patch.status === undefined && patch.progress !== undefined) {
+    transferred += patch.progress - item.progress;
+    snapshot = { ...snapshot, items, progress: Math.round(transferred / items.length), updatedAt: Date.now() };
+    listeners.forEach((listener) => listener());
+    return;
+  }
   publishItems(items);
 }
 
@@ -255,15 +337,19 @@ export function removeFileImport(id: string): boolean {
   return true;
 }
 
-function pumpQueue() {
+function pumpQueue(admission?: DesktopAdmission) {
   while (running < MAX_PARALLEL_FILE_IMPORTS && pending.size) {
     const [id, task] = pending.entries().next().value!;
     pending.delete(id);
     running++;
-    void task.run().finally(() => {
+    void task.run(admission?.blocked).finally(() => {
       running--;
-      pumpQueue();
+      pumpQueue(admission);
     });
+  }
+  if (desktopAdmission && !isFileUploadActive()) {
+    desktopAdmission = null;
+    if (admission?.document !== undefined) void releaseDesktopImports(admission.document);
   }
 }
 
@@ -355,6 +441,7 @@ function uploadSingleFile(
       if (
         success &&
         !("duplicate" in parsed) &&
+        (parsed.admissionPending === undefined || parsed.admissionPending === false) &&
         isScriberId(parsed.id) &&
         parsed.success !== false &&
         (parsed.type === undefined || parsed.type === "file") &&
@@ -400,7 +487,12 @@ function queueFile(
   return new Promise<Outcome>((resolve) => {
     pending.set(id, {
       cancel: () => resolve(null),
-      async run() {
+      async run(blocked) {
+        if (blocked) {
+          updateQueueItem(id, { status: "failed", statusText: "Upload failed", progress: 100, recovery: blocked });
+          resolve({ failure: { fileName: file.name, recovery: blocked } });
+          return;
+        }
         const deleted = new Set<string>();
         checking.add(deleted);
         try {
@@ -455,8 +547,11 @@ function queueFile(
 // Dismissing a notice, restarting it or removing a waiting entry must never
 // change which admissions belong to an earlier batch.
 async function runBatch(items: FileUploadQueueItem[], results: Promise<Outcome>[]): Promise<FileUploadBatchResult> {
+  if (isTauriRuntime()) desktopAdmission ??= admitDesktopImports();
   publishItems(items);
-  pumpQueue();
+  const opening = desktopAdmission;
+  const admission = opening ? await opening : undefined;
+  if (opening === desktopAdmission) pumpQueue(admission);
   const responses: FileTranscribeResponse[] = [];
   const failures: FileUploadBatchFailure[] = [];
   let canceled = 0;

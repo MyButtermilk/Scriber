@@ -4,32 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import math
-import mmap
-import os
 import tempfile
-from array import array
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
-
-import numpy as np
 
 from src.audio_prepare import (
     CAPTURE_TIME_MP3,
     PreparedProviderAudio,
     ProbedAudioInput,
     ProviderAudioPreparationError,
-    probe_audio_input_file,
+    probe_audio_format as probe_audio_input_file,
 )
 from src.core.provider_audio_formats import (
     OPENROUTER_STT_MAX_AUDIO_BYTES as OPENROUTER_STT_MAX_AUDIO_BYTES,
     AudioInputFormat,
 )
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
-from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr
+from src.runtime.ffmpeg_commands import classify_ffmpeg_stderr, mp3_decode_clock_args
 from src.runtime.media_tools import require_media_tool
+from src.runtime.mp3_frames import (
+    Mp3FrameIndex as _Mp3FrameIndex,
+    decoded_duration_ms,
+    scan_mp3_frames as _scan_mp3_frames,
+)
 from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
 
 # These are targets only: fitting originals always pass through unchanged.
@@ -44,149 +44,6 @@ _SILENCE_SAMPLE_RATE = 8_000
 _TIMESTAMP_TOLERANCE_MS = 250
 _MP3_PART_COPY_BYTE_MARGIN = 4_096
 _MP3_PART_COPY_DURATION_MARGIN_MS = 250
-_MPEG_V1_L3_BITRATES = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
-_MPEG_V2_L3_BITRATES = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
-_MPEG_SAMPLE_RATES = {
-    3: (44_100, 48_000, 32_000, 0),  # MPEG 1
-    2: (22_050, 24_000, 16_000, 0),  # MPEG 2
-    0: (11_025, 12_000, 8_000, 0),  # MPEG 2.5
-}
-
-
-@dataclass(frozen=True, slots=True)
-class _Mp3FrameIndex:
-    """Exact MPEG Layer III frame table for fast planning and part verification."""
-
-    samples_per_frame: int
-    # Start of every frame, then the end of the last one. A long recording has
-    # millions of frames, so four bytes each instead of a Python object.
-    byte_offsets: array[int]
-    sample_rate: int
-    channels: int
-    byte_length: int
-    has_id3_metadata: bool
-
-    @property
-    def duration_ms(self) -> int:
-        return max(1, round((len(self.byte_offsets) - 1) * self.samples_per_frame * 1000 / self.sample_rate))
-
-    def to_probe(self) -> ProbedAudioInput:
-        return ProbedAudioInput(
-            audio_format=AudioInputFormat.MP3,
-            container_name="mp3",
-            codec_name="mp3",
-            sample_rate=self.sample_rate,
-            channels=self.channels,
-            duration_ms=self.duration_ms,
-            byte_length=self.byte_length,
-            has_id3_metadata=self.has_id3_metadata,
-        )
-
-    def window_estimate(self, start_ms: int, end_ms: int) -> tuple[int, int]:
-        start_sample = max(0, start_ms * self.sample_rate // 1000)
-        end_sample = max(start_sample, end_ms * self.sample_rate // 1000)
-        last = len(self.byte_offsets) - 1
-        left = min(last, start_sample // self.samples_per_frame)
-        right = min(last, end_sample // self.samples_per_frame + 1)
-        est_bytes = max(0, self.byte_offsets[right] - self.byte_offsets[left])
-        est_samples = max(0, right - left) * self.samples_per_frame
-        est_duration_ms = max(1, round(est_samples * 1000 / self.sample_rate)) if est_samples else 0
-        return est_bytes, est_duration_ms
-
-
-def _scan_mp3_frames(path: Path) -> _Mp3FrameIndex | None:
-    """Parse a clean MPEG Layer III file strictly; return ``None`` on any anomaly."""
-    if path.suffix.lower() != ".mp3" or not path.is_file():
-        return None
-    with path.open("rb") as source:
-        # The offsets have four bytes. FFprobe handles anything larger.
-        if not 4 <= os.fstat(source.fileno()).st_size <= 0xFFFFFFFF:
-            return None
-        with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            return _parse_mp3_frames(data)
-
-
-def _parse_mp3_frames(data: mmap.mmap) -> _Mp3FrameIndex | None:
-    total_bytes = len(data)
-    pos = 0
-    has_id3 = False
-    if data[:3] == b"ID3" and total_bytes >= 10:
-        b6, b7, b8, b9 = data[6], data[7], data[8], data[9]
-        if (b6 | b7 | b8 | b9) & 0x80:
-            return None
-        tag_size = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9
-        pos = 10 + tag_size + (10 if data[5] & 0x10 else 0)
-        has_id3 = True
-    end = (
-        total_bytes - 128
-        if total_bytes >= 128 and data[total_bytes - 128 : total_bytes - 125] == b"TAG"
-        else total_bytes
-    )
-    if pos >= end:
-        return None
-    byte_offsets = array("I", (pos,))
-    samples_per_frame = 0
-    first_sr = 0
-    first_ch = 0
-    frames = 0
-    while pos + 4 <= end:
-        b0 = data[pos]
-        b1 = data[pos + 1]
-        if b0 != 0xFF or (b1 & 0xE0) != 0xE0:
-            return None
-        version = (b1 >> 3) & 0x03
-        layer = (b1 >> 1) & 0x03
-        if version == 1 or layer != 1:
-            return None
-        b2 = data[pos + 2]
-        bitrate_idx = (b2 >> 4) & 0x0F
-        rate_idx = (b2 >> 2) & 0x03
-        padding = (b2 >> 1) & 0x01
-        if bitrate_idx == 0 or bitrate_idx == 15 or rate_idx == 3:
-            return None
-        sample_rate = _MPEG_SAMPLE_RATES[version][rate_idx]
-        if version == 3:
-            bitrate = _MPEG_V1_L3_BITRATES[bitrate_idx] * 1000
-            samples_per_frame = 1152
-            frame_size = (144 * bitrate) // sample_rate + padding
-        else:
-            bitrate = _MPEG_V2_L3_BITRATES[bitrate_idx] * 1000
-            samples_per_frame = 576
-            frame_size = (72 * bitrate) // sample_rate + padding
-        if frame_size < 4 or pos + frame_size > end:
-            return None
-        if frames == 0:
-            first_sr = sample_rate
-            first_ch = 1 if ((data[pos + 3] >> 6) & 0x03) == 3 else 2
-            if pos + 40 <= pos + frame_size and data[pos + 36 : pos + 40] == b"VBRI":
-                return None
-            xing_offset = pos + 4 + ((17 if first_ch == 1 else 32) if version == 3 else (9 if first_ch == 1 else 17))
-            if xing_offset + 4 <= pos + frame_size and data[xing_offset : xing_offset + 4] in (b"Xing", b"Info"):
-                pos += frame_size
-                byte_offsets[0] = pos
-                frames += 1
-                continue
-        elif sample_rate != first_sr:
-            return None
-        pos += frame_size
-        byte_offsets.append(pos)
-        frames += 1
-    if pos != end or len(byte_offsets) < 2 or first_sr <= 0:
-        return None
-    return _Mp3FrameIndex(
-        samples_per_frame=samples_per_frame,
-        byte_offsets=byte_offsets,
-        sample_rate=first_sr,
-        channels=first_ch,
-        byte_length=total_bytes,
-        has_id3_metadata=has_id3,
-    )
-
-
-def _probe_copied_mp3_part(target: Path) -> ProbedAudioInput:
-    """Verify a freshly copied MP3 part via strict MPEG frame scan, falling back to ffprobe."""
-    scanned = _scan_mp3_frames(target)
-    return scanned.to_probe() if scanned is not None else probe_audio_input_file(target)
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,7 +182,9 @@ async def _run_ffmpeg(command: list[str], *, max_stdout_bytes: int = 64 * 1024) 
     async def communicate() -> tuple[bytes | None, bytes | None]:
         async with asyncio.timeout(120):
             return await communicate_or_kill_on_cancel(
-                process, max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=1024 * 1024
+                process,
+                max_stdout_bytes=max_stdout_bytes,
+                max_stderr_bytes=1024 * 1024,
             )
 
     worker = asyncio.create_task(communicate())
@@ -344,13 +203,16 @@ async def _run_ffmpeg(command: list[str], *, max_stdout_bytes: int = 64 * 1024) 
 
 
 async def _run_part_command(command: list[str], target: Path) -> None:
-    returncode, _, stderr = await _run_ffmpeg(command)
-    if returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+    returncode, sample, stderr = await _run_ffmpeg(command, max_stdout_bytes=2)
+    if returncode != 0 or len(sample) != 2 or not target.is_file() or target.stat().st_size == 0:
         detail = classify_ffmpeg_stderr(stderr.decode("utf-8", errors="replace"))
         raise ProviderAudioPreparationError(detail or "Could not prepare an audio part.")
 
 
 def _copy_command(ffmpeg: str, source: Path, target: Path, part: AudioPartWindow) -> list[str]:
+    # Even -ss 0 can drop the encoder-delay packet. A nonzero seek must
+    # not reapply the original gapless trimming to the middle of the file.
+    seek = ["-ss", f"{part.start_ms / 1000:.3f}"] if part.start_ms else []
     return [
         ffmpeg,
         "-hide_banner",
@@ -358,8 +220,7 @@ def _copy_command(ffmpeg: str, source: Path, target: Path, part: AudioPartWindow
         "error",
         "-nostdin",
         "-y",
-        "-ss",
-        f"{part.start_ms / 1000:.3f}",
+        *seek,
         "-i",
         str(source),
         "-t",
@@ -375,7 +236,21 @@ def _copy_command(ffmpeg: str, source: Path, target: Path, part: AudioPartWindow
         "0",
         "-write_id3v1",
         "0",
+        *(["-write_xing", "0"] if part.start_ms else []),
         str(target),
+        # Also decode a bounded prefix in this same process. Copy mode
+        # alone succeeds even if no packet yields a single PCM sample.
+        "-map",
+        "0:a:0",
+        "-t",
+        f"{min(1.0, (part.end_ms - part.start_ms) / 1000):.3f}",
+        "-frames:a",
+        "16",
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "s16le",
+        "pipe:1",
     ]
 
 
@@ -416,6 +291,14 @@ async def _silence_cut(ffmpeg: str, source: Path, candidate_ms: int, minimum_ms:
         return candidate_ms
     if returncode or not pcm:
         return candidate_ms
+    return await to_thread_cancellation_barrier(_nearest_silence, pcm, start_ms, candidate_ms)
+
+
+def _nearest_silence(pcm: bytes, start_ms: int, candidate_ms: int) -> int:
+    # File admission and passthrough need only the frame clock. Load NumPy
+    # off the event loop, and only when a split needs a pause detector.
+    import numpy as np
+
     frame_samples = _SILENCE_SAMPLE_RATE // 50
     frame_bytes = frame_samples * 2
     frame_count = len(pcm) // frame_bytes
@@ -451,14 +334,51 @@ def _window(start_ms: int, end_ms: int, duration_ms: int, overlap_ms: int) -> Au
     )
 
 
-async def _source_probe(source: Path, prepared_audio: PreparedProviderAudio | None) -> ProbedAudioInput:
-    # MP3 retains its packet-copy verification. Only an already verified exact
-    # WAV/FLAC representation can borrow preparation evidence for one request,
-    # and so can the MP3 that this process encoded from the dictation's PCM.
+async def _decoded_mp3_duration_ms(source: Path) -> int:
+    # Packet PTS can drift if the MPEG sample rate changes mid-recording.
+    command = mp3_decode_clock_args(require_media_tool("ffmpeg"), source)
+    code, progress, _ = await _run_ffmpeg(command, max_stdout_bytes=4096)
+    try:
+        if code:
+            raise ValueError
+        return decoded_duration_ms(progress)
+    except ValueError:
+        raise ProviderAudioPreparationError("Could not verify the MP3 sample count.") from None
+
+
+async def _probe_mp3(source: Path, *, copied: bool = False) -> tuple[ProbedAudioInput, _Mp3FrameIndex | None]:
+    # Only a fresh packet copy already has decoder evidence. Validate its
+    # complete MPEG stream locally, without a second process for each part.
+    scanned = await to_thread_cancellation_barrier(_scan_mp3_frames, source)
+    if copied and scanned is not None:
+        return ProbedAudioInput(
+            AudioInputFormat.MP3,
+            "mp3",
+            "mp3",
+            scanned.sample_rate,
+            scanned.channels,
+            scanned.duration_ms,
+            scanned.byte_length,
+            scanned.has_id3_metadata,
+        ), scanned
+    probe = await to_thread_cancellation_barrier(probe_audio_input_file, source)
+    if not probe.duration_is_estimate:
+        return probe, None
+    duration_ms = scanned.duration_ms if scanned is not None else await _decoded_mp3_duration_ms(source)
+    return replace(probe, duration_ms=duration_ms, duration_is_estimate=False), scanned
+
+
+async def _source_probe(
+    source: Path, prepared_audio: PreparedProviderAudio | None
+) -> tuple[ProbedAudioInput, _Mp3FrameIndex | None]:
+    # Ordinary MP3s require a fresh format and clock check unless preparation
+    # supplied the complete result and we verify every byte again below.
     if prepared_audio is None or (
-        prepared_audio.selected_format == AudioInputFormat.MP3 and prepared_audio.implementation != CAPTURE_TIME_MP3
+        prepared_audio.selected_format == AudioInputFormat.MP3
+        and prepared_audio.implementation != CAPTURE_TIME_MP3
+        and prepared_audio.verified_mp3 is None
     ):
-        return await to_thread_cancellation_barrier(probe_audio_input_file, source)
+        return await _probe_mp3(source)
     source_stat = source.stat()
     if (
         prepared_audio.selected_format not in {AudioInputFormat.WAV_PCM16, AudioInputFormat.FLAC, AudioInputFormat.MP3}
@@ -470,11 +390,20 @@ async def _source_probe(source: Path, prepared_audio: PreparedProviderAudio | No
     ):
         raise ProviderAudioPreparationError("Prepared audio no longer matches its verified file.")
     duration_ms = prepared_audio.duration_ms
+    if prepared_audio.verified_mp3 is not None:
+        probe = await to_thread_cancellation_barrier(prepared_audio.verified_mp3.verify, source)
+        if (
+            probe.audio_format != prepared_audio.selected_format
+            or probe.byte_length != prepared_audio.byte_length
+            or probe.duration_ms != duration_ms
+        ):
+            raise ProviderAudioPreparationError("Prepared MP3 no longer matches its verified format or duration.")
+        return probe, None
     if duration_ms is None or prepared_audio.verified_mtime_ns is None:
-        probe = await to_thread_cancellation_barrier(probe_audio_input_file, source)
+        probe, frame_index = await _probe_mp3(source)
         if probe.audio_format != prepared_audio.selected_format or probe.byte_length != prepared_audio.byte_length:
             raise ProviderAudioPreparationError("Prepared audio no longer matches its verified format or size.")
-        return probe
+        return probe, frame_index
     if type(duration_ms) is not int or duration_ms <= 0:
         raise ProviderAudioPreparationError("Prepared audio requires a known positive recording duration.")
     return ProbedAudioInput(
@@ -485,7 +414,7 @@ async def _source_probe(source: Path, prepared_audio: PreparedProviderAudio | No
         None,
         duration_ms,
         prepared_audio.byte_length,
-    )
+    ), None
 
 
 def _check_probe(
@@ -509,9 +438,17 @@ def _fits(probe: ProbedAudioInput, max_audio_bytes: int, max_duration_ms: int | 
     )
 
 
-def _source_stamp(source: Path) -> tuple[int, int]:
+def _check_copy_duration(probe: ProbedAudioInput, part: AudioPartWindow) -> None:
+    intended_ms = part.end_ms - part.start_ms
+    if probe.duration_ms is None or abs(probe.duration_ms - intended_ms) > _TIMESTAMP_TOLERANCE_MS:
+        raise ProviderAudioPreparationError("Prepared audio part duration does not match the planned interval.")
+
+
+def _source_stamp(source: Path) -> tuple[int, ...]:
     stat = source.stat()
-    return stat.st_size, stat.st_mtime_ns
+    # A same-size replacement can retain the original timestamp while the
+    # content verification still has the old file open.
+    return stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns
 
 
 class _OverlapTooLarge(Exception):
@@ -526,6 +463,7 @@ async def _plan_windows(
     duration_ms: int,
     core_span_ms: int,
     overlap_ms: int,
+    target_audio_bytes: int,
     max_audio_bytes: int,
     max_duration_ms: int | None,
     frame_index: _Mp3FrameIndex | None = None,
@@ -536,13 +474,37 @@ async def _plan_windows(
         if len(windows) >= _MAX_PARTS:
             raise ProviderAudioPreparationError("The recording requires too many audio parts.")
         end_ms = min(duration_ms, start_ms + core_span_ms)
+        latest_cut = duration_ms
+        upload_start = max(0, start_ms - overlap_ms // 2)
+        # A soft target or a cut inside the last frame must not create an
+        # extra request. Near either hard limit the trial below checks the
+        # complete remaining packets, including any muxer overhead.
+        try_whole_tail = (
+            frame_index.window_estimate(upload_start, duration_ms)[0] <= max_audio_bytes
+            if frame_index is not None
+            else duration_ms - upload_start <= core_span_ms + overlap_ms + _FRAME_MARGIN_MS
+        )
+        if try_whole_tail and (max_duration_ms is None or duration_ms - upload_start <= max_duration_ms):
+            end_ms = duration_ms
+        elif frame_index is not None and frame_index.variable_bitrate:
+            # Count local bytes in dense passages, including both overlaps.
+            budget = min(target_audio_bytes, max_audio_bytes - _MP3_PART_COPY_BYTE_MARGIN)
+            upload_end = frame_index.end_ms_for_bytes(upload_start, budget)
+            if max_duration_ms is not None:
+                upload_end = min(upload_end, upload_start + max_duration_ms - _FRAME_MARGIN_MS)
+            cut = upload_end - (overlap_ms - overlap_ms // 2)
+            if upload_end == duration_ms:
+                end_ms = duration_ms
+            elif cut >= start_ms + _MIN_CORE_MS:
+                end_ms = latest_cut = cut
         if end_ms < duration_ms:
+            radius = min(_SILENCE_RADIUS_MS, (end_ms - start_ms) // 4)
             end_ms = await _silence_cut(
                 ffmpeg,
                 source,
                 end_ms,
-                max(start_ms + _MIN_CORE_MS, end_ms - min(_SILENCE_RADIUS_MS, core_span_ms // 4)),
-                min(duration_ms, end_ms + min(_SILENCE_RADIUS_MS, core_span_ms // 4)),
+                max(start_ms + _MIN_CORE_MS, end_ms - radius),
+                min(latest_cut, end_ms + radius),
             )
         for _ in range(32):
             part = _window(start_ms, end_ms, duration_ms, overlap_ms)
@@ -559,16 +521,13 @@ async def _plan_windows(
                         )
                     )
                 ):
-                    windows.append(part)
-                    start_ms = end_ms
                     break
             try:
                 await _run_part_command(_copy_command(ffmpeg, source, target, part), target)
-                probe = await to_thread_cancellation_barrier(_probe_copied_mp3_part, target)
+                probe, _ = await _probe_mp3(target, copied=True)
                 _check_probe(probe, max_duration_ms=max_duration_ms)
                 if _fits(probe, max_audio_bytes, max_duration_ms) and target.stat().st_size <= max_audio_bytes:
-                    windows.append(part)
-                    start_ms = end_ms
+                    _check_copy_duration(probe, part)
                     break
                 # Average bitrate is only a hint. Refine measured VBR bytes
                 # and duration before publishing a manifest or making HTTP.
@@ -584,6 +543,12 @@ async def _plan_windows(
                 target.unlink(missing_ok=True)
         else:
             raise ProviderAudioPreparationError("Could not fit an MP3 part within the upload limits.")
+        if part.end_ms == duration_ms:
+            # This upload already contains the entire tail. Giving it to a
+            # successor would send a paid request with no new audio.
+            part = replace(part, core_end_ms=duration_ms)
+        windows.append(part)
+        start_ms = part.core_end_ms
     return tuple(replace(part, index=index, count=len(windows)) for index, part in enumerate(windows, 1))
 
 
@@ -607,11 +572,12 @@ async def plan_mp3_audio_parts(
         raise ValueError("target_audio_bytes must be positive")
     source = Path(source)
     stamp = _source_stamp(source)
-    probe = await _source_probe(source, prepared_audio)
+    probe, frame_index = await _source_probe(source, prepared_audio)
     _check_probe(probe, max_duration_ms=max_duration_ms, prepared_audio=prepared_audio)
     if probe.byte_length != stamp[0]:
         raise ProviderAudioPreparationError("The audio source changed while preparing its parts.")
     duration_ms = probe.duration_ms or 0
+    parts: tuple[AudioPartWindow, ...]
     if _fits(probe, max_audio_bytes, max_duration_ms):
         parts = (AudioPartWindow(1, 1, 0, duration_ms, 0, duration_ms),)
         manifest = AudioPartsManifest(
@@ -624,13 +590,21 @@ async def plan_mp3_audio_parts(
             )
         if duration_ms <= 0:
             raise ProviderAudioPreparationError("Could not determine the recording duration for automatic splitting.")
+        if prepared_audio is not None and prepared_audio.verified_mp3 is not None:
+            # Keep the byte table only when planning actually needs a split.
+            frame_index = await to_thread_cancellation_barrier(_scan_mp3_frames, source)
+            if frame_index is not None and frame_index.duration_ms != duration_ms:
+                # If mapping recovered since preparation, packet time can
+                # include padding absent from the decoded sample count.
+                frame_index = None
         target_bytes = min(target_audio_bytes or max_audio_bytes, max(1, math.floor(max_audio_bytes * 0.96)))
-        target_duration = max(1, duration_ms * target_bytes // probe.byte_length)
+        # Packet copies strip the tags at both ends of a recording.
+        packet_bytes = frame_index.packet_bytes if frame_index is not None else probe.byte_length
+        target_duration = min(duration_ms, max(1, duration_ms * target_bytes // packet_bytes))
         if max_duration_ms is not None:
             target_duration = min(target_duration, max(1, max_duration_ms - _FRAME_MARGIN_MS))
         overlap_ms = min(MP3_PART_OVERLAP_MS, target_duration // 4)
         ffmpeg = require_media_tool("ffmpeg")
-        frame_index = await to_thread_cancellation_barrier(_scan_mp3_frames, source)
         with tempfile.TemporaryDirectory(prefix="scriber-mp3-parts-plan-") as directory:
             while True:
                 try:
@@ -641,6 +615,7 @@ async def plan_mp3_audio_parts(
                         duration_ms=duration_ms,
                         core_span_ms=max(_MIN_CORE_MS, target_duration - overlap_ms),
                         overlap_ms=overlap_ms,
+                        target_audio_bytes=target_bytes,
                         max_audio_bytes=max_audio_bytes,
                         max_duration_ms=max_duration_ms,
                         frame_index=frame_index,
@@ -661,10 +636,10 @@ async def plan_mp3_audio_parts(
 
 async def _parts(
     source: Path, manifest: AudioPartsManifest, prepared_audio: PreparedProviderAudio | None = None
-) -> AsyncIterator[AudioPart]:
+) -> AsyncGenerator[AudioPart]:
     manifest.validate()
     stamp = _source_stamp(source)
-    probe = await _source_probe(source, prepared_audio)
+    probe, _ = await _source_probe(source, prepared_audio)
     _check_probe(probe, max_duration_ms=manifest.max_duration_ms, prepared_audio=prepared_audio)
     if stamp[0] != manifest.source_byte_length or (probe.duration_ms or 0) != manifest.duration_ms:
         raise ProviderAudioPreparationError("The audio source no longer matches its saved part manifest.")
@@ -685,7 +660,7 @@ async def _parts(
                 if _source_stamp(source) != stamp:
                     raise ProviderAudioPreparationError("The audio source changed while preparing its parts.")
                 await _run_part_command(_copy_command(ffmpeg, source, target, part), target)
-                probe = await to_thread_cancellation_barrier(_probe_copied_mp3_part, target)
+                probe, _ = await _probe_mp3(target, copied=True)
                 _check_probe(probe, max_duration_ms=manifest.max_duration_ms)
                 if (
                     not _fits(probe, manifest.max_audio_bytes, manifest.max_duration_ms)
@@ -693,6 +668,7 @@ async def _parts(
                     or _source_stamp(source) != stamp
                 ):
                     raise ProviderAudioPreparationError("Prepared audio part failed its saved size/duration limits.")
+                _check_copy_duration(probe, part)
                 yield AudioPart(path=target, **asdict(part), timestamp_tolerance_ms=manifest.timestamp_tolerance_ms)
             finally:
                 target.unlink(missing_ok=True)

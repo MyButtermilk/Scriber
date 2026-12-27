@@ -175,15 +175,17 @@ def input_warning_event(
     return _optional_session(payload, session_id)
 
 
-def transcript_event(text: str, is_final: bool, *, session_id: str | None = None) -> dict[str, Any]:
-    return _optional_session(
-        {
-            "type": "transcript",
-            "text": text if isinstance(text, str) else str(text),
-            "isFinal": bool(is_final),
-        },
-        session_id,
-    )
+def transcript_event(
+    text: str, is_final: bool, *, session_id: str | None = None, final_sequence: int | None = None
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "type": "transcript",
+        "text": text if isinstance(text, str) else str(text),
+        "isFinal": bool(is_final),
+    }
+    if final_sequence is not None:
+        payload["finalSequence"] = final_sequence
+    return _optional_session(payload, session_id)
 
 
 def error_event(
@@ -671,6 +673,13 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
         _require_bool(payload, "backgroundProcessing", event_type)
         _require_string(payload, "recordingState", event_type)
         _require_bool(payload, "transcribing", event_type)
+        current = payload.get("current")
+        if (
+            isinstance(current, dict)
+            and "finalSequence" in current
+            and (type(current["finalSequence"]) is not int or current["finalSequence"] < 0)
+        ):
+            raise WSContractError("state event requires a nonnegative current finalSequence")
         pending_fallback = payload.get("pendingPostProcessingFallback")
         if pending_fallback is not None:
             if not isinstance(pending_fallback, dict):
@@ -705,6 +714,10 @@ def validate_event_payload(payload: dict[str, Any]) -> None:
     elif event_type == "transcript":
         _require_string(payload, "text", event_type)
         _require_bool(payload, "isFinal", event_type)
+        if "finalSequence" in payload and (
+            not payload["isFinal"] or type(payload["finalSequence"]) is not int or payload["finalSequence"] < 1
+        ):
+            raise WSContractError("transcript finalSequence requires a positive integer on a final event")
     elif event_type == "error":
         _require_string(payload, "message", event_type)
         for field in ("title", "provider", "providerLabel", "category", "code"):

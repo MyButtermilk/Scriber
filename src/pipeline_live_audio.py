@@ -30,10 +30,11 @@ from src.pipeline_processors import (
     _ProviderCommitResults,
     _ProviderIngressDrainFrame,
 )
+from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.env_values import env_float
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
 
 _UNANSWERED_COMMIT_GRACE_SECONDS = 0.5
@@ -363,6 +364,28 @@ class _ScriberPipelineLiveAudioMixin:
         # session through the shared idle-prewarm manager.
         self.mic_prewarm_manager = None
         await self.on_capture_stopped()
+
+    @contextlib.asynccontextmanager
+    async def _release_capture_during_finalization(self, *, overlap: bool) -> AsyncIterator[None]:
+        """Join the controller's SQLite release before stop can settle or retry."""
+        if not overlap or self.on_capture_stopped is None:
+            await self._notify_capture_stopped()
+            yield
+            return
+
+        # Retire this session's prewarm reference before any provider teardown.
+        # Only the controller may admit a successor, after the write commits.
+        release = asyncio.create_task(self._notify_capture_stopped(), name="live-mic-capture-release", eager_start=True)
+        if release.done():
+            release.result()
+            yield
+            return
+        try:
+            yield
+        finally:
+            _, pending_cancel = await await_with_delayed_cancellation(release)
+            if pending_cancel is not None:
+                raise pending_cancel
 
     def _create_silence_stop_observer(self) -> MicSilenceStopObserver | None:
         if not Config.MIC_AUTO_STOP_ENABLED or self.on_silence_timeout is None:

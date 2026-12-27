@@ -114,6 +114,7 @@ def test_ws_event_builders_match_contract():
             session_id="s1",
         ),
         transcript_event("hello", True, session_id="s1"),
+        transcript_event("next", True, session_id="s1", final_sequence=2),
         error_event("failed", session_id="s1"),
         error_event(
             "Soniox rejected the API key. Check the Soniox key in Settings.",
@@ -276,6 +277,31 @@ def test_ws_state_and_auxiliary_events_match_contract():
 
     for payload in payloads:
         validate_event_payload(payload)
+
+
+def test_live_final_sequence_is_optional_and_belongs_only_to_accepted_finals():
+    snapshot = state_event(
+        {
+            "listening": True,
+            "voiceEnrollmentActive": False,
+            "status": "Listening",
+            "backgroundProcessing": False,
+            "recordingState": "recording",
+            "transcribing": False,
+            "current": {"finalSequence": 0},
+        }
+    )
+    validate_event_payload(snapshot)
+    final = transcript_event("next", True, session_id="s1", final_sequence=2)
+    assert final["finalSequence"] == 2
+    for bad_sequence in (-1, True, 1.5, "1", None):
+        with pytest.raises(WSContractError, match="finalSequence"):
+            validate_event_payload({**snapshot, "current": {"finalSequence": bad_sequence}})
+        with pytest.raises(WSContractError, match="finalSequence"):
+            validate_event_payload({**final, "finalSequence": bad_sequence})
+    for bad_event in ({**final, "isFinal": False}, {**final, "finalSequence": 0}):
+        with pytest.raises(WSContractError, match="finalSequence"):
+            validate_event_payload(bad_event)
 
 
 def test_ws_contract_validation_rejects_invalid_payload():

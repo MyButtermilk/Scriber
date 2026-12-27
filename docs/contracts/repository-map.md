@@ -14,7 +14,9 @@
   `Frontend/package.json`; the removed Express/Replit scaffold is not part of
   the desktop runtime or build. `npm ci` consumes the canonical npm lock and
   installs Bun 1.4.3 locally for the app/test type checks and isolated logic
-  tests. The logic launcher forwards `SIGINT`/`SIGTERM` to its active Bun child,
+  tests. `Frontend/scripts/run-bun.mjs` checks the pinned local package and
+  uses its matching native `@oven` package if npm skipped the binary setup.
+  The logic launcher forwards `SIGINT`/`SIGTERM` to its active Bun child,
   waits for closure and reports cancellation as a failure even after a clean
   child exit. `npm run test:tooling` verifies this separate launcher contract.
   Keep the `typescript` alias to `@typescript/typescript6@6.0.2` for
@@ -387,6 +389,12 @@
   microphone discovery. Before writing the query cache, verify the bootstrap
   generation and unchanged query state so a late preload cannot replace a save
   or an independent query response, even within the same millisecond.
+- `Frontend/client/src/lib/backend-session.ts` publishes an opaque revision
+  when the backend address, credentials or access requirement change. Check
+  this identity before submitting queued settings and before applying an
+  asynchronous result. Clear private meeting detail and email previews on
+  access changes, including queries retained after leaving the page. A normal
+  reconnect to the same backend can keep unsaved edits.
 - `Frontend/client/src/hooks/use-backend-status.tsx` subscribes to the native
   `backend-status-changed` invalidation before its initial authoritative query.
   Coalesce concurrent checks and retain one follow-up for events received during
@@ -479,6 +487,10 @@
   tests. Keep interface locale separate from STT/output language. Every
   user-facing literal passed to `t(...)` needs a German catalog entry, and the
   Tauri `set_ui_locale` bridge must keep native tray tooltips synchronized.
+  German tray and overlay windows load the shell catalog. The main window
+  starts with `translations/de/de-startup.ts`. The Meetings and Settings
+  routes await the full catalog alongside their page modules. Put labels
+  shared with an earlier surface in `translations/de/shared.ts`.
 - `Frontend/client/src/components/transcription-history-toolbar.tsx`: shared
   count/search/list-grid toolbar for Live Mic, YouTube, and File history.
 - `Frontend/client/src/index.css`: Tailwind v4 CSS-first design system entry

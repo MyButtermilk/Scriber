@@ -1,5 +1,7 @@
 import type { ComponentType } from "react";
 import type { CommandPalette } from "@/components/CommandPalette";
+import { workspacePath } from "./route-titles";
+import { initializeLocaleCatalog } from "@/i18n";
 
 let palettePromise: Promise<{ default: typeof CommandPalette }> | undefined;
 let loadedPalette: typeof CommandPalette | undefined;
@@ -52,7 +54,14 @@ export function loadRoute(path: RoutePreloadPath): Promise<RouteModule> {
   const existing = preloadPromises.get(path);
   if (existing) return existing;
 
-  const promise = routeImporters[path]().then(
+  // A page is ready only when its German copy is ready too. Fetch both in
+  // parallel, including for direct links and keyboard navigation.
+  const page = routeImporters[path]();
+  const ready =
+    path === "/settings" || path === "/meetings"
+      ? Promise.all([page, initializeLocaleCatalog("full")]).then(([module]) => module)
+      : page;
+  const promise = ready.then(
     (module: RouteModule) => {
       loadedRoutes.set(path, module.default);
       return module;
@@ -79,21 +88,38 @@ export function routeIsPending(href: string): boolean {
 }
 
 /** Load the other tabs after the first frame, one per idle period, so that no tab click waits. */
-export async function preloadPrimaryRoutes(): Promise<void> {
-  for (const path of PRIMARY_ROUTES) {
-    if (loadedRoutes.has(path)) continue;
-    await new Promise<void>((resolve) => {
-      if (window.requestIdleCallback) window.requestIdleCallback(() => resolve(), { timeout: 1000 });
-      else window.setTimeout(resolve, 0);
-    });
-    await loadRoute(path).catch(() => undefined);
+export function preloadPrimaryRoutes(): () => void {
+  const remaining = PRIMARY_ROUTES.values();
+  let stopped = false;
+  let cancel: (() => void) | undefined;
+  function next() {
+    if (stopped) return;
+    for (const path of remaining) {
+      if (loadedRoutes.has(path)) continue;
+      const load = () => {
+        cancel = undefined;
+        if (!stopped) void loadRoute(path).then(next, next);
+      };
+      if (window.requestIdleCallback) {
+        const id = window.requestIdleCallback(load, { timeout: 1000 });
+        cancel = () => window.cancelIdleCallback?.(id);
+      } else {
+        const id = window.setTimeout(load, 0);
+        cancel = () => window.clearTimeout(id);
+      }
+      return;
+    }
   }
+  next();
+  return () => {
+    stopped = true;
+    cancel?.();
+  };
 }
 
 function routePathForHref(href: string): RoutePreloadPath | null {
-  // The router ignores case and a trailing slash as well.
-  const path = href.split(/[?#]/, 1)[0].toLowerCase().replace(/\/$/, "") || "/";
-  if (path in routeImporters && path !== "/transcript") return path as RoutePreloadPath;
+  const path = workspacePath(href);
+  if (Object.hasOwn(routeImporters, path) && path !== "/transcript") return path as RoutePreloadPath;
   if (/^\/meetings\/[^/]+$/.test(path)) return "/meetings";
-  return href.startsWith("/transcript/") ? "/transcript" : null;
+  return /^\/transcript\/[^/]+$/.test(path) ? "/transcript" : null;
 }

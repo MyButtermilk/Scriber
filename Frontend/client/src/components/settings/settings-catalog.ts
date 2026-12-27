@@ -99,11 +99,12 @@ export const CANONICAL_OPENROUTER_MODEL_RE =
   /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
 export type HotkeyCaptureEvent = Pick<KeyboardEvent, "altKey" | "code" | "ctrlKey" | "key" | "metaKey" | "shiftKey"> & {
+  keyCode?: number;
   preventDefault?: () => void;
   stopPropagation?: () => void;
 };
 
-export const HOTKEY_MODIFIER_KEYS = new Set(["Alt", "Control", "Meta", "OS", "Shift"]);
+export const HOTKEY_MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Meta", "OS", "Shift"]);
 export const HOTKEY_SPECIAL_KEYS: Record<string, string> = {
   " ": "Space",
   ArrowDown: "Down",
@@ -113,18 +114,107 @@ export const HOTKEY_SPECIAL_KEYS: Record<string, string> = {
   Esc: "Escape",
 };
 
-export function hotkeyDisplayFromKeyboardEvent(event: HotkeyCaptureEvent): string {
-  let key = event.key || "";
-  if (!key || key === "Unidentified") {
-    if (event.code?.startsWith("Key")) {
-      key = event.code.slice(3);
-    } else if (event.code?.startsWith("Digit")) {
-      key = event.code.slice(5);
+// Only send key names understood by the shell's global-hotkey 0.8 parser.
+// In particular, "+" separates tokens and uppercasing "ß" would yield "SS".
+const supportedShortcutKeys = new Set([
+  "Backspace",
+  "CapsLock",
+  "Delete",
+  "End",
+  "Enter",
+  "Escape",
+  "Home",
+  "Insert",
+  "NumLock",
+  "PageDown",
+  "PageUp",
+  "Pause",
+  "PrintScreen",
+  "ScrollLock",
+  "Space",
+  "Tab",
+  "AudioVolumeDown",
+  "AudioVolumeMute",
+  "AudioVolumeUp",
+  "MediaPause",
+  "MediaPlay",
+  "MediaPlayPause",
+  "MediaStop",
+  "MediaTrackNext",
+  "MediaTrackPrevious",
+  "\u0060",
+  "\\",
+  "[",
+  "]",
+  ",",
+  "=",
+  "-",
+  ".",
+  "'",
+  ";",
+  "/",
+]);
+
+// global-hotkey names Windows OEM keys after their US labels. Match both
+// the physical key and the character: German Shift+Comma produces the same
+// ";" as US Semicolon but uses VK_OEM_COMMA. If WebView2 also supplies a
+// virtual key, reject a conflicting layout instead of binding a different key.
+// Physical code, German/US symbols, shortcut token, Windows virtual key.
+const shortcutSymbols = [
+  ["Comma", ",;<", ",", 0xbc],
+  ["Period", ".:>", ".", 0xbe],
+  ["Semicolon", ";:", ";", 0xba],
+  ["Minus", "-_", "-", 0xbd],
+  ["Slash", "-_", "-", 0xbd],
+  ["Slash", "/?", "/", 0xbf],
+  ["Minus", "?\\", "BracketLeft", 0xdb],
+  ["Backslash", "#'", "Slash", 0xbf],
+  ["Equal", "+", "Equal", 0xbb],
+  ["BracketRight", "+*~", "Equal", 0xbb],
+  ["BracketLeft", "[{", "[", 0xdb],
+  ["BracketRight", "]}", "]", 0xdd],
+  ["Backslash", "\\|", "\\", 0xdc],
+  ["Quote", "'\"", "'", 0xde],
+  ["Backquote", "\u0060~", "\u0060", 0xc0],
+  ["Backquote", "°", "Backslash", 0xdc],
+] as const;
+
+function shortcutKey(event: HotkeyCaptureEvent): string {
+  const { code, key } = event;
+  const missing = !key || key === "Unidentified";
+  // Both Enter keys register VK_RETURN. The RDP hook also uses Enter.
+  if (code === "NumpadEnter") return "Enter";
+  // With Num Lock off Windows sends navigation keys (or unsupported Clear).
+  // Let named keys use their logical value just like the navigation cluster.
+  if (code?.startsWith("Numpad") && (missing || key.length === 1)) {
+    // NumpadEqual maps to VK_E on Windows in this version. Never alias it to E.
+    return /^Numpad(?:[0-9]|Add|Decimal|Divide|Multiply|Subtract)$/.test(code) ? code : "";
+  }
+  // Use the physical number row for Shift+1 (!), Shift+3 (§), etc.
+  if (/^Digit[0-9]$/.test(code)) return code.slice(-1);
+  // Use the layout's letter for QWERTZ Y/Z. German Ctrl+Alt can instead
+  // produce an AltGr symbol such as @ or €, which needs the key code.
+  if (/^[A-Za-z0-9]$/.test(key)) return key.toUpperCase();
+  if (/^Key[A-Z]$/.test(code) && (missing || (event.ctrlKey && event.altKey && key.length === 1))) {
+    return code.slice(-1);
+  }
+  if (key?.length === 1) {
+    // On German/US layouts the extra ISO key is VK_OEM_102, which the
+    // plugin cannot register. Some other layouts use VK_OEM_5 here.
+    if (code === "IntlBackslash" && event.keyCode !== 0xdc) return "";
+    for (const [physical, symbols, token, vk] of shortcutSymbols) {
+      if (code === physical && symbols.includes(key)) return !event.keyCode || event.keyCode === vk ? token : "";
     }
   }
-  if (!key || HOTKEY_MODIFIER_KEYS.has(key)) {
-    return "";
-  }
+  const name = missing ? code : key;
+  if (Object.hasOwn(HOTKEY_SPECIAL_KEYS, name)) return HOTKEY_SPECIAL_KEYS[name];
+  if (/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(name) || supportedShortcutKeys.has(name)) return name;
+  return "";
+}
+
+export function hotkeyDisplayFromKeyboardEvent(event: HotkeyCaptureEvent): string {
+  const displayKey = shortcutKey(event);
+  if (!displayKey) return "";
 
   const keys: string[] = [];
   if (event.ctrlKey) keys.push("Ctrl");
@@ -132,7 +222,6 @@ export function hotkeyDisplayFromKeyboardEvent(event: HotkeyCaptureEvent): strin
   if (event.altKey) keys.push("Alt");
   if (event.metaKey) keys.push("Meta");
 
-  const displayKey = HOTKEY_SPECIAL_KEYS[key] || (key.length === 1 ? key.toUpperCase() : key);
   keys.push(displayKey);
   return keys.join(" + ");
 }

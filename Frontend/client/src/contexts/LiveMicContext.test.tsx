@@ -82,6 +82,21 @@ describe("dictation controls across views", () => {
     expect(screen.queryByRole("region")).toBeNull();
   });
 
+  it("adopts a successor's listening status during finalization and ignores a retired start", () => {
+    render(workspace());
+    send({ ...listening, sessionId: "old" });
+    send({ type: "transcribing", sessionId: "old" });
+    send(listening);
+    send({ type: "session_finished", session: { id: "old", content: "Earlier" } });
+    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
+    send({ type: "session_finished", session: { id: "new", content: "Saved" } });
+    send({ type: "session_started", sessionId: "new", session: {} });
+    send(listening);
+    expect(screen.queryByRole("region")).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
   it("keeps a stop request available when the device has not confirmed release", async () => {
     render(workspace());
     act(() => window.dispatchEvent(new StorageEvent("storage", { key: LANGUAGE_STORAGE_KEY, newValue: "de" })));

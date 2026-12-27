@@ -1,11 +1,13 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Router } from "wouter";
+import { memoryLocation } from "wouter/memory-location";
 
 const desktopThemeBoundary = vi.hoisted(() => ({
   runtime: { enabled: false },
   setWindowTheme: vi.fn(async (_theme: "dark" | "light") => undefined),
   setAppTheme: vi.fn(async (_theme: "dark" | "light") => undefined),
-  invoke: vi.fn(async (_command: string, _payload: unknown) => undefined),
+  invoke: vi.fn(async (_command: string, _payload: unknown): Promise<unknown> => undefined),
 }));
 
 vi.mock("@/lib/backend", () => ({
@@ -27,6 +29,8 @@ vi.mock("@tauri-apps/api/core", () => ({
 import { LocaleProvider } from "@/i18n";
 import { ThemeToggle } from "./theme-toggle";
 import { ThemeProvider, useTheme } from "./theme-provider";
+import { Toaster } from "./ui/toaster";
+import { dismiss } from "@/hooks/use-toast";
 
 type ResolvedTheme = "dark" | "light";
 
@@ -222,6 +226,41 @@ describe("ThemeProvider circular reveal", () => {
     expect(desktopThemeBoundary.invoke).toHaveBeenCalledWith("initialize_desktop_window_frame");
     expect(desktopThemeBoundary.setWindowTheme).not.toHaveBeenCalled();
     expect(desktopThemeBoundary.setAppTheme).not.toHaveBeenCalled();
+  });
+
+  it("offers a redacted history check on the next opening without starting any file request", async () => {
+    desktopThemeBoundary.runtime.enabled = true;
+    desktopThemeBoundary.invoke.mockResolvedValueOnce({
+      failed: true,
+      duplicate: true,
+      unconfirmed: true,
+      fileName: "private-name.wav",
+      error: "secret",
+    });
+    const request = vi.fn();
+    vi.stubGlobal("XMLHttpRequest", request);
+    const location = memoryLocation({ path: "/live-mic", record: true });
+    render(
+      <LocaleProvider>
+        <ThemeProvider>
+          <Router hook={location.hook}>
+            <Toaster />
+          </Router>
+        </ThemeProvider>
+      </LocaleProvider>,
+    );
+    const history = await screen.findByRole("link", { name: "Review in Files" });
+    expect(history).toHaveAttribute("href", "/file");
+    expect(document.body).toHaveTextContent("File import unsuccessful");
+    expect(document.body).toHaveTextContent("Upload not confirmed");
+    expect(document.body).toHaveTextContent("Already in history");
+    expect(document.body).toHaveTextContent("Check history first.");
+    expect(document.body).not.toHaveTextContent(/private-name|secret/);
+    fireEvent.click(history);
+    expect(location.history.at(-1)).toBe("/file");
+    expect(request).not.toHaveBeenCalled();
+    expect(desktopThemeBoundary.invoke).toHaveBeenCalledOnce();
+    act(() => dismiss());
   });
 
   it("resolves the stored theme on the first render without a dark flash", () => {

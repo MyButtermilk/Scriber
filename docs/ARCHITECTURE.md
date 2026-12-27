@@ -1647,12 +1647,30 @@ Both tray surfaces show the installed version, link to Meetings and display the
 registered shortcuts, including the effective Windows fallback. A selection
 in an already mounted Settings page uses the same section navigation as the
 sidebar and saves the focused field before changing sections.
-The WebView paths use the updater guest API. The shell serializes those
-installations and the native tray operation under the same tray-state lock.
+WebViews use the updater guest API for checks only. The shell owns the signed
+download and installation for all three entry points under one tray-state
+admission. Each WebView confirms its own uninterrupted idle activity feed
+before the download and again after the final backend read. Reloading or
+closing that document cancels the pending transfer.
 An authenticated read of `/api/runtime/update-readiness` before and after the
 verified transfer binds the handoff to an idle controller and audio generation.
 Re-reading the same URL and session token leaves the activity socket open.
-Cancellation and failure release ownership.
+The shell also checks the File import generation and reserves it only for
+launch. Any import during the download invalidates the package. After joining
+standby, Rust excludes pending shortcut dispatches and blocks new presses.
+Push-to-talk releases still reach the owner of the previous gesture.
+Rust requests a conditional shutdown on the verified managed
+connection at `POST /api/runtime/update-reservation`. The backend counts
+mutations from before request body reads through cleanup, including uploads
+that outlive their WebView. An unresolved queue commit also prevents
+shutdown. Direct microphone starts, recovery scans and
+podcast workers share the same gate. Work overlapping the final storage
+read wins. Otherwise the server closes admission and signals shutdown in
+one event-loop turn. Rust requires the matching acknowledgement, seals the
+same managed generation and waits for exit before installer verification,
+extraction or launch. The tray and windows stay available. Failure or a
+lost acknowledgement leaves the supervisor able to recover unless an
+explicit exit has taken over.
 A successful installation holds the gate through restart. Both checked-in
 and generated updater configurations select quiet NSIS installation.
 Unsigned/dev builds keep the updater plugin wired but are expected to report

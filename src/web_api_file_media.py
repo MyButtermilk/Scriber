@@ -259,6 +259,9 @@ class _WebApiFileMediaMixin:
                 owner=owner,
                 expected_version=recovered.attempt.state_version,
                 ttl_seconds=_wa()._TRANSCRIPT_ARTIFACT_LEASE_TTL_SECONDS,
+                write_guard=partial(self._job_store.guard_running_write, rec.id, rec._job_claim)
+                if rec._job_claim is not None
+                else None,
             )
             if claimed.stage_result.units and claimed.stage_result.transcript_text.strip():
                 return claimed.attempt, owner, claimed
@@ -336,9 +339,10 @@ class _WebApiFileMediaMixin:
         await _check_settled_import(self._job_store, partial(_wa().db.check_import_duplicate, source))
 
     async def _ensure_artifact_transcript_row(
-        self, rec: TranscriptRecord, *, import_source: ImportSource | None = None
+        self, rec: TranscriptRecord, *, import_source: ImportSource | None = None, create_only: bool = False
     ) -> None:
-        """Persist the FK parent before an artifact attempt can be scheduled."""
+        """Persist the FK parent. A new podcast admission may only insert its reserved ID."""
+        reservation = {"create_only": True} if create_only else {}
         last_error: Exception | None = None
         for delay in _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS:
             if delay:
@@ -346,13 +350,16 @@ class _WebApiFileMediaMixin:
             try:
                 snapshot = rec.to_public(include_content=True)
                 if import_source is None:
-                    await asyncio.to_thread(_wa().db.save_transcript, snapshot)
+                    await asyncio.to_thread(_wa().db.save_transcript, snapshot, **reservation)
                 else:
                     await _check_settled_import(
-                        self._job_store, partial(_wa().db.save_transcript, snapshot, import_source=import_source)
+                        self._job_store,
+                        partial(_wa().db.save_transcript, snapshot, import_source=import_source, **reservation),
                     )
                 rec._persistence_failed = False
                 return
+            except _wa().db.TranscriptAlreadyExists:
+                raise TranscriptPersistenceError("The podcast transcript already exists") from None
             except DuplicateImport, DuplicateCheckUnavailable:
                 raise
             except Exception as exc:
@@ -602,6 +609,9 @@ class _WebApiFileMediaMixin:
                 )
         result = self._transcript_artifacts.commit_canonical_artifact(
             attempt.id,
+            write_guard=partial(self._job_store.guard_running_write, rec.id, rec._job_claim)
+            if rec._job_claim is not None
+            else None,
             expected_attempt_version=attempt.state_version,
             expected_head_generation=attempt.expected_head_generation,
             segments=canonical_drafts(units),
@@ -879,6 +889,8 @@ class _WebApiFileMediaMixin:
         history_published = False
         job_scheduled = False
         failure_reconciled = False
+        podcast = bool(transcript_id and file_path.parent == self.file_upload_root / f"podcast-{transcript_id}")
+        parent_owned = False
 
         def adopt_durable_job() -> None:
             """Make the in-process projection match an already committed job."""
@@ -914,7 +926,7 @@ class _WebApiFileMediaMixin:
 
         async def release_unenqueued_source() -> None:
             await self._cleanup_owned_file_source(file_path, reason="enqueue_failed")
-            if rec is not None:
+            if rec is not None and parent_owned:
                 await self._rollback_unqueued_parent(rec)
 
         try:
@@ -959,13 +971,25 @@ class _WebApiFileMediaMixin:
             if file_size:
                 rec.channel = file_size  # Reuse channel field for file size display
 
-            async with self._resume_jobs_lock:
+            async with self._resume_jobs_lock, self._background_admission_guard(rec.id) as reserved:
+                if not reserved:
+                    # The other owner may be using this very upload.
+                    failure_reconciled = True
+                    raise TranscriptPersistenceError("Could not reserve file admission")
+                parent_owned = not podcast
                 try:
+                    if podcast and self.transcript_was_deleted(rec.id, include_pending=True):
+                        raise TranscriptPersistenceError("The podcast transcript is unavailable")
                     _, pending_cancel = await await_with_delayed_cancellation(
-                        self._ensure_artifact_transcript_row(rec, import_source=import_source)
+                        self._ensure_artifact_transcript_row(rec, import_source=import_source, create_only=True)
+                        if podcast
+                        else self._ensure_artifact_transcript_row(rec, import_source=import_source)
                     )
+                    parent_owned = True
                     if pending_cancel is not None:
                         raise pending_cancel
+                    if podcast and self.transcript_was_deleted(rec.id, include_pending=True):
+                        raise TranscriptPersistenceError("The podcast transcript is unavailable")
 
                     await self._enqueue_background_job_async(
                         rec,
@@ -1015,6 +1039,12 @@ class _WebApiFileMediaMixin:
                     await self._broadcast_history_updated(record=rec, reason="job_created")
                     return rec
                 except BaseException:
+                    if not parent_owned:
+                        # A colliding ID may already have a durable job. We
+                        # own only our upload, never that job or its parent.
+                        failure_reconciled = True
+                        await _wa()._await_cleanup_barrier(release_unenqueued_source())
+                        raise
                     uncertain_job_id = self._uncertain_job_commits.get(rec.id)
                     commit_uncertain = bool(
                         uncertain_job_id and uncertain_job_id == self._job_ids_by_transcript.get(rec.id)
@@ -1051,6 +1081,7 @@ class _WebApiFileMediaMixin:
             workload=route.workload,
             provider=route.provider,
             language=route.language,
+            language_is_frozen=True,
             model=route.model,
             provider_route=route.provider_route,
             audio_input_format=prepared.selected_format.value,
@@ -1471,10 +1502,33 @@ class _WebApiFileMediaMixin:
         self, rec: TranscriptRecord, content: str, *, workflow: str, provider: str
     ) -> None:
         """A summary failure or cancellation must leave the completed transcript usable."""
+        # A replayed completion is not permission to retry a previous attempt.
+        if rec.summary_status != "idle" or rec.summary.strip():
+            return
+        owner = asyncio.current_task()
+        initial_cancellations = owner.cancelling() if owner else 0
+        pending_revision: str | None = None
+
+        def canceled() -> bool:
+            return self.transcript_was_deleted(rec.id, include_pending=True) or (
+                owner is not None and owner.cancelling() > initial_cancellations
+            )
+
+        def owns_pending() -> bool:
+            # A cache refresh during generation cannot transfer a newer
+            # attempt's permission to this provider result.
+            return rec.summary_status == "pending" and (
+                pending_revision is None or rec.summary_updated_at == pending_revision
+            )
+
         try:
             from src.summarization import summarize_text, summary_preview
 
-            await self._begin_record_summary(rec)
+            if not await self._persist_auto_summary(rec):
+                return
+            pending_revision = rec.summary_updated_at
+            if canceled():
+                raise asyncio.CancelledError
             started = _wa().time.monotonic()
             model = _wa().Config.SUMMARIZATION_MODEL
             self._emit_workflow_event(
@@ -1488,9 +1542,28 @@ class _WebApiFileMediaMixin:
                 milestone=True,
                 outcome="started",
             )
-            with summary_preview(self._summary_preview_publisher(rec.id)):
-                summary = await summarize_text(content, model, duration=rec.duration)
-            await self._complete_record_summary(rec, summary)
+            publish: Callable[[str], None] | None = self._summary_preview_publisher(rec.id)
+
+            def preview(text: str) -> None:
+                if publish is not None and not canceled():
+                    publish(text)
+
+            try:
+                with summary_preview(preview):
+                    summary = await summarize_text(content, model, duration=rec.duration)
+            finally:
+                # Provider tasks can retain a copy of the streaming context.
+                publish = None
+                if self._summary_tasks.get(rec.id) is owner:
+                    self._discard_summary_preview(rec.id)
+            if canceled():
+                raise asyncio.CancelledError
+            if not owns_pending():
+                return
+            if not summary or not summary.strip():
+                raise RuntimeError("The provider returned an empty summary.")
+            if not await self._persist_auto_summary(rec, summary=summary):
+                return
             _wa().logger.info("{} auto-summarization completed: {} chars", workflow, len(rec.summary))
             self._emit_workflow_event(
                 message="Summary generation completed",
@@ -1507,14 +1580,12 @@ class _WebApiFileMediaMixin:
             )
         except asyncio.CancelledError:
             _wa().logger.info("{} auto-summarization canceled after transcription completed", workflow)
-            if rec.summary_status == "completed":
-                await self._save_transcript_summary_state_async(rec, include_summary=True)
-                await self._broadcast_history_updated(record=rec, reason="summary_completed")
-            else:
-                await self._fail_record_summary(rec, "Summary canceled", canceled=True)
+            if owns_pending():
+                await self._persist_auto_summary(rec, error="Summary canceled", canceled=True)
         except Exception as exc:
             _wa().logger.warning("Auto-summarization failed (error_type={})", type(exc).__name__)
-            await self._fail_record_summary(rec, exc)
+            if owns_pending():
+                await self._persist_auto_summary(rec, error=exc)
             self._emit_workflow_event(
                 message="Summary generation failed",
                 event="summary.generation.failed",
@@ -1610,6 +1681,8 @@ class _WebApiFileMediaMixin:
     async def _finish_media_job(
         self, rec: TranscriptRecord, *, workflow: str, provider: str, started_at: float
     ) -> None:
+        if rec._job_claim_lost:
+            return
         if rec.status == "completed":
             self._emit_workflow_event(
                 message="YouTube job completed" if workflow == "youtube" else "File job completed",
@@ -1625,6 +1698,8 @@ class _WebApiFileMediaMixin:
         rec.updated_at = _wa().datetime.now().isoformat()
         if rec.status != "completed" and not rec._persistence_failed:
             await self._save_transcript_to_db_async(rec, terminal_parent_transition=rec.status in {"failed", "stopped"})
+            if rec._job_claim_lost:
+                return
         reason = "job_done"
         if rec.status == "processing":
             sample = rec._media_progress.sample

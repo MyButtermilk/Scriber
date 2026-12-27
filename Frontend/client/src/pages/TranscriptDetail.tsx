@@ -337,6 +337,7 @@ export default function TranscriptDetail() {
   const isSummaryInProgress = isSummaryStep && isSummaryStepFresh;
   // Same layout as the finished summary, so the text keeps its place when it is replaced.
   const isWritingSummary = isSummaryInProgress && summaryPreviewStarted;
+  const hasSummaryReader = hasSummary || isWritingSummary;
   const isSummaryStepStale = isSummaryStep && !isSummaryStepFresh;
   const isSummaryFailed = canSummarize && summaryStatus === "failed";
   const showHeaderSummaryAction =
@@ -427,7 +428,8 @@ export default function TranscriptDetail() {
   const canFindInTranscript = hasText && !transcriptQuery.isLoading;
   const original = canFindInTranscript && accordionValue.includes("transcript") ? sourceLines : null;
   const transcriptBlocks = useMemo(() => (original ? parseTranscriptContent(original) : []), [original]);
-  const find = useTranscriptFind(transcriptBlocks, canFindInTranscript, revealTranscript);
+  const scrollArea = isMobile ? "document" : hasSummaryReader ? "panel" : "app";
+  const find = useTranscriptFind(transcriptBlocks, canFindInTranscript, revealTranscript, scrollArea);
   const showSummaryToc =
     !compareActive &&
     summaryFormat === "html" &&
@@ -514,7 +516,7 @@ export default function TranscriptDetail() {
 
   return (
     <div
-      className={`transcript-detail-page min-h-full bg-background${hasSummary || isWritingSummary ? " has-summary-reader" : ""}`}
+      className={`transcript-detail-page min-h-full bg-background${hasSummaryReader ? " has-summary-reader" : ""}`}
       data-page-accent={pageAccent(home)}
       data-compare={compareActive}
       data-searching={find.open || undefined}

@@ -779,8 +779,7 @@ class ScriberWebController(
         self._control_broadcast_task: asyncio.Task | None = None
         self._pending_control_payloads: dict[str, dict[str, Any]] = {}
         self._device_change_task: asyncio.Task | None = None
-        self._pending_device_change_devices: list[dict[str, str]] | None = None
-        self._pending_device_change_reason = ""
+        self._pending_device_change = None
         self._device_monitor_startup_ready = asyncio.Event()
 
         self._pipeline: Any | None = None
@@ -800,13 +799,17 @@ class ScriberWebController(
         # listener opens. Capture the exact pre-listener RUNNING set while the
         # controller is constructed and use it as an immutable recovery
         # allowlist later in background initialization.
-        self._startup_running_job_ids = frozenset(self._job_store.list_running_job_ids())
+        self._startup_running_snapshot = self._job_store.snapshot_running_jobs()
+        self._startup_running_job_ids = frozenset(self._startup_running_snapshot)
         self._job_ids_by_transcript: dict[str, str] = {}
         self._uncertain_job_commits: dict[str, str] = {}
         self._uncertain_job_reconcile_attempts: dict[str, int] = {}
         self._terminal_projection_scan_cursor: tuple[str, str] | None = None
         self._startup_orphan_admissions: dict[str, TranscriptRecord] = {}
         self._background_job_cancel_requests: set[str] = set()
+        self._deleting_transcript_ids: set[str] = set()
+        self._pending_retry_cancels: dict[str, tuple[str, int, str]] = {}
+        self._blocked_job_recovery: dict[str, float] = {}
         # Scheduler-owned immutable routes are handed to the worker without
         # widening the long-standing private runner call signature.  This also
         # keeps test and extension mocks that implement the legacy signature

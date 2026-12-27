@@ -679,6 +679,7 @@ export function HotkeyCaptureDialog({
   open,
   onOpenChange,
   value,
+  draft,
   captureRef,
   title,
   description,
@@ -690,6 +691,7 @@ export function HotkeyCaptureDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
   value: string;
+  draft: string;
   captureRef: RefObject<HTMLDivElement | null>;
   title: string;
   description: string;
@@ -718,13 +720,21 @@ export function HotkeyCaptureDialog({
           tabIndex={0}
           aria-label={captureAriaLabel}
         >
-          <p className="text-lg font-medium text-primary">{value}</p>
+          {draft ? (
+            <p className="text-lg font-medium text-primary">{draft}</p>
+          ) : (
+            <p role="alert" className="px-4 text-center text-ui-caption text-destructive">
+              {t("This key cannot be used as a shortcut. Press another key.")}
+            </p>
+          )}
         </div>
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("Cancel")}
           </Button>
-          <Button onClick={onSave}>{t("Save")}</Button>
+          <Button disabled={!draft} onClick={onSave}>
+            {t("Save")}
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

@@ -175,7 +175,7 @@ async def test_concurrent_retry_scans_are_serialized(monkeypatch, tmp_path):
     active = 0
     max_active = 0
 
-    def slow_list_pending(*, limit):
+    def slow_list_pending(*, limit, excluded_transcript_ids=()):
         nonlocal active, max_active
         with state_lock:
             active += 1

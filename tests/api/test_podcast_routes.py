@@ -5,6 +5,7 @@ import json
 import re
 import ssl
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -30,11 +31,19 @@ def test_podcast_ports_match_production_collaborators(assert_protocol_contract) 
     assert_protocol_contract(
         PodcastControllerPort,
         ScriberWebController,
-        methods={"plan_file_upload", "start_file_transcription", "transcript_view", "summarize_transcript"},
-        properties={"file_upload_root"},
+        methods={
+            "plan_file_upload",
+            "start_file_transcription",
+            "transcript_view",
+            "transcript_was_deleted",
+            "summarize_transcript",
+        },
+        properties={"file_upload_root", "transcript_history_path"},
+        property_returns={"transcript_history_path": Path},
         returns={
             "plan_file_upload": FileUploadPlan,
             "transcript_view": TranscriptView | None,
+            "transcript_was_deleted": bool,
             "summarize_transcript": SummaryOutcome,
         },
     )

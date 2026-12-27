@@ -1,4 +1,6 @@
-import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { getBackendSession } from "@/lib/backend-session";
+import { useMeetingMutation } from "./useMeetingSession";
 import { apiJson } from "@/lib/api-json";
 import type { MeetingSpeakerAssignmentConfirmationResponse, MeetingSpeakerSuggestionSource } from "@/lib/api-types";
 import { applyMeetingSpeakerAssignment } from "@/lib/meeting-cache";
@@ -15,9 +17,9 @@ export function normalizeSpeakerName(value: string) {
  * The legacy speaker PATCH would also rename the saved voice on this device. */
 export function useSpeakerAssignment(meetingId: string, speakerId: string, onConfirmed?: () => void) {
   const client = useQueryClient();
-  const mutationKey = ["/api/meetings", meetingId, "speaker-assignments", speakerId];
+  const mutationKey = ["/api/meetings", meetingId, "speaker-assignments", speakerId, getBackendSession().revision];
   const pending = useIsMutating({ mutationKey }) > 0;
-  const mutation = useMutation({
+  const mutation = useMeetingMutation({
     mutationKey,
     mutationFn: (assignment: Assignment) =>
       apiJson<MeetingSpeakerAssignmentConfirmationResponse>(

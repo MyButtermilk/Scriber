@@ -1,12 +1,13 @@
 import { SettingsConfirmation } from "@/components/SettingsConfirmation";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider, translateNow } from "@/i18n";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
-import { resetSharedMicrophoneState } from "@/lib/microphone-state";
-import { getAutostartStatus } from "@/lib/backend";
+import { settingsWriterFor } from "@/lib/settings-writer";
+import { resetSharedMicrophoneState, useSharedMicrophoneState } from "@/lib/microphone-state";
+import { getAutostartStatus, type HotkeyCaptureOwner } from "@/lib/backend";
 import {
   defaultPostProcessingPrompt,
   SETTINGS_SECTION_IDS,
@@ -26,6 +27,8 @@ import {
 import Settings from "./Settings";
 
 const toast = vi.hoisted(() => vi.fn());
+const listen = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/event", () => ({ listen }));
 // Drive drag and commit separately, as Radix does for pointer movement/release.
 vi.mock("@/components/ui/slider", () => ({
   Slider: ({
@@ -148,6 +151,410 @@ it("hydrates all fields synchronously from a shared settings response while devi
   expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(1);
 });
 
+function desktopShortcutBridge(renderer: () => number | Promise<number> = () => 7) {
+  const invoke = vi.fn(async (command: string, input?: { active: boolean; owner: HotkeyCaptureOwner }) => {
+    if (command === "hotkey_capture_renderer") return renderer();
+    if (command === "set_global_hotkey_capture_active") return { captureSuspended: input?.active };
+    return {};
+  });
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  return Object.assign(
+    () => invoke.mock.calls.filter(([name]) => name === "set_global_hotkey_capture_active").map(([, input]) => input!),
+    { invoke },
+  );
+}
+
+it("cancels desktop shortcut recording on tray hide without saving or reacting to ordinary blur", async () => {
+  const unlisten = vi.fn();
+  listen.mockResolvedValue(unlisten);
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge();
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(listen).toHaveBeenCalledWith("scriber-hotkey-capture-cancelled", expect.any(Function)));
+  fireEvent(window, new Event("blur"));
+  expect(dialog).toBeVisible();
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+  expect(dialog).toHaveTextContent("Ctrl + K");
+  await waitFor(() => expect(calls()).toHaveLength(1));
+  act(() => listen.mock.calls[0][1]({ payload: 7 }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(trigger).toHaveTextContent("Ctrl + Alt + X");
+  await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
+  await waitFor(() => expect(calls().map(({ active }) => active)).toEqual([true, false]));
+  expect(calls()[0].owner).toEqual({ renderer: 7, capture: expect.any(Number) });
+  expect(calls()[1].owner).toEqual(calls()[0].owner);
+  expect(settingsFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+});
+
+it("cancels a hidden shortcut dialog even if registration is late, without ending a reopened one", async () => {
+  const pending = Promise.withResolvers<() => void>();
+  const unlisten = vi.fn().mockRejectedValue(new Error("window closed"));
+  listen.mockReturnValueOnce(pending.promise).mockResolvedValue(vi.fn());
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  let renderer = 12;
+  const calls = desktopShortcutBridge(() => renderer);
+  fireEvent.click(trigger);
+  const first = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(listen).toHaveBeenCalledOnce());
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(first).not.toBeInTheDocument());
+  hidden.mockReturnValue(false);
+  renderer++;
+  fireEvent.click(trigger);
+  const second = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(listen).toHaveBeenCalledTimes(2));
+  await act(async () => pending.resolve(unlisten));
+  expect(unlisten).toHaveBeenCalledOnce();
+  await waitFor(() => expect(calls().at(-1)?.owner?.renderer).toBe(13));
+  act(() => listen.mock.calls[0][1]({ payload: 12 }));
+  act(() => listen.mock.calls[1][1]({ payload: 12 }));
+  expect(second).toBeVisible();
+  act(() => listen.mock.calls[1][1]({ payload: 13 }));
+  await waitFor(() => expect(second).not.toBeInTheDocument());
+});
+
+it("does not suspend shortcuts for a renderer identity that arrives after its dialog closed", async () => {
+  const renderer = Promise.withResolvers<number>();
+  const identity = vi.fn(() => renderer.promise);
+  listen.mockResolvedValue(vi.fn());
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge(identity);
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(identity).toHaveBeenCalledOnce());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  await act(async () => renderer.resolve(12));
+  expect(calls()).toEqual([]);
+});
+
+it("closes a shortcut dialog when its renderer was retired before native suspension", async () => {
+  const renderer = Promise.withResolvers<number>();
+  const identity = vi.fn(() => renderer.promise);
+  listen.mockResolvedValue(vi.fn());
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge(identity);
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(identity).toHaveBeenCalledOnce());
+  calls.invoke.mockResolvedValueOnce({ captureSuspended: false });
+  await act(async () => renderer.resolve(7));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(calls().map(({ active }) => active)).toEqual([true, false]);
+  expect(settingsFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+});
+
+it.each([
+  ["transcription", "Ctrl + Alt + X", "Record hotkey", "hotkey"],
+  ["cleanup", "Ctrl + Shift + F", "Post-processing hotkey", "postProcessingHotkey"],
+  ["meetings", "Ctrl + Shift + M", "Meeting shortcut", "meetingHotkey"],
+] as const)("saves and releases the %s shortcut once on a double click", async (section, label, title, field) => {
+  listen.mockResolvedValue(vi.fn());
+  const pending = Promise.withResolvers<Response>();
+  mount(section);
+  const trigger = await screen.findByRole("button", { name: label });
+  const calls = desktopShortcutBridge();
+  await waitFor(() => expect(trigger).toBeEnabled());
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: title });
+  await waitFor(() => expect(calls()).toHaveLength(1));
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+  settingsFetch.mockImplementationOnce(() => pending.promise);
+  const save = within(dialog).getByRole("button", { name: "Save" });
+  fireEvent.click(save);
+  fireEvent.click(save);
+  const writes = () => settingsFetch.mock.calls.filter(([, init]) => init?.method === "PUT");
+  await waitFor(() => expect(writes()).toHaveLength(1));
+  expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({ [field]: "Ctrl + K" });
+  await act(async () => pending.resolve(Response.json({ ...cloudCleanup, [field]: "Ctrl + K" })));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(trigger).toHaveTextContent("Ctrl + K");
+  expect(writes()).toHaveLength(1);
+  expect(calls()).toEqual([
+    { owner: calls()[0].owner, active: true },
+    { owner: calls()[0].owner, active: false },
+  ]);
+  expect(calls.invoke.mock.calls.some(([name]) => name === "refresh_global_hotkey")).toBe(false);
+});
+
+it("refreshes a shortcut explicitly if the save finished before suspension", async () => {
+  const renderer = Promise.withResolvers<number>();
+  const identity = vi.fn(() => renderer.promise);
+  listen.mockResolvedValue(vi.fn());
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge(identity);
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(identity).toHaveBeenCalledOnce());
+  fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, hotkey: "Ctrl + J" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  await act(async () => renderer.resolve(7));
+  expect(calls()).toEqual([]);
+  expect(calls.invoke.mock.calls.filter(([name]) => name === "refresh_global_hotkey")).toHaveLength(1);
+  expect(trigger).toHaveTextContent("Ctrl + J");
+});
+
+it.each(["cancel", "identity failure"])(
+  "applies an earlier saved shortcut if the next dialog never suspends (%s)",
+  async (mode) => {
+    listen.mockResolvedValue(vi.fn());
+    const pending = Promise.withResolvers<Response>();
+    const renderer = Promise.withResolvers<number>();
+    const saved = "Ctrl + K";
+    let stored = "Ctrl + Alt + X";
+    let registered = stored;
+    let requests = 0;
+    mount();
+    const trigger = await screen.findByRole("button", { name: stored });
+    vi.stubGlobal("__TAURI_INTERNALS__", {
+      invoke: async (command: string, input?: { active: boolean }) => {
+        if (command === "hotkey_capture_renderer") return ++requests === 1 ? 7 : renderer.promise;
+        if (command === "set_global_hotkey_capture_active") registered = input?.active ? "" : stored;
+        if (command === "refresh_global_hotkey" && registered) registered = stored;
+        return { captureSuspended: !registered };
+      },
+    });
+    fireEvent.click(trigger);
+    const first = await screen.findByRole("dialog", { name: "Record hotkey" });
+    await waitFor(() => expect(registered).toBe(""));
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    settingsFetch.mockImplementationOnce(() => pending.promise);
+    fireEvent.click(within(first).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(settingsFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+    fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(registered).toBe(stored));
+    fireEvent.click(trigger);
+    const second = await screen.findByRole("dialog", { name: "Record hotkey" });
+    await waitFor(() => expect(requests).toBe(2));
+    stored = saved;
+    await act(async () => pending.resolve(Response.json({ ...cloudCleanup, hotkey: saved })));
+    expect(second).toBeVisible();
+    if (mode === "cancel") {
+      fireEvent.click(within(second).getByRole("button", { name: "Cancel" }));
+      await act(async () => renderer.resolve(7));
+    } else {
+      await act(async () => renderer.reject(new Error("renderer retired")));
+    }
+    await waitFor(() => expect(second).not.toBeInTheDocument());
+    expect(trigger).toHaveTextContent(saved);
+    expect(registered).toBe(saved);
+  },
+);
+
+it("refreshes an early shortcut save even when the dialog closes before its release is acknowledged", async () => {
+  listen.mockResolvedValue(vi.fn());
+  const start = Promise.withResolvers<{ captureSuspended: boolean }>();
+  const release = Promise.withResolvers<{ captureSuspended: boolean }>();
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge();
+  calls.invoke.mockResolvedValueOnce(7).mockReturnValueOnce(start.promise).mockReturnValueOnce(release.promise);
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(calls()).toHaveLength(1));
+  fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, hotkey: "Ctrl + J" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls()).toHaveLength(2));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await act(async () => release.resolve({ captureSuspended: false }));
+  await act(async () => start.resolve({ captureSuspended: false }));
+  expect(calls.invoke.mock.calls.filter(([name]) => name === "refresh_global_hotkey")).toHaveLength(1);
+  expect(trigger).toHaveTextContent("Ctrl + J");
+});
+
+it.each([200, 409, "lost"] as const)("preserves a newer capture during a shortcut save (%s)", async (status) => {
+  listen.mockResolvedValue(vi.fn());
+  const pending = Promise.withResolvers<Response>();
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  const calls = desktopShortcutBridge();
+  fireEvent.click(trigger);
+  const first = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(calls()).toHaveLength(1));
+  fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+  settingsFetch.mockImplementationOnce(() => pending.promise);
+  fireEvent.click(within(first).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(settingsFetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+  fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(first).not.toBeInTheDocument());
+  expect(trigger).toHaveTextContent("Ctrl + Alt + X");
+  fireEvent.click(trigger);
+  const second = await screen.findByRole("dialog", { name: "Record hotkey" });
+  await waitFor(() => expect(calls()).toHaveLength(3));
+  fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+  expect(second).toHaveTextContent("Ctrl + J");
+  const saved = { ...cloudCleanup, hotkey: "Ctrl + K" };
+  if (status === "lost") {
+    settingsFetch.mockResolvedValueOnce(Response.json(saved));
+    await act(async () => pending.reject(new TypeError("response lost")));
+  } else {
+    await act(async () => pending.resolve(Response.json(saved, { status })));
+  }
+  expect(second).toBeVisible();
+  expect(second).toHaveTextContent("Ctrl + J");
+  expect(calls().map(({ active }) => active)).toEqual([true, false, true]);
+  expect(calls()[2].owner.capture).toBeGreaterThan(calls()[0].owner.capture);
+  fireEvent.click(within(second).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(calls()[3]).toEqual({ owner: calls()[2].owner, active: false }));
+  expect(trigger).toHaveTextContent(status === 409 ? "Ctrl + Alt + X" : "Ctrl + K");
+  expect(settingsPuts()).toEqual([{ hotkey: "Ctrl + K" }]);
+});
+
+it.each(["open", "closed", "closed while queued"])(
+  "confirms a lost shortcut response once with the recorder %s",
+  async (mode) => {
+    listen.mockResolvedValue(vi.fn());
+    const pending = Promise.withResolvers<Response>();
+    await mountLoaded({}, "cleanup");
+    const draft = screen.getByPlaceholderText("Enter terms, one per line...");
+    const trigger = screen.getByRole("button", { name: "Ctrl + Shift + F" });
+    const calls = desktopShortcutBridge();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Post-processing hotkey" });
+    await waitFor(() => expect(calls()).toHaveLength(1));
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+
+    const writer = settingsWriterFor(client);
+    const queued = mode === "closed while queued";
+    const prior = queued ? deferNextResponse() : null;
+    const earlier = queued ? writer.update({ remoteDesktopHotkeys: true }) : null;
+    if (queued) await waitFor(() => expect(settingsPuts()).toEqual([{ remoteDesktopHotkeys: true }]));
+    settingsFetch.mockReturnValueOnce(pending.promise);
+    const verify = deferNextResponse();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    if (mode !== "open") {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(calls().map(({ active }) => active)).toEqual([true, false]));
+    }
+    if (prior) {
+      expect(settingsPuts()).toHaveLength(1);
+      await act(async () => {
+        prior(Response.json({ ...cloudCleanup, remoteDesktopHotkeys: true }));
+        await earlier;
+      });
+    }
+    const shortcut = { postProcessingHotkey: "Ctrl + K" };
+    await waitFor(() => expect(settingsPuts().at(-1)).toEqual(shortcut));
+    await act(async () => {
+      // settings_updated may arrive before the PUT acknowledgement disappears.
+      invalidateSettingsBootstrap();
+      void client.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
+      void writer.verify();
+      pending.reject(new TypeError("response lost"));
+    });
+    if (mode === "open") {
+      expect(dialog).toBeVisible();
+      expect(calls().map(({ active }) => active)).toEqual([true]);
+    } else {
+      expect(trigger).toHaveTextContent("Ctrl + Shift + F");
+      fireEvent.change(draft, { target: { value: "private draft" } });
+    }
+    await act(async () => verify(Response.json({ ...cloudCleanup, ...shortcut, customVocab: "server value" })));
+    await waitFor(() => expect(trigger).toHaveTextContent("Ctrl + K"));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(calls().map(({ active }) => active)).toEqual([true, false]);
+    expect(calls.invoke.mock.calls.filter(([name]) => name === "refresh_global_hotkey")).toHaveLength(
+      mode === "open" ? 0 : 1,
+    );
+    if (mode !== "open") expect(draft).toHaveValue("private draft");
+    expect(settingsPuts().filter((patch) => "postProcessingHotkey" in patch)).toEqual([shortcut]);
+    expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(
+      queued ? 4 : 3,
+    );
+  },
+);
+
+it.each([
+  ["transcription", "Ctrl + Alt + X", "Record hotkey", "hotkey", { key: "+", code: "NumpadAdd" }, "Ctrl + NumpadAdd"],
+  [
+    "cleanup",
+    "Ctrl + Shift + F",
+    "Post-processing hotkey",
+    "postProcessingHotkey",
+    { key: "!", code: "Digit1", shiftKey: true },
+    "Ctrl + Shift + 1",
+  ],
+  [
+    "meetings",
+    "Ctrl + Shift + M",
+    "Meeting shortcut",
+    "meetingHotkey",
+    { key: "z", code: "KeyY", altKey: true },
+    "Ctrl + Alt + Z",
+  ],
+] as const)(
+  "blocks unsupported keys and accepts a corrected %s shortcut",
+  async (section, label, title, field, event, expected) => {
+    mount(section);
+    const trigger = await screen.findByRole("button", { name: label });
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: title });
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    fireEvent.keyDown(window, { key: "ß", code: "Minus", ctrlKey: true });
+    expect(save).toBeDisabled();
+    expect(trigger).toHaveTextContent(label);
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "This key cannot be used as a shortcut. Press another key.",
+    );
+    fireEvent.click(save);
+    expect(settingsPuts()).toEqual([]);
+    fireEvent.keyDown(window, { ...event, ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Control", code: "ControlLeft", ctrlKey: true });
+    expect(dialog).toHaveTextContent(expected);
+    expect(trigger).toHaveTextContent(label);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(save).toBeEnabled();
+    settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, [field]: expected }));
+    fireEvent.click(save);
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(settingsPuts()).toEqual([{ [field]: expected }]);
+    expect(trigger).toHaveTextContent(expected);
+  },
+);
+
+it("keeps the previous shortcut visible when a save is rejected or Escape cancels the draft", async () => {
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  for (const cancel of [true, false]) {
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", { name: "Record hotkey" });
+    expect(dialog).toHaveTextContent("Ctrl + Alt + X");
+    fireEvent.keyDown(window, { key: "j", ctrlKey: true });
+    expect(dialog).toHaveTextContent("Ctrl + J");
+    if (cancel) {
+      fireEvent.keyDown(window, { key: "Escape" });
+    } else {
+      settingsFetch.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    }
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(trigger).toHaveTextContent("Ctrl + Alt + X");
+  }
+  expect(settingsFetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+});
+
+it("never asks to suspend the desktop shortcuts if the window hid before the recorder opened", async () => {
+  const invoke = vi.fn().mockResolvedValue({});
+  mount();
+  const trigger = await screen.findByRole("button", { name: "Ctrl + Alt + X" });
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  fireEvent.click(trigger);
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Record hotkey" })).toBeNull());
+  expect(invoke.mock.calls.some(([name]) => name === "set_global_hotkey_capture_active")).toBe(false);
+  expect(listen).not.toHaveBeenCalled();
+});
+
 it("does not enable stale drafts or restore an invalidated response over newer settings", async () => {
   client.setQueryData(["/api/settings"], { hotkey: "Stale cache" });
   let resolve!: (value: Response) => void;
@@ -180,6 +587,87 @@ it("shows persisted settings before slow devices and autostart, and keeps them a
 
 const defaultDevice = { deviceId: "default", label: "Default microphone" };
 const cameraMic = { deviceId: "test-camera", label: "Insta360 Link" };
+
+it.each(["early", "late"])("uses only the current settings batch when obsolete devices arrive %s", async (timing) => {
+  const first = Promise.withResolvers<Response>();
+  const devices = Promise.withResolvers<Response>();
+  settingsFetch.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => devices.promise);
+  vi.mocked(getAutostartStatus).mockResolvedValueOnce({ enabled: false, available: true });
+  const previous = () => devices.resolve(Response.json({ devices: [defaultDevice], resolvedMicDevice: "default" }));
+  const { result } = renderHook(useSharedMicrophoneState);
+  mount();
+  if (timing === "early") await act(async () => previous());
+  invalidateSettingsBootstrap();
+  await act(async () => {
+    first.resolve(Response.json({ hotkey: "Stale response" }));
+    finishMicrophones(Response.json({ devices: [defaultDevice, cameraMic], resolvedMicDevice: cameraMic.deviceId }));
+    finishAutostart({ enabled: true, available: true });
+  });
+  const picker = await screen.findByLabelText("Select input device");
+  if (timing === "late") await act(async () => previous());
+  expect(picker).toHaveTextContent(cameraMic.label);
+  expect(result.current.resolvedMicDevice).toBe(cameraMic.deviceId);
+  navigate("updates");
+  expect(await screen.findByRole("switch", { name: "Start with Windows" })).toBeChecked();
+});
+
+it.each([200, 503])("keeps the focus refresh on revisit after a late device response (%i)", async (status) => {
+  const { result } = renderHook(useSharedMicrophoneState);
+  const view = mount();
+  await screen.findByLabelText("Select input device");
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({ devices: [defaultDevice, cameraMic], resolvedMicDevice: cameraMic.deviceId }),
+  );
+  await act(async () => {
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(result.current.resolvedMicDevice).toBe(cameraMic.deviceId);
+  await act(async () => {
+    finishMicrophones(Response.json({ devices: [defaultDevice], resolvedMicDevice: "default" }, { status }));
+    finishAutostart({ available: false, enabled: false });
+  });
+  expect(result.current.resolvedMicDevice).toBe(cameraMic.deviceId);
+  view.unmount();
+  mount();
+  await waitFor(() => expect(screen.getByLabelText("Select input device")).toHaveTextContent(cameraMic.label));
+  expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(1);
+  expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/microphones"))).toHaveLength(2);
+});
+
+it.each(["saved", "pending", "failed", "invalidated"])("restores autostart on a quick return (%s)", async (phase) => {
+  let enabled = false;
+  const acknowledgment = Promise.withResolvers<void>();
+  vi.mocked(getAutostartStatus).mockImplementation(async () => ({ enabled, available: true }));
+  const original = settingsFetch.getMockImplementation()!;
+  settingsFetch.mockImplementation(async (url, init) => {
+    if (String(url).endsWith("/api/microphones")) return Response.json({ devices: [] });
+    if (!String(url).endsWith("/api/autostart")) return original(url, init);
+    await acknowledgment.promise;
+    if (phase === "failed") return new Response(null, { status: 503 });
+    enabled = JSON.parse(String(init?.body)).enabled;
+    return Response.json({ enabled, available: true });
+  });
+  const view = mount("updates");
+  const toggle = await screen.findByRole("switch", { name: "Start with Windows" });
+  expect(toggle).not.toBeChecked();
+  if (phase === "invalidated") invalidateSettingsBootstrap();
+  await act(async () => {
+    fireEvent.click(toggle);
+    if (phase === "saved") acknowledgment.resolve();
+  });
+  expect(enabled).toBe(phase === "saved");
+  view.unmount();
+  mount("updates");
+  if (phase !== "saved") await act(async () => acknowledgment.resolve());
+  expect(enabled).toBe(phase !== "failed");
+  const restored = await screen.findByRole("switch", { name: "Start with Windows" });
+  expect(restored).toHaveAttribute("aria-checked", String(enabled));
+  expect(getAutostartStatus).toHaveBeenCalledOnce();
+  expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/autostart"))).toHaveLength(1);
+  const reads = settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"));
+  expect(reads).toHaveLength(phase === "invalidated" ? 2 : 1);
+  expect((await loadSettingsBootstrapResources().complete).autostart.enabled).toBe(enabled);
+});
 
 function restoreFavorite() {
   const receive = vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];

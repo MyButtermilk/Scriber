@@ -1,8 +1,7 @@
 import type { Update } from "@tauri-apps/plugin-updater";
-import { REST_API_VERSION } from "@/lib/api-types";
-import { apiUrl, isTauriRuntime, setTrayUpdateStatus } from "@/lib/backend";
+import { isTauriRuntime, setTrayUpdateStatus } from "@/lib/backend";
 import { captureUpdateGuard, DesktopUpdateBlocked } from "@/lib/desktop-update-activity";
-import { fetchJsonWithTimeout, withPromiseTimeout } from "@/lib/fetch-with-timeout";
+import { withPromiseTimeout } from "@/lib/fetch-with-timeout";
 
 declare const __SCRIBER_APP_VERSION__: string | undefined;
 
@@ -176,7 +175,9 @@ export function shouldNotifyDesktopUpdate(status: DesktopUpdateStatus): boolean 
 }
 
 export function publishDesktopUpdateStatusToTray(status: DesktopUpdateStatus): void {
-  if (!isTauriRuntime()) {
+  // The shell already published this admission. Keep its checked version
+  // intact for a retry if the calling document closes before handoff.
+  if (!isTauriRuntime() || status.phase === "installing") {
     return;
   }
   const actionable = Boolean(
@@ -189,7 +190,7 @@ export function publishDesktopUpdateStatusToTray(status: DesktopUpdateStatus): v
   );
   void setTrayUpdateStatus({
     available: actionable,
-    installing: status.phase === "installing",
+    installing: false,
     version: actionable ? status.version : undefined,
     // Keep the canonical source key in native state. The current WebView
     // locale owns rendering; persisting translated text would go stale after
@@ -273,9 +274,11 @@ export function installDesktopUpdate(
 }
 
 async function closeUpdate(update: Update | null) {
-  await update?.close().catch(() => {
+  try {
+    await update?.close();
+  } catch {
     console.debug("Update resource cleanup did not complete.");
-  });
+  }
 }
 
 async function checkUpdatePackage() {
@@ -290,26 +293,15 @@ async function checkUpdatePackage() {
   }
 }
 
-// The tray and Settings use the same content-free backend snapshot. Even a
-// capture that starts and finishes during the download changes its revision.
-async function confirmDesktopIdle(expected?: string): Promise<string> {
-  const state = await fetchJsonWithTimeout<{ apiVersion: string; idle: boolean; revision: string | null }>(
-    apiUrl("/api/runtime/update-readiness"),
-    { credentials: "include", cache: "no-store" },
-    5_000,
-  ).catch(() => {
-    throw new DesktopUpdateBlocked("unconfirmed");
-  });
-  if (state?.apiVersion !== REST_API_VERSION || typeof state.idle !== "boolean") {
-    throw new DesktopUpdateBlocked("unconfirmed");
-  }
-  if (!state.idle) throw new DesktopUpdateBlocked("busy");
-  if (typeof state.revision !== "string" || !/^[a-f0-9]{64}$/.test(state.revision)) {
-    throw new DesktopUpdateBlocked("unconfirmed");
-  }
-  if (expected && expected !== state.revision) throw new DesktopUpdateBlocked("changed");
-  return state.revision;
-}
+// The native shell binds both authenticated backend snapshots and the File
+// generation to its verified package. Only this document can confirm that its
+// live activity feed stayed idle through the final snapshot.
+type InstallEvent =
+  | { event: "download"; challenge: string; version: string; date: string | null; notes: string | null }
+  | { event: "progress"; downloadedBytes: number; totalBytes: number | null; percent: number | null }
+  | { event: "install"; challenge: string; downloadedBytes: number };
+
+type InstallOutcome = "inProgress" | "current" | "installed";
 
 async function performDesktopUpdateInstall(
   onProgress?: (progress: DesktopUpdateProgress) => void,
@@ -321,98 +313,107 @@ async function performDesktopUpdateInstall(
   assertIdle();
   if (updateCheckInFlight) await updateCheckInFlight;
   const currentVersion = await getCurrentVersion();
-  const { relaunch } = await import("@tauri-apps/plugin-process");
-  const { invoke } = await import("@tauri-apps/api/core");
-  const update = await checkUpdatePackage();
-  if (!update || !isVersionNewerThanCurrent(update.version, currentVersion)) {
-    await closeUpdate(update);
-    const status = cacheAndBuildStatus({
-      phase: "current",
-      enabled: true,
-      available: false,
-      currentVersion,
-      message: "Scriber is up to date.",
-    });
-    emitStatus(status);
-    return status;
-  }
+  const { Channel, invoke } = await import("@tauri-apps/api/core");
+  assertIdle();
 
-  const release = {
-    enabled: true,
-    available: true,
-    currentVersion,
-    version: update.version,
-    date: update.date,
-    notes: update.body,
-  };
-  // Only the owner of the native main/tray gate may release it.
-  let admitted = false;
-  try {
-    assertIdle();
-    const revision = await confirmDesktopIdle();
-    assertIdle();
-    admitted = await invoke<boolean>("begin_desktop_update_install");
-    if (admitted !== true) {
-      // The shell's live status owns the other install. A local installing
-      // phase would outlive it and disable retry if the other download fails.
-      return getCachedDesktopUpdateStatus();
+  const release: Pick<DesktopUpdateStatus, "enabled" | "available" | "currentVersion" | "version" | "date" | "notes"> =
+    {
+      enabled: true,
+      available: true,
+      currentVersion,
+    };
+  let closed = false;
+  let started = false;
+  let confirmed = false;
+  let declined: unknown;
+  let totalBytes: number | undefined;
+  const onEvent = new Channel<InstallEvent>((event) => {
+    if (closed) return;
+    if (event.event === "progress") {
+      if (!release.version || confirmed || declined) return;
+      totalBytes = event.totalBytes ?? undefined;
+      if (!started) {
+        started = true;
+        onProgress?.({
+          downloadedBytes: 0,
+          totalBytes,
+          percent: totalBytes ? 0 : undefined,
+          message: "Download started.",
+        });
+      }
+      onProgress?.({
+        downloadedBytes: event.downloadedBytes,
+        totalBytes,
+        percent: event.percent ?? undefined,
+        message: "Downloading update.",
+      });
+      return;
     }
-    assertIdle();
-    emitStatus(cacheAndBuildStatus({ ...release, phase: "installing", message: "Installing update" }));
-    let downloadedBytes = 0;
-    let totalBytes: number | undefined;
-    await update.download(
-      (event) => {
-        if (event.event === "Started") {
-          downloadedBytes = 0;
-          const size = event.data.contentLength;
-          totalBytes = size && Number.isFinite(size) && size > 0 ? size : undefined;
-          onProgress?.({
-            downloadedBytes,
-            totalBytes,
-            percent: totalBytes ? 0 : undefined,
-            message: "Download started.",
-          });
-        } else if (event.event === "Progress") {
-          downloadedBytes += event.data.chunkLength;
-          onProgress?.({
-            downloadedBytes,
-            totalBytes,
-            percent: totalBytes ? Math.min(99, Math.floor((downloadedBytes / totalBytes) * 100)) : undefined,
-            message: "Downloading update.",
-          });
-        }
-      },
-      { timeout: 30 * 60_000 },
-    );
-    // The plugin's Finished callback precedes signature verification. Wait for
-    // download() to resolve before reporting completion or starting install().
-    onProgress?.({ downloadedBytes, totalBytes, percent: 100, message: "Download finished." });
-    assertIdle();
-    await confirmDesktopIdle(revision);
-    assertIdle();
-    await update.install();
-    // Windows exits when the quiet installer launches. Other platforms return.
+
+    let accepted = false;
+    try {
+      assertIdle();
+      if (event.event === "download" && !release.version && isVersionNewerThanCurrent(event.version, currentVersion)) {
+        release.version = event.version;
+        release.date = event.date ?? undefined;
+        release.notes = event.notes ?? undefined;
+        emitStatus(cacheAndBuildStatus({ ...release, phase: "installing", message: "Installing update" }));
+      } else if (event.event === "install" && release.version && !confirmed) {
+        // This event follows both signature verification and the final idle read.
+        onProgress?.({
+          downloadedBytes: event.downloadedBytes,
+          totalBytes,
+          percent: 100,
+          message: "Download finished.",
+        });
+        confirmed = true;
+      } else {
+        throw new DesktopUpdateBlocked("unconfirmed");
+      }
+      assertIdle();
+      accepted = !declined;
+    } catch (error) {
+      declined = error;
+    }
+    // A missing response expires in the shell. Never retry a confirmation.
+    void invoke("confirm_desktop_update_install", { challenge: event.challenge, accepted }).catch(() => undefined);
+  });
+
+  try {
+    const outcome = await invoke<InstallOutcome>("install_desktop_update", { onEvent });
+    if (outcome === "inProgress") return getCachedDesktopUpdateStatus();
+    if (outcome === "current") {
+      const status = cacheAndBuildStatus({
+        phase: "current",
+        enabled: true,
+        available: false,
+        currentVersion,
+        message: "Scriber is up to date.",
+      });
+      emitStatus(status);
+      return status;
+    }
+    if (outcome !== "installed" || !confirmed || declined) throw new DesktopUpdateBlocked("unconfirmed");
+    // On Windows a successful handoff exits the process inside the plugin.
     const status = cacheAndBuildStatus({
       ...release,
       phase: "installing",
       message: "Update installed. Scriber is restarting.",
     });
     emitStatus(status);
-    await relaunch();
     return status;
   } catch (error) {
-    emitStatus(
-      cacheAndBuildStatus({ ...release, phase: "available", message: desktopUpdateInstallErrorMessage(error) }),
-    );
-    throw error;
-  } finally {
-    if (admitted === true) {
-      await invoke("finish_desktop_update_install").catch(() => {
-        console.debug("Update admission cleanup did not complete.");
-      });
+    const reason =
+      declined ??
+      (error === "busy" || error === "changed" || error === "unconfirmed" ? new DesktopUpdateBlocked(error) : error);
+    if (release.version) {
+      emitStatus(
+        cacheAndBuildStatus({ ...release, phase: "available", message: desktopUpdateInstallErrorMessage(reason) }),
+      );
     }
-    await closeUpdate(update);
+    throw reason;
+  } finally {
+    closed = true;
   }
 }
 
@@ -487,7 +488,9 @@ async function performDesktopUpdateCheck(): Promise<DesktopUpdateStatus> {
     writeCache(cache);
     return statusFromCache(cache, readDesktopUpdateSettings());
   } finally {
-    await closeUpdate(update);
+    // The verified installer owns a separate native package. A lost reply
+    // while releasing metadata must not hold later checks or installs open.
+    void closeUpdate(update);
   }
 }
 
@@ -741,7 +744,7 @@ function friendlyUpdaterError(error: unknown): string {
 export function desktopUpdateInstallErrorMessage(error: unknown): string {
   if (error instanceof DesktopUpdateBlocked) return error.message;
   const message = error instanceof Error ? error.message : String(error ?? "");
-  if (/signature|pubkey|public key/i.test(message)) {
+  if (error === "verification" || /signature|pubkey|public key/i.test(message)) {
     return "Scriber could not verify the update. Check for updates again or contact support.";
   }
   if (/network|connect|timed? ?out|dns|download|sending request/i.test(message)) {

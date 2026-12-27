@@ -416,6 +416,67 @@ async def test_prior_provider_failure_does_not_block_successor_completion(contin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [None, "stop", "cancel", "ptt_release", "shutdown"])
+async def test_successor_waits_for_durable_release_without_holding_capture_lock(continuation, monkeypatch, interrupt):
+    ctl = continuation.controller
+    owner = web_api._audio_admission_owner(ctl)
+    first, record = await continuation.start("Eins.")
+    loop = asyncio.get_running_loop()
+    releasing, commit = asyncio.Event(), threading.Event()
+    release = owner.store.release
+
+    def blocked_release(claim):
+        if claim.owner_id == record.id:
+            loop.call_soon_threadsafe(releasing.set)
+            assert commit.wait(10)
+        return release(claim)
+
+    monkeypatch.setattr(owner.store, "release", blocked_release)
+    stop = continuation.stop()
+    try:
+        await asyncio.wait_for(releasing.wait(), 5)
+        press = PushToTalkCommand(str(uuid4()), 1)
+        start = (
+            ctl.start_live_mic(LiveMicStartCommand(False, None, False, press))
+            if interrupt == "ptt_release"
+            else ctl.start_listening()
+        )
+        successor = asyncio.create_task(start, eager_start=True)
+        # A concurrent loss handler still has to inspect the stopped producer.
+        assert not ctl._listening_lock.locked()
+        assert not successor.done() and ctl._pipeline is None
+        assert owner.current.owner_id == record.id and first.native_stopped
+        if interrupt == "stop":
+            assert ctl.request_async_stop_listening()["alreadyFinalizing"]
+        elif interrupt == "cancel":
+            successor.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await successor
+        elif interrupt == "ptt_release":
+            assert ctl.request_live_mic_stop(PushToTalkCommand(press.gesture_id, 2)).payload["stopAccepted"]
+        elif interrupt == "shutdown":
+            ctl.begin_shutdown()
+    finally:
+        commit.set()
+
+    if interrupt == "ptt_release":
+        assert (await asyncio.wait_for(successor, 5)).payload["pushToTalkIgnored"]
+    elif interrupt != "cancel":
+        assert await asyncio.wait_for(successor, 5) is None
+    await asyncio.wait_for(first.capture_stopped.wait(), 5)
+    assert not stop.done()  # Provider finalization remains independent.
+    if interrupt is None:
+        assert len(continuation.pipelines) == 2 and ctl._pipeline is continuation.pipelines[1]
+        assert owner.current.owner_id == ctl._current.id != record.id
+    else:
+        assert len(continuation.pipelines) == 1 and owner.current is None
+        assert ctl._pending_live_mic_start is None
+    first.provider_gate.set()
+    await asyncio.wait_for(stop, 5)
+    assert continuation.injected == ["Eins."]
+
+
+@pytest.mark.asyncio
 async def test_early_lease_release_failure_preserves_pending_provider_text(continuation, monkeypatch):
     ctl = continuation.controller
     first, first_record = await continuation.start("Dieser Text darf nicht verloren gehen.")

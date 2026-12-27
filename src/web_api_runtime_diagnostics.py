@@ -8,7 +8,9 @@ import hashlib
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import UTC
-from typing import Any
+from functools import partial
+from pathlib import Path
+from typing import Any, Literal
 from uuid import uuid4
 
 from aiohttp import web
@@ -20,9 +22,12 @@ from src.core.logging_setup import run_diagnostic_write
 from src.core.provider_errors import ProviderTransportError
 from src.core.state_machine import InvalidTransitionError, RecordingState
 from src.core.ws_contracts import state_event
+from src.data.job_store import JobClaimLost
+from src.runtime.cancellation import to_thread_cancellation_barrier
 from src.runtime.env_values import env_int
 from src.runtime.shell_ipc import diagnostic_snapshot as shell_ipc_diagnostic_snapshot
-from src.web_api_models import TranscriptPersistenceError, TranscriptRecord
+from src.runtime.update_admission import update_admission_for
+from src.web_api_models import TranscriptPersistenceError, TranscriptProjectionConflict, TranscriptRecord
 
 _HOT_PATH_SUMMARY_LABELS = {
     "activation_received_to_final_text_observed_ms": "text visible",
@@ -553,6 +558,28 @@ class _WebApiRuntimeDiagnosticsMixin:
     async def _transition_terminal_parent_to_db_async(self, record: TranscriptRecord) -> bool:
         """CAS one terminal intent without overwriting a terminal winner."""
 
+        if record._queued_stop is not None and record.status == "stopped":
+            # The same job ID can already be processing another checkpoint
+            # resume. Check the canceled revision inside the queue writer.
+            try:
+                async with self._transcript_persistence_lock(record.id):
+                    saved = await to_thread_cancellation_barrier(
+                        self._job_store.project_canceled_parent,
+                        record._queued_stop,
+                        save_parent=partial(
+                            _wa().db.stop_queued_parent,
+                            transcript_id=record.id,
+                            kind=record.type,
+                            updated_at=record.updated_at,
+                        ),
+                    )
+            except Exception as exc:
+                _wa().logger.warning("Queued stop projection deferred (error_type={})", type(exc).__name__)
+                return False
+            if not saved:
+                self._discard_job_claim(record)
+            return saved
+
         return await self._save_transcript_to_db_async(
             record,
             terminal_parent_transition=True,
@@ -564,6 +591,7 @@ class _WebApiRuntimeDiagnosticsMixin:
         *,
         require_success: bool = False,
         terminal_parent_transition: bool = False,
+        deletion_revision: str | None = None,
     ) -> bool:
         """Persist a transcript off-loop, retrying brief SQLite write failures."""
         last_error: Exception | None = None
@@ -576,10 +604,32 @@ class _WebApiRuntimeDiagnosticsMixin:
                     await asyncio.sleep(delay)
                 try:
                     snapshot = record.to_public(include_content=True)
-                    if terminal_parent_transition:
-                        updated = await asyncio.to_thread(
+                    retry = record._queued_retry if record.status == "processing" else None
+                    if deletion_revision is not None or retry is not None:
+                        updated = await to_thread_cancellation_barrier(
+                            self._job_store.project_inactive_parent,
+                            record.id,
+                            queued=retry if deletion_revision is None else None,
+                            save_parent=partial(
+                                _wa().db.save_media_control, record=snapshot, deletion_revision=deletion_revision
+                            ),
+                        )
+                        if not updated:
+                            if deletion_revision is not None:
+                                raise TranscriptProjectionConflict(record.id)
+                            if self._get_history_record(record.id) is record:
+                                self._remove_from_history(record.id)
+                            return False
+                    elif terminal_parent_transition:
+                        guard = (
+                            partial(self._job_store.guard_running_write, record.id, record._job_claim)
+                            if record._job_claim is not None
+                            else None
+                        )
+                        updated = await to_thread_cancellation_barrier(
                             _wa().db.save_transcript_terminal_transition,
                             snapshot,
+                            write_guard=guard,
                         )
                         if not updated:
                             raise TranscriptPersistenceError(
@@ -589,6 +639,11 @@ class _WebApiRuntimeDiagnosticsMixin:
                         await asyncio.to_thread(_wa().db.save_transcript, snapshot)
                     record._persistence_failed = False
                     return True
+                except JobClaimLost:
+                    self._discard_job_claim(record)
+                    return False
+                except TranscriptProjectionConflict:
+                    raise
                 except Exception as exc:
                     last_error = exc
                     if attempt < len(_wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS):
@@ -606,21 +661,59 @@ class _WebApiRuntimeDiagnosticsMixin:
             raise TranscriptPersistenceError(message) from last_error
         return False
 
+    @staticmethod
+    def _reconcile_summary_write(
+        transcript_id: str,
+        *,
+        previous: tuple[str, str],
+        status: str,
+        revision: str,
+        summary: str,
+        summary_format: str,
+        error: str,
+        step: str,
+    ) -> Literal["confirmed", "unchanged", "missing", "conflict", "unknown"]:
+        """Resolve an ambiguous SQLite response on a worker, without another generation."""
+        try:
+            saved = _wa().db.get_transcript_or_raise(transcript_id)
+        except Exception as exc:
+            _wa().logger.warning("Cannot confirm summary write (error_type={})", type(exc).__name__)
+            return "unknown"
+        if not saved or saved["step"] == "Deleting":
+            return "missing"
+        if saved["status"] != "completed":
+            return "conflict"
+        current = (saved["summaryStatus"], saved["summaryUpdatedAt"])
+        if current == (status, revision):
+            if (
+                saved["summary"] == summary
+                and saved["summaryFormat"] == summary_format
+                and saved["summaryError"] == error
+                and saved["step"] == step
+            ):
+                return "confirmed"
+            return "conflict"
+        return "unchanged" if current == previous else "conflict"
+
     async def _save_transcript_summary_state_async(
         self,
         record: TranscriptRecord,
         *,
         include_summary: bool = False,
         require_success: bool = False,
+        expected_summary: tuple[str, str] | None = None,
     ) -> bool:
-        """Persist summary lifecycle fields without rewriting transcript content."""
+        """Retry only the staged summary write, never recreate its completed parent."""
         last_error: Exception | None = None
+        guard: dict[str, Any] = {}
+        if expected_summary is not None:
+            guard = {"expected_summary": expected_summary, "revision": record.summary_updated_at}
         async with self._transcript_persistence_lock(record.id):
-            if record.id in self._deleted_transcript_ids:
-                return False
-            for attempt, delay in enumerate(_wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS, start=1):
+            for delay in _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS:
                 if delay:
                     await asyncio.sleep(delay)
+                if self.transcript_was_deleted(record.id, include_pending=True):
+                    return False
                 try:
                     updated = await asyncio.to_thread(
                         _wa().db.update_transcript_summary_state,
@@ -630,23 +723,39 @@ class _WebApiRuntimeDiagnosticsMixin:
                         summary=record.summary if include_summary else None,
                         summary_format=record.summary_format if include_summary else None,
                         step=record.step,
+                        **guard,
                     )
-                    if not updated:
-                        snapshot = record.to_public(include_content=True)
-                        await asyncio.to_thread(_wa().db.save_transcript, snapshot)
-                    return True
                 except Exception as exc:
                     last_error = exc
-                    if attempt < len(_wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS):
-                        _wa().logger.warning(
-                            "Summary state save attempt {} failed for {}: {}",
-                            attempt,
-                            record.id,
-                            exc,
-                        )
+                    continue
+                if updated:
+                    return True
+                if expected_summary is not None and record.summary_status == "pending" and last_error is None:
+                    # A clean admission miss never authorizes a paid call.
+                    return False
+                break
 
-        message = f"Failed to save transcript summary state: {last_error}"
-        _wa().logger.error(message)
+            if expected_summary is not None:
+                # A lost acknowledgement and a competing writer both make a
+                # second CAS miss. Only our exact revision can prove success.
+                result = await asyncio.to_thread(
+                    self._reconcile_summary_write,
+                    record.id,
+                    previous=expected_summary,
+                    status=record.summary_status,
+                    revision=record.summary_updated_at,
+                    summary=record.summary,
+                    summary_format=record.summary_format,
+                    error=record.summary_error,
+                    step=record.step,
+                )
+                if result != "unchanged":
+                    return result == "confirmed"
+
+        message = "Could not save the summary. Please try again."
+        if expected_summary is None:
+            message = f"Failed to save transcript summary state: {last_error}"
+        _wa().logger.error("Summary state write failed ({})", type(last_error).__name__ if last_error else "no update")
         if require_success:
             raise TranscriptPersistenceError(message) from last_error
         return False
@@ -694,13 +803,20 @@ class _WebApiRuntimeDiagnosticsMixin:
         """Report whether the in-memory history still knows this transcript."""
         return self._get_history_record(transcript_id) is not None
 
-    def transcript_was_deleted(self, transcript_id: str) -> bool:
-        """Report whether this transcript was deleted during the current run."""
-        return transcript_id in self._deleted_transcript_ids
+    def transcript_was_deleted(self, transcript_id: str, *, include_pending: bool = False) -> bool:
+        """Check committed deletion, optionally including requests waiting for a job or write lock."""
+        return transcript_id in self._deleted_transcript_ids or (
+            include_pending and transcript_id in self._deleting_transcript_ids
+        )
 
-    async def transcript_view(self, transcript_id: str) -> TranscriptView | None:
-        """Read content for exports, summaries and podcasts without loading UI-only job details."""
-        source = await self._read_transcript_source(transcript_id)
+    @property
+    def transcript_history_path(self) -> Path:
+        """History used to recover podcast retry IDs and order completion against deletion."""
+        return _wa().db._DB_PATH
+
+    async def transcript_view(self, transcript_id: str, *, durable: bool = False) -> TranscriptView | None:
+        """Read content without UI-only details. Paid decisions require confirmed storage state."""
+        source = await self._read_transcript_source(transcript_id, durable=durable)
         if source is None:
             return None
         record = self._record_from_persisted_data(source) if isinstance(source, dict) else source
@@ -712,6 +828,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             summary_format=record.summary_format or "markdown",
             summary_status=record.summary_status or "idle",
             summary_running=self._summary_running(transcript_id),
+            summary_updated_at=record.summary_updated_at,
             status=record.status,
             date=record.date,
             duration=record.duration,
@@ -726,6 +843,11 @@ class _WebApiRuntimeDiagnosticsMixin:
     async def get_update_readiness(self) -> dict[str, Any]:
         """Return no transcript, audio owner, meeting details or process identifiers."""
 
+        admission = update_admission_for(self)
+        activity_generation = admission.idle_generation
+        if activity_generation is None:
+            return {"idle": False, "revision": None}
+
         def idle_generation() -> int | None:
             if self._meeting_store.active() is not None:
                 return None
@@ -734,6 +856,7 @@ class _WebApiRuntimeDiagnosticsMixin:
         generation = await asyncio.to_thread(idle_generation)
         busy = (
             generation is None
+            or admission.idle_generation != activity_generation
             or self._shutting_down
             or self._is_listening
             or self._is_stopping
@@ -745,6 +868,9 @@ class _WebApiRuntimeDiagnosticsMixin:
             or self._live_transcribing_visible
             or self._recording_state_machine.state
             not in {RecordingState.IDLE, RecordingState.COMPLETED, RecordingState.FAILED}
+            # A timed-out enqueue still owns its source until the exact job
+            # commit is reconciled, even with no worker in _running_tasks.
+            or bool(self._uncertain_job_commits)
             or self._has_background_processing()
             or any(
                 not task.done()
@@ -765,8 +891,14 @@ class _WebApiRuntimeDiagnosticsMixin:
         return {"idle": True, "revision": revision}
 
     def get_state(self) -> dict[str, Any]:
+        # Snapshot the words and their sequence together. A final can arrive
+        # on another thread before its WebSocket notification reaches the UI.
         with self._current_lock:
             current = self._current
+            current_view = None
+            if current is not None:
+                current_view = current.to_public(include_content=True)
+                current_view["finalSequence"] = current.live_final_sequence
         recording_state = self._recording_state_machine.state
         pending_fallback_event: dict[str, Any] | None = None
         pending_fallback = self._pending_post_processing_fallback_event
@@ -785,7 +917,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             "inputWarning": self._mic_input_warning,
             "inputWarningCode": self._mic_input_warning_code,
             "inputWarningActions": [dict(item) for item in self._mic_input_warning_actions],
-            "current": current.to_public(include_content=True) if current else None,
+            "current": current_view,
             "sessionId": self._session_id,
             "backgroundProcessing": self._has_background_processing(),
             "recordingState": recording_state.value,

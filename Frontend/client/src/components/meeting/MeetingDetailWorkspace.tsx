@@ -549,7 +549,7 @@ export function MeetingDetailWorkspace({ ctrl }: { ctrl: MeetingsController }) {
       )}
 
       <MeetingWorkspaceTabs value={workspaceView} onChange={ctrl.setWorkspaceView} capturing={capturing} />
-      {detail.segments.length > 0 && hasPlayableAudio && (
+      {hasPlayableAudio && (
         <div className="meeting-playback">
           <AudioPlayer
             audioRef={ctrl.audioRef}

@@ -606,6 +606,7 @@ class _WebApiMeetingSessionMixin:
         transcriber: Any | None,
         source: str,
         pcm: bytes,
+        start_ms: float | None = None,
     ) -> None:
         if source == "mic_clean":
             provider_source = "microphone"
@@ -615,7 +616,10 @@ class _WebApiMeetingSessionMixin:
             # mic_raw is durable recovery/evidence only; never send both raw and clean speech.
             return
         if transcriber is not None:
-            transcriber.enqueue_from_thread(provider_source, pcm)
+            if start_ms is None:
+                transcriber.enqueue_from_thread(provider_source, pcm)
+            else:
+                transcriber.enqueue_from_thread(provider_source, pcm, start_ms)
         rms = self._meeting_levels.sample(meeting_id, provider_source, pcm)
         if rms is not None:
             self._loop.call_soon_threadsafe(

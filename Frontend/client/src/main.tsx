@@ -24,8 +24,9 @@ window.addEventListener("error", resizeObserverErr);
 // Keep type rendering crisp across the WebView2 shell and browser smoke runs.
 document.documentElement.classList.add("antialiased");
 
-const isOverlayWindow = typeof window !== "undefined" && window.location.search.includes("overlay=1");
-const isTrayWindow = typeof window !== "undefined" && window.location.search.includes("tray=1");
+const windowOptions = new URLSearchParams(window.location.search);
+const isTrayWindow = windowOptions.get("tray") === "1";
+const isOverlayWindow = !isTrayWindow && windowOptions.get("overlay") === "1";
 
 if (isOverlayWindow) {
   // Apply the transparent document surface before the lazy overlay bundle
@@ -45,7 +46,7 @@ const windowModules = {
 };
 
 async function renderApplication(): Promise<void> {
-  const localeScope = isTrayWindow || isOverlayWindow ? "shell" : "full";
+  const localeScope = isTrayWindow || isOverlayWindow ? "shell" : "workspace";
   const localeReady = initializeLocaleCatalog(localeScope).catch((error) => {
     console.debug("Initial interface translation catalog could not be loaded.", error);
   });

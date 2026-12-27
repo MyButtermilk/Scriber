@@ -906,9 +906,18 @@ def _validate_provider_media_duration(
 
 
 def _probe_media_duration_seconds(file_path: Path) -> float | None:
-    """Best-effort media duration probe via ffprobe."""
+    """Prefer a complete MP3 frame clock over a bitrate-based duration estimate."""
     import math
     import subprocess
+
+    source = Path(file_path)
+    if source.suffix.lower() == ".mp3":
+        from src.runtime.mp3_frames import mp3_duration_ms
+
+        try:
+            return mp3_duration_ms(source, timeout=15) / 1000
+        except OSError, subprocess.SubprocessError, RuntimeError, ValueError:
+            return None
 
     ffprobe = _wa().find_media_tool("ffprobe")
     if not ffprobe:
@@ -1045,6 +1054,69 @@ def _pipeline_stop_timeout_error(exc: BaseException) -> bool:
     return "transcription did not finish within" in str(exc or "").casefold()
 
 
+# Names supported by global-hotkey 0.8 on Windows. The shell still checks
+# the native parser before releasing a working registration. NumpadEqual
+# is deliberately absent because the Windows mapping registers the letter E.
+_SHORTCUT_NAMES = frozenset(
+    [
+        "backquote",
+        "backslash",
+        "bracketleft",
+        "bracketright",
+        "pause",
+        "pausebreak",
+        "comma",
+        "equal",
+        "minus",
+        "period",
+        "quote",
+        "semicolon",
+        "slash",
+        "backspace",
+        "capslock",
+        "enter",
+        "space",
+        "tab",
+        "delete",
+        "end",
+        "home",
+        "insert",
+        "pagedown",
+        "pageup",
+        "printscreen",
+        "scrolllock",
+        "arrowdown",
+        "arrowleft",
+        "arrowright",
+        "arrowup",
+        "down",
+        "left",
+        "right",
+        "up",
+        "numlock",
+        "escape",
+        "esc",
+        "audiovolumedown",
+        "audiovolumeup",
+        "audiovolumemute",
+        "volumedown",
+        "volumeup",
+        "volumemute",
+        "mediaplay",
+        "mediapause",
+        "mediaplaypause",
+        "mediastop",
+        "mediatracknext",
+        "mediatrackprev",
+        "mediatrackprevious",
+    ]
+)
+_SHORTCUT_KEY = re.compile(
+    r"(?:key)?[a-z]|(?:digit)?[0-9]|f(?:[1-9]|1[0-9]|2[0-4])|num(?:pad)?(?:[0-9]|add|plus|decimal|divide|enter|multiply|subtract)"
+)
+_SHORTCUT_PUNCTUATION = frozenset("`\\[],=-.';/")
+
+
 def _normalize_hotkey_for_backend(display_hotkey: str) -> str:
     # Frontend records like "Ctrl + Shift + D"; keyboard expects "ctrl+shift+d".
     hotkey = (display_hotkey or "").strip()
@@ -1052,20 +1124,26 @@ def _normalize_hotkey_for_backend(display_hotkey: str) -> str:
         return ""
     parts = [p.strip() for p in hotkey.split("+")]
     mapped: list[str] = []
-    for part in parts:
+    for part in parts[:-1]:
         key = part.strip().lower()
-        if not key:
-            continue
-        if key in {"control", "ctrl"}:
+        if key in {"control", "ctrl", "commandorcontrol", "commandorctrl", "cmdorctrl", "cmdorcontrol"}:
             mapped.append("ctrl")
         elif key == "shift":
             mapped.append("shift")
         elif key in {"alt", "option"}:
             mapped.append("alt")
-        elif key in {"meta", "cmd", "command", "win", "windows"}:
+        elif key in {"meta", "cmd", "command", "win", "windows", "super"}:
             mapped.append("windows")
         else:
-            mapped.append(key.lower())
+            raise ValueError("Invalid shortcut modifier.")
+    main_key = parts[-1].lower()
+    if (
+        main_key not in _SHORTCUT_NAMES
+        and main_key not in _SHORTCUT_PUNCTUATION
+        and not _SHORTCUT_KEY.fullmatch(main_key)
+    ):
+        raise ValueError("Invalid or unsupported shortcut key.")
+    mapped.append(main_key)
     return "+".join(mapped)
 
 

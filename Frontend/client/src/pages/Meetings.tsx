@@ -4,13 +4,21 @@ import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { PageIntro } from "@/components/page-intro";
 import { useMeetingsController } from "@/components/meeting/useMeetingsController";
+import { useMeetingSession } from "@/components/meeting/useMeetingSession";
 import { MeetingHistoryRail } from "@/components/meeting/MeetingHistoryRail";
 import { MeetingNewSetupPanel } from "@/components/meeting/MeetingNewSetupPanel";
 import { MeetingDetailWorkspace } from "@/components/meeting/MeetingDetailWorkspace";
 import { MeetingDialogs } from "@/components/meeting/MeetingDialogs";
 
 export default function Meetings({ params }: { params?: { id?: string } }) {
-  const selectedId = params?.id || "";
+  const session = useMeetingSession();
+  if (session.blocked) return <WavePhysicsLoader size="panel" />;
+  // A real access change also retires open dialogs and transcript editors.
+  // Route changes and socket reconnects retain the same workspace.
+  return <MeetingWorkspace key={session.revision} selectedId={params?.id || ""} />;
+}
+
+function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   const ctrl = useMeetingsController(selectedId);
   const {
     t,

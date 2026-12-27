@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
@@ -6,6 +6,8 @@ import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { SoundSign } from "@/signs/SoundSign";
 import type { MeetingDetail, MeetingImportJob, MeetingSegment } from "@/lib/api-types";
+import { backendSessionToken, setBackendSessionToken } from "@/lib/backend";
+import { advanceBackendSession } from "@/lib/backend-session";
 import { MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
 import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
@@ -198,6 +200,9 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  // A dirty editor can flush on unmount. Keep the synthetic transport alive
+  // through that final write, including when an assertion fails.
+  cleanup();
   observed.connected = true;
   observed.receive = null;
   observed.sign = null;
@@ -387,9 +392,13 @@ function workspace(id: string) {
   );
 }
 
-function renderMeeting(detail = meeting()) {
+function cacheMeeting(detail: MeetingDetail) {
   client.setQueryData(["/api/meetings", detail.id], detail);
   client.setQueryData(["/api/meetings", detail.id, "deliveries"], { items: [] });
+}
+
+function renderMeeting(detail = meeting()) {
+  cacheMeeting(detail);
   const view = render(workspace(detail.id));
   return { ...view, audio: view.container.querySelector("audio")! };
 }
@@ -458,6 +467,64 @@ function serveMeeting(initial: MeetingDetail) {
   });
   return server;
 }
+
+it.each(["direct", "history"])("replaces a pending first read on completion after %s navigation", async (source) => {
+  const live = liveMeeting();
+  const final = meeting();
+  const old = Promise.withResolvers<Response>();
+  const fetch = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce(Response.json(final));
+  vi.stubGlobal("fetch", fetch);
+  client.setQueryData(["/api/meetings", live.id, "deliveries"], { items: [] });
+  if (source === "history") {
+    client.setQueryData(MEETING_HISTORY_QUERY_KEY, {
+      pages: [{ items: [live], total: 1, offset: 0, activeMeeting: live }],
+      pageParams: [0],
+    });
+    const view = renderMeeting(meeting("previous"));
+    fireEvent.pointerEnter(screen.getByText(live.title).closest("button")!);
+    await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    view.rerender(workspace(live.id));
+  } else {
+    render(workspace(live.id));
+  }
+  expect(fetch).toHaveBeenCalledOnce();
+  await act(async () => {
+    observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: { ...live, state: "ready" } });
+    old.resolve(Response.json(live));
+  });
+  expect(await screen.findByText("Review passage 0")).toBeVisible();
+  expect(screen.queryByTestId("meeting-detail-stop")).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a pause and live sentences received while the first detail read is pending", async () => {
+  const live = liveMeeting(1);
+  const next = liveMeeting(3);
+  const pending = Promise.withResolvers<Response>();
+  vi.stubGlobal("fetch", () => pending.promise);
+  render(workspace(live.id));
+  await act(async () => {
+    receiveSegment(next.segments[1]);
+    observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: { ...live, state: "paused" } });
+    pending.resolve(Response.json(live));
+  });
+  expect(await screen.findByTestId("meeting-detail-resume")).toBeVisible();
+  act(() => receiveSegment(next.segments[2]));
+  for (const segment of next.segments) expect(screen.getByText(segment.text)).toBeVisible();
+});
+
+it("restores the saved progress when opening a cached processing meeting", () => {
+  const detail = meeting();
+  detail.state = "finalizing";
+  detail.processingProgress = {
+    phase: "finalize",
+    progress: 0.73,
+    status: "Preparing audio",
+    updatedAt: detail.updatedAt,
+  };
+  renderMeeting(detail);
+  expect(screen.getByText("73%")).toBeVisible();
+});
 
 it("reads the finished meeting once with the bar receiving the event first", async () => {
   const live = liveMeeting();
@@ -968,6 +1035,9 @@ it("keeps notes and warnings current behind an inactive transcript and restores 
   expect(screen.getByTestId("meeting-transcript-segment-segment-0")).toHaveTextContent("Revised passage");
   expect(screen.getByTestId("meeting-detail-stop")).toBeEnabled();
   unmount();
+  // Session invalidation still owns cached private details after navigation.
+  // Neither it nor the transcript panel should outlive the last such query.
+  client.removeQueries({ queryKey: ["/api/meetings"] });
   expect(client.getQueryCache().hasListeners()).toBe(false);
 });
 
@@ -1078,6 +1148,7 @@ it("never restores pending live words over an empty final result", async () => {
   });
   await screen.findByText("No transcript is available.");
   show(true);
+  act(() => receiveSegment(live.segments[0]));
   expect(client.getQueryData<MeetingDetail>(key)?.segments).toEqual(final.segments);
   const next = meeting("another");
   client.setQueryData(["/api/meetings", next.id], next);
@@ -1290,6 +1361,22 @@ it("keeps the active editor mounted during a failed background refresh and a suc
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+it("releases a stalled detail read even when the response headers arrived", async () => {
+  vi.useFakeTimers();
+  const detail = meeting();
+  const body = Promise.withResolvers<MeetingDetail>();
+  const response = Response.json({});
+  vi.spyOn(response, "json").mockReturnValue(body.promise);
+  vi.stubGlobal("fetch", async (_input: string, init?: RequestInit) => {
+    init?.signal?.addEventListener("abort", () => body.reject(init.signal?.reason));
+    return response;
+  });
+  render(workspace(detail.id));
+  await act(async () => vi.advanceTimersByTimeAsync(15_100));
+  expect(client.getQueryState(["/api/meetings", detail.id])?.fetchStatus).toBe("idle");
+  expect(screen.getByText("Meeting could not be loaded.")).toBeVisible();
+});
+
 it.each([401, 404])("retires the cached detail when the meeting is unavailable (%s)", async (status) => {
   const detail = meeting();
   const { audio } = renderMeeting(detail);
@@ -1307,6 +1394,28 @@ it.each([401, 404])("retires the cached detail when the meeting is unavailable (
     await client.refetchQueries({ queryKey: ["/api/meetings", detail.id], exact: true });
   });
   expect(screen.queryByTestId("meeting-detail-title")).toBeNull();
+});
+
+it.each(["denied", "discarded"])("does not save or restore a draft after the meeting is %s", async (reason) => {
+  vi.useFakeTimers();
+  const detail = meeting();
+  const fetch = vi.fn(async (_input: string | URL, _init?: RequestInit) => new Response(null, { status: 403 }));
+  vi.stubGlobal("fetch", fetch);
+  const view = renderMeeting(detail);
+  fireEvent.change(screen.getByTestId("meeting-workspace-note"), { target: { value: "private draft" } });
+  await act(async () => {
+    if (reason === "denied") {
+      await client.invalidateQueries({ queryKey: ["/api/meetings", detail.id], exact: true });
+    } else {
+      observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: { ...detail, state: "discarded" } });
+    }
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  view.unmount();
+  await act(async () => vi.advanceTimersByTimeAsync(800));
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+  renderMeeting(detail);
+  expect(screen.getByTestId("meeting-workspace-note")).toHaveValue("");
 });
 
 it("requires a separate decision to rename a saved voice and preserves a rejected draft", async () => {
@@ -1586,6 +1695,281 @@ it("stable edit callbacks save and undo using the latest transcript version afte
     }),
   );
   expect(await screen.findByText("Review passage 0")).toBeInTheDocument();
+});
+
+it("plays the retained mix and note timestamps even when final transcription yielded no segments", () => {
+  const detail = detailWithNotes();
+  detail.state = "finalization_failed";
+  detail.errorMessage = "Provider unavailable";
+  detail.segments = [];
+  const { audio } = renderMeeting(detail);
+  expect(screen.getByText("Create transcript from saved audio")).toBeVisible();
+  expect(screen.queryByTestId("meeting-review-search")).toBeNull();
+  expect(audio).toHaveAttribute("src", expect.stringContaining("/api/meetings/meeting-1/audio"));
+  Object.defineProperty(audio, "readyState", { value: 4 });
+  audio.play = vi.fn().mockResolvedValue(undefined);
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  fireEvent.click(screen.getByRole("button", { name: "Play note at 0:12" }));
+  expect(audio.currentTime).toBe(12.5);
+  expect(audio.play).toHaveBeenCalledOnce();
+});
+
+function beginCorrection(value: string) {
+  fireEvent.click(screen.getByTestId("meeting-segment-edit-segment-0"));
+  const text = screen.getByTestId("meeting-segment-edit-input-segment-0");
+  fireEvent.change(text, { target: { value } });
+  return { text, save: screen.getByTestId("meeting-segment-edit-save-segment-0") };
+}
+
+it("blocks correction submissions during analysis and allows canonical corrections after analysis failure", async () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  const { text, save } = beginCorrection("Keep this draft");
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], { ...detail, state: "analyzing" });
+  });
+  await waitFor(() => expect(save).toBeDisabled());
+  fireEvent.keyDown(text, { ctrlKey: true, key: "Enter" });
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], { ...detail, state: "analysis_failed" });
+  });
+  await waitFor(() => expect(save).toBeEnabled());
+  expect(text).toHaveValue("Keep this draft");
+  fireEvent.keyDown(text, { key: "Escape" });
+  expect(screen.getByTestId("meeting-segment-edit-segment-0")).toBeEnabled();
+});
+
+it("restores a correction after a zero-match search without taking focus from the search field", () => {
+  renderMeeting();
+  const { text } = beginCorrection("Draft before searching");
+  expect(text).toHaveFocus();
+  const search = screen.getByTestId("meeting-review-search");
+  search.focus();
+  fireEvent.change(search, { target: { value: "No such passage" } });
+  expect(text).not.toBeInTheDocument();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).toHaveValue("Draft before searching");
+  expect(search).toHaveFocus();
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+});
+
+it("retains a failed correction across a Notes visit and clears it only on explicit cancellation", async () => {
+  renderMeeting();
+  observed.apiRequest.mockRejectedValueOnce(new Error("Cannot save"));
+  const { save } = beginCorrection("Draft after failure");
+  fireEvent.click(save);
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-notes"));
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-transcript"));
+  const restored = screen.getByTestId("meeting-segment-edit-input-segment-0");
+  expect(restored).toHaveValue("Draft after failure");
+  fireEvent.keyDown(restored, { key: "Escape" });
+  fireEvent.click(screen.getByTestId("meeting-segment-edit-segment-0"));
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).toHaveValue("Review passage 0");
+});
+
+function correctionEvent(segment: MeetingSegment, text: string, version: number) {
+  return {
+    apiVersion: "1",
+    type: "meeting_transcript_edited",
+    meetingId: segment.meetingId,
+    segment: { ...segment, text, editVersion: version },
+    transcriptEditVersion: version,
+    outputsStale: false,
+  } as const;
+}
+
+it("does not roll back a newer correction when an earlier PATCH finishes after two socket updates", async () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  let finish!: (response: Response) => void;
+  observed.apiRequest.mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+  const own = correctionEvent(detail.segments[0], "My correction", 1);
+  fireEvent.click(beginCorrection(own.segment.text).save);
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  act(() => {
+    observed.receive!(own);
+    observed.receive!(correctionEvent(detail.segments[0], "Newer correction", 2));
+  });
+  await act(async () => finish(Response.json(own)));
+  await waitFor(() => expect(screen.queryByTestId("meeting-segment-edit-input-segment-0")).toBeNull());
+  expect(screen.getByText("Newer correction")).toBeVisible();
+  expect(client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])?.transcriptEditVersion).toBe(2);
+});
+
+it("refreshes only the meeting after a version gap and preserves late edits to other rows", async () => {
+  const detail = meeting();
+  const first = correctionEvent(detail.segments[0], "Corrected first", 1);
+  const second = correctionEvent(detail.segments[1], "Corrected second", 2);
+  detail.segments[0] = { ...detail.segments[0], speakerLabel: "Renamed during the save" };
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn(() => new Promise<Response>((resolve) => (finish = resolve)));
+  vi.stubGlobal("fetch", fetch);
+  renderMeeting(detail);
+  act(() => {
+    observed.receive!(second);
+    observed.receive!(first);
+  });
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/meetings\/meeting-1$/), expect.anything());
+  expect(await screen.findByText("Corrected first")).toBeVisible();
+  expect(screen.getByText("Renamed during the save")).toBeVisible();
+  expect(screen.getByText("Corrected second")).toBeVisible();
+  expect(client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])?.transcriptEditVersion).toBe(2);
+  await act(async () => {
+    finish(
+      Response.json({
+        ...detail,
+        transcriptEditVersion: 2,
+        segments: [{ ...first.segment, speakerLabel: detail.segments[0].speakerLabel }, second.segment],
+      }),
+    );
+  });
+});
+
+it("refreshes the exact meeting after an HTTP 409 and keeps the unsaved correction", async () => {
+  const detail = meeting();
+  const other = correctionEvent(detail.segments[1], "Different passage", 1);
+  const requests = await vi.importActual<typeof import("@/lib/queryClient")>("@/lib/queryClient");
+  observed.apiRequest.mockImplementationOnce(requests.apiRequest);
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ message: "The transcript changed in another view." }, { status: 409 }))
+    .mockResolvedValueOnce(
+      Response.json({ ...detail, transcriptEditVersion: 1, segments: [detail.segments[0], other.segment] }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  renderMeeting(detail);
+  const { text, save } = beginCorrection("Please retain this correction");
+  fireEvent.click(save);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  expect(fetch.mock.calls[0][1].method).toBe("PATCH");
+  expect(fetch.mock.calls[1][0]).toMatch(/\/api\/meetings\/meeting-1$/);
+  await waitFor(() => expect(save).toBeEnabled());
+  expect(text).toHaveValue("Please retain this correction");
+  expect(screen.getByText("Different passage")).toBeVisible();
+  const retry = correctionEvent(detail.segments[0], "Please retain this correction", 2);
+  observed.apiRequest.mockResolvedValueOnce(Response.json(retry));
+  fireEvent.click(save);
+  await waitFor(() => expect(text).not.toBeInTheDocument());
+  expect(observed.apiRequest).toHaveBeenLastCalledWith("PATCH", "/api/meetings/meeting-1/segments/segment-0", {
+    expectedEditVersion: 1,
+    text: retry.segment.text,
+  });
+  expect(screen.getByText("Different passage")).toBeVisible();
+});
+
+it("requires review of each new version of the edited passage before replacing it", async () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  const { text, save } = beginCorrection("My local correction");
+  const remote = correctionEvent(detail.segments[0], "Their correction", 1);
+  act(() => observed.receive!(remote));
+  await waitFor(() => expect(save).toBeDisabled());
+  expect(screen.getByText("Their correction")).toBeVisible();
+  expect(text).toHaveAccessibleDescription(/Their correction/);
+  expect(text).toHaveValue("My local correction");
+  fireEvent.keyDown(text, { ctrlKey: true, key: "Enter" });
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+
+  const confirm = () => fireEvent.click(screen.getByRole("button", { name: "I reviewed the latest text" }));
+  confirm();
+  expect(save).toBeEnabled();
+  expect(text).toHaveFocus();
+  expect(text).toHaveValue("My local correction");
+  act(() => observed.receive!(correctionEvent(detail.segments[0], "Another change", 2)));
+  await waitFor(() => expect(save).toBeDisabled());
+  expect(screen.getByText("Another change")).toBeVisible();
+  confirm();
+  observed.apiRequest.mockResolvedValueOnce(Response.json(correctionEvent(detail.segments[0], "Merged text", 3)));
+  fireEvent.change(text, { target: { value: "Merged text" } });
+  fireEvent.click(save);
+  await waitFor(() => expect(text).not.toBeInTheDocument());
+  expect(observed.apiRequest).toHaveBeenCalledWith("PATCH", "/api/meetings/meeting-1/segments/segment-0", {
+    expectedEditVersion: 2,
+    text: "Merged text",
+  });
+  expect(screen.getByText("Merged text")).toBeVisible();
+});
+
+it("fills the missing passage on a version gap even if another socket correction overtakes the refresh", async () => {
+  const detail = meeting();
+  const first = correctionEvent(detail.segments[0], "Recovered from the server", 1);
+  const second = correctionEvent(detail.segments[1], "Arrived before refresh", 2);
+  const third = correctionEvent(detail.segments[2], "Arrived during refresh", 3);
+  let finish!: (response: Response) => void;
+  vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => (finish = resolve)));
+  renderMeeting(detail);
+  act(() => observed.receive!(second));
+  expect(await screen.findByText("Arrived before refresh")).toBeVisible();
+  // The missing version may have edited row zero. Its old text must not be
+  // offered as the basis for a correction claiming version two.
+  expect(screen.queryByTestId("meeting-segment-edit-segment-0")).toBeNull();
+  act(() => observed.receive!(third));
+  expect(await screen.findByText("Arrived during refresh")).toBeVisible();
+  await act(async () => {
+    finish(
+      Response.json({
+        ...detail,
+        transcriptEditVersion: 2,
+        segments: [first.segment, second.segment, detail.segments[2]],
+      }),
+    );
+  });
+  expect(await screen.findByText("Recovered from the server")).toBeVisible();
+  expect(screen.getByTestId("meeting-segment-edit-segment-0")).toBeEnabled();
+  expect(screen.getByText("Arrived before refresh")).toBeVisible();
+  expect(screen.getByText("Arrived during refresh")).toBeVisible();
+  expect(client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])?.transcriptEditVersion).toBe(3);
+});
+
+it("isolates drafts with matching segment IDs across a cold meeting switch", async () => {
+  const first = meeting();
+  const second = meeting("meeting-2");
+  const { rerender } = renderMeeting(first);
+  beginCorrection("Draft in meeting one");
+  client.setQueryData(["/api/meetings", second.id, "deliveries"], { items: [] });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json(second)));
+  rerender(workspace(second.id));
+  expect(await screen.findByTestId("meeting-segment-edit-segment-0")).toBeEnabled();
+  beginCorrection("Draft in meeting two");
+  rerender(workspace(first.id));
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).toHaveValue("Draft in meeting one");
+  let finish!: (response: Response) => void;
+  observed.apiRequest.mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+  fireEvent.click(screen.getByTestId("meeting-segment-edit-save-segment-0"));
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  rerender(workspace(second.id));
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).not.toHaveAttribute("readonly");
+  rerender(workspace(first.id));
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).toHaveAttribute("readonly");
+  rerender(workspace(second.id));
+  await act(async () => finish(Response.json(correctionEvent(first.segments[0], "Draft in meeting one", 1))));
+  expect(screen.getByTestId("meeting-segment-edit-input-segment-0")).toHaveValue("Draft in meeting two");
+  rerender(workspace(first.id));
+  expect(screen.queryByTestId("meeting-segment-edit-input-segment-0")).toBeNull();
+  expect(screen.getByText("Draft in meeting one")).toBeVisible();
+});
+
+it("keeps a removed passage's draft available to copy and releases the replacement transcript on discard", async () => {
+  const detail = meeting();
+  renderMeeting(detail);
+  beginCorrection("Draft from the original transcript");
+  act(() => {
+    client.setQueryData(["/api/meetings", detail.id], {
+      ...detail,
+      transcriptEditVersion: 1,
+      segments: detail.segments.slice(1),
+    });
+  });
+  await waitFor(() => expect(screen.queryByTestId("meeting-transcript-segment-segment-0")).toBeNull());
+  expect(screen.getByText("Source no longer in the transcript")).toBeVisible();
+  expect(screen.getByDisplayValue("Draft from the original transcript")).toHaveAttribute("readonly");
+  fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+  expect(screen.getByTestId("meeting-segment-edit-segment-1")).toBeEnabled();
+  expect(observed.apiRequest).not.toHaveBeenCalled();
 });
 
 it("Meeting intent prefetch deduplicates pointer/focus and reuses fresh detail data", async () => {
@@ -1888,6 +2272,49 @@ it("keeps active time filters discoverable, handles empty results and restores t
   expect(screen.getByTestId("meeting-review-search")).toHaveFocus();
   expect(screen.getByText("Review passage 2")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Reset filters" })).toBeNull();
+});
+
+it("keeps a follow-up typed while waiting for the previous meeting answer", async () => {
+  const answer = Promise.withResolvers<Response>();
+  observed.apiRequest.mockReturnValueOnce(answer.promise);
+  renderMeeting();
+  fireEvent.click(screen.getByTestId("meeting-workspace-tab-chat"));
+  const field = screen.getByPlaceholderText("What did we decide about the launch?");
+  fireEvent.change(field, { target: { value: "When?" } });
+  fireEvent.click(screen.getAllByRole("button", { name: "Ask meeting" }).find((button) => !button.dataset.testid)!);
+  fireEvent.change(field, { target: { value: "Who prepares it?" } });
+  await act(async () => answer.resolve(Response.json({ message: { content: "Friday", citations: [] } })));
+  expect(await screen.findByText("Friday")).toBeVisible();
+  expect(field).toHaveValue("Who prepares it?");
+});
+
+it("keeps the next meeting's chat available while an earlier question is pending", async () => {
+  const other = meeting("other");
+  cacheMeeting(other);
+  const answer = Promise.withResolvers<Response>();
+  observed.apiRequest.mockReturnValueOnce(answer.promise);
+  const view = renderMeeting();
+  const ask = () => screen.getAllByRole("button", { name: "Ask meeting" }).find((button) => !button.dataset.testid)!;
+  const typeQuestion = (question: string) => {
+    fireEvent.click(screen.getByTestId("meeting-workspace-tab-chat"));
+    fireEvent.change(screen.getByPlaceholderText("What did we decide about the launch?"), {
+      target: { value: question },
+    });
+  };
+  typeQuestion("When?");
+  fireEvent.click(ask());
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  view.rerender(workspace(other.id));
+  typeQuestion("Where?");
+  expect(ask()).toBeEnabled();
+  view.rerender(workspace("meeting-1"));
+  typeQuestion("Where?");
+  observed.apiRequest.mockResolvedValueOnce(Response.json({ message: { content: "Berlin", citations: [] } }));
+  fireEvent.click(ask());
+  expect(await screen.findByText("Berlin")).toBeVisible();
+  await act(async () => answer.resolve(Response.json({ message: { content: "Friday", citations: [] } })));
+  expect(screen.queryByText("Friday")).toBeNull();
+  expect(screen.getByText("Berlin")).toBeVisible();
 });
 
 it("typing a meeting question renders only the composer and keeps the draft across views", async () => {
@@ -2226,6 +2653,496 @@ function detailWithNotes() {
   }));
   return detail;
 }
+
+function meetingWithWorkspaceNote() {
+  const detail = meeting();
+  detail.notes = [
+    {
+      id: "workspace",
+      meetingId: detail.id,
+      body: "Remove before sharing",
+      atMs: null,
+      createdAt: detail.createdAt,
+      updatedAt: detail.updatedAt,
+    },
+  ];
+  return detail;
+}
+
+function cacheEmailPreview(detail: MeetingDetail) {
+  client.setQueryData(["/api/meetings", detail.id, "email-preview"], {
+    recipients: [],
+    subject: "Review",
+    body: "Email preview for " + detail.id,
+  });
+}
+
+async function chooseMeetingExport(name: string | RegExp) {
+  fireEvent.keyDown(screen.getByRole("button", { name: "Save or share" }), { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("menuitem", { name }));
+}
+
+it.each(["", "New decision"])("keeps a confirmed note %j when an earlier reconnect read arrives last", async (body) => {
+  vi.useFakeTimers();
+  const detail = meetingWithWorkspaceNote();
+  const read = Promise.withResolvers<Response>();
+  const writes: string[] = [];
+  vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      const { body, writeGeneration } = JSON.parse(String(init.body));
+      writes.push(body);
+      return Response.json({ ...detail.notes[0], body, writeGeneration, writeApplied: true });
+    }
+    if (new URL(input).pathname === "/api/meetings/" + detail.id) return read.promise;
+    return Response.json({ items: [] });
+  });
+  const view = renderMeeting(detail);
+  const field = screen.getByTestId<HTMLTextAreaElement>("meeting-workspace-note");
+  fireEvent.change(field, { target: { value: body } });
+  observed.connected = false;
+  view.rerender(workspace(detail.id));
+  observed.connected = true;
+  view.rerender(workspace(detail.id));
+  await act(async () => vi.advanceTimersByTimeAsync(800));
+  expect(writes).toEqual([body]);
+  await act(async () => {
+    read.resolve(Response.json(detail));
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  expect(field).toHaveValue(body);
+  fireEvent.change(field, { target: { value: field.value + " More" } });
+  await act(async () => vi.advanceTimersByTimeAsync(800));
+  expect(writes).toEqual([body, (body + " More").trim()]);
+});
+
+it("keeps a separate writer's newer note and stops an export waiting for the earlier save", async () => {
+  const detail = meetingWithWorkspaceNote();
+  const note = detail.notes[0];
+  const newer = {
+    ...note,
+    body: "Newer decision",
+    updatedAt: new Date(Date.parse(note.updatedAt) + 1_000).toISOString(),
+  };
+  const save = Promise.withResolvers<Response>();
+  const fetch = vi
+    .fn()
+    .mockReturnValueOnce(save.promise)
+    .mockResolvedValue(new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  const view = renderMeeting(detail);
+  const field = screen.getByTestId("meeting-workspace-note");
+  fireEvent.change(field, { target: { value: "Earlier decision" } });
+  await chooseMeetingExport("Export meeting as JSON");
+  await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  act(() => observed.receive!({ type: "meeting_note", apiVersion: "1", meetingId: detail.id, note: newer }));
+  expect(client.getQueryData<MeetingDetail>(["/api/meetings", detail.id])?.notes[0]).toEqual(newer);
+  view.rerender(workspace(detail.id));
+  await act(async () => save.resolve(Response.json({ ...note, body: "Earlier decision", writeApplied: true })));
+  expect(field).toHaveValue("Newer decision");
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("keeps the closing note alongside the final transcript from an overlapping detail read", async () => {
+  const live = liveMeeting();
+  const ready = meetingWithWorkspaceNote();
+  const note = { ...ready.notes[0], body: "Final decision" };
+  ready.notes = [];
+  const read = Promise.withResolvers<Response>();
+  vi.stubGlobal("fetch", async (input: string) =>
+    new URL(input).pathname === "/api/meetings/" + live.id ? read.promise : Response.json({ items: [] }),
+  );
+  renderMeeting(live);
+  await act(async () => {
+    observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: { ...live, state: "ready" } });
+    observed.receive!({ type: "meeting_note", apiVersion: "1", meetingId: live.id, note });
+    read.resolve(Response.json(ready));
+  });
+  expect(await screen.findByText("Review passage 0")).toBeVisible();
+  expect(screen.getByTestId("meeting-workspace-note")).toHaveValue("Final decision");
+});
+
+it("waits for the note deletion before exporting and keeps its result out of the next meeting", async () => {
+  const detail = meetingWithWorkspaceNote();
+  const other = meeting("meeting-2");
+  cacheMeeting(other);
+  const save = Promise.withResolvers<Response>();
+  const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  vi.stubGlobal(
+    "URL",
+    Object.assign(class extends URL {}, { createObjectURL: () => "blob:local", revokeObjectURL: () => {} }),
+  );
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      requests.push("save " + JSON.stringify(JSON.parse(String(init.body)).body));
+      return save.promise;
+    }
+    requests.push(new URL(input).pathname);
+    return Response.json({ notes: [] });
+  });
+  const view = renderMeeting(detail);
+  fireEvent.change(screen.getByTestId("meeting-workspace-note"), { target: { value: "" } });
+  await chooseMeetingExport("Export meeting as JSON");
+  await waitFor(() => expect(requests).toEqual(['save ""']));
+  view.rerender(workspace(other.id));
+  await act(async () => save.resolve(Response.json({ ...detail.notes[0], body: "", writeApplied: true })));
+  await waitFor(() => expect(download).toHaveBeenCalledOnce());
+  expect(requests).toEqual(['save ""', "/api/meetings/meeting-1/export/json"]);
+  expect(screen.queryByText(/Review meeting-1.json/)).toBeNull();
+  expect(screen.getByTestId("meeting-detail-title")).toHaveTextContent(other.title);
+});
+
+it("blocks a note-bearing export after a failed save but leaves audio available", async () => {
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: URL | string) => {
+    requests.push(new URL(input).pathname);
+    return Response.json({ message: "offline" }, { status: 503 });
+  });
+  renderMeeting(meetingWithWorkspaceNote());
+  fireEvent.change(screen.getByTestId("meeting-workspace-note"), { target: { value: "" } });
+  await chooseMeetingExport("Export meeting as JSON");
+  expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+  expect(requests).toEqual(["/api/meetings/meeting-1/notes"]);
+  await chooseMeetingExport(/Save compressed audio/);
+  await waitFor(() => expect(requests.at(-1)).toBe("/api/meetings/meeting-1/export/audio"));
+});
+
+it("does not carry an open email preview into a different meeting", async () => {
+  const first = meeting();
+  const second = meeting("other");
+  cacheMeeting(second);
+  cacheEmailPreview(first);
+  const fetch = vi.fn(async () => new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  const view = renderMeeting(first);
+  await chooseMeetingExport("Create email draft");
+  expect(await screen.findByText("Email preview for meeting-1")).toBeVisible();
+  view.rerender(workspace(second.id));
+  expect(screen.queryByText("Email preview for meeting-1")).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it("replaces a warm detail and email preview on a session change, ignoring the old listener", async () => {
+  const first = meetingWithWorkspaceNote();
+  const next = meetingWithWorkspaceNote();
+  next.notes[0].body = "New meeting owner";
+  const previewKey = ["/api/meetings", first.id, "email-preview"];
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: string) => {
+    const path = new URL(input).pathname;
+    requests.push(path);
+    if (path === "/api/meetings/" + next.id) return Response.json(next);
+    if (path.endsWith("/email-preview")) {
+      return Response.json({ recipients: [], subject: "Updated", body: "New email body" });
+    }
+    return Response.json({ items: [] });
+  });
+  cacheEmailPreview(first);
+  renderMeeting(first);
+  await chooseMeetingExport("Create email draft");
+  expect(await screen.findByText("Email preview for meeting-1")).toBeVisible();
+  const receive = observed.receive!;
+  act(() => advanceBackendSession(false));
+  expect(screen.queryByText("Email preview for meeting-1")).toBeNull();
+  expect(client.getQueryData(previewKey)).toBeUndefined();
+  await screen.findByDisplayValue("New meeting owner");
+  expect(requests.filter((path) => path.endsWith("/email-preview"))).toHaveLength(0);
+  act(() => {
+    receive({ type: "meeting_note", apiVersion: "1", meetingId: first.id, note: first.notes[0] });
+    receive({ type: "meeting_state", apiVersion: "1", meeting: { ...first, state: "discarded" } });
+  });
+  expect(screen.getByTestId("meeting-workspace-note")).toHaveValue("New meeting owner");
+  await chooseMeetingExport("Create email draft");
+  expect(await screen.findByText("New email body")).toBeVisible();
+  expect(requests.filter((path) => path.endsWith("/email-preview"))).toHaveLength(1);
+});
+
+it("aborts pending detail and email reads on lost access and reloads only when access returns", async () => {
+  const first = meetingWithWorkspaceNote();
+  const next = meetingWithWorkspaceNote();
+  next.notes[0].body = "Newer access";
+  const key = ["/api/meetings", first.id];
+  const previewKey = [...key, "email-preview"];
+  const oldDetail = Promise.withResolvers<Response>();
+  const oldPreview = Promise.withResolvers<Response>();
+  const signals: AbortSignal[] = [];
+  let restored = false;
+  vi.stubGlobal("fetch", async (input: string, init: RequestInit) => {
+    const path = new URL(input).pathname;
+    if (path.endsWith("/deliveries")) return Response.json({ items: [] });
+    if (restored) return Response.json(next);
+    signals.push(init.signal!);
+    return path.endsWith("/email-preview") ? oldPreview.promise : oldDetail.promise;
+  });
+  renderMeeting(first);
+  await chooseMeetingExport("Create email draft");
+  act(() => void client.invalidateQueries({ queryKey: key, exact: true }));
+  await waitFor(() => expect(signals).toHaveLength(2));
+  try {
+    act(() => advanceBackendSession(true));
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(screen.queryByTestId("meeting-workspace-note")).toBeNull();
+    expect(client.getQueryData(key)).toBeUndefined();
+    expect(client.getQueryData(previewKey)).toBeUndefined();
+    expect(signals).toHaveLength(2);
+  } finally {
+    restored = true;
+    act(() => advanceBackendSession(false));
+  }
+  await screen.findByDisplayValue("Newer access");
+  await act(async () => {
+    oldDetail.resolve(Response.json(first));
+    oldPreview.resolve(Response.json({ recipients: [], subject: "Old", body: "Private" }));
+  });
+  expect(client.getQueryData(previewKey)).toBeUndefined();
+  expect(client.getQueryData(key)).toEqual(next);
+});
+
+it("retires inactive meeting details and previews without clearing unrelated query data on a session change", () => {
+  const detail = meetingWithWorkspaceNote();
+  cacheEmailPreview(detail);
+  client.setQueryData(["unrelated"], "keep");
+  const view = renderMeeting(detail);
+  view.unmount();
+  act(() => advanceBackendSession(false));
+  expect(client.getQueryData(["/api/meetings", detail.id])).toBeUndefined();
+  expect(client.getQueryData(["/api/meetings", detail.id, "email-preview"])).toBeUndefined();
+  expect(client.getQueryCache().hasListeners()).toBe(false);
+  expect(client.getQueryData(["unrelated"])).toBe("keep");
+});
+
+it("closes and retires a cached email preview if a detail refresh denies access", async () => {
+  const detail = meeting();
+  const key = ["/api/meetings", detail.id];
+  cacheEmailPreview(detail);
+  vi.stubGlobal("fetch", async (input: string) => {
+    if (new URL(input).pathname.endsWith("/email-preview")) {
+      return Response.json({ recipients: [], subject: "Updated", body: "Updated recipients" });
+    }
+    return new Response(null, { status: 403 });
+  });
+  renderMeeting(detail);
+  await chooseMeetingExport("Create email draft");
+  expect(await screen.findByText("Email preview for meeting-1")).toBeVisible();
+  await act(async () => client.invalidateQueries({ queryKey: key, exact: true }));
+  await screen.findByText("Meeting could not be loaded.");
+  expect(client.getQueryData([...key, "email-preview"])).toBeUndefined();
+  act(() => cacheMeeting(detail));
+  await screen.findByTestId("meeting-workspace-note");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await chooseMeetingExport("Create email draft");
+  expect(await screen.findByText("Updated recipients")).toBeVisible();
+});
+
+it("retires a denied email preview while leaving an accessible meeting draft intact", async () => {
+  const detail = meeting();
+  const key = ["/api/meetings", detail.id, "email-preview"];
+  cacheEmailPreview(detail);
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 403 }));
+  renderMeeting(detail);
+  const field = screen.getByTestId("meeting-workspace-note");
+  fireEvent.change(field, { target: { value: "Keep my notes" } });
+  await chooseMeetingExport("Create email draft");
+  await act(async () => client.invalidateQueries({ queryKey: key, exact: true }));
+  expect(await screen.findByText("The email template could not be prepared.")).toBeVisible();
+  expect(client.getQueryData(key)).toBeNull();
+  expect(field).toHaveValue("Keep my notes");
+});
+
+it("keeps the new detail if access changes during the deferred removal of a discarded meeting", async () => {
+  vi.useFakeTimers();
+  const first = meeting();
+  const next = { ...first, title: "Current recording" };
+  const view = renderMeeting(first);
+  act(() => {
+    observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: { ...first, state: "discarded" } });
+  });
+  view.unmount();
+  act(() => advanceBackendSession(false));
+  cacheMeeting(next);
+  await act(async () => vi.advanceTimersByTimeAsync(60));
+  expect(client.getQueryData(["/api/meetings", first.id])).toEqual(next);
+});
+
+it("keeps the active draft and open preview when the current access is reported again", async () => {
+  const detail = meetingWithWorkspaceNote();
+  const fetch = vi.fn(async (_input: string, _init?: RequestInit) => new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  cacheEmailPreview(detail);
+  renderMeeting(detail);
+  const field = screen.getByTestId("meeting-workspace-note");
+  fireEvent.change(field, { target: { value: "Not finished yet" } });
+  await chooseMeetingExport("Create email draft");
+  act(() => setBackendSessionToken(backendSessionToken));
+  expect(screen.getByText("Email preview for meeting-1")).toBeVisible();
+  expect(screen.getByTestId("meeting-workspace-note")).toBe(field);
+  expect(field).toHaveValue("Not finished yet");
+  expect(fetch.mock.calls.filter(([, init]) => init?.method !== "PUT")).toHaveLength(0);
+});
+
+it("ignores an old status bar listener after a session change even when the meeting ID matches", () => {
+  const live = liveMeeting();
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { activeMeeting: live, items: [live], total: 1, limit: 1 });
+  render(bar(live.id));
+  const staleListener = observed.receive!;
+  act(() => advanceBackendSession(false));
+  const next = { ...live, title: "Current meeting" };
+  cacheMeeting(next);
+  const key = ["/api/meetings", live.id];
+  act(() => staleListener({ apiVersion: "1", type: "meeting_state", meeting: { ...live, state: "paused" } }));
+  expect(client.getQueryData(key)).toEqual(next);
+  act(() => observed.receive!({ apiVersion: "1", type: "meeting_state", meeting: { ...next, state: "paused" } }));
+  expect(client.getQueryData(key)).toMatchObject({ title: "Current meeting", state: "paused" });
+});
+
+it("keeps an old pause reply from controlling the next recording after a session change", async () => {
+  const live = liveMeeting();
+  const next = { ...live, title: "Second recording" };
+  const old = Promise.withResolvers<Response>();
+  observed.apiRequest.mockReturnValueOnce(old.promise);
+  vi.stubGlobal("fetch", async () => Response.json(next));
+  renderMeeting(live);
+  fireEvent.click(screen.getByTestId("meeting-detail-pause"));
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  act(() => advanceBackendSession(false));
+  const pause = await screen.findByTestId("meeting-detail-pause");
+  const disabledWhileWaiting = pause.hasAttribute("disabled");
+  await act(async () => old.resolve(Response.json({ ...live, state: "paused" })));
+  expect(client.getQueryData(["/api/meetings", live.id])).toEqual(next);
+  expect(disabledWhileWaiting).toBe(false);
+  expect(pause).toBeEnabled();
+});
+
+it("does not apply an old transcript save to the same segment after a session change", async () => {
+  const first = meeting();
+  const next = meeting();
+  next.segments[0].text = "Different recording";
+  const old = Promise.withResolvers<Response>();
+  observed.apiRequest.mockReturnValueOnce(old.promise);
+  vi.stubGlobal("fetch", async (input: string) =>
+    Response.json(new URL(input).pathname.endsWith("/deliveries") ? { items: [] } : next),
+  );
+  renderMeeting(first);
+  fireEvent.click(beginCorrection("Previous session").save);
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  act(() => advanceBackendSession(false));
+  expect(await screen.findByText("Different recording")).toBeVisible();
+  const disabledWhileWaiting = screen.getByTestId("meeting-segment-edit-segment-0").hasAttribute("disabled");
+  await act(async () => {
+    old.resolve(
+      Response.json({
+        meetingId: first.id,
+        segment: { ...first.segments[0], text: "Previous session", editVersion: 1 },
+        transcriptEditVersion: 1,
+        outputsStale: false,
+      }),
+    );
+  });
+  expect(client.getQueryData(["/api/meetings", first.id])).toEqual(next);
+  expect(disabledWhileWaiting).toBe(false);
+});
+
+it.each(["title", "speaker", "voice"])("isolates an outstanding %s rename on a session change", async (target) => {
+  const { unmount } = samplePlayers();
+  const key = ["/api/meetings", "meeting-1"];
+  const first = client.getQueryData<MeetingDetail>(key)!;
+  const next = { ...first, title: "Current meeting" };
+  const old = Promise.withResolvers<Response>();
+  observed.apiRequest.mockReturnValueOnce(old.promise);
+  const displayName = "Previous session";
+  let response: Response;
+  if (target === "title") {
+    fireEvent.click(screen.getByTestId("meeting-title-edit"));
+    fireEvent.change(screen.getByTestId("meeting-title-input"), { target: { value: displayName } });
+    fireEvent.click(screen.getByTestId("meeting-title-save"));
+    response = Response.json({ ...first, title: displayName });
+  } else {
+    const voice = target === "voice";
+    const field = editName(voice ? "meeting-voice-name-profile-0" : "meeting-speaker-name-speaker-0");
+    fireEvent.change(field, { target: { value: displayName } });
+    fireEvent.click(screen.getByRole("button", { name: voice ? "Save profile name" : "Save name" }));
+    response = Response.json(
+      voice
+        ? { id: "profile-0", displayName, isNamed: true, updatedAt: first.updatedAt }
+        : { assignment: { speakerId: "speaker-0", displayName, source: "custom_name" } },
+    );
+  }
+  await waitFor(() => expect(observed.apiRequest).toHaveBeenCalledOnce());
+  unmount();
+  act(() => advanceBackendSession(false));
+  cacheMeeting(next);
+  cacheEmailPreview(next);
+  const profiles = { items: [{ id: "profile-0", displayName: "Current name" }] };
+  client.setQueryData(["/api/meetings/speaker-profiles"], profiles);
+  await act(async () => old.resolve(response));
+  expect(client.getQueryData(key)).toEqual(next);
+  expect(client.getQueryData(["/api/meetings/speaker-profiles"])).toEqual(profiles);
+  expect(client.getQueryState([...key, "email-preview"])?.isInvalidated).toBe(false);
+});
+
+it("waits for the saved workspace note before creating an email attachment", async () => {
+  const detail = meetingWithWorkspaceNote();
+  cacheEmailPreview(detail);
+  const save = Promise.withResolvers<Response>();
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: URL | string, init?: RequestInit) => {
+    const url = new URL(input);
+    requests.push(url.pathname + url.search);
+    return init?.method === "PUT" ? save.promise : new Response(null, { status: 503 });
+  });
+  renderMeeting(detail);
+  fireEvent.change(screen.getByTestId("meeting-workspace-note"), { target: { value: "" } });
+  await chooseMeetingExport("Create email draft");
+  fireEvent.click(await screen.findByRole("button", { name: /Save email draft .*PDF/ }));
+  await waitFor(() => expect(requests).toEqual(["/api/meetings/meeting-1/notes"]));
+  await act(async () => save.resolve(Response.json({ ...detail.notes[0], body: "", writeApplied: true })));
+  await waitFor(() => expect(requests.at(-1)).toBe("/api/meetings/meeting-1/export-email?attachment=pdf"));
+});
+
+it("blocks oversized notes in documents and lets the user export the plain email body", async () => {
+  const detail = meetingWithWorkspaceNote();
+  cacheEmailPreview(detail);
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: URL | string) => {
+    requests.push(new URL(input).pathname);
+    return new Response(null, { status: 503 });
+  });
+  renderMeeting(detail);
+  fireEvent.change(screen.getByTestId("meeting-workspace-note"), { target: { value: "x".repeat(50_000) } });
+  await chooseMeetingExport("Export meeting as JSON");
+  await chooseMeetingExport("Create email draft");
+  fireEvent.click(await screen.findByRole("radio", { name: "Body only" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save email draft" }));
+  await waitFor(() => expect(requests).toEqual(["/api/meetings/meeting-1/export-email"]));
+});
+
+it("waits for notes before webhook preview and blocks delivery if a later edit cannot be saved", async () => {
+  const detail = meetingWithWorkspaceNote();
+  const save = Promise.withResolvers<Response>();
+  const fetch = vi
+    .fn()
+    .mockReturnValueOnce(save.promise)
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  vi.stubGlobal("fetch", fetch);
+  const target = "https://example.invalid/meeting";
+  observed.apiRequest.mockResolvedValueOnce(Response.json({ target, previewHash: "test", byteSize: 10, payload: {} }));
+  renderMeeting(detail);
+  fireEvent.click(screen.getByText("Delivery & integrations"));
+  fireEvent.change(screen.getByLabelText("Destination URL"), { target: { value: target } });
+  const field = screen.getByTestId("meeting-workspace-note");
+  fireEvent.change(field, { target: { value: "" } });
+  fireEvent.click(screen.getByText("Preview payload"));
+  await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+  expect(observed.apiRequest).not.toHaveBeenCalled();
+  await act(async () => save.resolve(Response.json({ ...detail.notes[0], body: "", writeApplied: true })));
+  fireEvent.click(await screen.findByLabelText("I reviewed this target and payload."));
+  fireEvent.change(field, { target: { value: "Revised" } });
+  fireEvent.click(screen.getByText("Send webhook"));
+  expect(await screen.findByRole("button", { name: "Retry" })).toBeVisible();
+  expect(observed.apiRequest).toHaveBeenCalledExactlyOnceWith("POST", "/api/meetings/meeting-1/deliveries/preview", {
+    url: target,
+  });
+});
 
 it("plays note timecodes from the sidebar and the notes tab, including the first moment", () => {
   const { audio } = renderMeeting(detailWithNotes());

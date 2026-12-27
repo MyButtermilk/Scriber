@@ -28,6 +28,7 @@ from src.core.provider_audio_formats import (
     supports_exact_audio_input_format,
     try_resolve_batch_provider_audio_capabilities,
 )
+from src.core.speechmatics_language import speechmatics_language
 from src.data.transcript_artifact_store import (
     AlignmentQuality,
     CanonicalSegmentDraft,
@@ -178,6 +179,7 @@ def freeze_provider_route(
     provider: str,
     source_track: str = "mix",
     language: str | None = None,
+    language_is_frozen: bool = False,
     custom_vocab: str | None = None,
     diarization_requested: bool = True,
     local_worker_manifest: Mapping[str, Any] | None = None,
@@ -359,6 +361,9 @@ def freeze_provider_route(
     resolved_custom_vocab = (
         "" if key == "openrouter_stt" else str(Config.CUSTOM_VOCAB if custom_vocab is None else custom_vocab)
     )
+    resolved_language = str(Config.LANGUAGE if language is None else language) or "auto"
+    if key in {"speechmatics", "speechmatics_async"}:
+        resolved_language = speechmatics_language(resolved_language, frozen=language_is_frozen)
 
     return FrozenTranscriptionRoute(
         workload=workload,
@@ -366,7 +371,7 @@ def freeze_provider_route(
         provider=key,
         model=resolved_model,
         transport=resolved_transport,
-        language=str(Config.LANGUAGE if language is None else language) or "auto",
+        language=resolved_language,
         response_shape=(
             "verbose_json_words"
             if openrouter_words

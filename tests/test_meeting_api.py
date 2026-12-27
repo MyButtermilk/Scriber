@@ -1874,7 +1874,7 @@ async def test_meeting_profile_treats_missing_live_key_as_non_blocking_preview_w
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
     monkeypatch.setattr(web_api.Config, "get_api_key", lambda _provider: "")
 
-    app = web_api.create_app(object())
+    app = web_api.create_app(SimpleNamespace())
     handler = _route_handler(app, "GET", "/api/meeting-profiles")
     response = await handler(_DirectRequest(app))
     profile = json.loads(response.body)["profiles"][0]
@@ -1906,7 +1906,7 @@ async def test_meeting_profile_and_picker_agree_about_local_cohere_availability(
         return installed
 
     monkeypatch.setattr(onnx_stt, "is_model_downloaded", downloaded)
-    app = web_api.create_app(object())
+    app = web_api.create_app(SimpleNamespace())
     handler = _route_handler(app, "GET", "/api/meeting-profiles")
     body = json.loads((await handler(_DirectRequest(app))).body)
     profile = body["profiles"][0]
@@ -1924,7 +1924,7 @@ async def test_final_only_profile_disables_live_preview_and_reports_two_track_co
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
     monkeypatch.setattr(web_api.Config, "get_api_key", lambda _provider: "configured")
 
-    app = web_api.create_app(object())
+    app = web_api.create_app(SimpleNamespace())
     handler = _route_handler(app, "GET", "/api/meeting-profiles")
     response = await handler(_DirectRequest(app))
     profile = json.loads(response.body)["profiles"][0]
@@ -1947,7 +1947,7 @@ async def test_live_and_final_profile_reports_both_soniox_passes(monkeypatch):
     monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
     monkeypatch.setattr(web_api.Config, "get_api_key", lambda _provider: "configured")
 
-    app = web_api.create_app(object())
+    app = web_api.create_app(SimpleNamespace())
     handler = _route_handler(app, "GET", "/api/meeting-profiles")
     response = await handler(_DirectRequest(app))
     profile = json.loads(response.body)["profiles"][0]
@@ -1968,7 +1968,7 @@ async def test_openrouter_mai_meeting_profile_uses_shared_key_and_conservative_c
         lambda provider: "shared-openrouter-key" if provider == "openrouter_stt" else "",
     )
 
-    app = web_api.create_app(object())
+    app = web_api.create_app(SimpleNamespace())
     handler = _route_handler(app, "GET", "/api/meeting-profiles")
     response = await handler(_DirectRequest(app))
     payload = json.loads(response.body)
@@ -4459,7 +4459,7 @@ async def test_legacy_multipart_meeting_import_is_retired_in_favor_of_durable_pr
     monkeypatch,
 ):
     monkeypatch.delenv("SCRIBER_SESSION_TOKEN", raising=False)
-    client = TestClient(TestServer(web_api.create_app(object())))
+    client = TestClient(TestServer(web_api.create_app(SimpleNamespace())))
     await client.start_server()
     try:
         response = await client.post(

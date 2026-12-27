@@ -1,5 +1,6 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
 import { apiUrl } from "./backend";
+import { getBackendSession, subscribeBackendSession } from "./backend-session";
 import { fetchJsonWithTimeout, fetchWithTimeout } from "./fetch-with-timeout";
 import { ApiRequestError, friendlyError, responseRequestError } from "./request-errors";
 import { translateNow } from "@/i18n";
@@ -87,4 +88,12 @@ export const queryClient = new QueryClient({
       retry: false,
     },
   },
+});
+
+// This client outlives the workspace. A newly authenticated process must
+// supply its own preferences, even within the recorder's stale-time window.
+subscribeBackendSession(() => {
+  const filters = { queryKey: ["/api/settings"], exact: true };
+  if (getBackendSession().blocked) queryClient.removeQueries(filters);
+  else void queryClient.resetQueries(filters);
 });

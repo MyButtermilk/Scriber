@@ -34,7 +34,7 @@ from src.provider_transcript import group_provider_words, normalize_provider_wor
 from src.runtime.ffmpeg_commands import wav_pcm_transcode_args
 from src.runtime.media_tools import require_media_tool
 from src.runtime.paths import app_root, data_dir, is_frozen, repo_root
-from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs
+from src.runtime.subprocess_utils import communicate_or_kill_on_cancel, hidden_subprocess_kwargs, read_stream_limited
 
 SHERPA_VERSION = "1.13.3"
 WORKER_NAME = "scriber-diarization-sidecar"
@@ -958,6 +958,19 @@ class SherpaOnnxDiarizer:
                     process.kill()
                 try:
                     await process.wait()
+                    # Windows can signal process exit while both Proactor
+                    # reads are still outstanding. Observe EOF before the
+                    # caller closes its loop, retaining no worker output.
+                    # Bound cleanup if a descendant inherited a pipe.
+                    async with asyncio.timeout(1.0):
+                        await asyncio.gather(
+                            *(
+                                read_stream_limited(stream, max_bytes=0)
+                                for stream in (process.stdout, process.stderr)
+                                if stream is not None
+                            ),
+                            return_exceptions=True,
+                        )
                 except Exception as exc:
                     logger.debug("Diarization worker cleanup wait failed: {}", type(exc).__name__)
                 raise

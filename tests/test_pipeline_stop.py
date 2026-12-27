@@ -3809,7 +3809,7 @@ async def test_terminal_buffered_provider_skips_segmented_final_wait():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["openai", "azure_mai"])
+@pytest.mark.parametrize("provider", ["openai", "azure_mai", "smallest"])
 async def test_capture_release_callback_precedes_provider_finalization_and_retires_prewarm(monkeypatch, provider):
     monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
     events: list[str] = []
@@ -3819,6 +3819,9 @@ async def test_capture_release_callback_precedes_provider_finalization_and_retir
     async def _capture_stopped():
         assert pipeline.native_audio_stop_confirmed() is True
         assert pipeline.mic_prewarm_manager is None
+        if provider != "azure_mai":
+            # Segmented and unfenced stops must still await a slow release.
+            await asyncio.sleep(0)
         counts_at_release.append((prewarm.detach_calls, prewarm.resume_calls))
         events.append("capture_released")
 
@@ -3842,7 +3845,7 @@ async def test_capture_release_callback_precedes_provider_finalization_and_retir
 
     async def _drain(_audio_input):
         events.append("provider_ingress_drained")
-        return True
+        return provider != "smallest"
 
     async def _flush():
         events.append("provider_finalization")
@@ -3858,6 +3861,72 @@ async def test_capture_release_callback_precedes_provider_finalization_and_retir
     assert events.index("capture_released") < events.index("provider_finalization")
     assert events.count("capture_released") == 1
     assert counts_at_release == [(prewarm.detach_calls, prewarm.resume_calls)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "cancel", "provider_error"])
+async def test_stop_overlaps_only_acknowledged_audio_with_admission_release(monkeypatch, outcome):
+    monkeypatch.setattr(Config, "MIC_ALWAYS_ON", True)
+    events = []
+    statuses = []
+    prewarm = _DummyPrewarmManager(events)
+    fence = asyncio.get_running_loop().create_future()
+    commit = asyncio.Event()
+
+    class Capture(_DummyAudioInput):
+        async def push_frame(self, frame, direction):
+            assert direction == FrameDirection.DOWNSTREAM
+            fence.set_result(frame)
+
+    async def release():
+        assert pipeline.mic_prewarm_manager is None
+        assert pipeline.native_audio_stop_confirmed() is True
+        events.append("release_started")
+        await commit.wait()
+        events.append("release_finished")
+
+    pipeline = ScriberPipeline(
+        service_name="azure_mai",
+        mic_prewarm_manager=prewarm,
+        on_capture_stopped=release,
+        on_status_change=statuses.append,
+    )
+    pipeline.audio_input = Capture(events)
+    pipeline._provider_ingress_drain_processor = _ProviderIngressDrainProcessor()
+    pipeline.is_active = True
+    pipeline._start_done.clear()
+    pipeline.task = _RecordingStopTask(pipeline._start_done, events)
+    stop = asyncio.create_task(pipeline.stop(timeout_secs=2))
+    try:
+        frame = await asyncio.wait_for(fence, 5)
+        assert events == ["prewarm_detach", "prewarm_resume", "audio_stop"]
+        if outcome == "provider_error":
+            pipeline._record_terminal_error("synthetic provider failure")
+        frame.acknowledge()
+        await asyncio.wait_for(pipeline._start_done.wait(), 5)
+        assert events[-2:] == ["release_started", "task_stop_when_done"]
+        assert not stop.done() and statuses[-1] == "Transcribing..."
+        if outcome == "cancel":
+            for _ in range(2):
+                stop.cancel()
+                await asyncio.sleep(0)
+                assert not stop.done()
+    finally:
+        commit.set()
+        await asyncio.wait_for(asyncio.gather(stop, return_exceptions=True), 5)
+
+    assert events[-1] == "release_finished"
+    if outcome == "cancel":
+        assert stop.cancelled()
+    elif outcome == "provider_error":
+        with pytest.raises(RuntimeError, match="synthetic provider failure"):
+            stop.result()
+    else:
+        stop.result()
+        await pipeline.stop()
+        assert statuses[-1] == "Stopped"
+    assert events.count("release_started") == events.count("task_stop_when_done") == 1
+    assert prewarm.detach_calls == prewarm.resume_calls == 1
 
 
 @pytest.mark.asyncio

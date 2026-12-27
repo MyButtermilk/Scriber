@@ -11,8 +11,10 @@ import base64
 import json
 import os
 import random
+import re
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -39,6 +41,7 @@ from src.core.provider_errors import (
     provider_transport_error,
 )
 from src.core.provider_text import first_record, records, speaker_blocks, vocabulary_terms
+from src.core.speechmatics_language import SPEECHMATICS_LANGUAGE_PACKS, speechmatics_language
 from src.gladia_stt import (
     provider_language_code,
     transcribe_with_gladia_pre_recorded as transcribe_with_gladia_pre_recorded,
@@ -50,7 +53,7 @@ from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
 from src.runtime.provider_progress import job_poll_delay, report_progress
-from src.runtime.remote_cleanup import delete_remote_copies
+from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
 OPENROUTER_STT_URL = "https://openrouter.ai/api/v1/audio/transcriptions"
@@ -434,15 +437,18 @@ async def _delete_gemini_file(
     api_key: str,
     file_name: str,
 ) -> None:
-    if not file_name:
+    # Even a malformed upload response can contain the file ID. Never turn
+    # another resource path from that response into a credentialed DELETE.
+    if not re.fullmatch(r"files/[A-Za-z0-9_-]+", file_name):
         return
     try:
         async with session.delete(
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
             params={"key": api_key},
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=20),
         ) as response:
-            if response.status >= 400:
+            if response.status >= 300 and response.status != 404:
                 logger.debug("Gemini file cleanup returned status {}", response.status)
     except Exception as exc:
         logger.debug(
@@ -459,6 +465,7 @@ async def _upload_gemini_file(
     audio_size: int,
     filename: str,
     content_type: str,
+    on_uploaded: Callable[[object], str],
 ) -> dict[str, Any]:
     headers = {
         "Content-Type": "application/json",
@@ -511,8 +518,9 @@ async def _upload_gemini_file(
             raw,
             empty_value={},
         )
+        file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
+        on_uploaded(file_info.get("name"))
 
-    file_info = payload.get("file") if isinstance(payload.get("file"), dict) else {}
     if not file_info.get("uri"):
         raise provider_transport_error(
             "gemini",
@@ -668,20 +676,27 @@ async def transcribe_with_gemini_audio(
         transcription_config["custom_vocabulary"] = terms
     url = "https://generativelanguage.googleapis.com/v1beta/interactions"
 
-    file_name = ""
-    spooled_source: IO[bytes] | None = None
-    try:
+    async with AsyncExitStack() as cleanup:
         report_progress(on_progress, "Uploading audio...")
         if audio_size < 0 and not isinstance(audio_source, bytes):
-            # A canceled copy must still transfer ownership so finally can close its spool.
+            # Register the spool for cleanup before delivering a pending cancellation.
             (spooled_source, audio_size), pending_cancel = await await_with_delayed_cancellation(
                 asyncio.to_thread(_spool_gemini_audio_source, audio_source)
             )
+            cleanup.push_async_callback(to_thread_cancellation_barrier, spooled_source.close)
             if pending_cancel is not None:
                 raise pending_cancel
             audio_source = spooled_source
             if not audio_size:
                 return {}
+        remember = await cleanup.enter_async_context(
+            remote_copy(
+                session,
+                cleanup_tasks,
+                name="gemini_cleanup",
+                delete=lambda name: _delete_gemini_file(session=session, api_key=api_key, file_name=name),
+            )
+        )
         file_info = await _upload_gemini_file(
             session=session,
             api_key=api_key,
@@ -689,8 +704,8 @@ async def transcribe_with_gemini_audio(
             audio_size=audio_size,
             filename=filename,
             content_type=mime_type,
+            on_uploaded=remember,
         )
-        file_name = str(file_info.get("name") or "")
         report_progress(on_progress, "Processing uploaded audio...")
         file_info = await _wait_for_gemini_file_active(
             session=session,
@@ -742,15 +757,6 @@ async def transcribe_with_gemini_audio(
                     code="interaction_invalid_response",
                 )
             return _require_completed_gemini_interaction(parsed)
-    finally:
-        if file_name:
-            await delete_remote_copies(
-                lambda: _delete_gemini_file(session=session, api_key=api_key, file_name=file_name),
-                cleanup_tasks,
-                name="gemini_cleanup",
-            )
-        if spooled_source is not None:
-            await asyncio.to_thread(spooled_source.close)
 
 
 async def transcribe_with_openai_audio_transcription(
@@ -1160,9 +1166,10 @@ async def _delete_speechmatics_job(
         async with session.delete(
             f"{base_url}/jobs/{job_id}",
             headers={"Authorization": f"Bearer {api_key}"},
+            allow_redirects=False,
             timeout=aiohttp.ClientTimeout(total=20),
         ) as response:
-            if response.status >= 400 and response.status != 404:
+            if response.status >= 300 and response.status != 404:
                 logger.debug(
                     "Speechmatics job cleanup returned status {}",
                     response.status,
@@ -1182,6 +1189,7 @@ async def transcribe_with_speechmatics_batch(
     filename: str,
     content_type: str,
     language: Language | str | None,
+    language_is_frozen: bool = False,
     custom_vocab: str = "",
     diarize: bool = True,
     on_progress: Callable[[str], None] | None = None,
@@ -1200,7 +1208,10 @@ async def transcribe_with_speechmatics_batch(
             SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
         )
     ).rstrip("/")
-    language_code = provider_language_code(language) or os.getenv("SCRIBER_SPEECHMATICS_DEFAULT_LANGUAGE", "en")
+    selected = speechmatics_language(language, frozen=language_is_frozen)
+    # Enhanced Batch identifies the language in the original job. No probe
+    # upload, candidate list or English fallback is required.
+    language_code = selected if selected in SPEECHMATICS_LANGUAGE_PACKS else provider_language_code(selected) or "auto"
     transcription_config: dict[str, Any] = {
         "language": language_code,
         "operating_point": "enhanced",
@@ -1239,36 +1250,43 @@ async def transcribe_with_speechmatics_batch(
     form.add_field("data_file", audio_source, filename=filename, content_type=content_type)
 
     report_progress(on_progress, "Uploading audio...")
-    async with session.post(
-        f"{base_url}/jobs/",
-        data=form,
-        headers={"Authorization": f"Bearer {api_key}"},
-        timeout=aiohttp.ClientTimeout(total=min(timeout_secs, 300.0)),
-    ) as response:
-        raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-        if response.status >= 400:
+    async with remote_copy(
+        session,
+        cleanup_tasks,
+        name="speechmatics_cleanup",
+        delete=lambda identifier: _delete_speechmatics_job(
+            session=session, base_url=base_url, api_key=api_key, job_id=identifier
+        ),
+    ) as remember:
+        async with session.post(
+            f"{base_url}/jobs/",
+            data=form,
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=aiohttp.ClientTimeout(total=min(timeout_secs, 300.0)),
+        ) as response:
+            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
+            if response.status >= 400:
+                raise provider_transport_error(
+                    "speechmatics",
+                    "batch_job_start",
+                    status=response.status,
+                    response_body=raw,
+                )
+            start_payload = parse_provider_json_response(
+                "speechmatics",
+                "batch_job_response",
+                raw,
+                empty_value={},
+            )
+            job_id = remember(start_payload.get("id") or (start_payload.get("job") or {}).get("id"))
+
+        if not job_id:
             raise provider_transport_error(
                 "speechmatics",
-                "batch_job_start",
-                status=response.status,
-                response_body=raw,
+                "batch_job_response",
+                code="missing_job_id",
             )
-        start_payload = parse_provider_json_response(
-            "speechmatics",
-            "batch_job_response",
-            raw,
-            empty_value={},
-        )
 
-    job_id = str(start_payload.get("id") or (start_payload.get("job") or {}).get("id") or "").strip()
-    if not job_id:
-        raise provider_transport_error(
-            "speechmatics",
-            "batch_job_response",
-            code="missing_job_id",
-        )
-
-    try:
         report_progress(on_progress, "Processing transcription...")
         started_at = asyncio.get_running_loop().time()
         while True:
@@ -1330,12 +1348,6 @@ async def transcribe_with_speechmatics_batch(
             if on_response_complete is not None:
                 on_response_complete()
             return payload
-    finally:
-        await delete_remote_copies(
-            lambda: _delete_speechmatics_job(session=session, base_url=base_url, api_key=api_key, job_id=job_id),
-            cleanup_tasks,
-            name="speechmatics_cleanup",
-        )
 
 
 from src.cloud_async_processors import (  # noqa: E402, F401

@@ -507,6 +507,11 @@ class AudioAdmissionOwner:
         self._heartbeat_slot = slot
         return True
 
+    def seal(self) -> None:
+        """Reject new claims and transfers while existing owners finish cleanup."""
+
+        self._lease_tasks.seal()
+
     async def close(self, *, task_drain_timeout_seconds: float) -> int:
         """Seal safely, then bound only the final supervisor-task drain.
 
@@ -514,7 +519,7 @@ class AudioAdmissionOwner:
         release are ownership barriers and intentionally have no timeout.
         """
 
-        self._lease_tasks.seal()
+        self.seal()
         loss_error: BaseException | None = None
         target, pending_cancel = await await_with_delayed_cancellation(self._snapshot_after_lifecycle_barrier())
         if target is not None:

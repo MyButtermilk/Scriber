@@ -513,6 +513,11 @@ class FrontendSmokeBackend:
             # Match the partial credential updates supported by the real settings API.
             keys = {**self.settings["apiKeys"], **patch.get("apiKeys", {})}
             self.settings.update(patch, apiKeys=keys)
+            # A successful shortcut write returns both forms of the same
+            # binding. Leaving the previous raw key simulates a failed save.
+            for key in ("hotkey", "postProcessingHotkey", "meetingHotkey"):
+                if key in patch:
+                    self.settings[key + "Raw"] = patch[key].replace(" ", "").lower()
             if self.cleanup_switch_fault and patch.get("postProcessingEngine"):
                 return web.json_response({})
         return web.json_response(self.settings)

@@ -8,6 +8,8 @@ import copy
 import hashlib
 import re
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,7 @@ from src.core.rest_contracts import REST_API_VERSION
 from src.core.ws_contracts import meeting_detected_event, meeting_state_event
 from src.data.meeting_store_models import meeting_owns_audio
 from src.data.transcript_artifact_store import SourceAssetState
-from src.device_monitor import get_device_guard_lock
+from src.device_monitor import get_device_guard_lock, is_default_input_change
 from src.meeting_audio_retention import compact_ready_meeting_audio
 from src.mic_prewarm import RustAudioPrewarmManager
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
@@ -40,11 +42,28 @@ def _wa() -> Any:
     return sys.modules["src.web_api"]
 
 
+@dataclass(frozen=True, slots=True)
+class _DeviceChangeCapture:
+    meeting_id: str
+    capture_id: str
+    start_ns: int
+
+
+@dataclass(slots=True)
+class _PendingDeviceChange:
+    devices: list[dict[str, str]]
+    reason: str
+    capture: _DeviceChangeCapture | None
+    startup: bool
+
+
 class _WebApiDevicePrewarmMixin:
     """Meeting maintenance, settings persistence debounce, mic prewarm/watchdog, and device-change reconnects."""
 
     _mic_prewarm: RustAudioPrewarmManager
     _live_mic_start_in_progress_generation: int | None
+    _post_recording_prewarm_generation: int = 0
+    _pending_device_change: _PendingDeviceChange | None = None
 
     async def _meeting_maintenance_loop(self) -> None:
         """Run low-frequency retention and connected calendar delta refreshes."""
@@ -416,6 +435,8 @@ class _WebApiDevicePrewarmMixin:
         self._start_mic_watchdog()
 
     def _cancel_post_recording_mic_prewarm_timer(self) -> None:
+        # A timer that already fired may still have work in the executor.
+        self._post_recording_prewarm_generation += 1
         if self._mic_post_recording_prewarm_handle is not None:
             self._mic_post_recording_prewarm_handle.cancel()
             self._mic_post_recording_prewarm_handle = None
@@ -443,28 +464,65 @@ class _WebApiDevicePrewarmMixin:
             self._expire_post_recording_mic_prewarm,
         )
 
+    def _idle_mic_prewarm_worker(
+        self, operation: Callable[..., Any], *, expiring: bool = False, **kwargs: Any
+    ) -> Callable[[], Any]:
+        """A queued worker cannot resume or expire a later dictation's input."""
+        manager = self._mic_prewarm
+        generation = self._live_mic_start_generation
+        retention = self._post_recording_prewarm_generation
+        temporary = expiring or bool(kwargs.get("temporary"))
+
+        def current() -> bool:
+            if temporary and self._post_recording_prewarm_generation != retention:
+                return False
+            # A preflight can still be rejected. Until a validated start
+            # cancels the timer, the old temporary input must expire on time.
+            if not expiring and (
+                self._live_mic_start_generation != generation or self._live_mic_start_in_progress_generation is not None
+            ):
+                return False
+            return (
+                self._mic_prewarm is manager
+                and self._pending_live_mic_native_cleanup is None
+                and not self._is_listening
+                and not self._is_stopping
+                and not self._shutting_down
+            )
+
+        # Recheck at dispatch and inside the manager's state lock. No lock is
+        # held by the event loop while waiting for the executor or native IPC.
+        if callable(bind := getattr(manager, "idle_work_guard", None)):
+            kwargs["idle_guard"] = bind(current, expiring=expiring)
+
+        def run() -> Any:
+            return operation(**kwargs) if current() else False
+
+        return run
+
     def _expire_post_recording_mic_prewarm(self) -> None:
+        # A resume still queued when its deadline elapsed must never open a
+        # microphone without a timer. Its native in-flight start is guarded too.
+        self._post_recording_prewarm_generation += 1
         self._mic_post_recording_prewarm_handle = None
         if _wa().Config.MIC_ALWAYS_ON or self._is_listening or self._is_stopping:
             return
         if self._loop.is_closed() or not self._loop.is_running():
             return
-        if (
-            self._mic_post_recording_prewarm_stop_task is not None
-            and not self._mic_post_recording_prewarm_stop_task.done()
-        ):
-            return
-
-        def stop_temporary_prewarm() -> None:
-            self._mic_prewarm.stop(reason="post_recording_idle_expired")
-
-        self._mic_post_recording_prewarm_stop_task = self._loop.create_task(
+        # A previous dictation's overdue worker is bound to its old lease.
+        # Keep each worker supervised without letting it suppress this deadline.
+        stop_temporary_prewarm = self._idle_mic_prewarm_worker(
+            self._mic_prewarm.stop, reason="post_recording_idle_expired", expiring=True
+        )
+        task = self._spawn_detached(
             asyncio.to_thread(stop_temporary_prewarm),
             name="mic_post_recording_prewarm_expire",
         )
-        self._mic_post_recording_prewarm_stop_task.add_done_callback(self._on_post_recording_mic_prewarm_stop_done)
+        if task is not None:
+            self._mic_post_recording_prewarm_stop_task = task
+            task.add_done_callback(self._on_post_recording_mic_prewarm_stop_done)
 
-    def _on_post_recording_mic_prewarm_stop_done(self, task: asyncio.Task) -> None:
+    def _on_post_recording_mic_prewarm_stop_done(self, task: asyncio.Future[Any]) -> None:
         if self._mic_post_recording_prewarm_stop_task is task:
             self._mic_post_recording_prewarm_stop_task = None
         try:
@@ -476,7 +534,7 @@ class _WebApiDevicePrewarmMixin:
         self._stop_mic_watchdog_if_idle()
 
     def _schedule_idle_mic_prewarm(self, *, temporary: bool = False) -> None:
-        if self._loop.is_closed():
+        if self._loop.is_closed() or getattr(self, "_pending_live_mic_native_cleanup", None) is not None:
             return
         if not self._loop.is_running():
             return
@@ -485,12 +543,9 @@ class _WebApiDevicePrewarmMixin:
         if self._mic_prewarm_task is not None and not self._mic_prewarm_task.done():
             return
 
-        def sync_idle_prewarm() -> None:
-            if self._is_listening or self._is_stopping:
-                self._mic_prewarm.pause_for_active_capture()
-                return
-            self._mic_prewarm.resume_after_active_capture(temporary=temporary)
-
+        sync_idle_prewarm = self._idle_mic_prewarm_worker(
+            self._mic_prewarm.resume_after_active_capture, temporary=temporary
+        )
         self._mic_prewarm_task = self._loop.create_task(
             asyncio.to_thread(sync_idle_prewarm),
             name="mic_prewarm_sync",
@@ -918,7 +973,11 @@ class _WebApiDevicePrewarmMixin:
         )
 
     async def _run_mic_watchdog_check(self) -> None:
-        if self._is_stopping:
+        if (
+            self._is_stopping
+            or getattr(self, "_pending_live_mic_native_cleanup", None) is not None
+            or getattr(self, "_live_mic_start_in_progress_generation", None) is not None
+        ):
             return
 
         if self._is_listening:
@@ -976,7 +1035,7 @@ class _WebApiDevicePrewarmMixin:
             return
 
         if _wa().Config.MIC_ALWAYS_ON:
-            await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture)
+            await asyncio.to_thread(self._idle_mic_prewarm_worker(self._mic_prewarm.resume_after_active_capture))
 
     async def _pause_idle_mic_prewarm_for_meeting(self) -> None:
         self._cancel_post_recording_mic_prewarm_timer()
@@ -1004,6 +1063,10 @@ class _WebApiDevicePrewarmMixin:
         return was_active
 
     def _resume_idle_mic_prewarm_after_capture(self) -> None:
+        if getattr(self, "_pending_live_mic_native_cleanup", None) is not None:
+            # Opening another native stream may retire the unconfirmed
+            # capture. Only its explicit Stop retry owns that transition.
+            return
         if _wa().Config.MIC_ALWAYS_ON:
             self._cancel_post_recording_mic_prewarm_timer()
             self._schedule_idle_mic_prewarm()
@@ -1018,19 +1081,21 @@ class _WebApiDevicePrewarmMixin:
             self._stop_mic_watchdog_if_idle()
             return
 
-        self._schedule_idle_mic_prewarm(temporary=True)
         self._schedule_post_recording_mic_prewarm_expiry(seconds)
+        self._schedule_idle_mic_prewarm(temporary=True)
         self._stop_mic_watchdog_if_idle()
 
     async def _stop_unretained_mic_prewarm(self, *, reason: str) -> bool:
-        """Stop a temporary capture that no configured idle policy owns.
+        """Stop an unconsumed recording buffer or an unretained idle stream.
 
-        Normal pipeline teardown usually detaches/stops its adopted prewarm.
-        Early provider failures can happen before ``MicrophoneInput`` exists,
-        so the controller remains the only owner capable of releasing it.
+        A cold-start ring can hold several seconds of this dictation. If
+        startup fails before adoption, restart idle policy with a clean ring
+        only after the old native producer has acknowledged its stop.
         """
 
-        if _wa().Config.MIC_ALWAYS_ON or self._post_recording_mic_prewarm_seconds() > 0:
+        if getattr(self._mic_prewarm, "requires_capture_cleanup", False) is not True and (
+            _wa().Config.MIC_ALWAYS_ON or self._post_recording_mic_prewarm_seconds() > 0
+        ):
             return False
         self._cancel_post_recording_mic_prewarm_timer()
         if not self._mic_prewarm.is_active:
@@ -1049,13 +1114,20 @@ class _WebApiDevicePrewarmMixin:
         *,
         force_route_restart: bool = False,
     ) -> bool:
-        if self._live_mic_start_in_progress_generation is not None:
+        if (
+            self._live_mic_start_in_progress_generation is not None
+            or self._pending_live_mic_native_cleanup is not None
+            or (
+                (self._is_listening or self._is_stopping)
+                and getattr(self._mic_prewarm, "requires_capture_cleanup", False) is True
+            )
+        ):
             # A user-requested cold-start buffer belongs to this recording. It may
             # already hold the first words. The next idle start uses the new route.
             return False
         if not _wa().Config.MIC_ALWAYS_ON:
             self._cancel_post_recording_mic_prewarm_timer()
-            await asyncio.to_thread(self._mic_prewarm.stop, reason="settings_disabled")
+            await asyncio.to_thread(self._idle_mic_prewarm_worker(self._mic_prewarm.stop, reason="settings_disabled"))
             self._stop_mic_watchdog_if_idle()
             return False
         active = False
@@ -1069,13 +1141,17 @@ class _WebApiDevicePrewarmMixin:
             # Merely calling resume used to keep the old prewarm ID alive, so
             # the hotkey path had to rediscover/reject it at user-interaction
             # time.
-            active = await to_thread_cancellation_barrier(self._mic_prewarm.restart_for_route_change)
+            active = await to_thread_cancellation_barrier(
+                self._idle_mic_prewarm_worker(self._mic_prewarm.restart_for_route_change)
+            )
             self._start_mic_watchdog()
             return active
         if self._is_listening or self._is_stopping or meeting_owns_audio(self._meeting_store.active()):
             await asyncio.to_thread(self._mic_prewarm.pause_for_active_capture)
         else:
-            active = bool(await asyncio.to_thread(self._mic_prewarm.resume_after_active_capture))
+            active = bool(
+                await asyncio.to_thread(self._idle_mic_prewarm_worker(self._mic_prewarm.resume_after_active_capture))
+            )
         self._start_mic_watchdog()
         return bool(active or self._mic_prewarm.is_active)
 
@@ -1112,19 +1188,52 @@ class _WebApiDevicePrewarmMixin:
             return value
         return f"tr_{value}"
 
+    def _device_change_capture(self) -> _DeviceChangeCapture | None:
+        """Snapshot the local producer without querying SQLite on the monitor thread."""
+        claim = getattr(self, "_persistent_audio_claim", None)
+        if claim is None or claim.owner_kind != "meeting":
+            return None
+        owner = getattr(self, "_meeting_capture_ownerships", {}).get(claim.owner_id)
+        if (
+            owner is None
+            or owner.meeting_id != claim.owner_id
+            or not owner.native_capture_started
+            or not owner.capture_id
+            or owner.loss_requested
+            or owner.cleanup_complete
+        ):
+            return None
+        return _DeviceChangeCapture(claim.owner_id, owner.capture_id, owner.capture_start_ns)
+
     def _on_devices_changed(self, devices: list[dict[str, str]]) -> None:
         """Bridge device monitor thread callbacks onto the asyncio loop."""
         if self._loop.is_closed():
             return
 
-        snapshot = [dict(device) for device in devices]
         change_reason = self._device_monitor.last_devices_changed_reason()
+        capture = self._device_change_capture()
+        if capture is not None and is_default_input_change(change_reason):
+            requested_ns = self._device_monitor.last_default_input_change_ns()
+            if requested_ns and requested_ns < capture.start_ns:
+                # This producer already opened on the new default. The current
+                # inventory is still relevant to explicitly selected devices.
+                change_reason = ""
+        change = _PendingDeviceChange(
+            devices=[dict(device) for device in devices],
+            reason=change_reason,
+            capture=capture,
+            startup=change_reason == "startup" or self._device_monitor.last_change_completed_startup(),
+        )
 
         def enqueue() -> None:
             if self._shutting_down:
                 return
-            self._pending_device_change_devices = snapshot
-            self._pending_device_change_reason = change_reason
+            previous = self._pending_device_change
+            if previous is not None:
+                change.startup |= previous.startup
+                if previous.capture == change.capture and is_default_input_change(previous.reason):
+                    change.reason = previous.reason
+            self._pending_device_change = change
             if self._device_change_task is not None and not self._device_change_task.done():
                 return
             task = self._loop.create_task(
@@ -1141,20 +1250,21 @@ class _WebApiDevicePrewarmMixin:
 
     async def _drain_device_changes(self) -> None:
         """Coalesce hotplug bursts and serialize prewarm reconfiguration."""
-        while self._pending_device_change_devices is not None and not self._shutting_down:
-            devices = self._pending_device_change_devices
-            reason = self._pending_device_change_reason
-            self._pending_device_change_devices = None
-            self._pending_device_change_reason = ""
+        while (change := self._pending_device_change) is not None and not self._shutting_down:
             try:
-                await self._handle_devices_changed(devices, reason=reason)
+                await self._handle_devices_changed(change.devices, reason=change.reason)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 _wa().logger.warning(f"Devices-changed handler failed: {exc}")
             finally:
-                if reason == "startup":
-                    self._device_monitor_startup_ready.set()
+                if self._pending_device_change is change:
+                    self._pending_device_change = None
+                if change.startup:
+                    if self._pending_device_change is None:
+                        self._device_monitor_startup_ready.set()
+                    else:
+                        self._pending_device_change.startup = True
 
     def _on_device_change_task_done(self, task: asyncio.Task) -> None:
         if self._device_change_task is task:
@@ -1167,6 +1277,7 @@ class _WebApiDevicePrewarmMixin:
             _wa().logger.warning(f"Devices-changed task failed: {exc}")
 
     async def _handle_devices_changed(self, devices: list[dict[str, str]], *, reason: str = "") -> None:
+        change = self._pending_device_change
         _wa().invalidate_mic_device_resolution_cache()
         favorite = (getattr(_wa().Config, "FAVORITE_MIC", "") or "").strip()
         favorite_restored = False
@@ -1196,27 +1307,46 @@ class _WebApiDevicePrewarmMixin:
             payload["restoredDeviceId"] = restored_device_id
             payload["restoredDeviceLabel"] = restored_device_label
         await self.broadcast(payload)
-        active_meeting = await asyncio.to_thread(self._meeting_store.active)
-        if active_meeting is not None and active_meeting.get("state") == "recording":
-            selection = active_meeting.get("captureMetadata", {}).get("deviceSelection", {})
-            if isinstance(selection, dict):
-                requested_id = str(selection.get("microphoneDeviceId", "")).strip()
-                explicit_missing = bool(
-                    selection.get("microphoneMode") == "explicit"
-                    and requested_id
-                    and not any(str(item.get("deviceId", "")) == requested_id for item in devices)
-                )
-                default_changed = bool(
-                    selection.get("microphoneMode") == "default" and reason.endswith("default_device_changed")
-                )
-                if explicit_missing or default_changed:
-                    await self._reconnect_meeting_after_device_change(
-                        active_meeting,
-                        reason="selected-device-removed" if explicit_missing else "default-device-changed",
-                        auto_resume=default_changed,
-                    )
-        if not self._is_listening and not self._is_stopping:
+        if self._pending_device_change is change and (change is None or change.capture is not None):
+            async with _wa()._audio_admission_lock(self):
+                await self._apply_meeting_device_change(change, devices, reason=reason)
+        if not getattr(self, "_shutting_down", False) and not self._is_listening and not self._is_stopping:
             await self._sync_idle_mic_prewarm_after_settings(force_route_restart=mic_route_changed)
+
+    async def _apply_meeting_device_change(
+        self, change: _PendingDeviceChange | None, devices: list[dict[str, str]], *, reason: str
+    ) -> None:
+        """Under audio admission, act only on the latest inventory for the original producer."""
+        meeting = await asyncio.to_thread(self._meeting_store.active)
+        if self._pending_device_change is not change or getattr(self, "_shutting_down", False):
+            return
+        if meeting is None or meeting.get("state") != "recording":
+            return
+        metadata = meeting.get("captureMetadata", {})
+        if change is not None:
+            capture = change.capture
+            if capture is None or capture != self._device_change_capture():
+                return
+            if capture.meeting_id != meeting.get("id") or capture.capture_id != metadata.get("captureId"):
+                return
+        selection = metadata.get("deviceSelection", {})
+        if not isinstance(selection, dict):
+            return
+        requested_id = str(selection.get("microphoneDeviceId", "")).strip()
+        explicit_missing = (
+            selection.get("microphoneMode") == "explicit"
+            and requested_id
+            and not any(str(item.get("deviceId", "")) == requested_id for item in devices)
+        )
+        default_changed = selection.get("microphoneMode") == "default" and is_default_input_change(reason)
+        if explicit_missing or default_changed:
+            # Events arriving during reconnect must form a fresh batch.
+            self._pending_device_change = None
+            await self._reconnect_meeting_after_device_change(
+                meeting,
+                reason="selected-device-removed" if explicit_missing else "default-device-changed",
+                auto_resume=default_changed,
+            )
 
     async def _reconnect_meeting_after_device_change(
         self, meeting: dict[str, Any], *, reason: str, auto_resume: bool

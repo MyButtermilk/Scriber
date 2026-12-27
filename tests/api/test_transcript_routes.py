@@ -224,7 +224,9 @@ async def test_delete_maps_every_store_outcome():
             ("deleted", None, 404),
             ("not_found", _Deleted(), 404),
             ("busy", _Deleted(), 409),
+            ("busy", None, 409),
             ("persistence_error", _Deleted(), 500),
+            ("persistence_error", None, 500),
         ):
             controller.delete_result = (delete_status, record)
             assert (await client.delete("/api/transcripts/t-1")).status == expected, (

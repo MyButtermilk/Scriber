@@ -7,20 +7,26 @@ import contextlib
 import hashlib
 import inspect
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from functools import cached_property
 from typing import Any
 from uuid import uuid4
 
 from src.api.live_mic_routes import LiveMicStartCommand, PushToTalkCommand
 from src.core.error_diagnostics import exception_diagnostics
+from src.core.error_taxonomy import microphone_start_error_code
 from src.core.provider_audio_formats import (
     SPEECHMATICS_BATCH_DEFAULT_BASE_URL,
     AudioInputFormat,
     speechmatics_batch_endpoint_is_custom,
 )
-from src.core.provider_errors import ProviderUserError
+from src.core.provider_errors import ProviderUserError, SpeechmaticsLanguageRequired
+from src.core.speechmatics_language import speechmatics_language
 from src.core.state_machine import RecordingState
 from src.core.ws_contracts import session_started_event
 from src.data.audio_admission_store import AudioAdmissionClaim, AudioAdmissionConflict
+from src.live_mic_capture import cold_microphone_input
 from src.mic_prewarm import RustAudioPrewarmManager
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.dictation_target import DictationInsertion, DictationTarget
@@ -31,6 +37,7 @@ from src.runtime.provider_replay import (
     ProviderReplayError,
     ProviderReplayExecution,
 )
+from src.runtime.update_admission import update_admission_for
 from src.transcript_artifacts import freeze_provider_route
 from src.web_api_models import TranscriptRecord, _LiveMicStartAborted
 
@@ -39,10 +46,27 @@ def _wa() -> Any:
     return sys.modules["src.web_api"]
 
 
+async def _load_cold_live_mic_runtime() -> Any:
+    # Native Stop uses the default executor. Keep its last worker available
+    # even when Pipecat import is blocked, and join the import on rollback.
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="live-mic-import")
+    try:
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, copy_context().run, _wa()._load_scriber_pipeline_runtime
+        )
+    finally:
+        pool.shutdown(wait=False)
+
+
 class _WebApiLiveMicStartMixin:
     """Live microphone session startup, native cleanup retries, and emergency pipeline stop."""
 
     _mic_prewarm: RustAudioPrewarmManager
+
+    @cached_property
+    def _live_mic_handoff_lock(self) -> asyncio.Lock:
+        """Order Live Mic starts against the previous capture's durable release."""
+        return asyncio.Lock()
 
     async def start_listening(
         self,
@@ -55,9 +79,17 @@ class _WebApiLiveMicStartMixin:
         dictation_target: DictationTarget | None = None,
     ) -> ProviderUserError | None:
         controller_entry_ns = _wa().time.perf_counter_ns()
-        # Acquire lock for entire operation - no parallel start/stop allowed
-        async with _wa()._audio_admission_lock(self):
-            if self._shutting_down:
+        # A start waiting behind another claimant has no generation yet.
+        # A Stop accepted while it waits also revokes that earlier intent.
+        stop_epoch = self._live_mic_stop_epoch
+        # Native Python hotkeys and queued continuations may bypass HTTP.
+        # Count them even while they wait for the capture lock.
+        async with (
+            update_admission_for(self).activity() as admitted,
+            self._live_mic_handoff_lock,
+            _wa()._audio_admission_lock(self),
+        ):
+            if not admitted or self._shutting_down or stop_epoch != self._live_mic_stop_epoch:
                 return None
             if queued_command is not None:
                 # Stop may revoke a continuation while it waits for this lock.
@@ -158,6 +190,8 @@ class _WebApiLiveMicStartMixin:
             defer_injection = predecessor is not None and not predecessor.done()
 
             live_provider: str | None = None
+            live_language = _wa().Config.LANGUAGE or "auto"
+            live_execution_route = None
             try:
                 if provider_replay_execution is not None:
                     live_provider = {
@@ -170,6 +204,21 @@ class _WebApiLiveMicStartMixin:
                 else:
                     live_provider = self._select_available_provider()
                     self._validate_live_provider_ready(live_provider)
+                    if live_provider == "speechmatics":
+                        # Agent STT requires a fixed language. Reject before
+                        # prewarm/capture and bind the same choice across startup.
+                        route = freeze_provider_route(
+                            workload="live_mic",
+                            provider=live_provider,
+                            language=live_language,
+                            diarization_requested=False,
+                        )
+                        if route.language == "auto":
+                            raise SpeechmaticsLanguageRequired()
+                        live_language = route.language
+                        live_execution_route = route.execution_route()
+                    elif live_provider == "speechmatics_async":
+                        live_language = speechmatics_language(live_language)
             except Exception as exc:
                 provider_used = live_provider or self._active_provider or _wa().Config.DEFAULT_STT_SERVICE
                 info = self._provider_user_error(exc, provider=provider_used)
@@ -204,7 +253,7 @@ class _WebApiLiveMicStartMixin:
                 duration="00:00",
                 status="recording",
                 type="mic",
-                language=_wa().Config.LANGUAGE or "auto",
+                language=live_language,
             )
             rec.start()
 
@@ -430,6 +479,14 @@ class _WebApiLiveMicStartMixin:
                 schedule_provider_replay_stop(0.0, replace_existing=True)
 
             def on_audio_level(rms: float):
+                if self._live_mic_start_in_progress_generation == start_generation:
+                    # The cold capture precedes publication of _session_id.
+                    # Trace it without updating another session's UI or warnings.
+                    if not self._live_mic_start_transition_cancelled(start_generation):
+                        mark_session("first_audio_frame")
+                        if rms >= self._mic_low_rms_clear_threshold:
+                            mark_session("first_audible_audio_frame")
+                    return
                 self._on_audio_level(rms, session_id=session_id)
                 if provider_replay_execution is None or max(0.0, float(rms)) < self._mic_low_rms_clear_threshold:
                     return
@@ -452,8 +509,11 @@ class _WebApiLiveMicStartMixin:
             self._active_provider = live_provider
             self._cancel_post_recording_mic_prewarm_timer()
             pipeline_runtime_was_cold = _wa().ScriberPipeline is None
+            prewarm_start_pending = getattr(self._mic_prewarm, "start_pending", False) is True
             mic_prewarm_manager = (
-                self._mic_prewarm if _wa().Config.MIC_ALWAYS_ON or self._mic_prewarm.is_active else None
+                self._mic_prewarm
+                if _wa().Config.MIC_ALWAYS_ON or prewarm_start_pending or self._mic_prewarm.is_active
+                else None
             )
             recheck_audio_conflict = False
             try:
@@ -507,9 +567,44 @@ class _WebApiLiveMicStartMixin:
                 self._clear_hot_path_tracer(session_id)
                 return info
 
+            # Until publication only startup has the native producer. A loss
+            # handler must not wait for the capture lock while startup holds it
+            # and is waiting for that very loss to finish its durable release.
+            startup_stopped: asyncio.Future[bool] = self._loop.create_future()
+            capture_stopped = asyncio.Event()
+            lost_during_start: asyncio.Future[None] = self._loop.create_future()
+
+            async def on_capture_stopped() -> None:
+                # After native EOS, a new start must wait for this receipt
+                # before its caller can use the next pipeline.
+                # Lease loss can still take the shared capture lock while
+                # SQLite is busy. The gate never waits for provider text.
+                async with self._live_mic_handoff_lock:
+                    await self._on_live_mic_capture_stopped(
+                        session_id=session_id, pipeline=pipeline, capture_stopped=capture_stopped
+                    )
+
+            async def settle_live_mic_after_loss(claim: AudioAdmissionClaim, _reason: str) -> None:
+                if not startup_stopped.done() and not lost_during_start.done():
+                    lost_during_start.set_result(None)
+                    if self._live_mic_start_in_progress_generation == start_generation:
+                        self._cancel_live_mic_start_transition()
+                if await asyncio.shield(startup_stopped) or capture_stopped.is_set():
+                    return
+                # A published session or an unconfirmed rollback still needs
+                # the regular, session-scoped native stop and retry path.
+                stopped = await self._emergency_stop_pipeline(session_id=claim.owner_id, release_audio_claim=False)
+                # The normal stop or the failed runner may have confirmed
+                # this exact capture while emergency stop waited for the lock.
+                if stopped is not True and not capture_stopped.is_set():
+                    raise RuntimeError("Live Mic pipeline stop was not confirmed")
+
             try:
-                await _wa()._claim_persistent_audio(self, owner_kind="live_mic", owner_id=session_id)
+                await _wa()._claim_persistent_audio(
+                    self, owner_kind="live_mic", owner_id=session_id, loss_handler=settle_live_mic_after_loss
+                )
             except AudioAdmissionConflict as conflict:
+                startup_stopped.set_result(True)
                 self._active_provider = None
                 self._overlay_audio_enabled = False
                 self._hide_recording_overlay_async(session_id=session_id)
@@ -520,6 +615,9 @@ class _WebApiLiveMicStartMixin:
                 self._clear_hot_path_tracer(session_id)
                 return info
             except BaseException:
+                # A failed acquire can retain a claim for retry, but has not
+                # handed us a producer yet.
+                startup_stopped.set_result(True)
                 self._active_provider = None
                 self._overlay_audio_enabled = False
                 self._hide_recording_overlay_async(session_id=session_id)
@@ -528,23 +626,26 @@ class _WebApiLiveMicStartMixin:
                 self._clear_hot_path_tracer(session_id)
                 raise
 
-            self._mark_hot_path(session_id, "audio_claimed")
-
             cold_start_prewarm_started = False
+            cold_start_prebuffer_ms = 0
+            early_microphone = None
+            runtime_load: asyncio.Task[Any] | None = None
             try:
+                self._mark_hot_path(session_id, "audio_claimed")
                 # Stop can arrive while the lease is being committed. Roll it
                 # back before starting a native prebuffer or loading Pipecat.
                 check_start_current("during audio admission")
                 # Establish native capture before submitting the expensive
                 # Pipecat import. Using the same default executor concurrently
                 # was not capture-first when only one worker was available.
-                if mic_prewarm_manager is None and pipeline_runtime_was_cold:
+                if pipeline_runtime_was_cold:
                     cold_start_prebuffer_ms = env_int(
                         _wa()._LIVE_MIC_COLD_START_PREBUFFER_MS_ENV,
                         6000,
                         minimum=400,
                         maximum=6000,
                     )
+                if mic_prewarm_manager is None and pipeline_runtime_was_cold:
                     prewarm_result, prewarm_pending_cancel = await await_with_delayed_cancellation(
                         asyncio.to_thread(
                             self._mic_prewarm.resume_after_active_capture,
@@ -560,16 +661,6 @@ class _WebApiLiveMicStartMixin:
                         raise prewarm_pending_cancel
                     check_start_current("during prewarm")
 
-                if pipeline_runtime_was_cold:
-                    _runtime_result, runtime_pending_cancel = await await_with_delayed_cancellation(
-                        asyncio.to_thread(_wa()._load_scriber_pipeline_runtime)
-                    )
-                    if runtime_pending_cancel is not None:
-                        raise runtime_pending_cancel
-
-                check_start_current("before provider activation")
-
-                live_execution_route = None
                 speechmatics_capture_time_wav_enabled: bool | None = None
                 if provider_replay_execution is not None and provider_replay_execution.provider == "microsoft":
                     live_execution_route = {
@@ -622,7 +713,8 @@ class _WebApiLiveMicStartMixin:
                         "model": "batch-v2",
                         "provider_route": "batch_v2",
                         "transport": "direct_upload",
-                        "language": "en-US" if speechmatics_replay else _wa().Config.LANGUAGE,
+                        "language": "en-US" if speechmatics_replay else live_language,
+                        "language_is_frozen": True,
                         "custom_vocab": "" if speechmatics_replay else _wa().Config.CUSTOM_VOCAB,
                         "custom_endpoint": custom_batch_endpoint,
                         "provider_endpoint_sha256": hashlib.sha256(
@@ -643,6 +735,57 @@ class _WebApiLiveMicStartMixin:
                             }
                         )
                     live_execution_route = freeze_provider_route(**route_kwargs).execution_route()
+
+                if (
+                    (pipeline_runtime_was_cold or prewarm_start_pending)
+                    and mic_prewarm_manager is not None
+                    and not cold_start_prewarm_started
+                    and provider_replay_execution is None
+                ):
+                    # Promote the short idle ring before loading Pipecat. An
+                    # in-flight idle start also needs this off-loop wait on
+                    # warm runtimes, even before a temporary lease is visible.
+                    microphone = await asyncio.to_thread(
+                        cold_microphone_input,
+                        mic_prewarm_manager,
+                        service_name=live_provider or "",
+                        execution_route=live_execution_route,
+                        candidate_enabled=speechmatics_capture_time_wav_enabled,
+                        on_audio_level=on_audio_level,
+                        on_start_marker=mark_session,
+                    )
+                    check_start_current("before native capture")
+                    early_microphone = microphone
+                    # The producer may be waiting for its first live block
+                    # before there is a pipeline to receive the Stop.
+                    stop_open: asyncio.Future[None] = self._loop.create_future()
+                    stop_open.add_done_callback(lambda _: microphone.cancel_pending_start())
+                    self._live_mic_import_stop = (start_generation, stop_open)
+                    try:
+                        await early_microphone.pre_start_capture(startup_buffer_ms=cold_start_prebuffer_ms)
+                    finally:
+                        self._live_mic_import_stop = None
+                    check_start_current("during native capture")
+                if pipeline_runtime_was_cold:
+                    # The import cannot be cancelled. Stop, lease loss and
+                    # caller cancellation must still close this producer now.
+                    runtime_load = self._loop.create_task(_load_cold_live_mic_runtime(), name="live_mic_runtime_load")
+                    stop_requested: asyncio.Future[None] = self._loop.create_future()
+                    self._live_mic_import_stop = (start_generation, stop_requested)
+                    try:
+                        await asyncio.wait(
+                            (runtime_load, lost_during_start, stop_requested), return_when=asyncio.FIRST_COMPLETED
+                        )
+                    finally:
+                        self._live_mic_import_stop = None
+                    if not runtime_load.done():
+                        raise _LiveMicStartAborted("Live microphone start was cancelled during import")
+                    completed_load, runtime_load = runtime_load, None
+                    completed_load.result()
+
+                check_start_current("before provider activation")
+                if early_microphone is not None:
+                    early_microphone.require_intact_startup_audio()
 
                 # Only a validated, explicitly instrumented benchmark may use
                 # its legacy title target. Ordinary sessions may change
@@ -669,9 +812,7 @@ class _WebApiLiveMicStartMixin:
                     on_injection_marker=on_injection_marker,
                     on_mic_ready=on_mic_ready,
                     on_silence_timeout=lambda: self._request_live_mic_silence_stop(session_id),
-                    on_capture_stopped=lambda: self._on_live_mic_capture_stopped(
-                        session_id=session_id, pipeline=pipeline
-                    ),
+                    on_capture_stopped=on_capture_stopped,
                     on_last_audio_chunk_sent=on_last_audio_chunk_sent,
                     on_audio_start_marker=mark_session,
                     on_provider_replay_fixture_consumed=(
@@ -730,6 +871,8 @@ class _WebApiLiveMicStartMixin:
                         else None
                     ),
                     provider_http_transport=getattr(self, "_provider_http_transport", None),
+                    **({"prestarted_microphone": early_microphone} if early_microphone is not None else {}),
+                    **({"recording_prebuffer_ms": cold_start_prebuffer_ms} if cold_start_prewarm_started else {}),
                 )
                 self._mark_hot_path(session_id, "pipeline_constructed")
             except BaseException as start_exc:
@@ -740,39 +883,42 @@ class _WebApiLiveMicStartMixin:
                 self._active_provider = None
                 self._overlay_audio_enabled = False
                 self._hide_recording_overlay_async(session_id=session_id)
-                prewarm_cleanup_confirmed = True
-                if cold_start_prewarm_started:
-                    try:
-                        await self._stop_unretained_mic_prewarm(reason="live_mic_cold_start_failed")
-                    except BaseException as prewarm_cleanup_exc:
-                        prewarm_cleanup_confirmed = False
-                        _wa().logger.debug(
-                            "Cold-start microphone prebuffer cleanup warning: {}",
-                            type(prewarm_cleanup_exc).__name__,
-                        )
-                if prewarm_cleanup_confirmed:
-                    try:
-                        await _wa()._release_persistent_audio(self)
-                    except BaseException as release_exc:
-                        claim = _wa()._audio_admission_owner(self).current
-                        if claim is not None and claim.owner_kind == "live_mic" and claim.owner_id == session_id:
-                            self._pending_live_mic_native_cleanup = (session_id, None)
-                            self._schedule_state_snapshot_broadcast()
-                        _wa().logger.warning(
-                            "Native-audio claim cleanup after pipeline construction failed: {}",
-                            type(release_exc).__name__,
-                        )
-                else:
-                    _wa().logger.error("Native-audio claim retained after unconfirmed cold-start prewarm cleanup")
-                    self._pending_live_mic_native_cleanup = (session_id, None)
-                    self._schedule_state_snapshot_broadcast()
-                self._resume_idle_mic_prewarm_after_capture()
+                import_error, rollback_cancel = await await_with_delayed_cancellation(
+                    self._rollback_live_mic_start(
+                        session_id=session_id,
+                        early_microphone=early_microphone,
+                        cold_start_prewarm_started=cold_start_prewarm_started,
+                        runtime_load=runtime_load,
+                        startup_stopped=startup_stopped,
+                        lost_during_start=lost_during_start,
+                    )
+                )
+                cancelled = self._live_mic_start_transition_cancelled(start_generation)
                 self._finish_live_mic_start_transition(start_generation)
+                # The idle worker rejects a still-in-progress start. Schedule
+                # only after retiring this generation and its native producer.
+                if startup_stopped.result() and not self._shutting_down and not lost_during_start.done():
+                    self._resume_idle_mic_prewarm_after_capture()
                 self._clear_hot_path_tracer(session_id)
+                if rollback_cancel is not None:
+                    raise rollback_cancel from None
                 if isinstance(start_exc, _LiveMicStartAborted):
+                    if import_error is not None:
+                        raise import_error from None
                     return None
+                # This native error used to arrive from the pipeline worker.
+                # Keep its retryable device classification on the earlier path.
+                if isinstance(start_exc, RuntimeError) and (code := microphone_start_error_code(str(start_exc))):
+                    if cancelled:
+                        return None
+                    info = self._provider_user_error(code, provider=live_provider)
+                    self._set_status("Error")
+                    self._notify_live_mic_failure_async(session_id=session_id, error_category=info.category.value)
+                    await self.broadcast(self._provider_error_event_from_info(info))
+                    return info
                 raise
 
+            startup_stopped.set_result(False)
             self._finish_live_mic_start_transition(start_generation)
             with self._current_lock:
                 self._current = rec
@@ -802,7 +948,9 @@ class _WebApiLiveMicStartMixin:
             self._provider_replay_execution = provider_replay_execution
             self._mark_hot_path(session_id, "pipeline_task_scheduled")
             self._pipeline_task = asyncio.create_task(self._pipeline.start(), name="scriber_pipeline")
-            self._pipeline_task.add_done_callback(lambda task: self._on_pipeline_done(task, session_id=session_id))
+            self._pipeline_task.add_done_callback(
+                lambda task: self._on_pipeline_done(task, session_id=session_id, capture_stopped=capture_stopped)
+            )
             if provider_replay_execution is None:
                 self._schedule_live_provider_tls_prewarm(
                     live_provider,
@@ -859,6 +1007,55 @@ class _WebApiLiveMicStartMixin:
         )
         # Yield one tick so pipeline.start() launches native capture immediately.
         await asyncio.sleep(0)
+
+    async def _rollback_live_mic_start(
+        self,
+        *,
+        session_id: str,
+        early_microphone: Any,
+        cold_start_prewarm_started: bool,
+        runtime_load: asyncio.Task[Any] | None,
+        startup_stopped: asyncio.Future[bool],
+        lost_during_start: asyncio.Future[None],
+    ) -> BaseException | None:
+        """Stop the unpublished producer, join its import, then settle the exact claim."""
+        confirmed = True
+        if early_microphone is not None:
+            try:
+                await early_microphone.abort_start(resume_idle=not self._shutting_down and not lost_during_start.done())
+            except Exception as exc:
+                _wa().logger.warning("Cold microphone cleanup warning: {}", type(exc).__name__)
+            confirmed = (
+                early_microphone.native_audio_stop_confirmed() is True
+                and not self._mic_prewarm.requires_capture_cleanup
+            )
+        if cold_start_prewarm_started:
+            try:
+                await self._stop_unretained_mic_prewarm(reason="live_mic_cold_start_failed")
+            except Exception as exc:
+                confirmed = False
+                _wa().logger.debug("Cold-start microphone prebuffer cleanup warning: {}", type(exc).__name__)
+
+        import_result = None
+        if runtime_load is not None:
+            (import_result,) = await asyncio.gather(runtime_load, return_exceptions=True)
+        startup_stopped.set_result(confirmed)
+        if not confirmed:
+            _wa().logger.error("Native-audio claim retained after unconfirmed cold-start cleanup")
+            self._pending_live_mic_native_cleanup = (session_id, early_microphone)
+            self._schedule_state_snapshot_broadcast()
+        else:
+            try:
+                await _wa()._release_persistent_audio(self)
+            except Exception as exc:
+                claim = _wa()._audio_admission_owner(self).current
+                if claim is not None and claim.owner_kind == "live_mic" and claim.owner_id == session_id:
+                    self._pending_live_mic_native_cleanup = (session_id, None)
+                    self._schedule_state_snapshot_broadcast()
+                _wa().logger.warning(
+                    "Native-audio claim cleanup after pipeline construction failed: {}", type(exc).__name__
+                )
+        return import_result if isinstance(import_result, BaseException) else None
 
     async def _retry_live_mic_native_cleanup(
         self, *, session_id: str | None = None, release_audio_claim: bool = True
@@ -1125,8 +1322,12 @@ class _WebApiLiveMicStartMixin:
                     pipeline,
                     pipeline_stop_completed=pipeline_stop_completed,
                 )
-                if audio_claim is not None and audio_claim.owner_kind == "live_mic":
-                    self._pending_live_mic_native_cleanup = (audio_claim.owner_id, pipeline)
+                native_audio_stop_confirmation = await self._confirm_live_mic_capture_cleanup(
+                    session_id=output_session_id,
+                    claim=audio_claim,
+                    pipeline=pipeline,
+                    native_stopped=native_audio_stop_confirmation,
+                )
                 try:
                     # Release only the claim captured by this exact session. A
                     # stale cleanup must never release a later recording's claim.

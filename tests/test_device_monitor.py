@@ -295,6 +295,79 @@ def test_device_state_changed_burst_uses_trailing_debounce(monkeypatch):
     assert abs(monitor._pending_refresh_at - expected_due_at) < 0.001
 
 
+def test_default_change_survives_earlier_scheduled_inventory_refresh(monkeypatch):
+    monitor = device_monitor.DeviceMonitor(debounce_seconds=0.5)
+    monkeypatch.setattr(device_monitor.time, "monotonic", lambda: 100.0)
+    monitor.request_refresh(force_portaudio_refresh=False)
+    monitor.request_native_refresh({"eventKind": "default_device_changed", "flow": "capture"})
+
+    assert monitor._take_due_refresh(101.0) == ("native_default_device_changed", True)
+
+
+def test_immediate_refresh_keeps_pending_default_change_without_replaying_it(monkeypatch):
+    monitor = device_monitor.DeviceMonitor(debounce_seconds=1.0)
+    monkeypatch.setattr(device_monitor.time, "monotonic", lambda: 100.0)
+    monitor._schedule_flow_refresh(reason="default_device_changed", flow=device_monitor._E_CAPTURE, immediate=False)
+    monitor._schedule_refresh(reason="manual", immediate=True, force_portaudio_refresh=False)
+    assert monitor._take_due_refresh(100.0) == ("default_device_changed", True)
+
+    monitor.request_refresh()
+    assert monitor._take_due_refresh(101.0) == ("manual", False)
+    assert monitor._take_due_refresh(105.0) is None
+
+
+def test_deferred_default_change_survives_poll_and_repeated_deferral(monkeypatch):
+    monitor = device_monitor.DeviceMonitor()
+    notifications = []
+    monitor.on_devices_changed(lambda _devices: notifications.append(monitor.last_devices_changed_reason()))
+    monkeypatch.setattr(device_monitor, "get_active_stream_count", lambda: 0)
+    monkeypatch.setattr(device_monitor, "_refresh_portaudio_cache", lambda: (True, False))
+    monkeypatch.setattr(device_monitor, "_enumerate_microphones", lambda **_kwargs: [{"deviceId": "same-label"}])
+    monitor._defer_refresh_until_idle(trigger="device_removed")
+    monitor.request_native_refresh({"eventKind": "default_device_changed", "flow": "capture"})
+    monitor.request_refresh()
+    assert monitor._pending_refresh_at == 0.0
+    monitor._refresh_devices(trigger="poll", force=False, refresh_portaudio=False)
+    retry = monitor._take_deferred_refresh_trigger_if_idle()
+    assert retry == "native_default_device_changed_stream_idle"
+    monitor._defer_refresh_until_idle(trigger=retry)
+    retry = monitor._take_deferred_refresh_trigger_if_idle()
+    assert retry == "native_default_device_changed_stream_idle"
+    monitor._refresh_devices(trigger=retry, force=False)
+    monitor._refresh_devices(trigger="poll", force=False, refresh_portaudio=False)
+    assert notifications == ["poll", "native_default_device_changed_stream_idle"]
+    assert monitor._take_deferred_refresh_trigger_if_idle() is None
+
+
+def test_hint_during_portaudio_quiesce_cannot_displace_the_deferred_default_change(monkeypatch):
+    monitor = device_monitor.DeviceMonitor()
+    calls = []
+    notifications = []
+    refreshes = iter([(False, True), (True, False)])
+    monkeypatch.setattr(device_monitor, "get_active_stream_count", lambda: 0)
+    monkeypatch.setattr(device_monitor, "_refresh_portaudio_cache", lambda: next(refreshes))
+    monkeypatch.setattr(device_monitor, "_enumerate_microphones", lambda **_kwargs: [{"deviceId": "new"}])
+
+    def quiesce():
+        if not calls:
+            monitor._schedule_refresh(reason="device_removed", immediate=True)
+        calls.append("pause")
+
+    monitor.on_portaudio_refresh_quiesce(quiesce, lambda: calls.append("resume"))
+    monitor.on_devices_changed(lambda _devices: notifications.append(monitor.last_devices_changed_reason()))
+    monitor._refresh_devices(trigger="default_device_changed", force=False)
+
+    # The monitor loop checks due events before it checks for an idle retry.
+    pending = monitor._take_due_refresh(float("inf"))
+    if pending:
+        monitor._refresh_devices(trigger=pending[0], force=False, refresh_portaudio=pending[1])
+    retry = monitor._take_deferred_refresh_trigger_if_idle()
+    if retry:
+        monitor._refresh_devices(trigger=retry, force=False)
+    assert notifications == ["default_device_changed_stream_idle"]
+    assert calls == ["pause", "pause", "resume"]
+
+
 def test_due_refresh_take_preserves_newer_trailing_deadline():
     monitor = device_monitor.DeviceMonitor()
     monitor._pending_refresh_at = 101.0

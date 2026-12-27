@@ -32,6 +32,7 @@ fn ensure_or_create_main_window<R: Runtime>(app: &AppHandle<R>) -> Option<Webvie
 }
 
 fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    file_import::reopening(app);
     let Some(window) = ensure_or_create_main_window(app) else {
         write_shell_log("main window focus requested, but the main window could not be created");
         return;
@@ -382,6 +383,7 @@ fn run_shell_menu_smoke_quit<R: Runtime>(app: &AppHandle<R>) {
         started.elapsed().as_millis(),
         stopped
     ));
+    shutdown_shell(app);
     app.exit(0);
 }
 

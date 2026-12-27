@@ -79,7 +79,10 @@ afterEach(() => {
 describe("localized window bootstrap", () => {
   it.each([
     { query: "", expected: "main" },
+    { query: "?q=overlay=1&tray=10", expected: "main" },
+    { query: "?notray=1&overlay=10", expected: "main" },
     { query: "?tray=1", expected: "tray" },
+    { query: "?overlay=1&tray=1", expected: "tray" },
     { query: "?overlay=1", expected: "overlay" },
   ])("loads only $expected alongside its locale and waits for both before rendering", async ({ query, expected }) => {
     const locale = deferred();
@@ -100,6 +103,8 @@ describe("localized window bootstrap", () => {
     if (expected === "overlay") {
       expect(document.documentElement.dataset.scriberOverlayWindow).toBe("true");
       expect(document.body.dataset.scriberOverlayWindow).toBe("true");
+    } else {
+      expect(document.body.dataset.scriberOverlayWindow).toBeUndefined();
     }
 
     module.resolve();

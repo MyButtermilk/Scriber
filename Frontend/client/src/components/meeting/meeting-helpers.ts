@@ -1,12 +1,14 @@
 import { infiniteQueryOptions, type QueryClient } from "@tanstack/react-query";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 import { applyMeetingSummaryEvent, MEETING_HISTORY_QUERY_KEY, refreshMeetingDetail } from "@/lib/meeting-cache";
+import { getBackendSession } from "@/lib/backend-session";
 import { isAutoMeetingTitle } from "@/lib/meeting-display";
 import { formatMeetingOffset } from "@/lib/meeting-playback";
 import type { TranslationValues } from "@/i18n";
 import type { MeetingImportJob, MeetingProcessingComponent, MeetingsResponse, MeetingState } from "@/lib/api-types";
+import { discardMeetingNotes } from "./meeting-note-sessions";
 
 export const GEMINI_KEY_FALLBACK_STATUS = "Gemini API key was rejected; continuing with OpenRouter fallback";
 export const OPEN_STATES = new Set<MeetingState>([
@@ -46,6 +48,7 @@ export function applyMeetingStateEvent(client: QueryClient, event: StateEvent) {
   const { meeting } = event;
   applyMeetingSummaryEvent(client, meeting);
   if (meeting.state === "discarded") {
+    discardMeetingNotes(client, meeting.id);
     void client.invalidateQueries({ queryKey: ["/api/meetings", meeting.id], exact: true, refetchType: "none" });
   } else if (TERMINAL_MEETING_STATES.has(meeting.state)) {
     void refreshMeetingDetail(client, meeting.id);
@@ -197,13 +200,16 @@ export function importStateTone(state: MeetingImportJob["state"]): string {
 
 export const MEETING_DETAIL_STALE_TIME_MS = 30_000;
 
-export async function fetchJson<T>(path: string, signal?: AbortSignal, unavailable?: () => T): Promise<T> {
-  const response = await fetchWithTimeout(apiUrl(path), { credentials: "include", signal }, 15_000);
-  // A denied or missing document must replace the cached detail. A
-  // temporary transport failure should leave the last known version intact.
-  if (unavailable && [401, 403, 404, 410].includes(response.status)) return unavailable();
-  if (!response.ok) throw new Error(`Request failed (${response.status})`);
-  return response.json() as Promise<T>;
+export function fetchJson<T>(path: string, signal?: AbortSignal, unavailable?: () => T): Promise<T> {
+  // Keep the deadline and navigation cancellation active through the body,
+  // so an incomplete response cannot retain a pending detail read forever.
+  return fetchAndReadWithTimeout(apiUrl(path), { credentials: "include", signal }, 15_000, async (response) => {
+    // A denied or missing document must replace the cached detail. A
+    // temporary transport failure should leave the last known version intact.
+    if (unavailable && [401, 403, 404, 410].includes(response.status)) return unavailable();
+    if (!response.ok) throw new Error(`Request failed (${response.status})`);
+    return response.json() as Promise<T>;
+  });
 }
 
 export const meetingHistoryOptions = infiniteQueryOptions({
@@ -235,7 +241,9 @@ export function waitForRouteCommit(): Promise<void> {
 }
 
 export function removeMeetingQueriesAfterRouteCommit(queryClient: QueryClient, meetingId: string): void {
+  const session = getBackendSession();
   void waitForRouteCommit().then(() => {
+    if (session !== getBackendSession()) return;
     queryClient.removeQueries({ queryKey: ["/api/meetings", meetingId] });
   });
 }

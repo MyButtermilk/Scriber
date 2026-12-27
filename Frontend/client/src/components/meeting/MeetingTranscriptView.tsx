@@ -7,7 +7,10 @@ import { Textarea } from "@/components/ui/textarea";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { useI18n } from "@/i18n";
 import { voiceKey, type DisplayMeetingSegment } from "@/lib/meeting-segment-display";
+import { useTextDraft, useTextDraftStore } from "@/lib/text-draft-store";
 import { formatOffset, type ReviewTarget } from "./meeting-helpers";
+import { sameCorrectionTarget, type MeetingCorrection, type MeetingCorrectionEditor } from "./useMeetingCorrection";
+import type { MeetingsController } from "./useMeetingsController";
 
 function highlightTranscriptMatch(text: string, query: string) {
   const normalized = query.trim();
@@ -38,7 +41,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   canAssignSpeakers,
   onAssignSpeaker,
   canEdit,
-  editing,
+  correction,
   draft,
   setDraft,
   beginEdit,
@@ -59,13 +62,13 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   canAssignSpeakers: boolean;
   onAssignSpeaker: (speakerId: string) => void;
   canEdit: boolean;
-  editing: boolean;
+  correction: MeetingCorrection | undefined;
   draft: string;
   setDraft: (draft: string) => void;
   beginEdit: (segment: DisplayMeetingSegment) => void;
   cancelEdit: () => void;
   saving: boolean;
-  onSave: (segment: DisplayMeetingSegment, text: string, onSaved: () => void) => void;
+  onSave: MeetingsController["saveSegment"];
   onUndo: (segment: DisplayMeetingSegment) => void;
 }) {
   const { t, formatNumber } = useI18n();
@@ -73,8 +76,23 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
   const end = formatOffset(segment.endMs);
   const estimated = segment.alignmentQuality === "estimated";
   const duration = formatNumber(segment.durationMs / 1000, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const editing = Boolean(correction);
+  const conflict = correction && !saving && !sameCorrectionTarget(correction.segment, segment);
+  const conflictDescription = conflict ? `meeting-segment-conflict-${segment.id}` : undefined;
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const focusOnOpen = useRef(false);
+  const startEditing = () => {
+    focusOnOpen.current = true;
+    beginEdit(segment);
+  };
+  useLayoutEffect(() => {
+    if (!correction || !focusOnOpen.current) return;
+    focusOnOpen.current = false;
+    editor.current?.focus();
+  }, [correction]);
+  const canSave = canEdit && !saving && !conflict && Boolean(draft.trim());
   const save = () => {
-    if (draft.trim() && !saving) onSave(segment, draft.trim(), cancelEdit);
+    if (correction && canSave) onSave(correction, draft.trim(), cancelEdit);
   };
   return (
     <div
@@ -96,7 +114,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
           event.target === event.currentTarget
         ) {
           event.preventDefault();
-          beginEdit(segment);
+          startEditing();
         }
       }}
     >
@@ -155,7 +173,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
               variant="ghost"
               title={t("Edit") + " · E"}
               disabled={saving}
-              onClick={() => beginEdit(segment)}
+              onClick={startEditing}
             >
               <Pencil aria-hidden="true" />
               <span className="sr-only">{t("Edit")}</span>
@@ -179,13 +197,36 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
       </div>
       {editing ? (
         <div className="mt-2 space-y-2">
+          {conflict && (
+            <div className="space-y-2 rounded-md border border-warning/40 p-3 text-sm">
+              <div id={conflictDescription} className="space-y-2">
+                <p role="alert">
+                  {t(
+                    "This passage changed in another view. Compare the latest text with your correction before saving.",
+                  )}
+                </p>
+                <p className="whitespace-pre-wrap break-words">{segment.text}</p>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                aria-describedby={conflictDescription}
+                disabled={!canEdit}
+                onClick={startEditing}
+              >
+                {t("I reviewed the latest text")}
+              </Button>
+            </div>
+          )}
           <Textarea
             data-testid={`meeting-segment-edit-input-${segment.id}`}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             rows={3}
-            autoFocus
+            ref={editor}
             readOnly={saving}
+            aria-describedby={conflictDescription}
             aria-label={t("Edit transcript for {{speaker}} at {{time}}", {
               speaker: segment.label,
               time: formatOffset(segment.startMs),
@@ -206,7 +247,7 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
               type="button"
               size="sm"
               className="h-8 active:scale-[0.97]"
-              disabled={!draft.trim() || saving}
+              disabled={!canSave}
               onClick={save}
             >
               {saving && <WavePhysicsLoader className="mr-1.5" size="inline" />}
@@ -223,7 +264,9 @@ export const MeetingTranscriptRow = memo(function MeetingTranscriptRow({
               <X className="mr-1.5 h-3.5 w-3.5" />
               {t("Cancel")}
             </Button>
-            <span className="text-ui-micro text-muted-foreground">{t("Ctrl+Enter saves · Esc cancels")}</span>
+            {canEdit && !conflict && (
+              <span className="text-ui-micro text-muted-foreground">{t("Ctrl+Enter saves · Esc cancels")}</span>
+            )}
           </div>
         </div>
       ) : (
@@ -249,6 +292,7 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   canAssignSpeakers,
   onAssignSpeaker,
   canEdit,
+  editor,
   savingSegmentId,
   onSave,
   onUndo,
@@ -268,8 +312,9 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   canAssignSpeakers: boolean;
   onAssignSpeaker: (speakerId: string) => void;
   canEdit: boolean;
+  editor: MeetingCorrectionEditor;
   savingSegmentId: string;
-  onSave: (segment: DisplayMeetingSegment, text: string, onSaved: () => void) => void;
+  onSave: MeetingsController["saveSegment"];
   onUndo: (segment: DisplayMeetingSegment) => void;
 }) {
   const { t } = useI18n();
@@ -277,16 +322,11 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
   const programmaticScrollRef = useRef(false);
   const [followLatest, setFollowLatest] = useState(true);
   const alignedEnd = useRef(0);
-  const [editingId, setEditingId] = useState("");
-  const [draft, setDraft] = useState("");
-  const beginEdit = useCallback((segment: DisplayMeetingSegment) => {
-    setEditingId(segment.id);
-    setDraft(segment.text);
-  }, []);
-  const cancelEdit = useCallback(() => {
-    setEditingId("");
-    setDraft("");
-  }, []);
+  const { active: correction, beginEdit, cancelEdit } = editor;
+  const editingId = correction?.segment.id;
+  const emptyDraft = useTextDraftStore();
+  const draftStore = correction?.draft ?? emptyDraft;
+  const draft = useTextDraft(draftStore);
   const segmentIndexes = useMemo(
     () => (hasPlayableAudio ? new Map(segments.map((segment, index) => [segment.id, index])) : null),
     [hasPlayableAudio, segments],
@@ -424,10 +464,10 @@ export const VirtualMeetingTranscript = memo(function VirtualMeetingTranscript({
                   onPlay={onPlay}
                   canAssignSpeakers={canAssignSpeakers}
                   onAssignSpeaker={onAssignSpeaker}
-                  canEdit={canEdit && (!editingId || editingId === segment.id)}
-                  editing={editingId === segment.id}
+                  canEdit={canEdit && segment.revision === "canonical" && (!editingId || editingId === segment.id)}
+                  correction={editingId === segment.id ? correction : undefined}
                   draft={editingId === segment.id ? draft : ""}
-                  setDraft={setDraft}
+                  setDraft={draftStore.set}
                   beginEdit={beginEdit}
                   cancelEdit={cancelEdit}
                   saving={savingSegmentId === segment.id}

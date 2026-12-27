@@ -27,6 +27,7 @@ class _StubController:
     def __init__(self) -> None:
         self.started: list[dict] = []
         self.error: Exception | None = None
+        self.admission_pending = False
 
     async def start_youtube_transcription(self, payload: dict) -> Any:
         if self.error is not None:
@@ -34,8 +35,10 @@ class _StubController:
         self.started.append(payload)
 
         class _Record:
-            def to_public(self, *, include_content: bool) -> dict:
-                return {"id": "rec-1", "includeContent": include_content}
+            admission_pending = self.admission_pending
+
+            def to_submission(self) -> dict:
+                return {"id": "rec-1", **({"admissionPending": True} if self.admission_pending else {})}
 
         return _Record()
 
@@ -397,6 +400,12 @@ async def test_transcribe_maps_controller_failures_onto_status_codes():
         accepted = await client.post("/api/youtube/transcribe", json={"url": "https://youtu.be/abc"})
         assert accepted.status == 200
         assert controller.started == [{"url": "https://youtu.be/abc"}]
+        assert "admissionPending" not in await accepted.json()
+
+        controller.admission_pending = True
+        pending = await client.post("/api/youtube/transcribe", json={"url": "https://youtu.be/abc"})
+        assert pending.status == 200
+        assert (await pending.json())["admissionPending"] is True
 
         controller.error = ValueError("unsupported url")
         rejected = await client.post("/api/youtube/transcribe", json={})
@@ -427,5 +436,6 @@ def test_controller_and_record_adapters_match_the_youtube_ports(assert_protocol_
     assert_protocol_contract(
         PublicRecordPort,
         TranscriptRecord,
-        methods={"to_public"},
+        methods={"to_submission"},
+        returns={"to_submission": dict[str, Any]},
     )

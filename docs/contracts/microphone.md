@@ -1,5 +1,23 @@
 # Microphone and device handling
 
+- After audio admission, start buffering before the cold Pipecat import.
+  Budget the input queue in audio time for the configured block size.
+  Announce listening only when the audio path can actually deliver frames.
+  A stop, push-to-talk release, lost claim or shutdown during import must
+  end that generation's producer promptly and discard its buffered audio.
+  Supervise the outstanding import separately. A routine stop after start
+  must drain accepted audio through EOS, including late frames. Once input
+  is sealed, provider finalization can overlap durable cleanup.
+- One lease owns each warm handoff. Preserve a temporary idle deadline
+  across rejected starts, and bind its callback and any delayed resume to
+  that lease. An old timer must never close or suppress a successor.
+  Keep native release obligations until confirmed. A release must not wait
+  under the listening lock for a heartbeat callback that needs the same lock.
+  See [cold capture tests](../../tests/test_live_mic_cold_capture.py) and
+  [shutdown tests](../../tests/test_live_mic_shutdown.py).
+- Preserve the default-device change reason when coalescing inventory events.
+  Apply it only to the same running capture generation, using the latest
+  inventory. A reused capture ID alone does not establish ownership.
 - Bind automatic Live Mic insertion to the **foreground window and native
   focus at the accepted stop**. A toggle, push-to-talk release or click on
   the non-activating overlay captures the foreign root HWND, focused HWND,

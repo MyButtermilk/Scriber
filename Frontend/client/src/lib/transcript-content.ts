@@ -1220,6 +1220,12 @@ function populateOffsets(entry: FoldedText): void {
   entry.source = undefined;
 }
 
+function foldTranscriptSearch(value: string): string {
+  const folded = foldSearchText(value);
+  // Uppercase Σ already folds to σ. Treat final ς identically in text and queries.
+  return folded.includes("ς") ? folded.replaceAll("ς", "σ") : folded;
+}
+
 function foldWithOffsets(value: string): FoldedText {
   if (!NON_ASCII_RE.test(value)) {
     return { folded: value.toLowerCase() };
@@ -1230,7 +1236,7 @@ function foldWithOffsets(value: string): FoldedText {
     return { folded, source: value };
   }
 
-  const folded = foldSearchText(value);
+  const folded = foldTranscriptSearch(value);
   // Expansions and combining marks can cancel out in the total length.
   // Supplementary characters must stay intact even for a partial match.
   if (folded.length === value.length && !COMBINING_OR_SURROGATE_RE.test(value)) return { folded };
@@ -1249,7 +1255,7 @@ export function prepareTranscriptSearchIndex(blocks: readonly TranscriptBlock[])
 
 /** Non-overlapping matches of `query` in reading order against a prepared search index. */
 export function findPreparedTranscriptMatches(index: readonly FoldedText[], query: string): TranscriptMatch[] {
-  const needle = foldSearchText(String(query ?? "").trim());
+  const needle = foldTranscriptSearch(String(query ?? "").trim());
   if (!needle) return [];
   const needleLen = needle.length;
   const matches: TranscriptMatch[] = [];
@@ -1268,16 +1274,13 @@ export function findPreparedTranscriptMatches(index: readonly FoldedText[], quer
         position = folded.indexOf(needle, end);
       }
     } else {
-      let lastEnd = 0;
       while (position >= 0) {
-        const start = starts[position];
-        const end = ends[position + needleLen - 1];
-        // One original character can fold to several units (ß → ss).
-        if (start >= lastEnd) {
-          matches.push({ blockIndex, start, end });
-          lastEnd = end;
-        }
-        position = folded.indexOf(needle, position + needleLen);
+        // Consume the entire last source character (e.g. ß → ss), including
+        // any trailing marks. A second hit inside it would skip valid text.
+        let next = position + needleLen;
+        while (next < folded.length && starts[next] === starts[next - 1]) next += 1;
+        matches.push({ blockIndex, start: starts[position], end: ends[next - 1] });
+        position = folded.indexOf(needle, next);
       }
     }
   }

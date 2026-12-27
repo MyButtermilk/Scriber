@@ -2,15 +2,16 @@ import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { MeetingDetail } from "./api-types";
 import { createMeetingDetailPrefetch } from "./meeting-detail-prefetch";
-import { applyMeetingSegmentEvent } from "./meeting-cache";
+import { advanceBackendSession } from "./backend-session";
+import { applyMeetingNoteEvent, applyMeetingSegmentEvent, refreshMeetingDetail } from "./meeting-cache";
 
 let client: QueryClient;
 let prefetch: ReturnType<typeof createMeetingDetailPrefetch>;
-const requests: Array<{ id: string; signal: AbortSignal; finish: () => void }> = [];
+const requests: Array<{ id: string; signal: AbortSignal; finish: (detail?: MeetingDetail | null) => void }> = [];
 const fetchDetail = vi.fn(
   (id: string, signal: AbortSignal) =>
-    new Promise<MeetingDetail>((resolve) => {
-      requests.push({ id, signal, finish: () => resolve({ id } as MeetingDetail) });
+    new Promise<MeetingDetail | null>((resolve) => {
+      requests.push({ id, signal, finish: (detail = { id } as MeetingDetail) => resolve(detail) });
     }),
 );
 beforeEach(() => {
@@ -109,6 +110,30 @@ it("reuses fresh data and cancels pending dwell on cleanup", async () => {
   expect(fetchDetail).not.toHaveBeenCalled();
 });
 
+it("does not start a pending hover in the next backend session", async () => {
+  prefetch.enter("a", "pointer");
+  advanceBackendSession(false);
+  await vi.advanceTimersByTimeAsync(150);
+  expect(requests).toHaveLength(0);
+});
+
+it("rejects a previous session's slow detail without cancelling its replacement", async () => {
+  prefetch.enter("a", "pointer");
+  await vi.advanceTimersByTimeAsync(150);
+  advanceBackendSession(false);
+  requests[0].finish();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryData(["/api/meetings", "a"])).toBeUndefined();
+  const replacement = createMeetingDetailPrefetch(client, fetchDetail, 30_000);
+  replacement.enter("a", "pointer");
+  await vi.advanceTimersByTimeAsync(150);
+  expect(requests).toHaveLength(2);
+  requests[1].finish();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryData(["/api/meetings", "a"])).toEqual({ id: "a" });
+  replacement.dispose();
+});
+
 it("preserves a live segment received after a stale detail prefetch starts", async () => {
   const detail = { id: "a", state: "recording", segments: [] } as unknown as MeetingDetail;
   client.setQueryData(["/api/meetings", "a"], detail, { updatedAt: Date.now() - 60_000 });
@@ -117,6 +142,7 @@ it("preserves a live segment received after a stale detail prefetch starts", asy
   expect(requests).toHaveLength(1);
   const segment = {
     id: "live-1",
+    meetingId: "a",
     startMs: 0,
     endMs: 1000,
     sequence: 1,
@@ -124,7 +150,64 @@ it("preserves a live segment received after a stale detail prefetch starts", asy
     text: "New live words",
   } as MeetingDetail["segments"][number];
   applyMeetingSegmentEvent(client, "a", segment);
-  requests[0].finish();
+  requests[0].finish(detail);
   await vi.advanceTimersByTimeAsync(0);
   expect(client.getQueryData<MeetingDetail>(["/api/meetings", "a"])?.segments).toEqual([segment]);
+});
+
+const key = ["/api/meetings", "a"];
+const saved = {
+  id: "workspace",
+  meetingId: "a",
+  body: "decision",
+  atMs: null,
+  createdAt: "2026-07-12T10:00:00Z",
+  updatedAt: "2026-07-12T10:00:10Z",
+};
+
+async function prefetchStaleMeeting() {
+  const detail = { id: "a", state: "recording", notes: [], segments: [] } as unknown as MeetingDetail;
+  client.setQueryData(key, detail, { updatedAt: Date.now() - 60_000 });
+  prefetch.enter("a", "pointer");
+  await vi.advanceTimersByTimeAsync(150);
+  return detail;
+}
+
+it("keeps a confirmed note and the final transcript from an adopted prefetch", async () => {
+  const detail = await prefetchStaleMeeting();
+  prefetch.forget("a", true);
+  applyMeetingNoteEvent(client, "a", saved);
+  const segments = [{ id: "canonical", revision: "canonical", text: "Final" } as MeetingDetail["segments"][number]];
+  requests[0].finish({ ...detail, state: "ready", segments });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryData(key)).toMatchObject({ state: "ready", notes: [saved], segments });
+});
+
+it("retires an unavailable detail despite a concurrent note update", async () => {
+  await prefetchStaleMeeting();
+  applyMeetingNoteEvent(client, "a", saved);
+  requests[0].finish(null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryData(key)).toBeNull();
+});
+
+it("does not roll back an acknowledged save when cancelling an unused prefetch", async () => {
+  const detail = await prefetchStaleMeeting();
+  applyMeetingNoteEvent(client, "a", saved);
+  prefetch.leave("a", "pointer");
+  expect(requests[0].signal.aborted).toBe(true);
+  requests[0].finish(detail);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryData(key)).toMatchObject({ notes: [saved] });
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+});
+
+it("retires an inactive read on completion and keeps the next visit stale", async () => {
+  const detail = await prefetchStaleMeeting();
+  await refreshMeetingDetail(client, "a");
+  expect(requests[0].signal.aborted).toBe(true);
+  requests[0].finish(detail);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  expect(fetchDetail).toHaveBeenCalledOnce();
 });

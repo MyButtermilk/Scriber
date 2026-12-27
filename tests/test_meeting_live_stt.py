@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import threading
+from contextlib import asynccontextmanager
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
 from src.meeting_live_stt import MeetingLiveTranscriber, SonioxMeetingStream
+from src.runtime.audio_frame_pipe import AudioFrameHeader, encode_audio_frame
 from src.soniox_region import soniox_realtime_websocket_url
 
 _CLOSED = object()
@@ -350,7 +356,8 @@ async def test_soniox_meeting_stream_keeps_stable_id_with_leading_speakerless_to
 
 
 @pytest.mark.asyncio
-async def test_soniox_meeting_stream_reconnects_after_send_failure_and_marks_one_gap():
+@pytest.mark.parametrize("start_ms", [None, 42_001])
+async def test_soniox_meeting_stream_reconnects_after_send_failure_and_marks_one_gap(start_ms):
     first = FakeWebSocket(fail_binary_once=True)
     second = FakeWebSocket()
     sockets = [first, second]
@@ -377,9 +384,10 @@ async def test_soniox_meeting_stream_reconnects_after_send_failure_and_marks_one
         reconnect_max_delay_s=0.02,
     )
     await stream.start()
-    stream.enqueue(b"\0\0" * 160)
+    stream.enqueue(b"\0\0" * 160, start_ms)
     await _eventually(lambda: len(second.sent) >= 1)
-    stream.enqueue(b"\0\0" * 160)
+    stream.enqueue(b"\0\0" * 160, None if start_ms is None else start_ms + 10)
+    await asyncio.wait_for(stream.queue.join(), timeout=1.0)
     await second.push(
         {
             "tokens": [
@@ -400,7 +408,8 @@ async def test_soniox_meeting_stream_reconnects_after_send_failure_and_marks_one
     ]
     assert segments[-1].text == "Recovered"
     assert segments[-1].speaker_label == "You"
-    assert segments[-1].start_ms >= 10
+    expected = (start_ms or 0) + 10
+    assert (segments[-1].start_ms, segments[-1].end_ms) == (expected, expected + 10)
 
 
 @pytest.mark.asyncio
@@ -757,7 +766,120 @@ async def test_stop_gracefully_drains_preview_and_cleans_up_websocket_tasks():
 
 
 @pytest.mark.asyncio
-async def test_live_timestamps_preserve_dropped_frame_gap():
+@pytest.mark.parametrize(
+    ("operation", "reuse_recorder", "offset_ms", "persisted_ms"),
+    [
+        ("start", False, None, 0),
+        ("resume", False, 42_001, 42_000),
+        ("resume", True, 42_001, 42_020),
+        ("reconnect", True, 42_001, 42_000),
+    ],
+)
+async def test_live_preview_starts_at_first_forwarded_frame_on_each_track(
+    tmp_path, monkeypatch, operation, reuse_recorder, offset_ms, persisted_ms
+):
+    from src import web_api
+    from src.meeting_capture import MeetingAudioRecorder
+    from src.web_api_meeting_helpers import _MeetingCaptureOwnership, _start_meeting_recorder
+
+    controller = object.__new__(web_api.ScriberWebController)
+    controller._loop = asyncio.get_running_loop()
+    controller._meeting_levels = web_api.MeetingLevels({})
+    controller._meeting_recorders = {}
+    ownership = _MeetingCaptureOwnership(failure_state="interrupted", meeting_id="test")
+    sockets = []
+    segments = []
+    base = offset_ms or 0
+    written = threading.Barrier(4, timeout=5.0)
+    attached = threading.Event()
+
+    class Pipe(io.BytesIO):
+        def __init__(self, frames):
+            # The pipe timestamp and packet number are deliberately unrelated to the WAV position.
+            prefix = encode_audio_frame(AudioFrameHeader(2 * frames, 0, 7_000_000, frames, 1), bytes(2 * frames))
+            self.boundary = len(prefix)
+            super().__init__(prefix + encode_audio_frame(AudioFrameHeader(320, 1, 8_000_000, 160, 1), bytes(320)))
+
+        def read(self, size):
+            if self.tell() == self.boundary:
+                written.wait()
+                assert attached.wait(timeout=5.0)
+            return super().read(size)
+
+    pipes = {"microphone": Pipe(800), "mic_clean": Pipe(320), "system": Pipe(480)}
+    store = SimpleNamespace(
+        next_audio_chunk_sequence=lambda *_: 0,
+        next_audio_offset_ms=lambda _meeting_id, source: persisted_ms if source == "system" else 0,
+        prepare_audio_chunk=lambda *_args, **_kwargs: None,
+        complete_audio_chunk=lambda *_args, **_kwargs: {},
+    )
+    controller._meeting_store = store
+    recorder_factory = partial(MeetingAudioRecorder, reader_factory=lambda path, *_a, **_kw: pipes[path])
+    monkeypatch.setattr(web_api, "MeetingAudioRecorder", recorder_factory)
+    monkeypatch.setattr(web_api, "data_dir", lambda: tmp_path)
+    sources = [{"source": name, "framePipe": name, "timelineOffsetMs": base} for name in pipes]
+    callbacks = _start_meeting_recorder(
+        controller,
+        ownership,
+        {"sampleRate": 16_000},
+        sources,
+        operation=operation,
+        recorder=recorder_factory("test", tmp_path, store) if reuse_recorder else None,
+    )
+
+    async def connect(_url, **_kwargs):
+        if not sockets:
+            await asyncio.to_thread(written.wait)
+        sockets.append(FakeWebSocket())
+        return sockets[-1]
+
+    async def start_live(meeting, *, timeline_offsets):
+        live = MeetingLiveTranscriber(
+            meeting_id=meeting["id"],
+            api_key="secret",
+            model="stt-rt-v5",
+            language="en",
+            on_segment=lambda segment: _append(segments, segment),
+            on_gap=lambda source, reason: _append([], (source, reason)),
+            connect_factory=connect,
+            timeline_offsets=timeline_offsets,
+        )
+        await live.start()
+        return live
+
+    controller.start_meeting_live_transcription = start_live
+    try:
+        assert not await callbacks.attach_preview(ownership, {"id": "test"}, stage="test", offset_ms=offset_ms)
+        attached.set()
+        for socket in sockets:
+            await _eventually(lambda socket=socket: len(socket.sent) >= 2)
+            assert socket.sent[1:] == [bytes(320)]
+            token = {"text": "Hi", "start_ms": 1, "end_ms": 9}
+            await socket.push({"tokens": [{**token, "is_final": False}]})
+            await socket.push({"tokens": [{**token, "is_final": True}, {"text": "<end>", "is_final": True}]})
+        await _eventually(lambda: sum(item.is_final for item in segments) == 2)
+    finally:
+        attached.set()
+        stats = await asyncio.to_thread(ownership.recorder.stop)
+        if ownership.live_transcriber is not None:
+            await ownership.live_transcriber.stop()
+
+    assert {name: track["audioFrames"] for name, track in stats.items()} == {
+        "microphone": 960,
+        "mic_clean": 480,
+        "system": 640,
+    }
+    system_base = max(base, persisted_ms)
+    for final in (False, True):
+        assert {item.source: (item.start_ms, item.end_ms) for item in segments if item.is_final is final} == {
+            "microphone": (base + 21, base + 29),
+            "system": (system_base + 31, system_base + 39),
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start_ms", "dropped_samples"), [(None, 160), (42_001, 160), (42_001, 2)])
+async def test_live_timestamps_preserve_dropped_frame_gap(start_ms, dropped_samples):
     websocket = GatedFirstAudioWebSocket()
     segments = []
 
@@ -778,9 +900,11 @@ async def test_live_timestamps_preserve_dropped_frame_gap():
         queue_frames=16,
     )
     await stream.start()
-    stream.enqueue(b"\0\0" * 160)
+    stream.enqueue(b"\0\0" * 160, start_ms)
     await websocket.first_audio_started.wait()
-    for _ in range(20):
+    for _ in range(4):
+        stream.enqueue(bytes(2 * dropped_samples))
+    for _ in range(16):
         stream.enqueue(b"\0\0" * 160)
     assert stream.dropped_frames == 4
     websocket.release_first_audio.set()
@@ -797,7 +921,351 @@ async def test_live_timestamps_preserve_dropped_frame_gap():
     await stream.stop()
 
     final = next(segment for segment in segments if segment.is_final)
-    assert (final.start_ms, final.end_ms) == (50, 70)
+    before_gap = (start_ms or 0) + 10
+    after_gap = before_gap + 4 * dropped_samples / 16
+    assert stream._meeting_time_for_provider_ms(10, endpoint="end") == before_gap
+    assert (final.start_ms, final.end_ms) == (round(after_gap), round(after_gap + 20))
+
+
+@asynccontextmanager
+async def _flow_controlled_preview():
+    class Socket(FakeWebSocket):
+        # A binary write reaches the peer before the transport drains.
+        hold = True
+
+        async def send(self, value):
+            await super().send(value)
+            if self.hold and isinstance(value, bytes):
+                drain = asyncio.get_running_loop().create_future()
+                drains.put_nowait(drain)
+                await drain
+
+    drains: asyncio.Queue[asyncio.Future[None]] = asyncio.Queue()
+    segments: asyncio.Queue = asyncio.Queue()
+    socket = Socket()
+    replacement = FakeWebSocket()
+    sockets = iter((socket, replacement))
+
+    async def connect(_url, **kwargs):
+        return next(sockets)
+
+    stream = SonioxMeetingStream(
+        meeting_id="flow-control",
+        source="system",
+        api_key="fixture",
+        model="stt-rt-v5",
+        language="en",
+        diarization=True,
+        on_segment=segments.put,
+        on_gap=lambda source, reason: _append([], (source, reason)),
+        connect_factory=connect,
+        queue_frames=16,
+        reconnect_initial_delay_s=0.01,
+        stop_timeout_s=0.25,
+    )
+    await stream.start()
+    try:
+        async with asyncio.timeout(5):
+            yield stream, socket, replacement, drains, segments
+    finally:
+        await stream.stop()
+
+
+async def _hold_post_gap_write(stream, drains):
+    """Commit 20 ms, skip 1.6 s of preview, then leave the next packet draining."""
+    stream.enqueue(bytes(640), 10_400)
+    (await drains.get()).set_result(None)
+    stream.enqueue(bytes(640), 12_020)
+    return await drains.get()
+
+
+@pytest.mark.asyncio
+async def test_live_preview_maps_both_sides_of_repeated_gaps_before_drain():
+    async with _flow_controlled_preview() as (stream, socket, _, drains, segments):
+        packet = bytes(640)  # 20 ms
+        stream.enqueue(packet, 10_400)
+        first = await drains.get()
+        for _ in range(96):
+            stream.enqueue(packet)
+        assert stream.dropped_frames == 80
+        await socket.push({"tokens": [{"text": "One", "start_ms": 0, "end_ms": 20}]})
+        initial = await segments.get()
+        assert (initial.start_ms, initial.end_ms) == (10_400, 10_420)
+        assert stream._provider_audio_cursor_ms == 0
+        first.set_result(None)
+        second = await drains.get()
+        await socket.push({"tokens": [{"text": "Two", "start_ms": 20, "end_ms": 40}]})
+        interim = await segments.get()
+        assert not interim.is_final
+        assert (interim.start_ms, interim.end_ms) == (12_020, 12_040)
+        assert stream._provider_audio_cursor_ms == 20
+
+        # The second blocked write leaves 15 queued frames. Drop three more.
+        for _ in range(4):
+            stream.enqueue(packet)
+        assert stream.dropped_frames == 83
+        second.set_result(None)
+        third = await drains.get()
+        await socket.push(
+            {
+                "tokens": [
+                    {"text": "One", "speaker": "a", "is_final": True, "start_ms": 0, "end_ms": 20},
+                    {"text": " Two", "speaker": "b", "is_final": True, "start_ms": 20, "end_ms": 40},
+                    {"text": " Three", "speaker": "c", "is_final": True, "start_ms": 40, "end_ms": 60},
+                    {"text": "<end>", "is_final": True},
+                ]
+            }
+        )
+        final = [await segments.get() for _ in range(3)]
+        assert all(item.is_final for item in final)
+        assert [(item.speaker_label, item.start_ms, item.end_ms) for item in final] == [
+            ("Speaker 1", 10_400, 10_420),
+            ("Speaker 2", 12_020, 12_040),
+            ("Speaker 3", 12_100, 12_120),
+        ]
+        assert stream._provider_audio_cursor_ms == 40
+        socket.hold = False
+        third.set_result(None)
+        await stream.queue.join()
+        assert stream._provider_audio_cursor_ms == (101 - stream.dropped_frames) * 20
+        assert len(stream._sent_timeline_spans) == 3
+        for boundary, left, right in [(20, 10_420, 12_020), (40, 12_040, 12_100)]:
+            assert stream._meeting_time_for_provider_ms(boundary, endpoint="end") == left
+            assert stream._meeting_time_for_provider_ms(boundary, endpoint="start") == right
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["failure", "cancel"])
+async def test_live_preview_receives_queued_final_as_drain_exits(outcome):
+    async with _flow_controlled_preview() as (stream, socket, _, drains, segments):
+        drain = await _hold_post_gap_write(stream, drains)
+        # Wake the sender first. A response already on the wire can still
+        # reach the receiver before the supervisor tears down this socket.
+        if outcome == "failure":
+            drain.set_exception(ConnectionError("drain failed"))
+        else:
+            drain.cancel()
+        await socket.push(
+            {
+                "tokens": [
+                    {"text": "Two", "is_final": True, "start_ms": 20, "end_ms": 40},
+                    {"text": "<end>", "is_final": True},
+                ]
+            }
+        )
+        final = await segments.get()
+        assert final.is_final
+        assert (final.start_ms, final.end_ms) == (12_020, 12_040)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "confirmed"),
+    [
+        ("failure", False),
+        ("failure", True),
+        ("close", False),
+        ("close", True),
+        ("cancel", False),
+        ("cancel", True),
+        ("stop", False),
+    ],
+)
+async def test_live_preview_abandoned_drain_keeps_only_received_words_and_resets_clock(outcome, confirmed):
+    async with _flow_controlled_preview() as (stream, socket, replacement, drains, segments):
+        closed_clocks = []
+
+        def clock():
+            return stream._provider_audio_cursor_ms, stream._meeting_time_for_provider_ms(20, endpoint="start")
+
+        async def on_gap(_source, reason):
+            closed_clocks.append((reason, clock()))
+
+        stream.on_gap = on_gap
+        drain = await _hold_post_gap_write(stream, drains)
+        if confirmed:
+            # No <end> yet. The interrupted-turn flush must keep this timestamp.
+            await socket.push({"tokens": [{"text": "Two", "is_final": True, "start_ms": 20, "end_ms": 40}]})
+            interim = await segments.get()
+            assert not interim.is_final
+        if outcome == "stop":
+            await stream.stop()
+            assert drain.cancelled() and socket.closed
+            assert clock() == (20, 10_420)
+            assert stream._pending_send_start_ms is None
+            assert not closed_clocks and not replacement.sent
+            return
+        if outcome == "failure":
+            drain.set_exception(ConnectionError("drain failed"))
+        elif outcome == "close":
+            await socket.close()
+        else:
+            assert stream.send_task is not None
+            stream.send_task.cancel()
+        if not confirmed:
+            await stream.queue.join()
+            assert clock() == (20, 10_420)
+        await _eventually(lambda: replacement.sent)
+        assert drain.done() and socket.closed
+        assert stream._pending_send_start_ms is None
+        assert closed_clocks == [("live_stt_reconnect", (20, 10_420))]
+        if confirmed:
+            final = await segments.get()
+            assert final.is_final and final.id == interim.id
+            assert (final.start_ms, final.end_ms) == (12_020, 12_040)
+        assert segments.empty()
+        assert stream._provider_audio_cursor_ms == 0
+        stream.enqueue(bytes(640), 12_040)
+        await stream.queue.join()
+        await replacement.push({"tokens": [{"text": "Three", "start_ms": 0, "end_ms": 20}]})
+        recovered = await segments.get()
+        assert (recovered.start_ms, recovered.end_ms) == (12_040, 12_060)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "confirmed", "ended"),
+    [
+        ("failure", 2, False),
+        ("close", 2, False),
+        ("timeout", 2, False),
+        ("timeout", 1, False),
+        ("timeout", 0, False),
+        ("timeout", 2, True),
+        ("drain", 2, False),
+    ],
+)
+async def test_live_preview_stop_persists_only_confirmed_speakers_once(outcome, confirmed, ended):
+    async with _flow_controlled_preview() as (stream, socket, replacement, drains, segments):
+        drain = await _hold_post_gap_write(stream, drains)
+        tokens = [
+            {"text": "First ", "speaker": "a", "start_ms": 0, "end_ms": 20, "is_final": confirmed >= 1},
+            {"text": "Second", "speaker": "b", "start_ms": 20, "end_ms": 40, "is_final": confirmed == 2},
+        ]
+        tokens.append({"text": "<end>", "is_final": True} if ended else {"text": " guess", "is_final": False})
+        await socket.push({"tokens": tokens})
+        events = [await segments.get() for _ in range(2 if ended else 1)]
+        if not ended:
+            assert not events[0].is_final and events[0].text.endswith(" guess")
+
+        stopping = asyncio.create_task(stream.stop())
+        await stream._stop_event.wait()
+        if outcome == "failure":
+            drain.set_exception(ConnectionError("lost during stop"))
+        elif outcome == "close":
+            await socket.close()
+        elif outcome == "drain":
+            drain.set_result(None)
+        await stopping
+        await stream.stop()
+        while not segments.empty():
+            events.append(segments.get_nowait())
+        final = [item for item in events if item.is_final]
+        assert [(item.text, item.speaker_label, item.start_ms, item.end_ms) for item in final] == [
+            ("First", "Speaker 1", 10_400, 10_420),
+            ("Second", "Speaker 2", 12_020, 12_040),
+        ][:confirmed]
+        assert len({item.id for item in final}) == confirmed
+        assert not stream._confirmed.pieces and not stream._speaker_runs
+        assert stream._final_task is None
+        assert stream._pending_send_start_ms is None
+        assert socket.closed and not replacement.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_turn", [False, True])
+async def test_live_preview_stop_joins_speaker_write_already_in_progress(separate_turn):
+    async with _flow_controlled_preview() as (stream, socket, _, drains, _segments):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        writes = []
+        completed = []
+
+        async def persist(item):
+            assert item.is_final
+            writes.append(item.text)
+            started.set()
+            await release.wait()
+            completed.append((item.text, item.start_ms, item.end_ms))
+
+        stream.on_segment = persist
+        drain = await _hold_post_gap_write(stream, drains)
+        tokens = [
+            {"text": "First ", "is_final": True, "speaker": "a", "start_ms": 0, "end_ms": 20},
+            {"text": "Second", "is_final": True, "speaker": "b", "start_ms": 20, "end_ms": 40},
+        ]
+        tokens.insert(1 if separate_turn else 2, {"text": "<end>", "is_final": True})
+        await socket.push({"tokens": tokens})
+        await started.wait()
+        receiver = stream.receive_task
+        assert receiver is not None
+        stopping = asyncio.create_task(stream.stop())
+        try:
+            await asyncio.gather(receiver, return_exceptions=True)
+            assert drain.cancelled()
+        finally:
+            release.set()
+            await stopping
+        assert writes == ["First", "Second"]
+        assert completed == [("First", 10_400, 10_420), ("Second", 12_020, 12_040)]
+
+
+@pytest.mark.asyncio
+async def test_live_preview_overlapping_stops_share_one_confirmed_write():
+    async with _flow_controlled_preview() as (stream, socket, _, drains, segments):
+        writing = asyncio.Event()
+        release = asyncio.Event()
+        writes = []
+
+        async def persist(item):
+            if not item.is_final:
+                await segments.put(item)
+                return
+            writes.append(item.text)
+            writing.set()
+            await release.wait()
+
+        stream.on_segment = persist
+        stream.enqueue(bytes(640), 12_020)
+        await drains.get()
+        await socket.push({"tokens": [{"text": "Once", "is_final": True}]})
+        await segments.get()
+        stops = [asyncio.create_task(stream.stop(), eager_start=True) for _ in range(2)]
+        try:
+            await socket.close()
+            await writing.wait()
+        finally:
+            release.set()
+            await asyncio.gather(*stops)
+        assert writes == ["Once"]
+
+
+@pytest.mark.asyncio
+async def test_live_preview_stop_bounds_a_stalled_confirmed_write():
+    async with _flow_controlled_preview() as (stream, socket, _, drains, segments):
+        cancelled = asyncio.Event()
+        writes = []
+
+        async def persist(item):
+            if not item.is_final:
+                await segments.put(item)
+                return
+            writes.append(item.text)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        stream.on_segment = persist
+        stream.enqueue(bytes(640), 12_020)
+        await drains.get()
+        await socket.push({"tokens": [{"text": "Saved", "is_final": True}, {"text": " guess"}]})
+        await segments.get()
+        await asyncio.wait_for(stream.stop(), timeout=1.0)
+        await asyncio.sleep(0)
+        assert writes == ["Saved"]
+        assert cancelled.is_set()
+        assert socket.closed and stream.supervisor_task is None
 
 
 @pytest.mark.asyncio

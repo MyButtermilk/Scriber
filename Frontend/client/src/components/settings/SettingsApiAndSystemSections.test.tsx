@@ -31,9 +31,21 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.5.0" }));
-vi.mock("@tauri-apps/api/core", () => ({ invoke: async () => true }));
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {
+    constructor(readonly onmessage: (event: unknown) => void) {}
+  },
+  invoke: async (command: string, args: { onEvent: { onmessage: (event: object) => void } }) => {
+    if (command === "install_desktop_update") {
+      args.onEvent.onmessage({ event: "download", challenge: "before", version: "99.0.0" });
+      await mocks.download(args.onEvent.onmessage);
+      await mocks.install();
+      return "installed";
+    }
+    return true;
+  },
+}));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
-vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 const initialUrl = window.location.href;
@@ -59,15 +71,11 @@ beforeEach(() => {
     vi.fn(async (path: string) => {
       if (path === "/api/settings") return Response.json({ apiKeys: {} });
       if (path === "/api/microphones") return Response.json({ devices: [] });
-      if (path === "/api/runtime/update-readiness")
-        return Response.json({ apiVersion: "1", idle: true, revision: "a".repeat(64) });
       throw new Error("Unexpected request");
     }),
   );
   mocks.check.mockResolvedValue({
     ...available,
-    download: mocks.download,
-    install: mocks.install,
     close: vi.fn().mockResolvedValue(undefined),
   });
   invalidateSettingsBootstrap();
@@ -131,8 +139,7 @@ it("clears download progress and exposes a safe retry after a disconnect", async
   setDesktopUpdateActivity("idle");
   let fail!: (error: Error) => void;
   mocks.download.mockImplementationOnce(async (send) => {
-    send({ event: "Started", data: { contentLength: 100 } });
-    send({ event: "Progress", data: { chunkLength: 60 } });
+    send({ event: "progress", downloadedBytes: 60, totalBytes: 100, percent: 60 });
     return new Promise<void>((_resolve, reject) => {
       fail = reject;
     });

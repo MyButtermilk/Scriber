@@ -1,5 +1,6 @@
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { REST_API_VERSION } from "./api-types";
+import { getBackendSession } from "./backend-session";
 import { applySpeakerAssignmentConfirmation } from "./meeting-speaker-assignments";
 import type {
   MeetingActionItem,
@@ -58,13 +59,17 @@ export function meetingDetailRefetchInterval(
   return !websocketConnected || PROCESSING_MEETING_STATES.has(state) ? 2_000 : false;
 }
 
+function isOlderUpdate(incoming?: string | null, current?: string | null): boolean {
+  if (!incoming || !current || incoming === current) return false;
+  // SQLite stores UTC ISO strings with microseconds. Date.parse would lose
+  // their last three digits. Legacy values can use other offsets or formats.
+  const delta = Date.parse(incoming) - Date.parse(current);
+  if (delta !== 0) return delta < 0;
+  return incoming.length === current.length && incoming.endsWith("Z") && current.endsWith("Z") && incoming < current;
+}
+
 function isOlderMeetingSummary(incoming: MeetingSummary, current: MeetingSummary | null | undefined): boolean {
-  if (!current || current.id !== incoming.id) return false;
-  const incomingUpdatedAt = new Date(incoming.updatedAt).getTime();
-  const currentUpdatedAt = new Date(current.updatedAt).getTime();
-  return (
-    Number.isFinite(incomingUpdatedAt) && Number.isFinite(currentUpdatedAt) && incomingUpdatedAt < currentUpdatedAt
-  );
+  return current?.id === incoming.id && isOlderUpdate(incoming.updatedAt, current.updatedAt);
 }
 
 function hasNewerMeetingSummary(
@@ -155,6 +160,8 @@ export function applyMeetingProgressEvent(
   meetingId: string,
   incoming: MeetingProcessingProgress,
 ): void {
+  const updates = detailReads.get(queryClient)?.get(meetingId);
+  if (updates) updates.progress = mergeMeetingProcessingProgress(updates.progress, incoming);
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) =>
     current
       ? {
@@ -199,6 +206,130 @@ function patchMeetingDetail(
   const stale = client.getQueryState(queryKey)?.isInvalidated;
   client.setQueryData<MeetingDetail>(queryKey, patch);
   if (stale) void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+}
+
+// A GET reads one SQLite snapshot. Remember only changes arriving during that
+// read, including the first load when there is no cached detail to patch yet.
+interface DetailUpdates {
+  summary?: MeetingSummary;
+  notes: Map<string, MeetingNote>;
+  live: Map<string, MeetingSegment>;
+  actions: Map<string, MeetingActionItem>;
+  checkpoints: Map<string, MeetingTranscriptCheckpoint>;
+  edits: Map<string, { segment: MeetingSegment; transcriptEditVersion: number }>;
+  progress?: MeetingProcessingProgress;
+}
+
+const detailReads = new WeakMap<QueryClient, Map<string, DetailUpdates>>();
+
+function recordMeetingTranscriptEdit(
+  client: QueryClient,
+  meetingId: string,
+  segment: MeetingSegment,
+  transcriptEditVersion: number,
+) {
+  const updates = detailReads.get(client)?.get(meetingId);
+  if (!updates || segment.meetingId !== meetingId) return;
+  const previous = updates.edits.get(segment.id);
+  if (!previous || previous.segment.editVersion < segment.editVersion) {
+    updates.edits.set(segment.id, { segment, transcriptEditVersion });
+  }
+}
+
+function mergeUpdatedRows<T extends { id: string; updatedAt: string }>(rows: T[], changes: Map<string, T>): T[] {
+  const merged = new Map(rows.map((row) => [row.id, row]));
+  for (const [id, change] of changes) {
+    const row = merged.get(id);
+    if (!row || !isOlderUpdate(change.updatedAt, row.updatedAt)) merged.set(id, change);
+  }
+  return [...merged.values()];
+}
+
+function mergeDetailUpdates<T extends MeetingDetail>(snapshot: T, updates: DetailUpdates): T {
+  const result = { ...snapshot };
+  if (updates.summary && !isOlderMeetingSummary(updates.summary, snapshot)) Object.assign(result, updates.summary);
+  // Keep an empty workspace note as a deletion marker. A subsequent complete
+  // read may legitimately omit the row altogether.
+  if (updates.notes.size) result.notes = mergeUpdatedRows(snapshot.notes, updates.notes);
+  if (updates.actions.size) result.actionItems = mergeUpdatedRows(snapshot.actionItems, updates.actions);
+  if (updates.checkpoints.size) {
+    result.transcriptCheckpoints = mergeUpdatedRows(snapshot.transcriptCheckpoints, updates.checkpoints).sort(
+      compareCheckpoints,
+    );
+  }
+  if (updates.live.size && result.state !== "ready" && result.state !== "discarded") {
+    result.segments = mergeLiveBatch(snapshot.segments, updates.live);
+  }
+  if (updates.progress && PROCESSING_MEETING_STATES.has(result.state)) {
+    result.processingProgress = mergeMeetingProcessingProgress(snapshot.processingProgress, updates.progress);
+  }
+  if (updates.edits.size) {
+    // The GET may fill a gap on another row. Only the corrected text and
+    // its own version belong to the edit; retain timing and speaker data.
+    result.segments = result.segments.map((row) => {
+      const edit = updates.edits.get(row.id);
+      if (!edit) return row;
+      const { segment, transcriptEditVersion } = edit;
+      if (segment.revision !== row.revision || segment.editVersion <= row.editVersion) return row;
+      result.transcriptEditVersion = Math.max(result.transcriptEditVersion ?? 0, transcriptEditVersion);
+      return { ...row, text: segment.text, editVersion: segment.editVersion, editedAt: segment.editedAt };
+    });
+  }
+  return result;
+}
+
+export function requireMeetingSession(session: ReturnType<typeof getBackendSession>) {
+  if (session.blocked || session !== getBackendSession())
+    throw new DOMException("Meeting access changed", "AbortError");
+}
+
+export async function readMeetingDetail<T extends MeetingDetail | null>(
+  client: QueryClient,
+  meetingId: string,
+  read: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const session = getBackendSession();
+  requireMeetingSession(session);
+  let reads = detailReads.get(client);
+  if (!reads) {
+    reads = new Map();
+    detailReads.set(client, reads);
+  }
+  const updates: DetailUpdates = {
+    notes: new Map(),
+    live: new Map(),
+    actions: new Map(),
+    checkpoints: new Map(),
+    edits: new Map(),
+  };
+  reads.set(meetingId, updates);
+  const onAbort = () => {
+    if (reads.get(meetingId) !== updates) return;
+    reads.delete(meetingId);
+    if (session !== getBackendSession()) return;
+    // On leaving a route TanStack reverts to the data from before the GET,
+    // including any independent PUTs it has since acknowledged. Restore the
+    // changes and ask for a fresh read on return. A replacement GET owns its
+    // own updates and is still fetching when this event runs.
+    const queryKey = ["/api/meetings", meetingId];
+    const state = client.getQueryState<MeetingDetail>(queryKey);
+    if (state?.fetchStatus !== "idle" || !state.data) return;
+    client.setQueryData(queryKey, mergeDetailUpdates(state.data, updates));
+    void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    const snapshot = await read();
+    requireMeetingSession(session);
+    if (!snapshot || reads.get(meetingId) !== updates) return snapshot;
+    if (snapshot.id !== meetingId) throw new Error("Meeting could not be loaded.");
+    return mergeDetailUpdates(snapshot, updates);
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    // A replacement request may already own this key after cancellation.
+    if (reads.get(meetingId) === updates) reads.delete(meetingId);
+  }
 }
 
 export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: MeetingSummary): void {
@@ -273,7 +404,10 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
     };
   });
   patchMeetingDetail(queryClient, meeting.id, (current) => {
-    if (!current || isOlderMeetingSummary(meeting, current)) return current;
+    if (isOlderMeetingSummary(meeting, current)) return current;
+    const updates = detailReads.get(queryClient)?.get(meeting.id);
+    if (updates && !isOlderMeetingSummary(meeting, updates.summary)) updates.summary = meeting;
+    if (!current) return current;
     return {
       ...current,
       ...meeting,
@@ -282,14 +416,13 @@ export function applyMeetingSummaryEvent(queryClient: QueryClient, meeting: Meet
 }
 
 export function applyMeetingSegmentEvent(queryClient: QueryClient, meetingId: string, segment: MeetingSegment): void {
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) =>
-    current
-      ? {
-          ...current,
-          segments: mergeMeetingSegment(current.segments, segment),
-        }
-      : current,
-  );
+  if (segment.meetingId !== meetingId) return;
+  if (segment.revision === "live") detailReads.get(queryClient)?.get(meetingId)?.live.set(segment.id, segment);
+  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
+    if (!current || current.state === "discarded" || (current.state === "ready" && segment.revision === "live")) return;
+    const segments = mergeMeetingSegment(current.segments, segment);
+    return segments === current.segments ? undefined : { ...current, segments };
+  });
 }
 
 // Merge only the small set of new rows into the sorted transcript. Repeated
@@ -317,9 +450,11 @@ function mergeLiveBatch(current: MeetingSegment[], pending: Map<string, MeetingS
 /** Unfinished words exist only in the socket events. Keep just the latest
  * reference per turn while the selected transcript isn't being displayed. */
 export function createLiveSegmentBatch(client: QueryClient, meetingId: string) {
+  const session = getBackendSession();
   const pending = new Map<string, MeetingSegment>();
   const flush = () => {
     if (!pending.size) return;
+    if (session !== getBackendSession()) return pending.clear();
     patchMeetingDetail(client, meetingId, (current) => {
       // The completed transcript may legitimately contain no speech.
       if (!current || current.state === "ready" || current.state === "discarded") return;
@@ -331,10 +466,16 @@ export function createLiveSegmentBatch(client: QueryClient, meetingId: string) {
   return {
     flush,
     add(segment: MeetingSegment) {
+      if (segment.meetingId !== meetingId || segment.revision !== "live" || session !== getBackendSession()) return;
+      detailReads.get(client)?.get(meetingId)?.live.set(segment.id, segment);
       pending.set(segment.id, segment);
       if (pending.size >= 32) flush();
     },
   };
+}
+
+function compareCheckpoints(left: MeetingTranscriptCheckpoint, right: MeetingTranscriptCheckpoint) {
+  return left.commitOrdinal - right.commitOrdinal || left.sequence - right.sequence;
 }
 
 export function applyMeetingCheckpointEvent(
@@ -342,6 +483,8 @@ export function applyMeetingCheckpointEvent(
   meetingId: string,
   checkpoint: MeetingTranscriptCheckpoint,
 ): void {
+  if (checkpoint.meetingId !== meetingId) return;
+  detailReads.get(queryClient)?.get(meetingId)?.checkpoints.set(checkpoint.id, checkpoint);
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
     if (!current) return current;
     const index = current.transcriptCheckpoints.findIndex((item) => item.id === checkpoint.id);
@@ -349,9 +492,7 @@ export function applyMeetingCheckpointEvent(
       index >= 0
         ? current.transcriptCheckpoints.map((item, itemIndex) => (itemIndex === index ? checkpoint : item))
         : [...current.transcriptCheckpoints, checkpoint];
-    transcriptCheckpoints.sort(
-      (left, right) => left.commitOrdinal - right.commitOrdinal || left.sequence - right.sequence,
-    );
+    transcriptCheckpoints.sort(compareCheckpoints);
     return { ...current, transcriptCheckpoints };
   });
 }
@@ -359,6 +500,7 @@ export function applyMeetingCheckpointEvent(
 /** Apply a returned action-item update only to the Meeting that was mutated. */
 export function applyMeetingActionItem(queryClient: QueryClient, meetingId: string, item: MeetingActionItem): void {
   if (item.meetingId !== meetingId) return;
+  detailReads.get(queryClient)?.get(meetingId)?.actions.set(item.id, item);
   queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) => {
     if (!current) return current;
     const index = current.actionItems.findIndex((value) => value.id === item.id);
@@ -370,21 +512,33 @@ export function applyMeetingActionItem(queryClient: QueryClient, meetingId: stri
   });
 }
 
-/** Apply a returned or websocket note without refetching the complete transcript. */
-export function applyMeetingNoteEvent(queryClient: QueryClient, meetingId: string, note: MeetingNote): void {
+/** Return the newest accepted note to both the detail cache and its editor. */
+export function applyMeetingNoteEvent(
+  queryClient: QueryClient,
+  meetingId: string,
+  note: MeetingNote,
+): MeetingNote | undefined {
   if (note.meetingId !== meetingId) return;
+  let latest = note;
   patchMeetingDetail(queryClient, meetingId, (current) => {
-    if (!current) return current;
-    const index = current.notes.findIndex((item) => item.id === note.id);
+    const index = current?.notes.findIndex((item) => item.id === note.id) ?? -1;
+    const updates = detailReads.get(queryClient)?.get(meetingId);
+    const previous = current?.notes[index] ?? updates?.notes.get(note.id);
     // Writer generations are scoped to one client. Use server time across
     // writers when HTTP and websocket delivery reach us out of order.
-    if (index >= 0 && Date.parse(note.updatedAt) < Date.parse(current.notes[index].updatedAt)) return current;
+    if (previous && isOlderUpdate(note.updatedAt, previous.updatedAt)) {
+      latest = previous;
+      return current;
+    }
+    updates?.notes.set(note.id, note);
+    if (!current) return current;
     const notes =
       index >= 0
         ? current.notes.map((item, itemIndex) => (itemIndex === index ? note : item))
         : [...current.notes, note];
     return { ...current, notes };
   });
+  return latest;
 }
 
 /** Only the confirmed name applies to this meeting. Keep the durable voice and all other suggestions intact. */
@@ -527,8 +681,20 @@ export async function refreshMeetingCollections(queryClient: QueryClient): Promi
 
 /** Refresh exactly one Meeting detail and never its deliveries/assignment/email children. */
 export async function refreshMeetingDetail(queryClient: QueryClient, meetingId: string): Promise<void> {
-  if (!meetingId) return;
-  await queryClient.invalidateQueries({ queryKey: ["/api/meetings", meetingId], exact: true });
+  const session = getBackendSession();
+  if (!meetingId || session.blocked) return;
+  const filters = { queryKey: ["/api/meetings", meetingId], exact: true };
+  const state = queryClient.getQueryState(filters.queryKey);
+  // An invalidation normally replaces an older read. Without any cached data
+  // TanStack instead joins the first request, even after a terminal event.
+  if (
+    state?.fetchStatus === "fetching" &&
+    (state.data === undefined || !queryClient.getQueryCache().find(filters)?.isActive())
+  ) {
+    await queryClient.cancelQueries(filters);
+    if (session !== getBackendSession()) return;
+  }
+  await queryClient.invalidateQueries(filters);
 }
 
 /** A profile merge is global: stale names may exist in every Meeting using either profile. */
@@ -572,13 +738,30 @@ export function applyMeetingTranscriptEditedEvent(
   segment: MeetingSegment,
   transcriptEditVersion: number,
 ): void {
-  queryClient.setQueryData<MeetingDetail>(["/api/meetings", meetingId], (current) =>
-    current
-      ? {
-          ...current,
-          transcriptEditVersion,
-          segments: mergeMeetingSegment(current.segments, segment),
-        }
-      : current,
-  );
+  if (segment.meetingId !== meetingId || segment.revision !== "canonical") return;
+  recordMeetingTranscriptEdit(queryClient, meetingId, segment, transcriptEditVersion);
+  let missedEdits = false;
+  patchMeetingDetail(queryClient, meetingId, (current) => {
+    if (!current) return;
+    const version = current.transcriptEditVersion ?? 0;
+    const index = current.segments.findIndex((row) => row.id === segment.id && row.revision === segment.revision);
+    const saved = current.segments[index];
+    if (!saved) {
+      // A replacement transcript may have different IDs. Never resurrect a removed row.
+      missedEdits = transcriptEditVersion > version;
+      return;
+    }
+    // A late reply can still fill a gap on a different row. Only the text
+    // fields belong to this correction, never a later speaker assignment.
+    if (transcriptEditVersion <= version && saved.editVersion >= segment.editVersion) return;
+    missedEdits = transcriptEditVersion > version + 1;
+    const segments = current.segments.slice();
+    segments[index] = { ...saved, text: segment.text, editVersion: segment.editVersion, editedAt: segment.editedAt };
+    return {
+      ...current,
+      transcriptEditVersion: Math.max(version, transcriptEditVersion),
+      segments,
+    };
+  });
+  if (missedEdits) void refreshMeetingDetail(queryClient, meetingId);
 }

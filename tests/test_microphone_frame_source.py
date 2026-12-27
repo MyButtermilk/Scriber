@@ -2490,6 +2490,8 @@ async def test_rust_prototype_does_not_adopt_python_prewarm_when_always_on(monke
     fake_source = _FakeRustFrameSource()
 
     class FakePrewarmManager:
+        capture_pause_settled = False
+
         def __init__(self) -> None:
             self.attach_calls = 0
             self.pause_calls = 0
@@ -2500,6 +2502,7 @@ async def test_rust_prototype_does_not_adopt_python_prewarm_when_always_on(monke
 
         def pause_for_active_capture(self) -> None:
             self.pause_calls += 1
+            self.capture_pause_settled = True
 
     prewarm = FakePrewarmManager()
     mic = microphone.MicrophoneInput(
@@ -2571,6 +2574,7 @@ async def test_microphone_input_resolves_current_device_when_warm_hint_turns_sta
 
     class ReplacedPrewarmManager:
         engine = "rust-wasapi"
+        capture_pause_settled = False
 
         def __init__(self) -> None:
             self.pause_calls = 0
@@ -2582,6 +2586,7 @@ async def test_microphone_input_resolves_current_device_when_warm_hint_turns_sta
 
         def pause_for_active_capture(self) -> None:
             self.pause_calls += 1
+            self.capture_pause_settled = True
 
     prewarm = ReplacedPrewarmManager()
     mic = microphone.MicrophoneInput(

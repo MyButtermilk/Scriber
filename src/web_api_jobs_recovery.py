@@ -3,23 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import sqlite3
+import stat
 import sys
 from collections.abc import Awaitable
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from src.api.transcript_routes import CancellationPersistenceUnavailable
+from src.api.upload_policy import ALLOWED_UPLOAD_EXTENSIONS, AUDIO_EXTENSIONS
 from src.core.error_diagnostics import exception_diagnostics
 from src.core.logging_setup import emit_event
-from src.data.job_store import PROVIDER_REQUEST_RESULT_DURABLE, JobRecord, JobStatus, JobType
-from src.data.transcript_artifact_store import AttemptState
-from src.runtime.cancellation import await_with_delayed_cancellation
+from src.data.job_store import JobRecord, JobStatus, JobType
+from src.data.transcript_artifact_store import AttemptState, RecoveryBundle
+from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
+from src.runtime.update_admission import update_admission_for
 from src.transcript_artifacts import FrozenTranscriptionRoute
 from src.web_api_models import TranscriptPersistenceError, TranscriptRecord, _BackgroundCleanupOutcome
 
 if TYPE_CHECKING:
     from src.web_api import TranscriptDeleteStatus
+
+
+_UNKNOWN_PROVIDER_OUTCOME = (
+    "The provider request outcome is unknown after restart; "
+    "automatic replay was disabled to avoid duplicate provider work."
+)
 
 
 def _wa() -> Any:
@@ -36,8 +48,92 @@ def _delete_abandoned_parent(transcript_id: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class _OrphanUpload:
+    directory_identity: tuple[int, int, int]
+    source: Path | None = None
+    source_identity: tuple[int, int, int, int] | None = None
+
+
+def _inspect_orphan_upload(directory: Path, rec: TranscriptRecord) -> _OrphanUpload | None:
+    """Recognize only a flat, unredirected staging directory with one upload."""
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise ValueError("Invalid upload root")
+    for path in (directory.parent.parent, directory.parent, directory):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError("Redirected upload directory")
+    if directory.resolve(strict=True) != directory:
+        raise ValueError("Redirected upload root")
+    identity = (info.st_dev, info.st_ino, info.st_mtime_ns)
+    entries = directory.iterdir()
+    source = next(entries, None)
+    if source is None:
+        return _OrphanUpload(identity)
+    # Preparation can replace the original with its WebM derivative. Never
+    # recursively remove a workspace inferred from a redacted history row.
+    if directory.name == f"podcast-{rec.id}":
+        # A feed title is never a filename. Only the processor's fixed
+        # episode name or its prepared WebM derivative belongs here.
+        upload_names = {f"episode{suffix}" for suffix in AUDIO_EXTENSIONS} | {"episode.webm"}
+    else:
+        title = rec.title
+        original = Path(title)
+        if not title or original.name != title:
+            raise ValueError("Ambiguous upload name")
+        upload_names = {title, f"{original.stem}.webm"}
+        if original.suffix.lower() == ".webm":
+            upload_names.add(f"{original.stem}.audio.webm")
+        elif not original.suffix:
+            upload_names.add(f"{title}{source.suffix}")
+    if (
+        next(entries, None) is not None
+        or source.suffix.lower() not in ALLOWED_UPLOAD_EXTENSIONS
+        or source.name.casefold() not in {name.casefold() for name in upload_names}
+    ):
+        raise ValueError("Ambiguous upload contents")
+    info = source.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("Unexpected upload file type")
+    # Admission persists only after preparation closes the file. A later
+    # replacement at the same path does not belong to this provisional row.
+    admitted_at = _wa().datetime.fromisoformat(rec.created_at).timestamp()
+    if max(info.st_mtime, getattr(info, "st_birthtime", 0.0)) > admitted_at:
+        raise ValueError("Upload changed after admission")
+    return _OrphanUpload(identity, source, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+
+
+@dataclass(frozen=True)
+class _DeferredProviderCheck:
+    """Keep only the identity and purpose of one interrupted startup check."""
+
+    transcript_id: str
+    result_attempt_id: str
+    attempts: int
+    updated_at: str
+    duration_only: bool
+
+    @classmethod
+    def for_job(cls, job: JobRecord, *, duration_only: bool) -> _DeferredProviderCheck:
+        return cls(job.transcript_id, job.provider_result_attempt_id, job.attempts, job.updated_at, duration_only)
+
+    def matches(self, job: JobRecord) -> bool:
+        return self == self.for_job(job, duration_only=self.duration_only)
+
+
 class _WebApiJobsRecoveryMixin:
     """Terminal job reconciliation, source cleanup, uncertain commit adoption, and startup job resume."""
+
+    _startup_running_retry_at: float | None = None
+    _startup_running_retry_attempt = 0
+    _startup_provider_checks: dict[str, _DeferredProviderCheck] | None = None
 
     def _retain_uncertain_job_projection(self, transcript_id: str, job_id: str) -> None:
         self._job_ids_by_transcript[transcript_id] = job_id
@@ -62,7 +158,20 @@ class _WebApiJobsRecoveryMixin:
         try:
             files_root = (self._downloads_dir / "files").resolve()
             if rec.source_url:
-                source_path = Path(rec.source_url).expanduser().resolve()
+                # Legacy non-UUID admissions require the original, explicit
+                # path and may not redirect cleanup to another upload.
+                original_path = Path(rec.source_url)
+                if reason == "startup_orphan" and (
+                    not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", rec.id)
+                    or original_path.parent != self.file_upload_root / rec.id
+                    or original_path.parent.is_symlink()
+                    or original_path.parent.is_junction()
+                    or original_path.is_symlink()
+                ):
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
+                source_path = original_path.expanduser().resolve()
+                if reason == "startup_orphan" and source_path != original_path:
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
                 source_dir = source_path.parent
             elif rec.step == "Deleting":
                 source_dir = (files_root / _wa()._safe_work_directory_component(rec.id)).resolve()
@@ -156,6 +265,22 @@ class _WebApiJobsRecoveryMixin:
         """Settle parent, exact Job, and owned source as one restart-safe protocol."""
 
         job_id = job.id
+        queued_stop = rec._queued_stop
+        if (
+            queued_stop is not None
+            and job != queued_stop
+            and not (
+                job.status == JobStatus.CANCELED
+                and job.id == queued_stop.id
+                and job.transcript_id == queued_stop.transcript_id
+                and job.created_at == queued_stop.created_at
+                and job.attempts == queued_stop.attempts
+            )
+        ):
+            # A peer can finish projecting the stop, explicitly resume the
+            # checkpoint, and claim it before this controller even reads it.
+            self._discard_job_claim(rec)
+            return _BackgroundCleanupOutcome.COMPLETE
         terminal_job_statuses = {
             JobStatus.COMPLETED,
             JobStatus.FAILED,
@@ -169,6 +294,7 @@ class _WebApiJobsRecoveryMixin:
         job_to_parent = {value: key for key, value in parent_to_job.items()}
 
         def adopt_parent(authoritative: TranscriptRecord, exact_job: JobRecord) -> None:
+            running_claim = rec._job_claim
             if authoritative.type == "file" and not authoritative.source_url:
                 authoritative.source_url = str(exact_job.payload.get("path", "") or "")
             if not authoritative.processing_started_at:
@@ -178,6 +304,7 @@ class _WebApiJobsRecoveryMixin:
                 authoritative._youtube_prefer_captions = prefer_captions
             for record_field in fields(TranscriptRecord):
                 setattr(rec, record_field.name, getattr(authoritative, record_field.name))
+            rec._job_claim = running_claim
             self._add_to_history(rec)
 
         async def load_parent() -> TranscriptRecord | None:
@@ -246,6 +373,14 @@ class _WebApiJobsRecoveryMixin:
                     self._retain_uncertain_job_projection(rec.id, job_id)
                     return _BackgroundCleanupOutcome.DURABLE_PENDING
             elif parent_status == "processing":
+                if job.status in {JobStatus.QUEUED, JobStatus.RUNNING} and (
+                    queued_stop is not None
+                    or (rec.status == "stopped" and cleanup_reason in {"terminal_reconciled", "delete_terminalized"})
+                ):
+                    # The history-only fallback already committed a terminal
+                    # parent. A processing row now belongs to a later request.
+                    self._discard_job_claim(rec)
+                    return _BackgroundCleanupOutcome.COMPLETE
                 if job.status in terminal_job_statuses and job.terminal_projection_pending:
                     if job.status == JobStatus.COMPLETED:
                         desired_job_status = JobStatus.FAILED
@@ -271,10 +406,22 @@ class _WebApiJobsRecoveryMixin:
                 # A metadata-only history record must never replace full
                 # durable content while projecting a reconstructable terminal.
                 adopt_parent(authoritative, job)
-                rec.status = desired_parent_status
-                rec.step = desired_parent_step
-                rec.updated_at = _wa().datetime.now().isoformat()
-                await self._transition_terminal_parent_to_db_async(rec)
+                if desired_parent_status == "failed" and desired_parent_step == _UNKNOWN_PROVIDER_OUTCOME:
+                    rec.fail_media(_UNKNOWN_PROVIDER_OUTCOME)
+                else:
+                    rec.status = desired_parent_status
+                    rec.step = desired_parent_step
+                    rec.updated_at = _wa().datetime.now().isoformat()
+                if job.status == JobStatus.CANCELED and desired_parent_status == "stopped":
+                    # adopt_parent copied the database fields, so bind the
+                    # exact canceled revision again for the guarded write.
+                    rec._queued_stop = job
+                try:
+                    await self._transition_terminal_parent_to_db_async(rec)
+                finally:
+                    rec._queued_stop = queued_stop
+                if rec._job_claim_lost:
+                    return _BackgroundCleanupOutcome.COMPLETE
                 refreshed_parent = await load_parent()
                 if refreshed_parent is not None and refreshed_parent.status in parent_to_job:
                     desired_job_status = parent_to_job[refreshed_parent.status]
@@ -292,16 +439,27 @@ class _WebApiJobsRecoveryMixin:
         projection_write_required = job.status not in terminal_job_statuses or (
             job.status != desired_job_status and job.terminal_projection_pending
         )
-        parent_projection_durable = not parent_projection_deferred and not parent_confirmed_absent
+        # A previous failure/stop can be the very revision the user already
+        # authorized us to reopen. That old row cannot prove a newer stop.
+        parent_projection_durable = (
+            not parent_projection_deferred
+            and not parent_confirmed_absent
+            and not (authoritative and job.resumes_parent(authoritative.status, authoritative.updated_at))
+        )
         if projection_write_required:
-            updated = False
             try:
                 updated = await asyncio.to_thread(
                     self._job_store.mark_terminal_projection_pending,
                     job_id,
                     status=desired_job_status,
                     last_error=("" if desired_job_status == JobStatus.COMPLETED else rec.step),
+                    expected_projection=job,
                 )
+                if not updated:
+                    # The writer observed a different revision. Never retry
+                    # this projection against the replacement.
+                    self._discard_job_claim(rec)
+                    return _BackgroundCleanupOutcome.COMPLETE
             except Exception as exc:
                 _wa().logger.warning(
                     "Could not persist terminal job projection for {} (error_type={})",
@@ -317,13 +475,18 @@ class _WebApiJobsRecoveryMixin:
                     type(exc).__name__,
                 )
                 current = None
-            if (not updated and current is None) or current is None:
+            if current is None:
                 self._retain_uncertain_job_projection(rec.id, job_id)
                 return (
                     _BackgroundCleanupOutcome.DURABLE_PENDING
                     if parent_projection_durable
                     else _BackgroundCleanupOutcome.FAILED
                 )
+            if current != job and current.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                # Retaining a stale terminal record for another scan would
+                # turn the lost compare-and-swap into a new cancellation.
+                self._discard_job_claim(rec)
+                return _BackgroundCleanupOutcome.COMPLETE
             job = current
 
         if job.status != desired_job_status:
@@ -388,15 +551,20 @@ class _WebApiJobsRecoveryMixin:
                     self._job_store.clear_terminal_projection_pending,
                     job_id,
                     expected_status=job.status,
+                    expected_projection=job,
                 )
+                if not cleared:
+                    # A second stop may already need its own projection, even
+                    # if its terminal status and attempt number are identical.
+                    self._discard_job_claim(rec)
+                    self._schedule_retry_scan(0.0)
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
             except Exception as exc:
                 _wa().logger.warning(
                     "Could not acknowledge terminal projection {} (error_type={})",
                     rec.id,
                     type(exc).__name__,
                 )
-                cleared = False
-            if not cleared:
                 self._retain_uncertain_job_projection(rec.id, job_id)
                 return _BackgroundCleanupOutcome.DURABLE_PENDING
         self._remember_job_id(rec.id, job_id)
@@ -457,9 +625,15 @@ class _WebApiJobsRecoveryMixin:
         """Own terminal Job/parent/source projection through cancellation."""
 
         async def settle_owned() -> _BackgroundCleanupOutcome:
-            if rec.status not in {"completed", "failed", "stopped"}:
+            if rec._job_claim_lost or rec.status not in {"completed", "failed", "stopped"}:
                 return _BackgroundCleanupOutcome.COMPLETE
             job_id = self._job_ids_by_transcript.get(rec.id)
+            if rec._queued_stop is not None and job_id != rec._queued_stop.id:
+                # The durable stop belongs to an exact queued revision.
+                # Never save this snapshot over a later resume or deletion.
+                self._discard_job_claim(rec)
+                self._schedule_retry_scan(1.0)
+                return _BackgroundCleanupOutcome.DURABLE_PENDING
             if not job_id:
                 saved = await self._save_transcript_to_db_async(rec)
                 if saved is False:
@@ -473,12 +647,21 @@ class _WebApiJobsRecoveryMixin:
                     rec.id,
                     type(exc).__name__,
                 )
+                if rec._queued_stop is not None:
+                    self._discard_job_claim(rec)
+                    self._schedule_retry_scan(1.0)
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
                 await self._save_transcript_to_db_async(
                     rec,
                     terminal_parent_transition=rec.status in {"failed", "stopped"},
                 )
                 self._retain_uncertain_job_projection(rec.id, job_id)
                 return _BackgroundCleanupOutcome.FAILED
+            if not self._job_claim_matches(rec, job):
+                return _BackgroundCleanupOutcome.COMPLETE
+            if job is None and rec._queued_stop is not None:
+                self._discard_job_claim(rec)
+                return _BackgroundCleanupOutcome.COMPLETE
             if job is None:
                 await self._save_transcript_to_db_async(
                     rec,
@@ -508,6 +691,10 @@ class _WebApiJobsRecoveryMixin:
             outcome = await self._settle_terminal_background_job(rec, cleanup_reason="canceled")
         except asyncio.CancelledError as exc:
             pending_cancel = exc
+        if rec._job_claim_lost:
+            if pending_cancel is not None:
+                raise pending_cancel
+            return
         if pending_cancel is not None:
             await self._broadcast_history_updated(record=rec, reason="canceled")
             raise pending_cancel
@@ -543,8 +730,9 @@ class _WebApiJobsRecoveryMixin:
             frozen_route: FrozenTranscriptionRoute | None = None
             try:
                 claimed = await self._set_job_running_async(rec.id)
-                if claimed is False:
+                if not claimed:
                     return
+                rec._job_claim = claimed
                 frozen_route = await self._load_or_freeze_background_route(
                     rec,
                     workload="youtube",
@@ -558,6 +746,8 @@ class _WebApiJobsRecoveryMixin:
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
                     rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
+                if rec._job_claim_lost:
+                    return
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -585,6 +775,8 @@ class _WebApiJobsRecoveryMixin:
                 )
                 if not await self._schedule_retry_if_allowed(rec, exc):
                     rec.fail_media(self._provider_user_error(exc, provider=provider or "").message)
+                if rec._job_claim_lost:
+                    return
                 rec.updated_at = _wa().datetime.now().isoformat()
                 await self._save_transcript_to_db_async(
                     rec,
@@ -609,8 +801,9 @@ class _WebApiJobsRecoveryMixin:
             frozen_route: FrozenTranscriptionRoute | None = None
             try:
                 claimed = await self._set_job_running_async(rec.id)
-                if claimed is False:
+                if not claimed:
                     return
+                rec._job_claim = claimed
                 frozen_route = await self._load_or_freeze_background_route(
                     rec,
                     workload="file",
@@ -633,6 +826,8 @@ class _WebApiJobsRecoveryMixin:
             except Exception as exc:
                 if not await self._schedule_retry_if_allowed(rec, exc):
                     rec.fail_media(self._provider_user_error(exc, provider="").message)
+                if rec._job_claim_lost:
+                    return
                 self._emit_workflow_event(
                     message="File job admission failed",
                     event="api.job.admission_failed",
@@ -787,24 +982,85 @@ class _WebApiJobsRecoveryMixin:
         except TimeoutError as exc:
             raise TimeoutError(f"{timeout_label} timed out after {timeout_seconds:.1f}s") from exc
 
-    async def _reconcile_running_provider_outcomes(
-        self,
-        *,
-        limit: int,
-        eligible_job_ids: frozenset[str],
-    ) -> int:
-        """Recover durable results and fail unknown remote outcomes without replay."""
+    async def _repair_startup_artifact_duration(self, rec: TranscriptRecord, job: JobRecord) -> bool:
+        """Validate the exact paid result even when its duration rounds down to zero."""
+        bundle = await self._provider_result_bundle_for_attempt_async(job.provider_result_attempt_id)
+        if (
+            bundle.attempt.state != AttemptState.COMPLETED
+            or bundle.attempt.transcript_id != rec.id
+            or not self._persisted_job_route_matches_bundle(job.payload.get("executionRoute"), bundle)
+        ):
+            return False
+        head = await asyncio.to_thread(self._transcript_artifacts.get_head, rec.id)
+        if head is None:
+            return False
+        artifact = await asyncio.to_thread(self._transcript_artifacts.get_artifact, head.artifact_id)
+        if artifact is None or artifact.attempt_id != bundle.attempt.id:
+            return False
 
-        batch_limit = max(1, int(limit))
-        reconciled = 0
-        recoverable_states = {
+        # A nonempty subsecond recording legitimately projects as 00:00.
+        # Its exact duration is already durable and cannot be promoted to a
+        # positive whole second. Older results only have normalized units.
+        stage = bundle.stage_result
+        duration_ms = stage.evidence.get("sourceMediaDurationMs")
+        if duration_ms is None:
+            duration_ms = max((unit.end_ms for unit in stage.units), default=0)
+        if type(duration_ms) is int and 0 < duration_ms < 1000:
+            return True
+        return await self._promote_completed_artifact_duration(rec, bundle, artifact)
+
+    async def _startup_provider_result(self, job: JobRecord) -> RecoveryBundle | None:
+        """Verify the exact binding or find a single matching stage after an interrupted bind."""
+        attempt_id = job.provider_result_attempt_id
+        if attempt_id:
+            try:
+                bundle = await self._provider_result_bundle_for_attempt_async(attempt_id)
+            except sqlite3.OperationalError:
+                raise
+            except Exception as exc:
+                _wa().logger.warning(
+                    "Bound provider result could not be reconciled (error_type={})", type(exc).__name__
+                )
+                return None
+            if bundle.attempt.id != attempt_id:
+                return None
+            candidates = (bundle,)
+        elif job.payload.get("providerResultAttemptId"):
+            # A malformed binding is not permission to choose a different result.
+            return None
+        else:
+            candidates = await asyncio.to_thread(
+                self._transcript_artifacts.recoverable_provider_results_for_transcript,
+                job.transcript_id,
+            )
+        matches = [
+            candidate
+            for candidate in candidates
+            if candidate.attempt.transcript_id == job.transcript_id
+            and self._persisted_job_route_matches_bundle(job.payload.get("executionRoute"), candidate)
+        ]
+        if len(matches) != 1 or matches[0].attempt.state not in {
             AttemptState.PROVIDER_RESULT_READY,
             AttemptState.DIARIZING,
             AttemptState.CANONICALIZING,
             AttemptState.COMMITTING,
             AttemptState.COMPLETED,
-        }
-        while True:
+        }:
+            return None
+        return matches[0]
+
+    async def _reconcile_running_provider_outcomes(
+        self,
+        *,
+        limit: int,
+        eligible_job_ids: frozenset[str],
+        deferred_attempts: dict[str, _DeferredProviderCheck] | None = None,
+    ) -> int:
+        """Recover durable results and fail unknown remote outcomes without replay."""
+
+        batch_limit = max(1, int(limit))
+        reconciled = 0
+        while eligible_job_ids:
             jobs = await asyncio.to_thread(
                 self._job_store.list_running_provider_outcomes,
                 limit=batch_limit,
@@ -812,7 +1068,19 @@ class _WebApiJobsRecoveryMixin:
             )
             if not jobs:
                 break
+            # A failed terminal write can leave a row RUNNING. Never read
+            # that row again under this scan's lock, even on the next page.
+            eligible_job_ids = eligible_job_ids.difference(job.id for job in jobs)
             for job in jobs:
+                # Another controller may already own a newer attempt to
+                # finish the same paid result. A delayed check cannot take it.
+                revision = self._startup_running_snapshot.revisions.get(job.id)
+                if revision is not None and revision != (job.attempts, job.updated_at, job.provider_request_state):
+                    continue
+                checks = self._startup_provider_checks
+                check = checks.get(job.id) if checks is not None else None
+                if checks is not None and (check is None or not check.matches(job)):
+                    continue
                 persisted = await asyncio.to_thread(
                     _wa().db.get_transcript,
                     job.transcript_id,
@@ -820,6 +1088,12 @@ class _WebApiJobsRecoveryMixin:
                 persisted_status = (
                     str(persisted.get("status") or "").strip().lower() if isinstance(persisted, dict) else ""
                 )
+                if check is not None and check.duration_only and persisted_status not in {"completed", "stopped"}:
+                    # A missing read must not turn a local duration repair
+                    # into permission to requeue work or fail a new parent.
+                    if persisted is None and deferred_attempts is not None:
+                        deferred_attempts[job.id] = check
+                    continue
                 if isinstance(persisted, dict) and persisted_status in {"completed", "stopped"}:
                     rec = self._record_from_persisted_data(persisted)
                     if rec.type == "file" and not rec.source_url:
@@ -830,47 +1104,18 @@ class _WebApiJobsRecoveryMixin:
                         and job.provider_result_attempt_id
                     ):
                         try:
-                            bundle = await self._provider_result_bundle_for_attempt_async(
-                                job.provider_result_attempt_id
-                            )
-                            persisted_route = job.payload.get("executionRoute")
-                            head = await asyncio.to_thread(
-                                self._transcript_artifacts.get_head,
-                                rec.id,
-                            )
-                            artifact = (
-                                await asyncio.to_thread(
-                                    self._transcript_artifacts.get_artifact,
-                                    head.artifact_id,
-                                )
-                                if head is not None
-                                else None
-                            )
-                            if (
-                                artifact is None
-                                or artifact.attempt_id != bundle.attempt.id
-                                or not self._persisted_job_route_matches_bundle(
-                                    persisted_route,
-                                    bundle,
-                                )
-                                or not await self._promote_completed_artifact_duration(
-                                    rec,
-                                    bundle,
-                                    artifact,
-                                )
-                            ):
-                                _wa().logger.warning(
-                                    "Completed provider-result duration repair remains pending for {}",
-                                    rec.id,
-                                )
-                                return reconciled
+                            repaired = await self._repair_startup_artifact_duration(rec, job)
                         except Exception as exc:
+                            repaired = False
                             _wa().logger.warning(
                                 "Completed provider-result duration repair failed for {} (error_type={})",
                                 rec.id,
                                 type(exc).__name__,
                             )
-                            return reconciled
+                        if not repaired:
+                            if deferred_attempts is not None:
+                                deferred_attempts[job.id] = _DeferredProviderCheck.for_job(job, duration_only=True)
+                            continue
                     self._add_to_history(rec)
                     self._job_ids_by_transcript[rec.id] = job.id
                     outcome = await self._reconcile_terminal_job_projection(
@@ -878,68 +1123,47 @@ class _WebApiJobsRecoveryMixin:
                         job,
                         cleanup_reason="startup_terminal_reconciled",
                     )
-                    if outcome == _BackgroundCleanupOutcome.FAILED:
-                        return reconciled
-                    reconciled += 1
+                    # Incomplete terminal projections already own an exact-ID retry.
+                    if outcome == _BackgroundCleanupOutcome.COMPLETE:
+                        reconciled += 1
                     continue
 
-                bound_attempt_id = job.provider_result_attempt_id
-                if not bound_attempt_id:
-                    candidates = await asyncio.to_thread(
-                        self._transcript_artifacts.recoverable_provider_results_for_transcript,
-                        job.transcript_id,
-                    )
-                    matching_candidates = [
-                        candidate
-                        for candidate in candidates
-                        if self._persisted_job_route_matches_bundle(
-                            job.payload.get("executionRoute"),
-                            candidate,
-                        )
-                    ]
-                    if len(matching_candidates) == 1:
-                        candidate = matching_candidates[0]
-                        repaired = await asyncio.to_thread(
-                            self._job_store.mark_provider_result_durable,
+                try:
+                    bundle = await self._startup_provider_result(job)
+                    if bundle is not None:
+                        queued = await asyncio.to_thread(
+                            self._job_store.queue_provider_result_recovery,
                             job.id,
-                            attempt_id=candidate.attempt.id,
+                            expected_job=job,
+                            bind_attempt_id=None if job.provider_result_attempt_id else bundle.attempt.id,
+                            retry_at=(bundle.attempt.lease_expires_at if bundle.attempt.lease_owner else ""),
                         )
-                        if repaired:
-                            bound_attempt_id = candidate.attempt.id
-                            repaired_job = await asyncio.to_thread(
-                                self._job_store.get,
-                                job.id,
-                            )
-                            if repaired_job is not None:
-                                job = repaired_job
-                bound_bundle = None
-                if bound_attempt_id:
-                    try:
-                        bound_bundle = await self._provider_result_bundle_for_attempt_async(bound_attempt_id)
-                    except Exception as bundle_exc:
-                        _wa().logger.warning(
-                            "Bound provider result could not be reconciled for {}: {}",
-                            job.transcript_id,
-                            type(bundle_exc).__name__,
-                        )
-                if (
-                    job is not None
-                    and bound_bundle is not None
-                    and bound_bundle.attempt.transcript_id == job.transcript_id
-                    and self._persisted_job_route_matches_bundle(
-                        job.payload.get("executionRoute"),
-                        bound_bundle,
-                    )
-                    and bound_bundle.attempt.state in recoverable_states
-                ):
-                    queued = await asyncio.to_thread(
-                        self._job_store.queue_provider_result_recovery,
-                        job.id,
-                        retry_at=(bound_bundle.attempt.lease_expires_at if bound_bundle.attempt.lease_owner else ""),
-                    )
-                    if queued:
-                        reconciled += 1
+                        if queued:
+                            reconciled += 1
+                        # A lost queue claim cannot authorize a failure.
                         continue
+
+                    # A peer may have just bound or completed the stage.
+                    # Reserve the exact failure before changing any history.
+                    failed = await asyncio.to_thread(
+                        self._job_store.fail_unknown_provider_outcome,
+                        job,
+                        last_error=(
+                            str(persisted.get("step") or "Failed")
+                            if isinstance(persisted, dict) and persisted_status == "failed"
+                            else _UNKNOWN_PROVIDER_OUTCOME
+                        ),
+                    )
+                    if failed is None:
+                        continue
+                    job = failed
+                except sqlite3.OperationalError as exc:
+                    # Retry local verification with startup backoff. An unreadable
+                    # result is not evidence that the remote request failed.
+                    if deferred_attempts is not None:
+                        deferred_attempts[job.id] = _DeferredProviderCheck.for_job(job, duration_only=False)
+                    _wa().logger.warning("Provider outcome reconciliation deferred (error_type={})", type(exc).__name__)
+                    continue
                 if isinstance(persisted, dict) and persisted_status == "failed":
                     rec = self._record_from_persisted_data(persisted)
                     if rec.type == "file" and not rec.source_url:
@@ -951,20 +1175,15 @@ class _WebApiJobsRecoveryMixin:
                         job,
                         cleanup_reason="startup_terminal_reconciled",
                     )
-                    if outcome == _BackgroundCleanupOutcome.FAILED:
-                        return reconciled
-                    reconciled += 1
+                    if outcome == _BackgroundCleanupOutcome.COMPLETE:
+                        reconciled += 1
                     continue
                 history_rec = self._get_history_record(job.transcript_id)
                 if history_rec is None:
                     history_rec = self._build_processing_record_from_job(job)
                     self._add_to_history(history_rec)
                 self._remember_job_id(history_rec.id, job.id)
-                await self._fail_resumed_job(
-                    history_rec,
-                    "The provider request outcome is unknown after restart; "
-                    "automatic replay was disabled to avoid duplicate provider work.",
-                )
+                await self._fail_resumed_job(history_rec, _UNKNOWN_PROVIDER_OUTCOME)
                 reconciled += 1
         return reconciled
 
@@ -1002,6 +1221,71 @@ class _WebApiJobsRecoveryMixin:
         if pending_cancel is not None:
             raise pending_cancel
 
+    def _cleanup_startup_parent(self, rec: TranscriptRecord) -> _BackgroundCleanupOutcome:
+        """Recover a crash between the provisional parent save and enqueue."""
+        if not rec.created_at or not rec.updated_at:
+            return _BackgroundCleanupOutcome.DURABLE_PENDING
+
+        def locate() -> tuple[Path | None, _OrphanUpload | None]:
+            if rec.type == "youtube":
+                return None, None
+            # Both upload conventions embed the exact transcript ID.
+            if not re.fullmatch(r"[a-f0-9]{32}", rec.id):
+                raise ValueError("Invalid upload ID")
+            regular = self.file_upload_root / rec.id
+            podcast = self.file_upload_root / f"podcast-{rec.id}"
+            upload = _inspect_orphan_upload(regular, rec)
+            episode = _inspect_orphan_upload(podcast, rec)
+            if upload is not None and episode is not None:
+                raise ValueError("Multiple upload workspaces")
+            return (podcast, episode) if episode is not None else (regular, upload)
+
+        db = _wa().db
+        try:
+            directory, upload = locate()
+            if directory is not None and rec.source_url and Path(rec.source_url).parent != directory:
+                return _BackgroundCleanupOutcome.DURABLE_PENDING
+            if upload and upload.source and rec.source_url and Path(rec.source_url) != upload.source:
+                return _BackgroundCleanupOutcome.DURABLE_PENDING
+            # Use the same thread-local history connection as the final
+            # parent delete. No other writer can adopt the path in between.
+            with self._job_store.guard_orphan_upload(
+                rec.id,
+                history_path=db._DB_PATH,
+                history=db._get_connection(),
+                created_at=rec.created_at,
+                updated_at=rec.updated_at,
+                title=rec.title,
+                source_url=rec.source_url,
+                workspace_exists=upload is not None,
+                job_type=JobType(rec.type),
+            ) as owned:
+                if not owned:
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
+                if directory is not None and upload is not None:
+                    # A second job may address this plain directory through a
+                    # different upload ID. Inspect links without following them.
+                    with os.scandir(directory.parent) as siblings:
+                        for item in siblings:
+                            if (item.is_symlink() or item.is_junction()) and rec.id in os.readlink(item.path).lower():
+                                return _BackgroundCleanupOutcome.DURABLE_PENDING
+                if (directory, upload) != locate():
+                    return _BackgroundCleanupOutcome.DURABLE_PENDING
+                if directory is not None and upload is not None:
+                    if upload.source is not None:
+                        upload.source.unlink()
+                    directory.rmdir()
+                if not _delete_abandoned_parent(rec.id):
+                    return _BackgroundCleanupOutcome.FAILED
+        except ValueError:
+            # Leave ambiguous evidence intact, without repeatedly waking the
+            # scheduler for a path it is never authorized to remove.
+            return _BackgroundCleanupOutcome.DURABLE_PENDING
+        except Exception as exc:
+            _wa().logger.warning("Interrupted admission cleanup deferred (error_type={})", type(exc).__name__)
+            return _BackgroundCleanupOutcome.FAILED
+        return _BackgroundCleanupOutcome.COMPLETE
+
     async def _cleanup_abandoned_background_admission(
         self,
         rec: TranscriptRecord,
@@ -1011,11 +1295,28 @@ class _WebApiJobsRecoveryMixin:
     ) -> _BackgroundCleanupOutcome:
         """Remove every projection of an admission proven to have no job."""
 
-        source_cleanup = await self._cleanup_terminal_file_source(rec, reason=reason)
-        if source_cleanup == _BackgroundCleanupOutcome.FAILED:
-            return source_cleanup
-        if not await asyncio.to_thread(_delete_abandoned_parent, rec.id):
-            return _BackgroundCleanupOutcome.FAILED
+        startup = reason == "startup_orphan"
+        if startup and (
+            rec.status != "processing"
+            or rec.step != "Queued"
+            or rec.id in self._job_ids_by_transcript
+            or rec.id in self._running_tasks
+            or rec.id in self._uncertain_job_commits
+        ):
+            return _BackgroundCleanupOutcome.DURABLE_PENDING
+        if startup and (rec.type == "youtube" or not rec.source_url or re.fullmatch(r"[a-f0-9]{32}", rec.id)):
+            outcome = await to_thread_cancellation_barrier(self._cleanup_startup_parent, rec)
+            if outcome != _BackgroundCleanupOutcome.COMPLETE:
+                return outcome
+        else:
+            # Legacy explicit-path uploads do not use the SQLite workspace guard.
+            if startup and await asyncio.to_thread(self._job_store.get, rec.id) is not None:
+                return _BackgroundCleanupOutcome.DURABLE_PENDING
+            source_cleanup = await self._cleanup_terminal_file_source(rec, reason=reason)
+            if source_cleanup != _BackgroundCleanupOutcome.COMPLETE:
+                return source_cleanup
+            if not await to_thread_cancellation_barrier(_delete_abandoned_parent, rec.id):
+                return _BackgroundCleanupOutcome.FAILED
         self._remove_from_history(rec.id)
         if expected_job_id is None or self._job_ids_by_transcript.get(rec.id) == expected_job_id:
             self._job_ids_by_transcript.pop(rec.id, None)
@@ -1031,6 +1332,17 @@ class _WebApiJobsRecoveryMixin:
                 rec.id,
             )
         return _BackgroundCleanupOutcome.COMPLETE
+
+    async def _is_current_admission(self, job: JobRecord) -> bool:
+        """A delayed enqueue receipt can predate a deletion or a peer's successful claim."""
+        current = await asyncio.to_thread(self._job_store.get_by_transcript_id, job.transcript_id)
+        return bool(
+            current
+            and current.id == job.id
+            and current.status == JobStatus.QUEUED
+            and current.attempts == job.attempts
+            and current.updated_at == job.updated_at
+        )
 
     async def _adopt_exact_uncertain_job(
         self,
@@ -1052,9 +1364,7 @@ class _WebApiJobsRecoveryMixin:
         if not self._job_type_matches_record(job, rec):
             raise TranscriptPersistenceError("Queued job type does not match its transcript admission")
 
-        if rec.status == "processing" and (
-            rec.step == "Cancellation pending" or rec.id in self._background_job_cancel_requests
-        ):
+        if rec.status == "processing" and rec.step == "Cancellation pending":
             # A failed stop response may leave neither store writable for one
             # scan. The retained exact-ID admission is still a cancellation
             # intent, never permission to start provider work.
@@ -1083,27 +1393,42 @@ class _WebApiJobsRecoveryMixin:
                 cleanup_reason="terminal_reconciled",
             )
 
-        # The parent normally predates enqueue. Reasserting it here makes a
-        # matching exact row self-healing after a partially migrated build.
-        await self._ensure_artifact_transcript_row(rec)
+        # Never upsert a cached admission here. A peer can have finished or
+        # deleted it. Each worker already ensures its parent after claiming.
+        current = rec.id not in self._background_job_cancel_requests and await self._is_current_admission(job)
+        if rec.id in self._background_job_cancel_requests:
+            # A stop or delete waiting for this lock has not won the job.
+            # Keep its exact ID for _cancel_cached_admission, which checks
+            # the current owner even if the request arrived during the read.
+            self._retain_uncertain_job_projection(rec.id, job.id)
+            return None
+        if not current:
+            self._remove_from_history(rec.id)
+            self._uncertain_job_commits.pop(rec.id, None)
+            self._uncertain_job_reconcile_attempts.pop(rec.id, None)
+            self._job_ids_by_transcript.pop(rec.id, None)
+            self._schedule_retry_scan(0.0)
+            return None
         self._remember_job_id(rec.id, job.id)
+        if rec.status == "processing" and rec.id not in self._running_tasks:
+            active_count = sum(not task.done() for task in self._running_tasks.values())
+            if not job.is_due() or active_count >= self._job_concurrency_limit:
+                # Without a runner there is no claim to invalidate this snapshot
+                # if a peer wins. The normal queue scan will load it when due.
+                self._remove_from_history(rec.id)
+                self._job_ids_by_transcript.pop(rec.id, None)
+            elif job.job_type == JobType.YOUTUBE:
+                self._schedule_youtube_job(rec, resumed=True)
+            else:
+                file_path = Path(str(job.payload.get("path", "") or rec.source_url))
+                self._schedule_file_job(rec, file_path, resumed=True)
         try:
-            await self._broadcast_history_updated(record=rec, reason="job_reconciled")
+            await self._broadcast_history_updated(record=self._get_history_record(rec.id), reason="job_reconciled")
         except Exception:
             _wa().logger.exception(
                 "Failed to broadcast reconciled background job {}",
                 job.id,
             )
-        if (
-            job.status == JobStatus.QUEUED
-            and rec.status == "processing"
-            and rec.id not in self._background_job_cancel_requests
-        ):
-            if job.job_type == JobType.YOUTUBE:
-                self._schedule_youtube_job(rec, resumed=True)
-            else:
-                file_path = Path(str(job.payload.get("path", "") or rec.source_url))
-                self._schedule_file_job(rec, file_path, resumed=True)
         return None
 
     async def _reconcile_durable_terminal_projections(
@@ -1209,6 +1534,21 @@ class _WebApiJobsRecoveryMixin:
             raise pending_cancel
         return frozenset(reconciled)
 
+    async def _sweep_provisional_admission(self, rec: TranscriptRecord) -> _BackgroundCleanupOutcome:
+        # Usually this is an ordinary queued job. Only open the admission
+        # sidecar for a potential orphan. A live peer may commit between that
+        # first read and our reservation. Cleanup rechecks ownership inside it.
+        if await asyncio.to_thread(self._job_store.get_by_transcript_id, rec.id) is not None:
+            return _BackgroundCleanupOutcome.DURABLE_PENDING
+        async with self._background_admission_guard(rec.id) as reserved:
+            if not reserved:
+                return _BackgroundCleanupOutcome.FAILED
+            return await self._cleanup_abandoned_background_admission(
+                rec,
+                expected_job_id=None,
+                reason="startup_orphan",
+            )
+
     async def _sweep_startup_background_admission_orphans(self, *, discover: bool) -> int:
         """Retry known rollbacks and deletions. Only discover unknown parents at startup."""
 
@@ -1230,10 +1570,7 @@ class _WebApiJobsRecoveryMixin:
                     raise pending_cancel
                 continue
             try:
-                job = await asyncio.to_thread(
-                    self._job_store.get_by_transcript_id,
-                    rec.id,
-                )
+                cleanup = await self._sweep_provisional_admission(rec)
             except Exception as exc:
                 _wa().logger.warning(
                     "Could not inspect pending admission {} (error_type={})",
@@ -1242,20 +1579,57 @@ class _WebApiJobsRecoveryMixin:
                 )
                 self._schedule_retry_scan(self._job_retry_base_seconds)
                 continue
-            if job is not None:
-                self._startup_orphan_admissions.pop(rec.id, None)
-                continue
-            cleanup = await self._cleanup_abandoned_background_admission(
-                rec,
-                expected_job_id=None,
-                reason="startup_orphan",
-            )
             if cleanup == _BackgroundCleanupOutcome.FAILED:
                 self._schedule_retry_scan(self._job_retry_base_seconds)
                 continue
             self._startup_orphan_admissions.pop(rec.id, None)
-            swept += 1
+            if cleanup == _BackgroundCleanupOutcome.COMPLETE:
+                swept += 1
         return swept
+
+    def _back_off_blocked_recovery(self, transcript_id: str) -> None:
+        """Isolate a poisoned row even when SQLite cannot store its retry deadline."""
+        delay = max(1.0, self._job_retry_base_seconds)
+        self._blocked_job_recovery[transcript_id] = self._loop.time() + delay
+        self._schedule_retry_scan(delay)
+
+    async def _defer_history_read(self, job: JobRecord, *, missing_parent: bool = False) -> None:
+        try:
+            await asyncio.to_thread(
+                self._job_store.defer_pending_recovery,
+                job,
+                delay=self._job_retry_base_seconds,
+                missing_parent=missing_parent,
+            )
+        except Exception as exc:
+            _wa().logger.warning("Job recovery backoff is local only (error_type={})", type(exc).__name__)
+            self._back_off_blocked_recovery(job.transcript_id)
+
+    async def _recover_checkpoint_parent(self, job: JobRecord) -> TranscriptRecord | None:
+        """Verify the durable parent even if this controller still has an older active copy."""
+        try:
+            persisted = await asyncio.to_thread(_wa().db.get_transcript, job.transcript_id)
+            if persisted is None:
+                # The public reader returns None on storage errors as well.
+                absent = not await asyncio.to_thread(_wa().db.transcript_exists_or_raise, job.transcript_id)
+                await self._defer_history_read(job, missing_parent=absent)
+                return None
+            rec = self._record_from_persisted_data(persisted)
+            if not self._job_type_matches_record(job, rec) or rec.id != job.transcript_id:
+                raise TranscriptPersistenceError("Checkpoint parent does not match job")
+            # Only a still-open request for precisely this revision can reopen
+            # it. The permanent history flag is not an authorization.
+            if (
+                rec.step != "Deleting"
+                and job.resumes_parent(rec.status, rec.updated_at)
+                and not await self._reopen_checkpoint_parent(rec, job.id)
+            ):
+                return None
+            return rec
+        except Exception as exc:
+            _wa().logger.warning("Checkpoint parent recovery deferred (error_type={})", type(exc).__name__)
+            await self._defer_history_read(job)
+            return None
 
     async def resume_pending_jobs(
         self,
@@ -1263,11 +1637,20 @@ class _WebApiJobsRecoveryMixin:
         limit: int = 25,
         recover_running: bool = False,
     ) -> int:
-        async with self._resume_jobs_lock:
-            return await self._resume_pending_jobs_unlocked(
-                limit=limit,
-                recover_running=recover_running,
-            )
+        async with update_admission_for(self).activity() as admitted, self._resume_jobs_lock:
+            if not admitted:
+                # The durable queue will be scanned by the next backend.
+                return 0
+            try:
+                return await self._resume_pending_jobs_unlocked(
+                    limit=limit,
+                    recover_running=recover_running,
+                )
+            finally:
+                # RUNNING repairs are absent from the queued-job deadline
+                # index. Re-arm them after the ordinary scan (even at capacity).
+                if self._startup_running_retry_at is not None and not self._shutting_down:
+                    self._schedule_retry_scan(max(0.1, self._startup_running_retry_at - self._loop.time()))
 
     async def _resume_pending_jobs_unlocked(
         self,
@@ -1276,6 +1659,14 @@ class _WebApiJobsRecoveryMixin:
         recover_running: bool,
     ) -> int:
         await self._request_soniox_cleanup()
+        if self._blocked_job_recovery:
+            now = self._loop.time()
+            self._blocked_job_recovery = {
+                key: until for key, until in self._blocked_job_recovery.items() if until > now
+            }
+            if self._blocked_job_recovery:
+                self._schedule_retry_scan(min(self._blocked_job_recovery.values()) - now)
+        await self._retry_persisted_cancellations()
         projection_limit = max(100, int(limit))
         projection_cursor = self._terminal_projection_scan_cursor
         try:
@@ -1307,25 +1698,41 @@ class _WebApiJobsRecoveryMixin:
             if recover_running or self._startup_orphan_admissions
             else 0
         )
-        startup_running_job_ids = self._startup_running_job_ids if recover_running else frozenset()
-        if recover_running:
+        retry_at = self._startup_running_retry_at
+        if recover_running or (retry_at is not None and self._loop.time() >= retry_at):
             # After a failed scan, a job may already run again in this process.
-            startup_running_job_ids -= {
+            startup_running_job_ids = self._startup_running_job_ids.difference(
                 self._job_ids_by_transcript.get(transcript_id, "")
                 for transcript_id, task in self._running_tasks.items()
                 if not task.done()
-            }
-            provider_outcome_count = await self._reconcile_running_provider_outcomes(
-                limit=max(25, int(limit)),
-                eligible_job_ids=startup_running_job_ids,
             )
-            reset_count = await asyncio.to_thread(
-                self._job_store.reset_running_to_queued,
-                eligible_job_ids=startup_running_job_ids,
-            )
-            # Clear only after both startup mutations succeeded. A failed scan
-            # can then be retried without ever widening the allowlist.
-            self._startup_running_job_ids = frozenset()
+            deferred: dict[str, _DeferredProviderCheck] = {}
+            try:
+                provider_outcome_count = await self._reconcile_running_provider_outcomes(
+                    limit=max(25, int(limit)),
+                    eligible_job_ids=startup_running_job_ids,
+                    deferred_attempts=deferred,
+                )
+                reset_count = 0
+                if self._startup_provider_checks is None:
+                    reset_count = await asyncio.to_thread(
+                        self._job_store.reset_running_to_queued,
+                        eligible_job_ids=self._startup_running_snapshot.restrict(startup_running_job_ids),
+                    )
+                # Shrink only after both mutations succeeded. Never discover
+                # additional RUNNING jobs on a normal retry.
+                self._startup_running_job_ids = frozenset(deferred)
+                self._startup_running_snapshot = self._startup_running_snapshot.restrict(deferred)
+                self._startup_provider_checks = deferred or None
+            finally:
+                if self._startup_running_job_ids:
+                    self._startup_running_retry_attempt = min(10, self._startup_running_retry_attempt + 1)
+                    self._startup_running_retry_at = self._loop.time() + self._retry_delay_seconds(
+                        self._startup_running_retry_attempt
+                    )
+                else:
+                    self._startup_running_retry_attempt = 0
+                    self._startup_running_retry_at = None
         else:
             provider_outcome_count = 0
             reset_count = 0
@@ -1343,9 +1750,19 @@ class _WebApiJobsRecoveryMixin:
                 self._job_concurrency_limit,
             ),
         )
+        # A registered task can still have a queued row while its claim waits
+        # for a writer. Snapshot owners before LIMIT, then recheck after the await.
         pending_jobs = await asyncio.to_thread(
             self._job_store.list_pending,
             limit=query_limit,
+            excluded_transcript_ids=(
+                *self._running_tasks,
+                *self._uncertain_job_commits,
+                *reconciled_uncertain_ids,
+                *self._pending_retry_cancels,
+                *self._background_job_cancel_requests,
+                *self._blocked_job_recovery,
+            ),
         )
         resumed_count = 0
 
@@ -1357,48 +1774,49 @@ class _WebApiJobsRecoveryMixin:
             ):
                 continue
 
-            durable_local_recovery = bool(
-                job.provider_request_state == PROVIDER_REQUEST_RESULT_DURABLE
-                and job.provider_request_attempt == job.attempts
-                and job.provider_result_attempt_id
-            )
-            checkpoint_resume = job.payload.get("checkpointResumeRequested") is True
-            explicit_or_local_recovery = durable_local_recovery or checkpoint_resume
-
+            durable_local_recovery = job.has_durable_result
             rec = self._get_history_record(job.transcript_id)
-            if rec is None:
-                persisted = await asyncio.to_thread(_wa().db.get_transcript, job.transcript_id)
-                persisted_status = (
-                    str(persisted.get("status") or "").strip().lower() if isinstance(persisted, dict) else ""
-                )
+            if job.payload.get("checkpointResumeRequested") is True:
+                rec = await self._recover_checkpoint_parent(job)
+                if rec is None:
+                    continue
+            elif rec is None:
+                try:
+                    persisted = await asyncio.to_thread(_wa().db.get_transcript, job.transcript_id)
+                    if persisted is None and await asyncio.to_thread(
+                        _wa().db.transcript_exists_or_raise, job.transcript_id
+                    ):
+                        raise TranscriptPersistenceError("Unverified transcript history")
+                    if persisted and (
+                        persisted.get("type") != job.job_type.value or persisted.get("step") == "Deleting"
+                    ):
+                        raise TranscriptPersistenceError("Invalid pending transcript identity")
+                except Exception as exc:
+                    _wa().logger.warning("Waiting for pending transcript history (error_type={})", type(exc).__name__)
+                    await self._defer_history_read(job)
+                    continue
                 if persisted and (
-                    persisted_status == "completed"
-                    or (persisted_status == "stopped" and not explicit_or_local_recovery)
-                    or (persisted_status == "failed" and not explicit_or_local_recovery)
+                    durable_local_recovery or persisted.get("status") in {"completed", "failed", "stopped"}
                 ):
                     rec = self._record_from_persisted_data(persisted)
-                    self._remember_job_id(rec.id, job.id)
-                    await self._reconcile_terminal_background_job(rec)
-                    continue
-                if persisted and explicit_or_local_recovery:
-                    rec = self._record_from_persisted_data(persisted)
-                    rec.status = "processing"
-                    rec.step = "Queued (provider result recovery)"
-                    rec.updated_at = _wa().datetime.now().isoformat()
-                    self._add_to_history(rec)
-            if rec and (
-                rec.status == "completed" or (rec.status in ("failed", "stopped") and not explicit_or_local_recovery)
+            if (
+                job.transcript_id in self._background_job_cancel_requests
+                or job.transcript_id in self._pending_retry_cancels
             ):
-                self._remember_job_id(rec.id, job.id)
-                await self._reconcile_terminal_background_job(rec)
                 continue
             if rec is None:
                 rec = self._build_processing_record_from_job(job)
+            elif rec.status in {"completed", "failed", "stopped"}:
+                if rec.status == "failed" and rec.step != "Deleting" and durable_local_recovery:
+                    rec.status = "processing"
+                    rec.step = "Queued (provider result recovery)"
+                    rec.updated_at = _wa().datetime.now().isoformat()
+                else:
+                    self._remember_job_id(rec.id, job.id)
+                    await self._reconcile_terminal_background_job(rec)
+                    continue
+            if self._get_history_record(rec.id) is not rec:
                 self._add_to_history(rec)
-            elif explicit_or_local_recovery and rec.status in ("failed", "stopped"):
-                rec.status = "processing"
-                rec.step = "Queued (provider result recovery)"
-                rec.updated_at = _wa().datetime.now().isoformat()
 
             self._remember_job_id(rec.id, job.id)
             # A resumed attempt starts now. Do not make the UI count time while

@@ -2,8 +2,7 @@ import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } fr
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
-import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
-import { publishMicrophoneState } from "@/lib/microphone-state";
+import { loadSettingsBootstrapResources, publishRefreshedMicrophones } from "@/lib/settings-bootstrap";
 import { settingsWriterFor, useCleanupState, useSpeechState } from "@/lib/settings-writer";
 import { useTextDraftStore } from "@/lib/text-draft-store";
 import { fetchJsonWithTimeout, fetchWithTimeout } from "@/lib/fetch-with-timeout";
@@ -170,7 +169,6 @@ export function useSettingsState() {
   const deviceRefresh = useRef<AbortController | null>(null);
   const micUserEditedRef = useRef(false);
   const favoriteUserEditedRef = useRef(false);
-  const resolvedMicrophonesRef = useRef<{ resolvedMicDevice?: string; resolvedFavoriteMic?: string } | null>(null);
   const [selectedDeviceId, setSelectedDeviceIdRaw] = useState("default");
   const setSelectedDeviceId = useCallback((value: string) => {
     micUserEditedRef.current = true;
@@ -522,65 +520,44 @@ export function useSettingsState() {
 
   useLayoutEffect(() => {
     let cancelled = false;
+    const active = () => !cancelled && writer.isCurrent();
 
     const cleanupAtStart = writer.snapshot();
     const speechAtStart = writer.speechSnapshot();
-    const resources = loadSettingsBootstrapResources();
-    void resources.autostart.then((autostart) => {
-      if (cancelled) return;
-      setAutostartEnabled(autostart.enabled || false);
-      setAutostartAvailable(autostart.available || false);
-    });
-    void resources.microphones
-      .then(async (microphones) => {
-        if (cancelled || currentDevices.current) return;
-        let microphonePayload = microphones;
+    const loadMicrophones = async (batch: ReturnType<typeof loadSettingsBootstrapResources>) => {
+      try {
+        let microphonePayload = await batch.microphones;
+        if (!active() || currentDevices.current) return;
         if (!Array.isArray(microphonePayload.devices)) {
           const response = await fetchWithTimeout(apiUrl("/api/microphones"), { credentials: "include" }, 10_000);
           if (response.ok) microphonePayload = (await response.json()) as MicrophonesResponse;
+          if (!active() || currentDevices.current) return;
+          // The bootstrap publishes valid device lists itself. Only publish
+          // the fallback here, while it still belongs to the current batch.
+          if (batch.isCurrent() && Array.isArray(microphonePayload.devices))
+            publishRefreshedMicrophones(microphonePayload);
         }
-        if (!cancelled && !currentDevices.current) {
-          const devices = microphonePayload.devices || [];
-          currentDevices.current = devices;
-          resolvedMicrophonesRef.current = {
-            resolvedMicDevice: microphonePayload.resolvedMicDevice,
-            resolvedFavoriteMic: microphonePayload.resolvedFavoriteMic,
-          };
-          publishMicrophoneState({
-            devices,
-            resolvedMicDevice: microphonePayload.resolvedMicDevice,
-            resolvedFavoriteMic: microphonePayload.resolvedFavoriteMic,
-            favoriteMicAvailable: microphonePayload.favoriteMicAvailable,
-          });
-          setInputDevices(devices);
-          if (!micUserEditedRef.current) {
-            if (typeof microphonePayload.resolvedMicDevice === "string" && microphonePayload.resolvedMicDevice) {
-              setSelectedDeviceIdRaw(availableMicrophone(devices, microphonePayload.resolvedMicDevice));
-            } else {
-              setSelectedDeviceIdRaw((current) => availableMicrophone(devices, current));
-            }
-          }
-          if (
-            !favoriteUserEditedRef.current &&
-            typeof microphonePayload.resolvedFavoriteMic === "string" &&
-            microphonePayload.resolvedFavoriteMic
-          ) {
-            setFavoriteMicRaw(microphonePayload.resolvedFavoriteMic);
-          }
+        const { resolvedMicDevice, resolvedFavoriteMic } = microphonePayload;
+        const devices = Array.isArray(microphonePayload.devices) ? microphonePayload.devices : [];
+        currentDevices.current = devices;
+        setInputDevices(devices);
+        if (!micUserEditedRef.current) {
+          const resolved = typeof resolvedMicDevice === "string" ? resolvedMicDevice : "";
+          setSelectedDeviceIdRaw((current) => availableMicrophone(devices, resolved || current));
         }
-      })
-      .catch(async (error: unknown) => {
-        // A primary settings failure already has its own error presentation.
-        // Device discovery must not add a duplicate or misleading settings toast.
-        const settings = await resources.settings.catch(() => null);
-        if (cancelled || !settings || currentDevices.current) return;
+        if (!favoriteUserEditedRef.current && typeof resolvedFavoriteMic === "string" && resolvedFavoriteMic) {
+          setFavoriteMicRaw(resolvedFavoriteMic);
+        }
+      } catch (error) {
+        if (!active() || currentDevices.current) return;
         setInputDevices([]);
         toast({
           title: translateNow("Failed to load microphones"),
           description: localizedSettingsErrorNow(error, "The requested settings action failed."),
           duration: 4000,
         });
-      });
+      }
+    };
 
     const load = async () => {
       try {
@@ -588,13 +565,28 @@ export function useSettingsState() {
         // A warm visit initializes every field before paint, using exactly the
         // same mapping as a cold load. Never seed editable drafts from the
         // recorder query, which can outlive an invalidated settings snapshot.
-        let batch = resources;
-        let settings = batch.snapshot ?? (await batch.settings);
-        while (!cancelled && !batch.isCurrent()) {
+        let batch = loadSettingsBootstrapResources();
+        let settings: SettingsResponse;
+        for (;;) {
+          try {
+            settings = batch.snapshot ?? (await batch.settings);
+            if (batch.isCurrent()) break;
+          } catch (error) {
+            if (batch.isCurrent()) throw error;
+          }
+          if (!active()) return;
           batch = loadSettingsBootstrapResources();
-          settings = batch.snapshot ?? (await batch.settings);
         }
-        if (cancelled) return;
+        if (!active()) return;
+
+        // All three requests start together. Only observe peripherals from
+        // the batch whose settings will initialize this page.
+        void loadMicrophones(batch);
+        void batch.autostart.then((autostart) => {
+          if (!active()) return;
+          setAutostartEnabled(autostart.enabled || false);
+          setAutostartAvailable(autostart.available || false);
+        });
 
         writer.bootstrap(cleanupAtStart, settings, speechAtStart);
         const keys = settings.apiKeys || {};
@@ -620,16 +612,11 @@ export function useSettingsState() {
         setSpeakerDiarizationFallbackEnabled(settings.speakerDiarizationFallbackEnabled !== false);
         setRecordingMode(settings.mode === "push_to_talk" ? "press_hold" : "start_stop");
         if (!micUserEditedRef.current) {
-          const resolvedMic = resolvedMicrophonesRef.current?.resolvedMicDevice;
-          if (resolvedMic) {
-            setSelectedDeviceIdRaw(availableMicrophone(currentDevices.current, resolvedMic));
-          } else {
-            setSelectedDeviceIdRaw((current) =>
-              current === "default"
-                ? availableMicrophone(currentDevices.current, settings.micDevice || "default")
-                : current,
-            );
-          }
+          setSelectedDeviceIdRaw((current) =>
+            current === "default"
+              ? availableMicrophone(currentDevices.current, settings.micDevice || "default")
+              : current,
+          );
         }
         setLanguage(settings.language || "auto");
         savedCustomVocabularyRef.current = settings.customVocab || "";
@@ -663,8 +650,7 @@ export function useSettingsState() {
         setMicAutoStopSilenceSeconds(settings.micAutoStopSilenceSeconds ?? 5);
         setSegmentSpeechWithVad(settings.segmentSpeechWithVad === true);
         if (!favoriteUserEditedRef.current) {
-          const resolvedFavorite = resolvedMicrophonesRef.current?.resolvedFavoriteMic;
-          setFavoriteMicRaw((current) => resolvedFavorite || current || settings.favoriteMic || "");
+          setFavoriteMicRaw((current) => current || settings.favoriteMic || "");
         }
 
         const loadedApiKeys: Record<string, string> = {};
@@ -683,7 +669,7 @@ export function useSettingsState() {
         // Device discovery and native autostart must not delay usable settings.
         setSettingsLoaded(true);
       } catch (e: any) {
-        if (cancelled) return;
+        if (!active()) return;
         setSettingsLoaded(true); // Still mark as loaded even on error
         setSettingsError(localizedSettingsErrorNow(e, "The requested settings action failed."));
         toast({
@@ -835,12 +821,7 @@ export function useSettingsState() {
         const data = (await res.json()) as MicrophonesResponse;
         if (request.signal.aborted || !Array.isArray(data.devices)) return;
         currentDevices.current = data.devices;
-        publishMicrophoneState({
-          devices: data.devices,
-          resolvedMicDevice: data.resolvedMicDevice,
-          resolvedFavoriteMic: data.resolvedFavoriteMic,
-          favoriteMicAvailable: data.favoriteMicAvailable,
-        });
+        publishRefreshedMicrophones(data);
         setInputDevices(data.devices);
         setSelectedDeviceIdRaw((previous) => availableMicrophone(data.devices, previous));
       } catch {

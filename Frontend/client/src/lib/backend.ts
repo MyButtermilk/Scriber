@@ -7,6 +7,7 @@ import {
 import { responseDetailMessage } from "@/lib/request-errors";
 import { fetchWithTimeout, withPromiseTimeout } from "@/lib/fetch-with-timeout";
 import { translateNow } from "@/i18n";
+import { advanceBackendSession } from "./backend-session";
 
 declare global {
   interface Window {
@@ -24,7 +25,7 @@ export let backendBaseUrl = (runtimeBase || configuredBase || defaultBase).repla
 export let backendSessionToken = (typeof window !== "undefined" ? window.__SCRIBER_SESSION_TOKEN__?.trim() : "") || "";
 let backendSessionTokenRequired =
   typeof window !== "undefined" ? window.__SCRIBER_BACKEND_SESSION_TOKEN_REQUIRED__ === true : false;
-let frontendReadyReportKey = "";
+let frontendReadyReport: Promise<boolean> | null = null;
 let backendAccessLoadInFlight: Promise<string> | null = null;
 let backendAccessRetryAfterMs = 0;
 let benchmarkActivationEnabled = false;
@@ -77,6 +78,7 @@ function setBackendAccess(baseUrl: string, sessionToken: string): void {
   if (url === backendBaseUrl && token === backendSessionToken) return;
   backendBaseUrl = url;
   backendSessionToken = token;
+  resetBackendSession();
   if (typeof window !== "undefined") {
     window.__SCRIBER_BACKEND_URL__ = url;
     window.__SCRIBER_SESSION_TOKEN__ = token;
@@ -95,12 +97,19 @@ export function setBackendSessionToken(sessionToken: string): void {
 export function setBackendSessionTokenRequired(required: boolean): void {
   const changed = backendSessionTokenRequired !== required;
   backendSessionTokenRequired = required;
+  if (changed) resetBackendSession();
   if (typeof window !== "undefined") {
     window.__SCRIBER_BACKEND_SESSION_TOKEN_REQUIRED__ = required;
     if (changed) {
       window.dispatchEvent(new CustomEvent(BACKEND_SESSION_TOKEN_REQUIRED_EVENT, { detail: { required } }));
     }
   }
+}
+
+function resetBackendSession() {
+  frontendReadyReport = null;
+  desktopAutostartLoadInFlight = null;
+  advanceBackendSession(backendSessionTokenRequired && !backendSessionToken);
 }
 
 export function isBackendSessionTokenRequired(): boolean {
@@ -117,7 +126,11 @@ function appendSessionToken(url: string): string {
     // URL.port is "" for default ports, so normalize before comparing
     // (e.g. "http://host" must match "http://host:80").
     const effectivePort = (u: URL) => u.port || (u.protocol === "https:" || u.protocol === "wss:" ? "443" : "80");
-    const targetsBackend = parsed.hostname === backend.hostname && effectivePort(parsed) === effectivePort(backend);
+    const protocol = parsed.protocol === "ws:" ? "http:" : parsed.protocol === "wss:" ? "https:" : parsed.protocol;
+    const targetsBackend =
+      protocol === backend.protocol &&
+      parsed.hostname === backend.hostname &&
+      effectivePort(parsed) === effectivePort(backend);
     if (targetsBackend && (parsed.pathname === "/ws" || parsed.pathname.startsWith("/api/"))) {
       parsed.searchParams.set("scriberToken", backendSessionToken);
       return parsed.toString();
@@ -185,16 +198,25 @@ export function apiUrl(pathOrUrl: string): string {
   return appendSessionToken(url);
 }
 
+export function invalidateFrontendReady() {
+  frontendReadyReport = null;
+}
+
 export async function reportFrontendReady(options: { force?: boolean } = {}): Promise<void> {
-  if (typeof window === "undefined") {
-    return;
+  if (typeof window === "undefined") return;
+  // The health check and first socket open can race. Share their request and
+  // its acknowledgement until access changes or a reconnect needs new proof.
+  const report = options.force || !frontendReadyReport ? sendFrontendReady() : frontendReadyReport;
+  frontendReadyReport = report;
+  let acknowledged = false;
+  try {
+    acknowledged = await report;
+  } finally {
+    if (!acknowledged && frontendReadyReport === report) frontendReadyReport = null;
   }
+}
 
-  const reportKey = `${backendBaseUrl}|${backendSessionToken ? "token" : "no-token"}|${isTauriRuntime() ? "tauri" : "browser"}`;
-  if (!options.force && frontendReadyReportKey === reportKey) {
-    return;
-  }
-
+async function sendFrontendReady(): Promise<boolean> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 1500);
   try {
@@ -212,9 +234,7 @@ export async function reportFrontendReady(options: { force?: boolean } = {}): Pr
       body: JSON.stringify(payload),
     });
     const response = res.ok ? ((await res.json()) as FrontendReadyResponse) : null;
-    if (response?.apiVersion === REST_API_VERSION && response.ready) {
-      frontendReadyReportKey = reportKey;
-    }
+    return response?.apiVersion === REST_API_VERSION && response.ready === true;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -223,9 +243,8 @@ export async function reportFrontendReady(options: { force?: boolean } = {}): Pr
 export async function getAutostartStatus(): Promise<AutostartStatus> {
   if (isTauriRuntime()) {
     if (!desktopAutostartLoadInFlight) {
-      const { invoke } = await import("@tauri-apps/api/core");
       const request = withPromiseTimeout(
-        invoke<AutostartStatus>("get_desktop_autostart"),
+        import("@tauri-apps/api/core").then(({ invoke }) => invoke<AutostartStatus>("get_desktop_autostart")),
         5_000,
         "Autostart status lookup",
       );
@@ -276,13 +295,28 @@ export async function refreshGlobalHotkey(): Promise<DesktopHotkeyStatus | null>
   return withPromiseTimeout(invoke<DesktopHotkeyStatus>("refresh_global_hotkey"), 10_000, "Global hotkey refresh");
 }
 
-export async function setGlobalHotkeyCaptureActive(active: boolean): Promise<void> {
+export interface HotkeyCaptureOwner {
+  renderer: number;
+  capture: number;
+}
+
+export async function getHotkeyCaptureRenderer(): Promise<number> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  const renderer = await withPromiseTimeout(invoke<number>("hotkey_capture_renderer"), 5_000, "Global hotkey capture");
+  if (!Number.isSafeInteger(renderer) || renderer < 0) throw new Error("Shortcut recorder unavailable");
+  return renderer;
+}
+
+export async function setGlobalHotkeyCaptureActive(
+  owner: HotkeyCaptureOwner,
+  active: boolean,
+): Promise<DesktopHotkeyStatus | null> {
   if (!isTauriRuntime()) {
-    return;
+    return null;
   }
   const { invoke } = await import("@tauri-apps/api/core");
-  await withPromiseTimeout(
-    invoke("set_global_hotkey_capture_active", { active }),
+  return withPromiseTimeout(
+    invoke<DesktopHotkeyStatus>("set_global_hotkey_capture_active", { owner, active }),
     5_000,
     "Global hotkey capture update",
   );

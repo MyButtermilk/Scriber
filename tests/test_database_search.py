@@ -189,6 +189,10 @@ def test_punctuation_search_reuses_indexed_visible_text_and_falls_back_for_missi
         conn.commit()
         assert database.search_transcript_metadata("%", transcript_type="file", limit=1) == result
         assert len(projections) == 1  # one pass for page and count, only for the missing row
+        projections.clear()
+        past_end = database.search_transcript_metadata("%", transcript_type="file", offset=2)
+        assert past_end["total"] == 1 and past_end["items"] == []
+        assert len(projections) == 1
     finally:
         database._close_all_connections()
 
@@ -627,7 +631,7 @@ def test_transcript_views_share_fields_without_loading_bodies_in_history(monkeyp
 
 
 @pytest.mark.parametrize("query", ["needle", "%"])
-def test_search_skips_second_pass_only_when_page_proves_total(monkeypatch, tmp_path, query):
+def test_search_uses_one_match_pass_even_for_empty_pages(monkeypatch, tmp_path, query):
     database._close_all_connections()
     monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
     try:
@@ -636,14 +640,16 @@ def test_search_skips_second_pass_only_when_page_proves_total(monkeypatch, tmp_p
             database.save_transcript(_summary_record(str(i), "needle 50%", "markdown"))
         statements = []
         database._get_connection().set_trace_callback(statements.append)
-        last = database.search_transcript_metadata(query, limit=2, offset=2)
-        assert last["total"] == 3 and not last["hasMore"] and len(last["items"]) == 1
-        assert not any("SELECT COUNT(*)" in sql.upper() for sql in statements)
-        assert database.search_transcript_metadata(query, limit=2, offset=0)["hasMore"]
-        for offset, limit in [(0, 0), (3, 5), (10, 5)]:
+        for offset, limit, ids in [(0, 2, ["2", "1"]), (2, 2, ["0"]), (3, 5, []), (10, 5, []), (0, 0, [])]:
+            statements.clear()
             page = database.search_transcript_metadata(query, offset=offset, limit=limit)
-            assert page["total"] == 3 and page["items"] == []
-            assert page["hasMore"] == (offset < 3)
+            assert page["total"] == 3 and [item["id"] for item in page["items"]] == ids
+            assert page["hasMore"] == (offset + len(ids) < 3)
+            # FTS5's own internal SQL is prefixed with "--" in SQLite's trace.
+            reads = [sql for sql in statements if not sql.startswith("--")]
+            assert len(reads) == 1
+            if limit == 0:
+                assert "bm25(" not in reads[0].lower()
     finally:
         database._close_all_connections()
 
@@ -832,6 +838,72 @@ def startup_db(monkeypatch, tmp_path):
 def _save(record_id: str, **fields) -> None:
     record = {"id": record_id, "title": record_id, "status": "completed", "type": "file", "content": record_id}
     database.save_transcript({**record, **fields})
+
+
+def test_underscore_is_literal_in_punctuation_only_search(startup_db):
+    _save("pair", content="Rabatt 20_%")
+    _save("percent", content="Rabatt 20%")
+    _save("word", content="München_Süd")
+    _save("hidden", summary='<p title="_%">Text</p><script>_%</script>', summaryFormat="html")
+
+    assert {row["id"] for row in database.search_transcript_metadata("_")["items"]} == {"pair", "word"}
+    assert [row["id"] for row in database.search_transcript_metadata("_%")["items"]] == ["pair"]
+    assert _build_fts_query("München_Sü") == '"münchen_sü"*'
+    assert [row["id"] for row in database.search_transcript_metadata("München_Sü")["items"]] == ["word"]
+
+
+@pytest.mark.parametrize(("encoding", "text"), [("UTF-16le", "\u2501\u0100"), ("UTF-16be", "\u0100\u2501")])
+def test_literal_search_respects_utf16_character_boundaries(monkeypatch, tmp_path, encoding, text):
+    database._close_all_connections()
+    monkeypatch.setattr(database, "_DB_PATH", tmp_path / "transcripts.db")
+    try:
+        conn = database._get_connection()
+        conn.execute(f"PRAGMA encoding = '{encoding}'")
+        database.init_database()
+        assert conn.execute("PRAGMA encoding").fetchone()[0] == encoding
+        # The bytes of "%" straddle two unrelated UTF-16 code units.
+        assert "%".encode(encoding) in text.encode(encoding)
+        _save("other", content=text)
+        _save("match", content="10%")
+        assert [row["id"] for row in database.search_transcript_metadata("%")["items"]] == ["match"]
+    finally:
+        database._close_all_connections()
+
+
+def test_literal_search_reads_visible_fields_without_one_sql_statement_per_entry(startup_db):
+    for field in ("title", "content", "summary", "channel"):
+        _save(field, createdAt="2026-12-01", **{field: "Text ★!"})
+    _save("hidden", summary='<p title="★!">Text</p><script>★!</script>', summaryFormat="html")
+    _save("other", type="mic", content="★!")
+    conn = database._get_connection()
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        page = database.search_transcript_metadata("★!", transcript_type="file", limit=2, offset=1)
+    finally:
+        conn.set_trace_callback(None)
+
+    assert [row["id"] for row in page["items"]] == ["summary", "content"]
+    assert page["total"] == 4 and page["hasMore"]
+    # A virtual-table rowid lookup issues an extra SELECT for each document.
+    assert len(statements) == 1
+
+    with conn:
+        conn.execute("UPDATE transcripts_fts SET id = 'foreign', summary = '' WHERE id = 'summary'")
+        conn.execute("UPDATE transcripts_fts SET id = 'stale', content = '★!' WHERE id = 'hidden'")
+    assert database.search_transcript_metadata("★!", transcript_type="file", limit=2, offset=1) == page
+
+
+def test_missing_metadata_key_does_not_hide_the_rest_of_a_search_page(startup_db):
+    for index in range(3):
+        _save(str(index), content="50%", createdAt=f"2026-12-0{index + 1}")
+    # SQLite accepts NULL in a legacy TEXT PRIMARY KEY. It cannot join back
+    # to the metadata, but the next valid hit must still be returned.
+    with database._get_connection() as conn:
+        conn.execute("UPDATE transcripts SET id = NULL WHERE id = '1'")
+
+    page = database.search_transcript_metadata("%", offset=1)
+    assert [row["id"] for row in page["items"]] == ["0"]
 
 
 def test_startup_does_not_scan_the_transcript_table(startup_db):

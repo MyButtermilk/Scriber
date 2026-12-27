@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import sys
 from collections.abc import Callable
+from contextlib import suppress
+from copy import copy
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from src import cohere_model as cohere
@@ -15,11 +19,17 @@ from src.core.media_progress import MediaProgressSample
 from src.core.provider_capabilities import get_capabilities
 from src.core.provider_errors import provider_user_error
 from src.core.ws_contracts import local_polishing_model_progress_event, summary_preview_event
+from src.data.job_store import JobRecord, JobStatus
 from src.device_monitor import get_device_guard_lock
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.summary_html import preview_summary_html
 from src.web_api_helpers import release_idle_cohere
-from src.web_api_models import TranscriptRecord, _BackgroundCleanupOutcome
+from src.web_api_models import (
+    TranscriptPersistenceError,
+    TranscriptProjectionConflict,
+    TranscriptRecord,
+    _BackgroundCleanupOutcome,
+)
 
 if TYPE_CHECKING:
     from src.web_api import TranscriptDeleteStatus
@@ -140,6 +150,12 @@ class _WebApiSettingsTranscriptsMixin:
         old_favorite_mic = str(getattr(_wa().Config, "FAVORITE_MIC", "") or "")
         if "remoteDesktopHotkeys" in payload and not isinstance(payload["remoteDesktopHotkeys"], bool):
             raise ValueError("Remote desktop hotkeys must be a boolean.")
+        # Validate a multi-field request in full before changing any binding.
+        shortcuts = {
+            field: _wa()._normalize_hotkey_for_backend(value)
+            for field in ("hotkey", "postProcessingHotkey", "meetingHotkey")
+            if isinstance(value := payload.get(field), str)
+        }
         validated_mode: str | None = None
         validated_service: str | None = None
         validated_soniox_mode: str | None = None
@@ -269,20 +285,12 @@ class _WebApiSettingsTranscriptsMixin:
             await self._cancel_local_polishing_prewarms()
             await self._local_polisher.unload()
 
-        if "hotkey" in payload and isinstance(payload["hotkey"], str):
-            normalized = _wa()._normalize_hotkey_for_backend(payload["hotkey"])
-            if normalized:
-                _wa().Config.set_hotkey(normalized)
-
-        if "postProcessingHotkey" in payload and isinstance(payload["postProcessingHotkey"], str):
-            normalized = _wa()._normalize_hotkey_for_backend(payload["postProcessingHotkey"])
-            if normalized:
-                _wa().Config.set_post_processing_hotkey(normalized)
-
-        if "meetingHotkey" in payload and isinstance(payload["meetingHotkey"], str):
-            normalized = _wa()._normalize_hotkey_for_backend(payload["meetingHotkey"])
-            if normalized:
-                _wa().Config.set_meeting_hotkey(normalized)
+        if shortcuts.get("hotkey"):
+            _wa().Config.set_hotkey(shortcuts["hotkey"])
+        if shortcuts.get("postProcessingHotkey"):
+            _wa().Config.set_post_processing_hotkey(shortcuts["postProcessingHotkey"])
+        if shortcuts.get("meetingHotkey"):
+            _wa().Config.set_meeting_hotkey(shortcuts["meetingHotkey"])
 
         if validated_mode is not None:
             _wa().Config.set_mode(validated_mode)
@@ -583,130 +591,298 @@ class _WebApiSettingsTranscriptsMixin:
 
         return publish
 
-    async def _begin_record_summary(self, record: TranscriptRecord) -> None:
-        record.mark_summary_pending()
-        await self._save_transcript_summary_state_async(record, require_success=True)
-        await self._broadcast_history_updated(record=record, reason="summary_pending")
+    async def _persist_auto_summary(
+        self,
+        record: TranscriptRecord,
+        *,
+        summary: str | None = None,
+        error: Exception | str | None = None,
+        canceled: bool = False,
+    ) -> bool:
+        """Publish only a confirmed transition, holding ownership until SQLite settles."""
+        expected = (record.summary_status, record.summary_updated_at)
+        staged = copy(record)
+        if error is not None:
+            staged.mark_summary_failed(error)
+        elif summary is not None:
+            staged.mark_summary_completed(summary)
+        else:
+            staged.mark_summary_pending()
 
-    async def _complete_record_summary(self, record: TranscriptRecord, summary: str) -> None:
-        record.mark_summary_completed(summary)
-        await self._save_transcript_summary_state_async(record, include_summary=True, require_success=True)
-        await self._broadcast_history_updated(record=record, reason="summary_completed")
-
-    async def _fail_record_summary(
-        self, record: TranscriptRecord, error: Exception | str, *, canceled: bool = False
-    ) -> None:
-        record.mark_summary_failed(error)
-        await self._save_transcript_summary_state_async(record)
-        await self._broadcast_history_updated(
-            record=record, reason="summary_canceled" if canceled else "summary_failed"
+        updated, cancellation = await await_with_delayed_cancellation(
+            self._save_transcript_summary_state_async(
+                staged,
+                include_summary=summary is not None,
+                require_success=error is None,
+                expected_summary=expected,
+            )
         )
+        if (
+            self.transcript_was_deleted(record.id)
+            or record.step == "Deleting"
+            or (record.summary_status, record.summary_updated_at) != expected
+        ):
+            return False
+        deleting = self.transcript_was_deleted(record.id, include_pending=True)
+        if not updated:
+            # A different owner may have won, or the result is unreadable.
+            # Let the next reader consult SQLite, preserving any newer cache entry.
+            if deleting:
+                # The cancellation handshake still needs the live record.
+                record._summary_loaded = False
+            elif self._get_history_record(record.id) is record:
+                self._remove_from_history(record.id)
+            return False
 
-    async def summarize_transcript(self, transcript_id: str) -> SummaryOutcome:
-        """Run one summary for a transcript and persist every state it passes.
+        # A delete request can still fail before it saves its intent. Retain
+        # the committed result in that case, without notifying or starting work.
+        record.summary = staged.summary
+        record.summary_format = staged.summary_format
+        record.summary_status = staged.summary_status
+        record.summary_error = staged.summary_error
+        record.summary_updated_at = record.updated_at = staged.summary_updated_at
+        record.step = staged.step
+        if deleting:
+            return False
+        reason = "summary_canceled" if canceled else f"summary_{record.summary_status}"
+        try:
+            await self._broadcast_history_updated(record=record, reason=reason)
+        except Exception as exc:
+            _wa().logger.warning("Summary notification failed (error_type={})", type(exc).__name__)
+        if cancellation is not None and staged.summary_status == "pending":
+            raise cancellation
+        return (record.summary_status, record.summary_updated_at) == (staged.summary_status, staged.summary_updated_at)
 
-        The whole lifecycle lives here rather than in the route module because
-        it owns transcript state: the single-flight registration, the pending /
-        completed / failed transitions, their durable writes, and the history
-        broadcast that follows each one. A route only maps the outcome onto a
-        response.
+    async def summarize_transcript(
+        self, transcript_id: str, *, expected_summary: tuple[str, str] | None = None
+    ) -> SummaryOutcome:
+        """Own one summary through its last write. Only manual calls may replace a saved result.
 
-        Both storage paths are covered: a live history record, and a durable
-        row whose in-memory record has already been evicted.
+        A podcast supplies the status and revision it was authorized to summarize.
+        Check that snapshot again after reserving the read and in the pending update.
         """
 
         from src.summarization import summarize_text, summary_preview
 
+        def deleting() -> bool:
+            return self.transcript_was_deleted(transcript_id, include_pending=True)
+
         # A concurrent request can finish a paid generation while this one
         # is still loading an evicted transcript. Reserve the read first.
         # Auto-summary retains priority while File/YouTube are completing.
+        if deleting():
+            return SummaryOutcome(kind="not_found")
         if self._summary_running(transcript_id):
             return SummaryOutcome(kind="already_running")
+        self._discard_summary_preview(transcript_id)
         self._summary_reads.add(transcript_id)
         try:
-            view = await self.transcript_view(transcript_id)
+            if expected_summary is None:
+                view = await self.transcript_view(transcript_id)
+            else:
+                view = await self.transcript_view(transcript_id, durable=True)
+        except TranscriptPersistenceError:
+            return SummaryOutcome(kind="not_found")
         finally:
             self._summary_reads.discard(transcript_id)
         record = self._get_history_record(transcript_id)
-        if view is None or self.transcript_was_deleted(transcript_id):
+        if view is None or deleting() or (record is not None and record.step == "Deleting"):
             return SummaryOutcome(kind="not_found")
 
         if not view.content.strip():
             return SummaryOutcome(kind="empty_content")
         if view.status != "completed":
             return SummaryOutcome(kind="not_completed")
+        if expected_summary is not None:
+            if view.summary.strip() and view.summary_status == "completed":
+                return SummaryOutcome(kind="completed", summary=view.summary)
+            if (view.summary_status, view.summary_updated_at) != expected_summary:
+                return SummaryOutcome(kind="already_running")
 
         summary_task = asyncio.current_task()
-        # The finally below releases this call. A persistent podcast worker
-        # must not accumulate one done callback for every processed episode.
+        # The finally below releases this call, even for long-lived callers.
         if summary_task is None or not self._register_summary_task(
             transcript_id, summary_task, unregister_on_done=False
         ):
             return SummaryOutcome(kind="already_running")
+        initial_cancellations = summary_task.cancelling()
+        pending: tuple[str, str] | None = None
 
-        async def persist_detached_failure(error: str, *, reason: str = "summary_failed") -> None:
+        async def persist(
+            status: str, *, summary: str | None = None, error: str = "", canceled: bool = False
+        ) -> SummaryOutcome | None:
+            """Return a rejection, or None once the transition is confirmed."""
+            nonlocal pending
+            async with self._transcript_persistence_lock(transcript_id):
+                revision = datetime.now().isoformat()
+                previous = pending or expected_summary or (view.summary_status, view.summary_updated_at)
+                step = "Summarizing..." if status == "pending" else "Completed"
+                if record is None and summary is not None:
+                    write = partial(
+                        _wa().db.update_transcript_summary,
+                        transcript_id,
+                        summary,
+                        expected_summary=pending,
+                        revision=revision,
+                    )
+                else:
+                    write = partial(
+                        _wa().db.update_transcript_summary_state,
+                        transcript_id,
+                        status=status,
+                        error=error,
+                        summary=summary,
+                        summary_format="html" if summary is not None else None,
+                        step=step,
+                        require_completed=True,
+                        expected_summary=expected_summary if status == "pending" else pending,
+                        revision=revision,
+                    )
+
+                def write_and_confirm() -> SummaryOutcome | None:
+                    # Check even the first exception before retrying an explicit
+                    # manual claim: it can replace an existing saved summary.
+                    failure: Exception | None = None
+                    try:
+                        if write():
+                            return None
+                        if status == "pending":
+                            # A refused claim can never start a provider.
+                            return SummaryOutcome(
+                                kind="already_running" if expected_summary is not None else "not_found"
+                            )
+                    except Exception as exc:
+                        failure = exc
+                    result = self._reconcile_summary_write(
+                        transcript_id,
+                        previous=previous,
+                        status=status,
+                        revision=revision,
+                        summary=summary if summary is not None else view.summary,
+                        summary_format="html" if summary is not None else view.summary_format,
+                        error=error,
+                        step=step,
+                    )
+                    if result == "confirmed":
+                        return None
+                    if result == "missing":
+                        return SummaryOutcome(kind="not_found")
+                    if result == "conflict":
+                        return SummaryOutcome(kind="already_running")
+                    if result == "unknown":
+                        return SummaryOutcome(kind="failed")
+                    if isinstance(failure, sqlite3.OperationalError):
+                        raise failure
+                    raise TranscriptPersistenceError("The summary could not be saved") from failure
+
+                # Retry only storage. Keep both the lock and registration
+                # until the executor thread has finished its transaction.
+                delays = _wa()._TRANSCRIPT_PERSIST_RETRY_DELAYS
+                for attempt, delay in enumerate(delays, start=1):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    if deleting():
+                        return SummaryOutcome(kind="not_found")
+                    try:
+                        rejection, cancellation = await await_with_delayed_cancellation(
+                            asyncio.to_thread(write_and_confirm)
+                        )
+                        break
+                    except sqlite3.OperationalError:
+                        if attempt == len(delays):
+                            raise
+                if rejection is None:
+                    pending = (status, revision) if status == "pending" else None
+                    # Delete waits for this owner and may still fail before it
+                    # records intent. Preserve an acknowledged commit locally.
+                    if (
+                        record is not None
+                        and record.step != "Deleting"
+                        and not self.transcript_was_deleted(transcript_id)
+                    ):
+                        if summary is not None:
+                            record.mark_summary_completed(summary)
+                        elif pending:
+                            record.mark_summary_pending()
+                        else:
+                            record.mark_summary_failed(error)
+                        record.summary_updated_at = record.updated_at = revision
+                else:
+                    # A peer may have changed the row, or its state is unknown.
+                    # Drop only our stale cache entry so the next reader reloads it.
+                    pending = None
+                    if (
+                        record is not None
+                        and record.status == "completed"
+                        and not record._persistence_failed
+                        and self._get_history_record(transcript_id) is record
+                    ):
+                        if deleting():
+                            record._summary_loaded = False
+                        else:
+                            self._remove_from_history(transcript_id)
+                if cancellation is not None:
+                    raise cancellation
+            if deleting():
+                return SummaryOutcome(kind="not_found")
+            if rejection is not None:
+                return rejection
+            reason = "summary_canceled" if canceled else f"summary_{status}"
             try:
-                updated = await asyncio.to_thread(
-                    _wa().db.update_transcript_summary_state,
-                    transcript_id,
-                    status="failed",
-                    error=error,
-                )
-                if updated:
-                    await self._broadcast_history_updated(reason=reason)
-            except Exception as persist_error:
-                _wa().logger.error(
-                    "Failed to persist summary failure state for {}: {}",
-                    transcript_id,
-                    persist_error,
-                )
+                await self._broadcast_history_updated(record=record, reason=reason)
+            except Exception as exc:
+                _wa().logger.warning("Summary notification failed (error_type={})", type(exc).__name__)
+            return SummaryOutcome(kind="not_found") if deleting() else None
 
-        async def mark_failed(public_message: str | ValueError) -> None:
-            if record is not None:
-                await self._fail_record_summary(record, public_message)
-            else:
-                await persist_detached_failure(str(public_message))
+        async def fail(error: str, *, canceled: bool = False) -> None:
+            if pending:
+                try:
+                    await persist("failed", error=error, canceled=canceled)
+                except Exception as exc:
+                    # Preserve the original cancellation or provider outcome.
+                    _wa().logger.error("Summary failure state unavailable (error_type={})", type(exc).__name__)
 
         try:
-            if record is not None:
-                await self._begin_record_summary(record)
-            else:
-                updated = await asyncio.to_thread(
-                    _wa().db.update_transcript_summary_state,
-                    transcript_id,
-                    status="pending",
-                )
-                if not updated:
-                    return SummaryOutcome(kind="not_found")
-                await self._broadcast_history_updated(reason="summary_pending")
+            rejection = await persist("pending")
+            if rejection is not None:
+                return rejection
+            if deleting() or summary_task.cancelling() > initial_cancellations:
+                raise asyncio.CancelledError
 
             model = getattr(_wa().Config, "SUMMARIZATION_MODEL", "") or _wa().Config.DEFAULT_SUMMARIZATION_MODEL
-            with summary_preview(self._summary_preview_publisher(transcript_id)):
-                summary = await summarize_text(view.content, model, duration=view.duration)
-            if self.transcript_was_deleted(transcript_id):
+            publish: Callable[[str], None] | None = self._summary_preview_publisher(transcript_id)
+
+            def preview(text: str) -> None:
+                if publish is not None and not deleting() and summary_task.cancelling() <= initial_cancellations:
+                    publish(text)
+
+            try:
+                with summary_preview(preview):
+                    summary = await summarize_text(view.content, model, duration=view.duration)
+            finally:
+                # Provider tasks can retain a copy of the preview context.
+                publish = None
+            if deleting():
                 return SummaryOutcome(
                     kind="not_found",
                     message="Transcript was deleted while summarization was running",
                 )
+            # Deletion first cancels this owner and waits for it to finish.
+            # A provider may swallow that cancellation and return stale text.
+            # Earlier cancellations handled by a reused caller do not count.
+            if summary_task.cancelling() > initial_cancellations:
+                raise asyncio.CancelledError
 
-            if record is not None:
-                await self._complete_record_summary(record, summary)
-                _wa().logger.info(f"Summarized transcript: {record.title} ({len(summary)} chars)")
-            else:
-                updated = await asyncio.to_thread(_wa().db.update_transcript_summary, transcript_id, summary)
-                if not updated:
-                    return SummaryOutcome(kind="not_found")
-                await self._broadcast_history_updated(reason="summary_completed")
-                _wa().logger.info(f"Summarized transcript: {transcript_id} ({len(summary)} chars)")
+            rejection = await persist("completed", summary=summary)
+            if rejection is not None:
+                return rejection
+            _wa().logger.info("Summarized transcript (chars={})", len(summary))
             return SummaryOutcome(kind="completed", summary=summary)
         except asyncio.CancelledError:
-            if record is not None:
-                await self._fail_record_summary(record, "Summary canceled", canceled=True)
-            else:
-                await persist_detached_failure("Summary canceled", reason="summary_canceled")
+            await fail("Summary canceled", canceled=True)
             raise
         except ValueError as exc:
-            await mark_failed(exc)
+            await fail(str(exc))
             return SummaryOutcome(kind="rejected", message=str(exc))
         except Exception as exc:
             info = provider_user_error(None, exc)
@@ -716,12 +892,166 @@ class _WebApiSettingsTranscriptsMixin:
                 type(exc).__name__,
                 info.code or "unknown",
             )
-            await mark_failed(public_message)
+            await fail(public_message)
             return SummaryOutcome(kind="failed", message=public_message)
         finally:
-            # The caller may be a persistent podcast worker. Ownership ends
-            # with this summary call, even when its asyncio task keeps running.
+            # Ownership ends with this call, even when its task keeps running.
+            if self._summary_tasks.get(transcript_id) is summary_task:
+                self._discard_summary_preview(transcript_id)
             self._unregister_summary_task(transcript_id, summary_task)
+
+    async def _claim_queued_stop(self, job: JobRecord) -> JobRecord | None:
+        """Establish a durable stop for this revision, with or without a warm cache."""
+        try:
+            claimed = await asyncio.to_thread(
+                self._job_store.mark_terminal_projection_pending,
+                job.id,
+                status=JobStatus.CANCELED,
+                last_error="Stopped by user",
+                pending_only=job,
+            )
+            return job if claimed else None
+        except Exception:
+            # A lost acknowledgement and a failed write are different. If the
+            # write failed, reserve the same revision against a peer claim
+            # before using the transcript as the durable stop instead.
+            latest = await asyncio.to_thread(self._job_store.get_by_transcript_id, job.transcript_id)
+            if latest != job:
+                if (
+                    latest
+                    and latest.id == job.id
+                    and latest.created_at == job.created_at
+                    and latest.attempts == job.attempts
+                    and latest.status == JobStatus.CANCELED
+                ):
+                    return latest
+                return None
+            stopped = await to_thread_cancellation_barrier(
+                self._job_store.project_inactive_parent,
+                job.transcript_id,
+                queued=(job.id, job.attempts),
+                queued_revision=job.updated_at,
+                save_parent=partial(
+                    _wa().db.stop_queued_parent,
+                    transcript_id=job.transcript_id,
+                    kind=job.job_type.value,
+                    updated_at=_wa().datetime.now().isoformat(),
+                ),
+            )
+            if not stopped and job.payload.get("checkpointResumeFrom"):
+                return await asyncio.to_thread(self._job_store.revoke_unprojected_resume, job)
+            return job if stopped else None
+
+    async def _finish_queued_stop(self, rec: TranscriptRecord, stopped: JobRecord) -> bool:
+        """Carry the selected queue revision through finalization and any following DELETE."""
+        self._remember_job_id(rec.id, stopped.id)
+        self._add_to_history(rec)
+        rec._job_claim = None
+        rec._queued_stop = stopped
+        try:
+            await self._finalize_canceled_background_job(rec)
+            return not rec._job_claim_lost
+        finally:
+            rec._queued_stop = None
+
+    async def _cancel_persisted_retry(self, transcript_id: str) -> bool:
+        """Own an unclaimed retry after a restart, under the resume lock."""
+        expected = self._pending_retry_cancels.pop(transcript_id, None)
+        if transcript_id in self._deleted_transcript_ids:
+            return False
+        try:
+            job = await asyncio.to_thread(self._job_store.get_by_transcript_id, transcript_id)
+            if job is None or job.status != JobStatus.QUEUED:
+                return False
+            revision = (job.id, job.attempts, job.updated_at)
+            if expected is not None and revision != expected:
+                return False
+            expected = revision
+            stored = await asyncio.to_thread(_wa().db.get_transcript_or_raise, transcript_id)
+            if not stored or stored.get("type") != job.job_type.value or stored.get("step") == "Deleting":
+                return False
+            rec = self._record_from_persisted_data(stored)
+            if rec.status == "processing":
+                stopped = await self._claim_queued_stop(job)
+            elif job.resumes_parent(rec.status, rec.updated_at):
+                # The parent is still terminal. Revoke only the exact pending
+                # reopen, which may have been consumed since the history read.
+                stopped = await asyncio.to_thread(self._job_store.revoke_unprojected_resume, job)
+            else:
+                return False
+        except Exception as exc:
+            if expected is None:
+                try:
+                    expected = await asyncio.to_thread(
+                        _wa().db.pending_cancellation_revision, self._job_store, transcript_id
+                    )
+                except Exception:
+                    # Neither connection could establish a revision. The
+                    # caller must retry, never cancel an unknown future job.
+                    expected = None
+            if expected is not None:
+                # Retry only cancellation of this exact unclaimed revision.
+                # It is never an ambiguous enqueue or permission to adopt a peer.
+                self._pending_retry_cancels[transcript_id] = expected
+                self._schedule_retry_scan(self._job_retry_base_seconds)
+            raise CancellationPersistenceUnavailable("Pending job lookup or cancellation failed") from exc
+        return stopped is not None and await self._finish_queued_stop(rec, stopped)
+
+    async def _retry_persisted_cancellations(self) -> None:
+        for transcript_id in tuple(self._pending_retry_cancels):
+            try:
+                _, pending_cancel = await await_with_delayed_cancellation(self._cancel_persisted_retry(transcript_id))
+                if pending_cancel is not None:
+                    raise pending_cancel
+            except CancellationPersistenceUnavailable:
+                # The exact request stays fenced while other jobs make progress.
+                continue
+
+    async def _cancel_cached_admission(self, current: TranscriptRecord) -> bool:
+        """A cached processing row does not confer ownership of a foreign runner."""
+        job_id = self._job_ids_by_transcript.get(current.id) or self._uncertain_job_commits.get(current.id)
+        if current.type in {"file", "youtube"}:
+            if not job_id:
+                # The ID cache can evict a delayed retry while the processing
+                # record remains pinned. Reacquire ownership from durable data.
+                self._remove_from_history(current.id)
+                return await self._cancel_persisted_retry(current.id)
+            job = None
+            stopped = None
+            try:
+                job = await asyncio.to_thread(self._job_store.get_by_transcript_id, current.id)
+                if not job or job.id != job_id or job.status == JobStatus.RUNNING:
+                    return False
+                if job.status == JobStatus.QUEUED:
+                    stopped = await self._claim_queued_stop(job)
+                    if stopped is None:
+                        return False
+            except Exception as exc:
+                # Both the status write and the conditional history fallback
+                # can fail. A later scan must retry the stop before dispatch,
+                # but must never transfer it to a new attempt of this ID.
+                revision = None
+                if job is not None and job.status == JobStatus.QUEUED:
+                    revision = (job.id, job.attempts, job.updated_at)
+                elif job is None:
+                    with suppress(Exception):
+                        revision = await asyncio.to_thread(
+                            _wa().db.pending_cancellation_revision, self._job_store, current.id
+                        )
+                if revision and revision[0] == job_id:
+                    self._pending_retry_cancels[current.id] = revision
+                    self._uncertain_job_commits.pop(current.id, None)
+                    self._uncertain_job_reconcile_attempts.pop(current.id, None)
+                    self._job_ids_by_transcript.pop(current.id, None)
+                    current.step = "Cancellation pending"
+                    # The cache must not mask a peer's later claim or completion.
+                    self._remove_from_history(current.id)
+                    self._schedule_retry_scan(self._job_retry_base_seconds)
+                raise CancellationPersistenceUnavailable("The pending owner could not be verified") from exc
+            if stopped is not None:
+                return await self._finish_queued_stop(current, stopped)
+        await self._finalize_canceled_background_job(current)
+        return True
 
     async def cancel_transcript(self, transcript_id: str) -> bool:
         """Cancel a running transcription task."""
@@ -746,7 +1076,7 @@ class _WebApiSettingsTranscriptsMixin:
                     current = self._get_history_record(transcript_id)
                     if current and current.status == "processing":
                         await self._finalize_canceled_background_job(current)
-                return True
+                return current is not None
 
             canceled, pending_cancel = await await_with_delayed_cancellation(settle_registered_cancel())
             if pending_cancel is not None:
@@ -754,7 +1084,7 @@ class _WebApiSettingsTranscriptsMixin:
             return canceled
 
         # Also check if it's stuck in processing but no task running (e.g. restart)
-        if rec and rec.status == "processing":
+        if rec is None or rec.status == "processing":
             self._background_job_cancel_requests.add(transcript_id)
 
             async def settle_cancel_request() -> bool:
@@ -775,10 +1105,13 @@ class _WebApiSettingsTranscriptsMixin:
                         if current and current.status == "processing":
                             await self._finalize_canceled_background_job(current)
                         return True
+                    if current is None:
+                        return await self._cancel_persisted_retry(transcript_id)
                     if current and current.status == "processing":
-                        await self._finalize_canceled_background_job(current)
-                        return True
-                    return False
+                        return await self._cancel_cached_admission(current)
+                    # Adoption may have observed this stop while we waited
+                    # for the same lock and already settled the exact row.
+                    return current.status == "stopped"
 
             try:
                 canceled, pending_cancel = await await_with_delayed_cancellation(settle_cancel_request())
@@ -797,16 +1130,31 @@ class _WebApiSettingsTranscriptsMixin:
         cancellation_timeout_seconds: float = 5.0,
     ) -> tuple[TranscriptDeleteStatus, TranscriptRecord | None]:
         """Persist deletion intent, then remove job, source, parent, and memory."""
+        if transcript_id in self._deleting_transcript_ids:
+            return "busy", self._get_history_record(transcript_id)
+        self._deleting_transcript_ids.add(transcript_id)
+        try:
+            return await self._delete_transcript_record(transcript_id, cancellation_timeout_seconds)
+        finally:
+            self._deleting_transcript_ids.discard(transcript_id)
+
+    async def _delete_transcript_record(
+        self, transcript_id: str, cancellation_timeout_seconds: float
+    ) -> tuple[TranscriptDeleteStatus, TranscriptRecord | None]:
         rec = self._get_history_record(transcript_id)
         if rec is None:
-            persisted = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
+            try:
+                persisted = await asyncio.to_thread(_wa().db.get_transcript_or_raise, transcript_id)
+            except Exception:
+                return "persistence_error", None
             if persisted is None:
                 return "not_found", None
             rec = self._record_from_persisted_data(persisted)
 
         task = self._running_tasks.get(transcript_id)
         if task is not None and not task.done():
-            await self.cancel_transcript(transcript_id)
+            if not await self.cancel_transcript(transcript_id):
+                return "busy", rec
             done, _ = await asyncio.wait(
                 {task},
                 timeout=max(0.0, float(cancellation_timeout_seconds)),
@@ -816,7 +1164,15 @@ class _WebApiSettingsTranscriptsMixin:
                 return "busy", rec
             await asyncio.gather(task, return_exceptions=True)
         elif rec.status == "processing":
-            await self.cancel_transcript(transcript_id)
+            try:
+                canceled = await self.cancel_transcript(transcript_id)
+            except CancellationPersistenceUnavailable:
+                return "persistence_error", rec
+            if not canceled:
+                # Another controller may own the runner. Do not feed this row
+                # to ambiguous-enqueue recovery or delete its input underneath it.
+                return "busy", rec
+            rec = self._get_history_record(transcript_id) or rec
 
         summary_task = self._summary_tasks.get(transcript_id)
         if summary_task is not None and not summary_task.done():
@@ -848,6 +1204,16 @@ class _WebApiSettingsTranscriptsMixin:
 
                 if not deletion_pending:
                     if job is not None:
+                        if job.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                            try:
+                                active = await asyncio.to_thread(_wa().db.get_transcript_state, transcript_id)
+                            except Exception:
+                                return "persistence_error", rec
+                            if (active and active[1] == "processing") or job.resumes_parent(rec.status, rec.updated_at):
+                                # A peer may have resumed a cached terminal
+                                # transcript. Its source is still in use.
+                                self._remove_from_history(transcript_id)
+                                return "busy", rec
                         self._job_ids_by_transcript[rec.id] = job.id
                         terminal = await self._reconcile_terminal_job_projection(
                             rec,
@@ -855,13 +1221,25 @@ class _WebApiSettingsTranscriptsMixin:
                             cleanup_reason="delete_terminalized",
                             cleanup_source=False,
                         )
+                        if rec._job_claim_lost:
+                            return "busy", rec
                         if terminal != _BackgroundCleanupOutcome.COMPLETE:
                             return "persistence_error", rec
-                    rec.step = "Deleting"
-                    rec.updated_at = _wa().datetime.now().isoformat()
-                    deletion_intent_saved = await self._save_transcript_to_db_async(rec)
+                    intent = copy(rec)
+                    intent.step = "Deleting"
+                    intent.updated_at = _wa().datetime.now().isoformat()
+                    try:
+                        deletion_intent_saved = await self._save_transcript_to_db_async(
+                            intent, deletion_revision=rec.updated_at
+                        )
+                    except TranscriptProjectionConflict:
+                        if self._get_history_record(transcript_id) is rec:
+                            self._remove_from_history(transcript_id)
+                        return "busy", rec
                     if deletion_intent_saved is False:
                         return "persistence_error", rec
+                    rec.step = intent.step
+                    rec.updated_at = intent.updated_at
 
                 self._mark_transcript_deleted(transcript_id)
                 self._startup_orphan_admissions[transcript_id] = rec
@@ -1091,18 +1469,40 @@ class _WebApiSettingsTranscriptsMixin:
             "hasMore": offset + len(items) < total,
         }
 
-    async def _read_transcript_source(self, transcript_id: str) -> TranscriptRecord | dict[str, Any] | None:
+    async def _read_transcript_source(
+        self, transcript_id: str, *, durable: bool = False
+    ) -> TranscriptRecord | dict[str, Any] | None:
         """Share content reads between the public detail response and internal consumers."""
-        if self.transcript_was_deleted(transcript_id):
-            return None
+
+        def deleting(record: TranscriptRecord | None) -> bool:
+            return transcript_id in self._deleting_transcript_ids or (record is not None and record.step == "Deleting")
+
         rec = self._get_history_record(transcript_id)
+        if durable:
+            # A missing row can authorize a new File admission. An unreadable
+            # history or a deletion in progress never constitutes that proof.
+            if deleting(rec):
+                raise TranscriptPersistenceError("Transcript deletion is pending")
+            stored = await asyncio.to_thread(_wa().db.get_transcript_or_raise, transcript_id)
+            rec = self._get_history_record(transcript_id)
+            if deleting(rec) or (stored is not None and stored.get("step") == "Deleting"):
+                raise TranscriptPersistenceError("Transcript deletion is pending")
+            if self.transcript_was_deleted(transcript_id):
+                return None
+            if rec is not None and stored is None:
+                raise TranscriptPersistenceError("Transcript has not been persisted")
+            return stored
+        if self.transcript_was_deleted(transcript_id) or deleting(rec):
+            return None
         if rec is not None and rec._content_loaded and rec._summary_loaded:
             return rec
         stored = await asyncio.to_thread(_wa().db.get_transcript, transcript_id)
-        if self.transcript_was_deleted(transcript_id):
+        if self.transcript_was_deleted(transcript_id) or (stored is not None and stored.get("step") == "Deleting"):
             return None
         # The live record may have been replaced or populated during the read.
         rec = self._get_history_record(transcript_id)
+        if deleting(rec):
+            return None
         if rec is None:
             return stored
         if stored and not rec._content_loaded:

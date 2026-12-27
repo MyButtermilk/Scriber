@@ -25,6 +25,7 @@ from src.cloud_async_stt import (
 )
 from src.config import Config
 from src.core.provider_audio_formats import speechmatics_batch_endpoint_is_custom
+from src.core.speechmatics_language import speechmatics_language
 from src.gladia_stt import gladia_transcript_payload_to_text
 
 
@@ -294,6 +295,7 @@ class SpeechmaticsAsyncProcessor(_BufferedAsyncProcessor):
         *,
         api_key: str,
         language: Language | str | None,
+        language_is_frozen: bool = False,
         custom_vocab: str = "",
         session: aiohttp.ClientSession | None = None,
         on_progress: Callable[[str], None] | None = None,
@@ -304,7 +306,7 @@ class SpeechmaticsAsyncProcessor(_BufferedAsyncProcessor):
     ) -> None:
         super().__init__(
             api_key=api_key,
-            language=language,
+            language=speechmatics_language(language, frozen=language_is_frozen),
             custom_vocab=custom_vocab,
             session=session,
             on_progress=on_progress,
@@ -323,6 +325,7 @@ class SpeechmaticsAsyncProcessor(_BufferedAsyncProcessor):
                 filename=filename,
                 content_type=content_type,
                 language=self._language,
+                language_is_frozen=True,
                 custom_vocab=self._custom_vocab,
                 diarize=self._diarize,
                 on_progress=self._on_progress,

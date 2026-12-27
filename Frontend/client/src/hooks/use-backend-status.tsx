@@ -140,10 +140,16 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
               signal: authController.signal,
               cache: "no-store",
             });
-            if (authProbe.status === 401) {
+            if (authProbe.status === 401 || authProbe.status === 403) {
               setBackendSessionTokenRequired(true);
+              setHasConnected(false);
               setIsOnline(false);
               setError(DESKTOP_SESSION_REQUIRED);
+              return false;
+            }
+            if (!authProbe.ok) {
+              setIsOnline(false);
+              setError(`Server returned ${authProbe.status}`);
               return false;
             }
             setBackendSessionTokenRequired(false);
@@ -153,11 +159,11 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
         } else {
           setBackendSessionTokenRequired(false);
         }
-        try {
-          await reportFrontendReady();
-        } catch (readyError) {
+        // The session has been checked. The diagnostic POST can finish while
+        // the workspace loads, just like the native supervisor path above.
+        void reportFrontendReady().catch((readyError) => {
           console.debug("Frontend readiness beacon failed.", readyError);
-        }
+        });
       }
       setIsOnline(online);
       if (online) {

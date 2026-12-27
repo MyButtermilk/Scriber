@@ -5,10 +5,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import project from "../package.json" with { type: "json" };
+import { nativeBunPackage, resolveBun } from "./run-bun.mjs";
 
 const frontend = path.resolve(import.meta.dirname, "..");
-const wrapper = await readFile(path.join(frontend, "scripts/test-lib.mjs"));
-const bun = path.join(frontend, "node_modules/bun/bin/bun.exe");
+const bun = resolveBun();
+const nativeName = nativeBunPackage();
 const windows = process.platform === "win32";
 const signals = ["SIGINT", "SIGTERM"];
 
@@ -25,7 +27,7 @@ const send = (message) => {
 const nativeSpawn = childProcess.spawn;
 childProcess.spawn = (...args) => {
   const child = nativeSpawn(...args);
-  send({ kind: "spawn", pid: child.pid, argv: args[1] });
+  send({ kind: "spawn", pid: child.pid, file: args[0], argv: args[1] });
   child.once("exit", (code, signal) => send({ kind: "exit", pid: child.pid, code, signal }));
   child.once("close", () => queueMicrotask(() => send({
     kind: "closed",
@@ -85,10 +87,10 @@ function killOwned(pid) {
   }
 }
 
-async function inProject(t, files, check, { installBun = true } = {}) {
-  const cache = path.join(frontend, "node_modules/.cache");
-  await mkdir(cache, { recursive: true });
-  const root = await mkdtemp(path.join(cache, "test-lib-"));
+async function inProject(t, files, check, layout = "installed") {
+  const tmp = path.resolve(frontend, "../tmp");
+  await mkdir(tmp, { recursive: true });
+  const root = await mkdtemp(path.join(tmp, "test-lib-"));
   const runs = [];
   t.after(async () => {
     try {
@@ -105,32 +107,44 @@ async function inProject(t, files, check, { installBun = true } = {}) {
   });
   await mkdir(path.join(root, "scripts"));
   await mkdir(path.join(root, "client/src"), { recursive: true });
-  await writeFile(path.join(root, "scripts/test-lib.mjs"), wrapper);
+  for (const file of ["package.json", "scripts/test-lib.mjs", "scripts/run-bun.mjs"]) {
+    await copyFile(path.join(frontend, file), path.join(root, file));
+  }
   await writeFile(path.join(root, "observer.mjs"), observer);
   for (const [relative, source] of Object.entries(files)) {
     const filename = path.join(root, relative);
     await mkdir(path.dirname(filename), { recursive: true });
     await writeFile(filename, source);
   }
-  if (installBun) {
-    const executable = path.join(root, "node_modules/bun/bin/bun.exe");
+  const installed = path.join(root, "node_modules/bun/bin/bun.exe");
+  await mkdir(path.dirname(installed), { recursive: true });
+  await copyFile(
+    path.join(frontend, "node_modules/bun/package.json"),
+    path.join(root, "node_modules/bun/package.json"),
+  );
+  let executable = installed;
+  if (layout !== "installed") {
+    await writeFile(installed, 'echo "postinstall did not run"');
+    const native = path.join(root, layout === "nested" ? "node_modules/bun/node_modules" : "node_modules", nativeName);
+    executable = path.join(native, "bin", windows ? "bun.exe" : "bun");
     await mkdir(path.dirname(executable), { recursive: true });
-    // The cache normally shares Bun's filesystem. Copy only when hard links
+    await writeFile(
+      path.join(native, "package.json"),
+      JSON.stringify({ name: nativeName, version: project.devDependencies.bun }),
+    );
+  }
+  if (layout !== "missing") {
+    // The fixture normally shares Bun's filesystem. Copy only when hard links
     // are unavailable; no Windows symlink privilege is required.
     await link(bun, executable).catch(async (error) => {
       if (!["EXDEV", "EPERM", "ENOTSUP"].includes(error.code)) throw error;
       await copyFile(bun, executable);
     });
   }
-  const start = (args = [], env = {}) => {
+  const start = (args = [], env = {}, script = "test-lib.mjs") => {
     const child = spawn(
       process.execPath,
-      [
-        "--import",
-        pathToFileURL(path.join(root, "observer.mjs")).href,
-        path.join(root, "scripts/test-lib.mjs"),
-        ...args,
-      ],
+      ["--import", pathToFileURL(path.join(root, "observer.mjs")).href, path.join(root, "scripts", script), ...args],
       {
         cwd: root,
         env: { ...process.env, ...env },
@@ -159,7 +173,7 @@ async function inProject(t, files, check, { installBun = true } = {}) {
     return run;
   };
   try {
-    await check({ root, start });
+    await check({ root, start, executable });
   } catch (error) {
     for (const run of runs) {
       t.diagnostic(JSON.stringify({ messages: run.messages, output: run.output }));
@@ -191,7 +205,69 @@ async function stopParent(run, signal) {
   }
 }
 
-test("logic wrapper preserves file scope, spaced paths, and forwarded test-name arguments", async (t) => {
+test("native Bun selection matches every platform in the npm lock", async () => {
+  const { packages } = JSON.parse(await readFile(path.join(frontend, "package-lock.json"), "utf8"));
+  for (const [name, version] of Object.entries(packages["node_modules/bun"].optionalDependencies)) {
+    const pkg = packages[`node_modules/${name}`];
+    assert.equal(nativeBunPackage(pkg.os[0], pkg.cpu[0], pkg.libc?.[0]), name);
+    assert.equal(version, project.devDependencies.bun);
+    assert.equal(pkg.version, version);
+  }
+});
+
+test("checker uses nested optional Bun, forwards a spaced project path, and reports a real type error", async (t) => {
+  await inProject(
+    t,
+    {
+      "tsconfig.owned check.json": JSON.stringify({
+        files: ["client/src/fixture.ts"],
+        compilerOptions: { noEmit: true },
+      }),
+      "client/src/fixture.ts": 'const value: number = "wrong type";',
+    },
+    async ({ start, executable }) => {
+      const args = ["--check", "--tsconfig-override", "tsconfig.owned check.json"];
+      const run = start(args, {}, "run-bun.mjs");
+      const launched = await within(run.spawned, "checker launch");
+      assert.equal(launched.file, executable);
+      assert.deepEqual(launched.argv, args);
+      const exit = await within(run.exited, "checker failure");
+      await within(run.closed, "checker closure");
+      assert.equal(exit.signal, null);
+      assert.notEqual(exit.code, 0);
+      assert.equal(exit.code, run.messages.find((message) => message.kind === "exit")?.code);
+      assert.match(run.output, /TS2322/);
+    },
+    "nested",
+  );
+});
+
+for (const [layout, name] of [
+  ["installed", "bun"],
+  ["optional", nativeName],
+]) {
+  test(`launcher rejects a mismatched ${name} version before spawning`, async (t) => {
+    await inProject(
+      t,
+      { "client/src/exists.test.ts": "" },
+      async ({ root, start }) => {
+        const manifest = path.join(root, "node_modules", name, "package.json");
+        await writeFile(manifest, JSON.stringify({ name, version: "0.0.0" }));
+        const run = start();
+        assert.deepEqual(await within(run.exited, "wrong local version"), { code: 1, signal: null });
+        await within(run.closed, "version rejection closure");
+        assert.ok(run.output.includes(`Expected local ${name}@${project.devDependencies.bun}`));
+        assert.equal(
+          run.messages.some((message) => message.kind === "spawn"),
+          false,
+        );
+      },
+      layout,
+    );
+  });
+}
+
+test("logic wrapper skips the placeholder and preserves isolated file scope, spaces, and test-name arguments", async (t) => {
   await inProject(
     t,
     {
@@ -205,14 +281,26 @@ test("logic wrapper preserves file scope, spaced paths, and forwarded test-name 
       "client/src/decoy.test.tsx": `throw new Error("component scope leaked");`,
       "client/src/decoy.spec.ts": `throw new Error("spec scope leaked");`,
     },
-    async ({ root, start }) => {
+    async ({ root, start, executable }) => {
       const run = start(["--test-name-pattern", "selected"]);
       assert.deepEqual(await within(run.exited, "successful wrapper exit"), { code: 0, signal: null });
       await within(run.closed, "successful wrapper closure");
+      const launched = await within(run.spawned, "logic runner launch");
+      assert.equal(launched.file, executable);
+      assert.deepEqual(launched.argv, [
+        "test",
+        "--isolate",
+        "--parallel=4",
+        "--test-name-pattern",
+        "selected",
+        "./client/src/nested/with space.test.ts",
+        "./client/src/second.test.ts",
+      ]);
       assert.equal(await readFile(path.join(root, "first.txt"), "utf8"), "passed");
       assert.equal(await readFile(path.join(root, "second.txt"), "utf8"), "passed");
       assert.deepEqual(run.messages.find((message) => message.kind === "closed")?.listeners, [0, 0]);
     },
+    "optional",
   );
 });
 
@@ -242,14 +330,12 @@ for (const empty of [true, false]) {
         assert.deepEqual(await within(run.exited, "discovery/launch failure"), { code: 1, signal: null });
         await within(run.closed, "discovery/launch failure closure");
         assert.match(run.output, empty ? /No logic test files matched/ : /Unable to start the local Bun test runner/);
-        if (empty)
-          assert.equal(
-            run.messages.some((message) => message.kind === "spawn"),
-            false,
-          );
-        else assert.deepEqual(run.messages.find((message) => message.kind === "closed")?.listeners, [0, 0]);
+        assert.equal(
+          run.messages.some((message) => message.kind === "spawn"),
+          false,
+        );
       },
-      { installBun: false },
+      "missing",
     );
   });
 }

@@ -5,8 +5,10 @@ import base64
 import hashlib
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
 from datetime import UTC
-from urllib.parse import parse_qs, urlparse
+from types import SimpleNamespace
+from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
 
@@ -499,12 +501,50 @@ async def test_pending_authorization_hides_previous_account_and_events(service):
     status = await calendar.status()
     assert status["authorizationPending"] is True
     assert status["account"] is None
+    assert status["calendars"] == []
+    assert status["selectedCalendarId"] == ""
     assert status["nextEvent"] is None
     assert status["lastSyncAt"] == ""
     assert calendar.current_event() is None
     assert calendar.event_snapshot("old") is None
     with pytest.raises(ValueError, match="Finish the Outlook sign-in"):
         calendar.events_for_day()
+
+
+class _CalendarSyncSession:
+    """Synthetic Graph responses exercising the real HTTP status and pagination handling."""
+
+    def __init__(self, *additional_ids):
+        self.paths = []
+        self.urls = []
+        self.pages = {
+            "/me": {"mail": "owner@example.test"},
+            "/me/calendarView/delta": {
+                "value": [],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=new",
+            },
+            "/me/calendars": {
+                "value": [
+                    {"id": "primary", "isDefaultCalendar": True},
+                    *({"id": key, "isDefaultCalendar": False} for key in additional_ids),
+                ]
+            },
+        }
+
+    @asynccontextmanager
+    async def get(self, url, **_kwargs):
+        path = urlparse(url).path.removeprefix("/v1.0")
+        self.paths.append(path)
+        self.urls.append(url)
+        page = self.pages[url] if url in self.pages else self.pages[path]
+        if isinstance(page, BaseException):
+            raise page
+
+        async def json():
+            assert isinstance(page, dict)
+            return page
+
+        yield SimpleNamespace(status=page if isinstance(page, int) else 200, json=json)
 
 
 @pytest.mark.asyncio
@@ -543,42 +583,8 @@ async def test_expired_delta_window_reseeds_and_reconciles_cache(service):
         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=new",
     }
 
-    class Response:
-        status = 200
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return False
-
-        async def json(self):
-            return payload
-
-    class Session:
-        def __init__(self):
-            self.urls = []
-
-        def get(self, url, **_kwargs):
-            self.urls.append(url)
-            if "/v1.0/me?" in url:
-                return ResponseWithPayload(
-                    {
-                        "displayName": "Alex Example",
-                        "mail": "alex@example.com",
-                        "userPrincipalName": "alex@example.com",
-                    }
-                )
-            return Response()
-
-    class ResponseWithPayload(Response):
-        def __init__(self, value):
-            self.value = value
-
-        async def json(self):
-            return self.value
-
-    session = Session()
+    session = _CalendarSyncSession()
+    session.pages["/me/calendarView/delta"] = payload
     assert await calendar.sync(session) == 1
     assert len(session.urls) == 3
     delta_url = next(url for url in session.urls if "/calendarView/delta?" in url)
@@ -636,100 +642,38 @@ async def test_sync_defaults_to_primary_calendar_and_can_select_another_calendar
     now = datetime.now(UTC)
     meeting_start = now + timedelta(minutes=10)
 
-    class Response:
-        status = 200
+    def graph_time(instant):
+        return {"dateTime": instant.replace(tzinfo=None).isoformat(), "timeZone": "UTC"}
 
-        def __init__(self, payload):
-            self.payload = payload
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return False
-
-        async def json(self):
-            return self.payload
-
-    class Session:
-        def __init__(self):
-            self.urls = []
-
-        def get(self, url, **_kwargs):
-            self.urls.append(url)
-            if "/v1.0/me?" in url:
-                return Response(
-                    {
-                        "displayName": "Alex Example",
-                        "mail": "alex@example.com",
-                        "userPrincipalName": "alex@example.com",
-                    }
-                )
-            if "/v1.0/me/calendars?" in url:
-                return Response(
-                    {
-                        "value": [
-                            {
-                                "id": "primary",
-                                "name": "Calendar",
-                                "isDefaultCalendar": True,
-                                "owner": {"name": "Alex Example", "address": "alex@example.com"},
-                            },
-                            {
-                                "id": "team-calendar",
-                                "name": "Team calendar",
-                                "isDefaultCalendar": False,
-                                "owner": {"name": "Team", "address": "team@example.com"},
-                            },
-                        ]
-                    }
-                )
-            if "/me/calendars/team-calendar/calendarView?" in url:
-                return Response(
-                    {
-                        "value": [
-                            {
-                                "id": "real-meeting",
-                                "subject": "Freigabe Ergebnisse für Seco",
-                                "start": {
-                                    "dateTime": meeting_start.replace(tzinfo=None).isoformat(),
-                                    "timeZone": "UTC",
-                                },
-                                "end": {
-                                    "dateTime": (meeting_start + timedelta(hours=1)).replace(tzinfo=None).isoformat(),
-                                    "timeZone": "UTC",
-                                },
-                            }
-                        ]
-                    }
-                )
-            return Response(
-                {
-                    "value": [
-                        {
-                            "id": "absence",
-                            "subject": "Manuela Urlaub",
-                            "start": {
-                                "dateTime": (now - timedelta(days=1)).replace(tzinfo=None).isoformat(),
-                                "timeZone": "UTC",
-                            },
-                            "end": {
-                                "dateTime": (now + timedelta(days=1)).replace(tzinfo=None).isoformat(),
-                                "timeZone": "UTC",
-                            },
-                        }
-                    ],
-                    "@odata.deltaLink": ("https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=new"),
-                }
-            )
-
-    session = Session()
+    session = _CalendarSyncSession("team-calendar")
+    primary, team = session.pages["/me/calendars"]["value"]
+    primary.update(name="Calendar", owner={"name": "Owner", "address": "owner@example.test"})
+    team.update(name="Team calendar", owner={"name": "Team", "address": "team@example.test"})
+    session.pages["/me/calendarView/delta"]["value"] = [
+        {
+            "id": "absence",
+            "subject": "Manuela Urlaub",
+            "start": graph_time(now - timedelta(days=1)),
+            "end": graph_time(now + timedelta(days=1)),
+        }
+    ]
+    session.pages["/me/calendars/team-calendar/calendarView"] = {
+        "value": [
+            {
+                "id": "real-meeting",
+                "subject": "Freigabe Ergebnisse für Seco",
+                "start": graph_time(meeting_start),
+                "end": graph_time(meeting_start + timedelta(hours=1)),
+            }
+        ]
+    }
     assert await calendar.sync(session) == 2
+    meeting_day = meeting_start.date()
     query = {
-        "day_value": now.date().isoformat(),
+        "day_value": meeting_day.isoformat(),
         "time_zone_name": "UTC",
-        "start_value": datetime.combine(now.date(), datetime.min.time(), tzinfo=UTC).isoformat(),
-        "end_value": datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), tzinfo=UTC).isoformat(),
+        "start_value": datetime.combine(meeting_day, datetime.min.time(), tzinfo=UTC).isoformat(),
+        "end_value": datetime.combine(meeting_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC).isoformat(),
     }
     payload = calendar.events_for_day(**query)
     assert payload["items"] == []
@@ -749,6 +693,469 @@ async def test_sync_defaults_to_primary_calendar_and_can_select_another_calendar
 
     with pytest.raises(ValueError, match="available Outlook calendar"):
         await calendar.select_calendar("foreign-calendar")
+
+
+def _graph_event(event_id, attendee="guest@example.test"):
+    from datetime import datetime, timedelta
+
+    now = datetime.now(UTC)
+    return {
+        "id": event_id,
+        "subject": event_id,
+        "start": {"dateTime": (now - timedelta(minutes=5)).isoformat()},
+        "end": {"dateTime": (now + timedelta(minutes=30)).isoformat()},
+        "attendees": [{"emailAddress": {"address": attendee}}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_inaccessible_shared_calendar_does_not_block_primary_sync(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession("shared", "deleted")
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("personal")]
+    session.pages["/me/calendars/shared/calendarView"] = 403
+    session.pages["/me/calendars/deleted/calendarView"] = 404
+
+    assert await calendar.sync(session) == 1
+    assert calendar.current_event()["id"] == "personal"
+    status = await calendar.status()
+    assert status["lastSyncAt"] and not status["lastError"]
+    assert status["connected"] and not status["reauthRequired"]
+    assert status["selectedCalendarId"] == "primary"
+    assert [item["id"] for item in status["calendars"]] == ["primary"]
+
+
+@pytest.mark.asyncio
+async def test_partial_sync_advances_delta_keeps_healthy_selection_and_retries_lost_share(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession("team", "shared")
+    team = "/me/calendars/team/calendarView"
+    shared = "/me/calendars/shared/calendarView"
+    session.pages[team] = {"value": [_graph_event("cached")]}
+    session.pages[shared] = 403
+    assert await calendar.sync(session) == 1
+    await calendar.select_calendar("team")
+    cached_id = calendar.current_event()["id"]
+
+    # Accept only the cursor committed by the preceding partial sync.
+    cursor = session.pages.pop("/me/calendarView/delta")["@odata.deltaLink"]
+    next_cursor = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=later"
+    session.pages[cursor] = {"value": [], "@odata.deltaLink": next_cursor}
+    session.pages[team] = {"value": []}
+    assert await calendar.sync(session) == 0
+    assert (await calendar.status())["selectedCalendarId"] == "team"
+    assert calendar.event_snapshot(cached_id) is None
+
+    del session.pages[cursor]
+    session.pages[next_cursor] = {"value": [], "@odata.deltaLink": next_cursor}
+    session.pages[shared] = {"value": [_graph_event("restored")]}
+    assert await calendar.sync(session) == 1
+    assert (await calendar.status())["selectedCalendarId"] == "team"
+    await calendar.select_calendar("shared")
+    assert calendar.current_event()["subject"] == "restored"
+
+
+@pytest.mark.asyncio
+async def test_lost_selection_never_defaults_to_an_unrelated_share_when_primary_is_unlisted(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession("shared", "other")
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("personal")]
+    session.pages["/me/calendars/shared/calendarView"] = {"value": [_graph_event("selected")]}
+    session.pages["/me/calendars/other/calendarView"] = {"value": [_graph_event("unrelated")]}
+    await calendar.sync(session)
+    await calendar.select_calendar("shared")
+
+    primary = session.pages["/me/calendars"]["value"].pop(0)
+    session.pages["/me/calendars/shared/calendarView"] = 403
+    await calendar.sync(session)
+    assert calendar.current_event()["id"] == "personal"
+    status = await calendar.status()
+    fallback = status["selectedCalendarId"]
+    assert fallback and [option["id"] for option in status["calendars"] if option["isDefault"]] == [fallback]
+    await calendar.select_calendar("other")
+    assert calendar.current_event()["subject"] == "unrelated"
+    await calendar.select_calendar(fallback)
+    assert calendar.current_event()["id"] == "personal"
+    assert [event["id"] for event in calendar.events_for_day()["items"]] == ["personal"]
+    session.pages["/me/calendars"]["value"].append(primary)
+    await calendar.sync(session)
+    assert (await calendar.status())["selectedCalendarId"] == "primary"
+    assert all(quote(fallback, safe="") not in url for url in session.urls)
+
+
+@pytest.mark.asyncio
+async def test_existing_cache_without_primary_metadata_allows_offline_return_to_personal_calendar(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession("team")
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("personal")]
+    session.pages["/me/calendars/team/calendarView"] = {"value": [_graph_event("team-event")]}
+    await calendar.sync(session)
+    with database._get_connection() as conn:
+        conn.execute(
+            """UPDATE outlook_calendar_state SET selected_calendar_id='',
+               calendars_json='[{"id":"team","name":"Team","isDefault":false}]'"""
+        )
+    restarted = OutlookCalendarService(calendar.shell_call, calendar.client_id)
+    status = await restarted.status()
+    fallback = status["selectedCalendarId"]
+    assert fallback and any(item["isDefault"] and item["id"] == fallback for item in status["calendars"])
+    await restarted.select_calendar("team")
+    assert restarted.current_event()["subject"] == "team-event"
+    await restarted.select_calendar(fallback)
+    assert restarted.current_event()["id"] == "personal"
+
+
+@pytest.mark.asyncio
+async def test_shared_calendar_lost_on_page_two_retires_cache_but_preserves_frozen_meeting(service):
+    from src.data.meeting_store import MeetingCreate, MeetingStore
+    from src.meeting_export import meeting_email_recipients
+
+    calendar, _calls = service
+    session = _CalendarSyncSession("shared", "team")
+    shared = "/me/calendars/shared/calendarView"
+    team = "/me/calendars/team/calendarView"
+    session.pages[shared] = {"value": [_graph_event("old")]}
+    session.pages[team] = {"value": []}
+    assert await calendar.sync(session) == 1
+    await calendar.select_calendar("shared")
+    event_id = calendar.current_event()["id"]
+    frozen = calendar.event_snapshot(event_id)
+    meetings = MeetingStore()
+    meetings.initialize(speaker_library_enabled=False)
+    meeting = meetings.create(MeetingCreate(title="Saved", capture_metadata={"calendarEvent": frozen}))
+
+    next_page = f"https://graph.microsoft.com/v1.0{shared}?$skiptoken=more"
+    session.pages[shared] = {
+        "value": [_graph_event("old", "changed@example.test"), _graph_event("partial")],
+        "@odata.nextLink": next_page,
+    }
+    session.pages[next_page] = 403
+    session.pages[team] = {"value": [_graph_event("team-event")]}
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("personal")]
+    assert await calendar.sync(session) == 2
+    status = await calendar.status()
+    assert [item["id"] for item in status["calendars"]] == ["primary", "team"]
+    assert status["selectedCalendarId"] == "primary"
+    assert status["nextEvent"]["id"] == "personal"
+    assert [event["id"] for event in calendar.events_for_day()["items"]] == ["personal"]
+    assert calendar.event_snapshot(event_id) is None
+    assert calendar.event_snapshot(calendar._calendar_event_storage_id("shared", "partial")) is None
+    with pytest.raises(ValueError, match="available Outlook calendar"):
+        await calendar.select_calendar("shared")
+
+    await calendar.select_calendar("team")
+    assert calendar.current_event()["subject"] == "team-event"
+    saved = meetings.get(meeting["id"])
+    assert saved["captureMetadata"]["calendarEvent"] == frozen
+    assert meeting_email_recipients(saved) == [{"name": "", "address": "guest@example.test"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "response"),
+    [
+        ("/me", 403),
+        ("/me", {}),
+        ("/me", {"mail": ["owner@example.test"], "userPrincipalName": "invalid"}),
+        ("/me/calendarView/delta", 404),
+        ("/me/calendarView/delta", {"@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta"}),
+        (
+            "/me/calendarView/delta",
+            {
+                "value": [{"subject": "no id"}],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=invalid",
+            },
+        ),
+        ("/me/calendars", 403),
+        ("/me/calendars", {}),
+        ("/me/calendars", {"value": [{"name": "no id", "isDefaultCalendar": False}]}),
+        ("/me/calendars", {"value": [None]}),
+        ("/me/calendars", {"value": [{"id": 123, "isDefaultCalendar": False}]}),
+        ("/me/calendars", {"value": [], "@odata.nextLink": None}),
+        ("/me/calendars/team/calendarView", 410),
+        ("/me/calendars/team/calendarView", 429),
+        ("/me/calendars/team/calendarView", 503),
+        ("/me/calendars/team/calendarView", TimeoutError()),
+        ("/me/calendars/team/calendarView", asyncio.CancelledError()),
+        ("/me/calendars/team/calendarView", {}),
+        ("/me/calendars/team/calendarView", {"value": {}}),
+        ("/me/calendars/team/calendarView", {"value": [None]}),
+        ("/me/calendars/team/calendarView", {"value": [{"id": "  "}]}),
+        ("/me/calendars/team/calendarView", {"value": [], "@odata.nextLink": False}),
+        ("/me/calendars/team/calendarView", {"value": [], "@odata.nextLink": "https://invalid.example/next"}),
+        *(
+            (
+                "/me/calendars/team/calendarView",
+                {"value": [], "@odata.nextLink": f"{root}/me/calendars/team/calendarView?$skiptoken=user"},
+            )
+            for root in (
+                "https://login@graph.microsoft.com/v1.0",
+                "https://graph.microsoft.com:8443/v1.0",
+                "http://graph.microsoft.com/v1.0",
+            )
+        ),
+    ],
+)
+async def test_global_or_transient_calendar_failure_preserves_entire_previous_sync(service, path, response):
+    calendar, _calls = service
+    session = _CalendarSyncSession("shared", "team")
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("mine", "owner@example.test")]
+    session.pages["/me/calendars/shared/calendarView"] = {"value": [_graph_event("cached")]}
+    session.pages["/me/calendars/team/calendarView"] = {"value": []}
+    await calendar.sync(session)
+    await calendar.select_calendar("shared")
+    conn = database._get_connection()
+    previous = conn.execute("SELECT * FROM outlook_calendar_state").fetchone()
+    previous_rows = conn.execute("SELECT * FROM outlook_calendar_events ORDER BY id").fetchall()
+    cached = calendar.current_event()
+
+    session.pages["/me/calendarView/delta"] = {
+        "value": [_graph_event("uncommitted")],
+        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=later",
+    }
+    session.pages["/me/calendars/shared/calendarView"] = 403
+    session.pages[path] = response
+    with pytest.raises(type(response) if isinstance(response, BaseException) else ValueError):
+        await calendar.sync(session)
+    assert session.paths[-1] == path
+    assert conn.execute("SELECT * FROM outlook_calendar_state").fetchone() == previous
+    assert conn.execute("SELECT * FROM outlook_calendar_events ORDER BY id").fetchall() == previous_rows
+    assert calendar.current_event() == cached
+    assert calendar.event_snapshot("uncommitted") is None
+    assert calendar.event_snapshot("mine")["participants"][0]["isCurrentUser"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"start": {}},
+        {"start": {"dateTime": 20000101}},
+        {"start": {"dateTime": "2026-01-01T10:00:00Z", "timeZone": 42}},
+        {"start": {"dateTime": "0001-01-01T01:00:00+02:00"}},
+        {"end": {"dateTime": "not-a-date"}},
+        {"attendees": 42},
+        {"attendees": [None]},
+        {"attendees": [{"emailAddress": 42}]},
+        {"attendees": [{"emailAddress": {"address": ["guest@example.test"]}}]},
+        {"attendees": [{"emailAddress": {"address": "guest@example.test"}, "status": 42}]},
+        {"organizer": 42},
+        {"organizer": {"emailAddress": 42}},
+        {"isCancelled": "false"},
+        {"@removed": False},
+    ],
+)
+async def test_invalid_shared_event_after_access_denial_keeps_previous_attendees_and_cursor(service, broken):
+    calendar, _calls = service
+    session = _CalendarSyncSession("lost", "team")
+    team = "/me/calendars/team/calendarView"
+    session.pages["/me/calendars/lost/calendarView"] = 403
+    session.pages[team] = {"value": [_graph_event("cached")]}
+    await calendar.sync(session)
+    await calendar.select_calendar("team")
+    cached = calendar.current_event()
+    before = await calendar.status()
+    session.pages["/me/calendarView/delta"] = {
+        "value": [_graph_event("uncommitted")],
+        "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=advanced",
+    }
+    session.pages[team] = {"value": [{**_graph_event("cached", "changed@example.test"), **broken}]}
+    with pytest.raises(ValueError):
+        await calendar.sync(session)
+    assert await calendar.status() == before
+    assert calendar.current_event() == cached
+    assert calendar.event_snapshot("uncommitted") is None
+
+
+@pytest.mark.asyncio
+async def test_legacy_malformed_attendees_cannot_break_calendar_reads(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession()
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("saved")]
+    await calendar.sync(session)
+    with database._get_connection() as conn:
+        conn.execute("UPDATE outlook_calendar_events SET attendees_json='42'")
+    assert (await calendar.status())["nextEvent"]["participants"] == []
+    assert calendar.events_for_day()["items"][0]["participants"] == []
+    assert calendar.event_snapshot("saved")["participants"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "field", "target"),
+    [
+        ("/me/calendars", "@odata.nextLink", "/me"),
+        ("/me/calendars/team/calendarView", "@odata.nextLink", "/me"),
+        ("/me/calendars/team/calendarView", "@odata.nextLink", "/me/calendars/Team/calendarView"),
+        ("/me/calendars/team/calendarView", "@odata.nextLink", "/me/calendars/other/calendarView"),
+        ("/me/calendars/team/calendarView", "@odata.nextLink", "/users/another/calendars/team/calendarView"),
+        (
+            "/me/calendars/team/calendarView",
+            "@odata.nextLink",
+            "/users/owner%40example.test/calendars/team/calendarView",
+        ),
+        ("/me/calendarView/delta", "@odata.nextLink", "/me/calendars"),
+        ("/me/calendarView/delta", "@odata.deltaLink", "/me/calendars/team/calendarView"),
+    ],
+)
+async def test_continuations_cannot_switch_graph_resource(service, source, field, target):
+    calendar, _calls = service
+    session = _CalendarSyncSession("team")
+    session.pages["/me"]["userPrincipalName"] = "different-upn@example.test"
+    session.pages["/me/calendars/team/calendarView"] = {"value": [_graph_event("cached")]}
+    await calendar.sync(session)
+    await calendar.select_calendar("team")
+    before = await calendar.status()
+    foreign = f"https://graph.microsoft.com/v1.0{target}?$skiptoken=wrong"
+    session.pages[source][field] = foreign
+    session.pages[foreign] = 403
+    with pytest.raises(ValueError):
+        await calendar.sync(session)
+    assert foreign not in session.urls
+    assert await calendar.status() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("owner", "view"),
+    [
+        ("me", "calendars/Team%2bid%2fAb==/calendarview"),
+        ("users/signed-in", "calendars/Team%2Bid%2FAb%3D%3D/calendarView"),
+        ("users('signed-in')", "calendars('Team%2Bid%2FAb%3D%3D')/calendarView"),
+        ("users/owner%40example.test", "calendars/Team%2Bid%2FAb%3D%3D/calendarView"),
+    ],
+)
+async def test_graph_odata_pagination_keeps_encoded_calendar_id_and_terminal_delta(service, owner, view):
+    calendar, _calls = service
+    team_id = "Team+id/Ab=="
+    session = _CalendarSyncSession(team_id)
+    session.pages["/me"] = {"id": "signed-in", "mail": None, "userPrincipalName": "owner@example.test"}
+    root = "https://graph.microsoft.com/v1.0"
+    delta_next = f"{root}/{owner}/calendarView/microsoft.graph.delta?%24skiptoken=next"
+    cursor = f"{root}/{owner}/calendarView/microsoft.graph.delta()?$deltatoken=final"
+    session.pages["/me/calendarView/delta"] = {"value": [], "@odata.nextLink": delta_next}
+    session.pages[delta_next] = {"value": [_graph_event("mine", "owner@example.test")], "@odata.deltaLink": cursor}
+    team_path = f"/me/calendars/{quote(team_id, safe='')}/calendarView"
+    more = f"https://GRAPH.microsoft.com:443/v1.0/{owner}/{view}?$skiptoken=team"
+    session.pages[team_path] = {"value": [_graph_event("team")], "@odata.nextLink": more}
+    session.pages[more] = {"value": [_graph_event("team", "updated@example.test")]}
+    await calendar.sync(session)
+    assert calendar.event_snapshot("mine")["participants"][0]["isCurrentUser"]
+    await calendar.select_calendar(team_id)
+    assert calendar.current_event()["participants"][0]["address"] == "updated@example.test"
+    session.pages[cursor] = {"value": [], "@odata.deltaLink": cursor}
+    await calendar.sync(session)
+    assert cursor in session.urls
+
+
+@pytest.mark.asyncio
+async def test_stored_delta_link_must_still_belong_to_the_connected_account(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession()
+    session.pages["/me"]["id"] = "signed-in"
+    await calendar.sync(session)
+    wrong = "https://graph.microsoft.com/v1.0/users/foreign/calendarView/delta?$deltatoken=other"
+    session.pages[wrong] = 403
+    with database._get_connection() as conn:
+        conn.execute("UPDATE outlook_calendar_state SET delta_link=?", (wrong,))
+    with pytest.raises(ValueError):
+        await calendar.sync(session)
+    assert wrong not in session.urls
+
+
+@pytest.mark.asyncio
+async def test_delta_cursor_from_an_intermediate_page_cannot_authorize_incomplete_sync(service):
+    calendar, _calls = service
+    session = _CalendarSyncSession()
+    more = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$skiptoken=next"
+    session.pages["/me/calendarView/delta"]["@odata.nextLink"] = more
+    session.pages[more] = {"value": [_graph_event("partial")]}
+    with pytest.raises(ValueError):
+        await calendar.sync(session)
+    assert not (await calendar.status())["lastSyncAt"]
+    assert calendar.event_snapshot("partial") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removal", [{"isCancelled": True}, {"@removed": {"reason": "deleted"}}])
+async def test_later_removal_retires_earlier_active_rows_from_both_calendars(service, removal):
+    calendar, _calls = service
+    session = _CalendarSyncSession("team")
+    team = "/me/calendars/team/calendarView"
+    delta = "/me/calendarView/delta"
+    session.pages[delta]["value"] = [_graph_event("same")]
+    session.pages[team] = {"value": [_graph_event("same")]}
+    await calendar.sync(session)
+    await calendar.select_calendar("team")
+    team_event_id = calendar.current_event()["id"]
+    for path in (team, delta):
+        more = f"https://graph.microsoft.com/v1.0{path}?$skiptoken=more"
+        session.pages[path]["@odata.nextLink"] = more
+        session.pages[more] = {"value": [{"id": "same", **removal}]}
+        if path == delta:
+            session.pages[more]["@odata.deltaLink"] = session.pages[delta].pop("@odata.deltaLink")
+    await calendar.sync(session)
+    assert calendar.current_event() is None
+    assert calendar.event_snapshot("same") is None
+    assert calendar.event_snapshot(team_event_id) is None
+
+
+@pytest.mark.asyncio
+async def test_shared_calendar_unauthorized_still_retries_then_requires_reauthorization(service):
+    calendar, calls = service
+    session = _CalendarSyncSession("shared")
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("uncommitted")]
+    session.pages["/me/calendars/shared/calendarView"] = 401
+    with pytest.raises(OutlookReauthorizationRequired):
+        await calendar.sync(session)
+    assert [command for command, _ in calls] == ["outlookTokenAcquire", "outlookTokenAcquire"]
+    assert (await calendar.status())["reauthRequired"] is True
+    assert calendar.event_snapshot("uncommitted") is None
+
+
+@pytest.mark.asyncio
+async def test_queued_refresh_cannot_clear_reauthorization_before_successful_reconnect(service):
+    calendar, calls = service
+    session = _CalendarSyncSession()
+    session.pages["/me/calendarView/delta"]["value"] = [_graph_event("saved")]
+    await calendar.sync(session)
+    get = session.get
+    started, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
+
+    @asynccontextmanager
+    async def unauthorized_then_healthy(url, **kwargs):
+        nonlocal attempts
+        if urlparse(url).path == "/v1.0/me":
+            attempts += 1
+            started.set()
+            await release.wait()
+            session.pages["/me"] = 401 if attempts <= 2 else {"mail": "owner@example.test"}
+        async with get(url, **kwargs) as result:
+            yield result
+
+    session.get = unauthorized_then_healthy
+    first = asyncio.create_task(calendar.sync(session))
+    await asyncio.wait_for(started.wait(), 2)
+    queued = asyncio.create_task(calendar.sync(session))
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(first, queued, return_exceptions=True)
+    assert all(isinstance(result, OutlookReauthorizationRequired) for result in results)
+    assert attempts == 2
+    assert [command for command, _ in calls].count("outlookTokenAcquire") == 2
+    calendar.record_sync_error("TimeoutError")
+    restarted = OutlookCalendarService(calendar.shell_call, calendar.client_id)
+    with pytest.raises(OutlookReauthorizationRequired):
+        await restarted.sync(session)
+    assert attempts == 2 and (await restarted.status())["reauthRequired"]
+    assert restarted.current_event()["id"] == "saved"
+
+    flow = restarted.begin_connect(open_browser=False)
+    state = parse_qs(urlparse(flow["authorizationUrl"]).query)["state"][0]
+    await restarted.complete_connect(state, "synthetic-code")
+    assert await restarted.sync(session) == 1
+    assert attempts == 3 and not (await restarted.status())["reauthRequired"]
 
 
 @pytest.mark.asyncio

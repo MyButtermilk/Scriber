@@ -2,14 +2,52 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { afterEach, expect, it, vi } from "vitest";
+import { setBackendSessionToken } from "./backend";
 import { settingsWriterFor, CleanupConfirmationMissing, SpeechConfirmationMissing } from "./settings-writer";
 
 const local = { postProcessingEngine: "local", postProcessingEnabled: true } as const;
 const cloud = { ...local, postProcessingEngine: "cloud" } as const;
 
 afterEach(() => {
+  setBackendSessionToken("");
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it("discards a late reply and unsent settings when access changes without blocking the new session", async () => {
+  const client = new QueryClient();
+  setBackendSessionToken("first");
+  const old = settingsWriterFor(client);
+  const started = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<Response>();
+  const requests = vi
+    .fn<typeof fetch>()
+    .mockImplementationOnce(() => {
+      started.resolve();
+      return late.promise;
+    })
+    .mockResolvedValueOnce(Response.json({ language: "en" }));
+  vi.stubGlobal("fetch", requests);
+  const sent = old.update({ language: "de" });
+  const unsent = old.update({ apiKeys: { mistral: "unsent" } });
+  const outcomes = Promise.allSettled([sent, unsent]);
+  await started.promise;
+  setBackendSessionToken("second");
+  const current = settingsWriterFor(client);
+  expect(current).not.toBe(old);
+  await expect(current.update({ language: "en" })).resolves.toEqual({ language: "en" });
+  late.resolve(Response.json({ language: "de" }));
+  expect(await outcomes).toEqual([
+    { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) },
+    { status: "rejected", reason: expect.objectContaining({ name: "AbortError" }) },
+  ]);
+  expect(requests.mock.calls.map(([url]) => new URL(String(url)).searchParams.get("scriberToken"))).toEqual([
+    "first",
+    "second",
+  ]);
+  expect(JSON.stringify(requests.mock.calls)).not.toContain("unsent");
+  expect(client.getQueryData(["/api/settings"])).toEqual({ language: "en" });
+  client.clear();
 });
 
 function stalledBody(signal: AbortSignal) {

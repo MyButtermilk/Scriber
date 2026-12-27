@@ -1,10 +1,11 @@
 import { act, render, renderHook } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { advanceBackendSession } from "@/lib/backend-session";
 
 import { useSharedWebSocket, useSocketConnected, WebSocketProvider } from "./WebSocketContext";
 
-const backend = vi.hoisted(() => ({ token: "", required: false, ready: vi.fn(async () => {}) }));
+const backend = vi.hoisted(() => ({ token: "", required: false, ready: vi.fn(async () => {}), invalidate: vi.fn() }));
 vi.mock("@/lib/backend", () => ({
   BACKEND_SESSION_TOKEN_REQUIRED_EVENT: "test-backend-access",
   get backendSessionToken() {
@@ -13,6 +14,7 @@ vi.mock("@/lib/backend", () => ({
   isBackendSessionTokenRequired: () => backend.required,
   wsUrl: (path: string) => path,
   reportFrontendReady: backend.ready,
+  invalidateFrontendReady: backend.invalidate,
 }));
 
 class Socket {
@@ -54,6 +56,61 @@ describe("shared backend connection", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("shares the first readiness report but refreshes it after a reconnect or backend restart", () => {
+    const view = render(<WebSocketProvider enabled>{null}</WebSocketProvider>);
+    act(() => Socket.instances[0].open());
+    expect(backend.invalidate).not.toHaveBeenCalled();
+    act(() => Socket.instances[0].close());
+    expect(backend.invalidate).toHaveBeenCalledOnce();
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => Socket.instances[1].open());
+    expect(backend.ready).toHaveBeenLastCalledWith();
+    view.rerender(<WebSocketProvider enabled={false}>{null}</WebSocketProvider>);
+    expect(backend.invalidate).toHaveBeenCalledTimes(2);
+    view.rerender(<WebSocketProvider enabled>{null}</WebSocketProvider>);
+    act(() => Socket.instances[2].open());
+    expect(backend.ready).toHaveBeenCalledTimes(3);
+    expect(backend.ready).toHaveBeenLastCalledWith();
+    view.unmount();
+  });
+
+  it("does not refresh settings when React replays a pending connection on the first mount", () => {
+    const recover = vi.fn();
+    const view = render(
+      <StrictMode>
+        <WebSocketProvider onReconnect={recover}>{null}</WebSocketProvider>
+      </StrictMode>,
+    );
+    act(() => Socket.instances.at(-1)!.open());
+    expect(backend.ready).toHaveBeenCalledOnce();
+    expect(recover).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it("refreshes missed events once after failed handshakes, except when new access already reset the cache", () => {
+    const recover = vi.fn();
+    const view = render(<WebSocketProvider onReconnect={recover}>{null}</WebSocketProvider>);
+    act(() => Socket.instances[0].close());
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => Socket.instances[1].close());
+    expect(recover).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1500));
+    act(() => Socket.instances[2].open());
+    expect(recover).toHaveBeenCalledOnce();
+    act(() => Socket.instances[2].close());
+    act(() => {
+      advanceBackendSession(false);
+      window.dispatchEvent(new Event("test-backend-access"));
+    });
+    act(() => Socket.instances[3].open());
+    expect(recover).toHaveBeenCalledOnce();
+    act(() => Socket.instances[3].close());
+    act(() => vi.advanceTimersByTime(1000));
+    act(() => Socket.instances[4].open());
+    expect(recover).toHaveBeenCalledTimes(2);
+    view.unmount();
   });
 
   it("only rerenders shared subscribers on a real connection change across 20 failed retries", () => {

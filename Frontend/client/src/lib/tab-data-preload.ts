@@ -3,7 +3,7 @@ import { transcriptHistoryOptions, type TranscriptHistoryType } from "@/hooks/us
 import { loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { activeMeetingQuery } from "@/lib/active-meeting-query";
-import { preloadCommandPalette, preloadRouteChunk } from "@/lib/route-preload";
+import { loadRoute, preloadCommandPalette } from "@/lib/route-preload";
 import { meetingHistoryOptions } from "@/components/meeting/meeting-helpers";
 import { podcastEpisodeOptions } from "@/hooks/use-podcast-episodes";
 import { isPodcastIdentifier, PODCAST_LIBRARY_KEY, type PodcastLibrary } from "@/lib/podcast-types";
@@ -71,9 +71,9 @@ async function warmPrimaryTabData(queryClient: QueryClient, isCancelled: () => b
   if (isCancelled()) return;
   // The reader is the usual next step from every history. Load it before the
   // log console so opening a transcript does not wait for its code.
-  await preloadRouteChunk("/transcript/")?.catch(() => undefined);
+  await loadRoute("/transcript").catch(() => undefined);
   if (!isCancelled()) {
-    void preloadRouteChunk("/debug")?.catch(() => undefined);
+    void loadRoute("/debug").catch(() => undefined);
   }
 }
 

@@ -451,6 +451,7 @@ class RustPrototypeFrameSource(AudioFrameSource):
         self._stop_event = threading.Event()
         self._first_frame_event = threading.Event()
         self._live_capture_ready_event = threading.Event()
+        self._start_cancelled = threading.Event()
         self._end_of_stream_event = threading.Event()
         self._requires_terminal_eos = False
         self._end_of_stream_wait_seconds = 0.75
@@ -734,6 +735,11 @@ class RustPrototypeFrameSource(AudioFrameSource):
             raise
         return self
 
+    def cancel_pending_start(self) -> None:
+        """Wake only the first-live wait. The stop owner still drains native EOS."""
+        self._start_cancelled.set()
+        self._live_capture_ready_event.set()
+
     def start(self) -> None:
         if self._reader_thread and self._reader_thread.is_alive():
             return
@@ -769,11 +775,16 @@ class RustPrototypeFrameSource(AudioFrameSource):
         # owns the endpoint. Only the first non-PREBUFFER frame may release the
         # caller to commit prewarm adoption and publish on_ready.
         first_live_started = time.monotonic()
-        live_ready = self._live_capture_ready_event.wait(self._first_frame_timeout_seconds)
+        # Stop may arrive during open(), before we clear the readiness event.
+        live_ready = self._start_cancelled.is_set() or self._live_capture_ready_event.wait(
+            self._first_frame_timeout_seconds
+        )
         self.first_live_frame_wait_ms = round(
             max(0.0, time.monotonic() - first_live_started) * 1000.0,
             3,
         )
+        if self._start_cancelled.is_set():
+            return
         if not live_ready:
             self.fallback_reason = "rustFirstLiveFrameTimeout"
             self.stop(close=True)

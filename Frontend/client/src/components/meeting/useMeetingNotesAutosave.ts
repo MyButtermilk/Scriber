@@ -1,7 +1,10 @@
-import { useState, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useState, useEffect, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
 import type { MeetingNote } from "@/lib/api-types";
 import { backendBaseUrl, backendSessionToken } from "@/lib/backend";
+import { getBackendSession, subscribeBackendSession } from "@/lib/backend-session";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 import { friendlyError, responseErrorMessage } from "@/lib/request-errors";
+import { meetingNoteSessions } from "./meeting-note-sessions";
 
 export const MEETING_NOTE_MAX_UTF8_BYTES = 48 * 1024;
 export const MEETING_NOTE_KEEPALIVE_PAYLOAD_MAX_BYTES = 56 * 1024;
@@ -39,11 +42,10 @@ export interface MeetingNotesAutosaveSnapshot {
 interface MeetingNotesQueueCallbacks {
   nextWriteGeneration: (floor: number) => number;
   onError: (error: Error, meetingId: string) => void;
-  onSaved: (note: MeetingNote, meetingId: string) => void;
+  onSaved: (note: MeetingNote, meetingId: string) => MeetingNote | void;
   recordGenerationFloor: (generation: number) => void;
   saveNote: SaveMeetingNote;
   saveNoteOnTeardown: SaveMeetingNote;
-  writerId: string;
 }
 
 export interface UseMeetingNotesAutosaveOptions {
@@ -52,9 +54,12 @@ export interface UseMeetingNotesAutosaveOptions {
   meetingId: string;
   nextWriteGeneration?: (floor: number) => number;
   onError: (error: Error, meetingId: string) => void;
-  onSaved: (note: MeetingNote, meetingId: string) => void;
+  /** Return the newest known version if another writer overtook this save. */
+  onSaved: (note: MeetingNote, meetingId: string) => MeetingNote | void;
   saveNote: SaveMeetingNote;
   saveNoteOnTeardown?: SaveMeetingNote;
+  /** The workspace QueryClient owns drafts across visits, never across workspaces. */
+  scope?: object;
   writerId?: string;
 }
 
@@ -64,6 +69,8 @@ export interface UseMeetingNotesAutosaveOptions {
  * `useMeetingNotesAutosaveSnapshot`, so a keystroke renders only the editor.
  */
 export interface UseMeetingNotesAutosaveResult {
+  /** Resolve only after the backend has acknowledged the latest draft. */
+  flush: () => Promise<void>;
   getSnapshot: () => MeetingNotesAutosaveSnapshot;
   retry: () => void;
   setBody: (body: string) => void;
@@ -210,19 +217,27 @@ async function sendWorkspaceMeetingNote(
   const keepalive = preferKeepalive && utf8ByteLength(payload) <= MEETING_NOTE_KEEPALIVE_PAYLOAD_MAX_BYTES;
 
   try {
-    const response = await fetch(endpoint, {
-      method: "PUT",
-      headers,
-      body: payload,
-      cache: "no-store",
-      credentials: "include",
-      keepalive,
-      referrerPolicy: "no-referrer",
-    });
-    if (!response.ok) {
-      throw new Error(await responseErrorMessage(response));
-    }
-    return response.json() as Promise<MeetingNote>;
+    return await fetchAndReadWithTimeout(
+      endpoint,
+      {
+        method: "PUT",
+        headers,
+        body: payload,
+        cache: "no-store",
+        credentials: "include",
+        keepalive,
+        referrerPolicy: "no-referrer",
+      },
+      30_000,
+      async (response) => {
+        if (!response.ok) throw new Error(await responseErrorMessage(response));
+        const note = (await response.json()) as MeetingNote;
+        if (note?.meetingId !== normalizedMeetingId || note.id !== "workspace" || typeof note.body !== "string") {
+          throw new Error("The note could not be saved.");
+        }
+        return note;
+      },
+    );
   } catch (error) {
     throw new Error(friendlyError(error, "The note could not be saved."), { cause: error });
   }
@@ -246,45 +261,31 @@ export function saveWorkspaceMeetingNoteOnTeardown(
 
 type QueueListener = () => void;
 
-const meetingSaveLaneTails = new Map<string, Promise<void>>();
-
-/**
- * Serialize ordinary note writes across component lifetimes. Page teardown
- * writes start synchronously and may bypass this lane; the durable generation
- * compare-and-set in MeetingStore provides the authoritative cross-lane order.
- */
-function runInMeetingSaveLane<T>(meetingId: string, task: () => Promise<T>): Promise<T> {
-  const previous = meetingSaveLaneTails.get(meetingId) ?? Promise.resolve();
-  const operation = previous.catch(() => undefined).then(task);
-  const tail = operation.then(
-    () => undefined,
-    () => undefined,
-  );
-  meetingSaveLaneTails.set(meetingId, tail);
-  void tail.then(() => {
-    if (meetingSaveLaneTails.get(meetingId) === tail) {
-      meetingSaveLaneTails.delete(meetingId);
-    }
-  });
-  return operation;
-}
+// Retain the draft and its one ordered queue through a route change. Serializing
+// requests alone lets an old page enqueue its last edit after the new page's.
+const MAX_RECOVERABLE_DRAFTS = 8;
 
 interface PendingWrite {
   body: string;
   generation: number;
+  revision: number;
 }
 
-class MeetingNotesSaveQueue {
+export class MeetingNotesSaveQueue {
   readonly meetingId: string;
 
-  private readonly callbackRef: { current: MeetingNotesQueueCallbacks };
+  private readonly session = getBackendSession();
+  private callbacks!: MeetingNotesQueueCallbacks;
+  private owners = 0;
+  private discarded = false;
   private draftBody: string;
+  private revision = 0;
+  private externalChanges = 0;
   private error: Error | null = null;
   private inFlightWrite: PendingWrite | null = null;
   private lastAppliedWrite = 0;
   private lastErrorWrite = 0;
   private listeners = new Set<QueueListener>();
-  private onPrunable: (queue: MeetingNotesSaveQueue) => void;
   private queuedBody: string | null = null;
   private savedBody: string;
   private snapshot: MeetingNotesAutosaveSnapshot;
@@ -293,13 +294,12 @@ class MeetingNotesSaveQueue {
   constructor(
     meetingId: string,
     initialBody: string,
-    callbackRef: { current: MeetingNotesQueueCallbacks },
-    onPrunable: (queue: MeetingNotesSaveQueue) => void,
+    private readonly writerId: string,
+    private readonly queues: Map<string, MeetingNotesSaveQueue>,
+    private readonly key: string,
   ) {
     this.meetingId = meetingId;
-    this.callbackRef = callbackRef;
     this.draftBody = initialBody;
-    this.onPrunable = onPrunable;
     this.savedBody = normalizeBody(initialBody);
     this.snapshot = this.buildSnapshot();
   }
@@ -313,8 +313,53 @@ class MeetingNotesSaveQueue {
     };
   };
 
-  private get callbacks() {
-    return this.callbackRef.current;
+  setCallbacks(callbacks: MeetingNotesQueueCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  isCurrent(): boolean {
+    return !this.discarded && !this.session.blocked && this.session === getBackendSession();
+  }
+
+  attach() {
+    this.owners++;
+    // A close can follow a route change while the departing PUT is pending.
+    // Keep this handler until the last editor AND its save are gone.
+    window.addEventListener("pagehide", this.flushForTeardown);
+    // Keep recovery entries ordered by the most recent visit.
+    this.queues.delete(this.key);
+    this.queues.set(this.key, this);
+    return () => {
+      if (--this.owners) return;
+      if (!this.isCurrent()) return this.discard();
+      if (!this.error && this.snapshot.isDirty) this.requestSave();
+      this.prune();
+    };
+  }
+
+  discard() {
+    if (this.discarded) return;
+    this.discarded = true;
+    window.removeEventListener("pagehide", this.flushForTeardown);
+    this.queuedBody = null;
+    this.draftBody = this.savedBody = "";
+    if (this.queues.get(this.key) === this) this.queues.delete(this.key);
+    this.emit();
+  }
+
+  private prune() {
+    if (this.owners || this.inFlightWrite || this.teardownWrite || (this.queuedBody !== null && !this.error)) return;
+    window.removeEventListener("pagehide", this.flushForTeardown);
+    if (this.queues.get(this.key) !== this) return;
+    if (!this.isCurrent() || !this.snapshot.isDirty || this.draftBody.length > 2 * MEETING_NOTE_MAX_UTF8_BYTES) {
+      this.queues.delete(this.key);
+      return;
+    }
+    // Keep a small, in-memory retry list. Never evict an active editor or save.
+    if (this.queues.size > MAX_RECOVERABLE_DRAFTS) {
+      const idle = [...this.queues.values()].filter((q) => !q.owners && !q.inFlightWrite && !q.teardownWrite);
+      for (const old of idle.slice(0, -MAX_RECOVERABLE_DRAFTS)) old.discard();
+    }
   }
 
   hydrate(initialBody: string): void {
@@ -322,6 +367,8 @@ class MeetingNotesSaveQueue {
     if (
       this.error ||
       this.inFlightWrite !== null ||
+      this.teardownWrite !== null ||
+      !this.isCurrent() ||
       this.queuedBody !== null ||
       normalizeBody(this.draftBody) !== this.savedBody ||
       normalizedInitialBody === this.savedBody
@@ -334,23 +381,15 @@ class MeetingNotesSaveQueue {
   }
 
   setBody = (body: string): void => {
+    if (!this.isCurrent()) return;
+    this.revision++;
     this.draftBody = body;
     this.error = null;
     this.emit();
   };
 
-  isPrunable(): boolean {
-    return (
-      this.error === null &&
-      this.inFlightWrite === null &&
-      this.queuedBody === null &&
-      this.teardownWrite === null &&
-      normalizeBody(this.draftBody) === this.savedBody
-    );
-  }
-
   requestSave = (): void => {
-    if (this.snapshot.status === "oversized") return;
+    if (!this.isCurrent() || this.snapshot.status === "oversized") return;
     const targetBody = normalizeBody(this.draftBody);
     this.error = null;
 
@@ -369,14 +408,27 @@ class MeetingNotesSaveQueue {
     void this.drain();
   };
 
-  flush = (): void => {
-    if (this.error || this.queuedBody !== null || normalizeBody(this.draftBody) !== this.savedBody) {
-      this.requestSave();
-    }
+  flush = (): Promise<void> => {
+    const externalChanges = this.externalChanges;
+    if (this.snapshot.status === "dirty") this.requestSave();
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        const { status } = this.snapshot;
+        const current = this.isCurrent();
+        if (current && (status === "saving" || status === "dirty")) return;
+        unsubscribe();
+        if (!current || status !== "saved") reject(new Error("Note was not saved"));
+        else if (externalChanges !== this.externalChanges) {
+          reject(new Error("A newer note arrived. Review it before sharing this meeting."));
+        } else resolve();
+      };
+      const unsubscribe = this.subscribe(check);
+      check();
+    });
   };
 
   flushForTeardown = (): void => {
-    if (this.snapshot.status === "oversized") return;
+    if (!this.isCurrent() || this.snapshot.status === "oversized") return;
     const body = normalizeBody(this.draftBody);
     // Compare against the newest effective write. Matching the last saved body
     // or a superseded request does not protect a revert from a later write.
@@ -389,14 +441,18 @@ class MeetingNotesSaveQueue {
       }
     }
     this.queuedBody = null;
-    if (body === latestBody) {
+    // An ordinary fetch may be aborted on unload even if its text is current.
+    const protectedWrite =
+      latestGeneration === this.lastAppliedWrite || latestGeneration === this.teardownWrite?.generation;
+    if (body === latestBody && protectedWrite) {
       this.emit();
       return;
     }
 
     this.error = null;
-    const generation = this.nextGeneration();
-    const pending = { body, generation };
+    const pending = this.beginWrite(body);
+    if (!pending) return;
+    const { generation } = pending;
     this.teardownWrite = pending;
     this.emit();
 
@@ -405,7 +461,7 @@ class MeetingNotesSaveQueue {
       // Start fetch directly in the pagehide callback. The durable generation
       // CAS makes this safe even while an older ordinary request is in flight.
       operation = this.callbacks.saveNoteOnTeardown(this.meetingId, body, {
-        writerId: this.callbacks.writerId,
+        writerId: this.writerId,
         generation,
       });
     } catch (error) {
@@ -432,11 +488,22 @@ class MeetingNotesSaveQueue {
       .catch(() => undefined);
   };
 
-  private nextGeneration(): number {
-    const floor = Math.max(this.lastAppliedWrite, this.lastErrorWrite);
-    const generation = this.callbacks.nextWriteGeneration(floor);
-    this.callbacks.recordGenerationFloor(generation);
-    return generation;
+  private beginWrite(body: string): PendingWrite | null {
+    const floor = Math.max(
+      this.lastAppliedWrite,
+      this.lastErrorWrite,
+      this.inFlightWrite?.generation ?? 0,
+      this.teardownWrite?.generation ?? 0,
+    );
+    try {
+      const generation = this.callbacks.nextWriteGeneration(floor);
+      this.callbacks.recordGenerationFloor(generation);
+      return { body, generation, revision: this.revision };
+    } catch (error) {
+      this.applyError(error);
+      this.emit();
+      return null;
+    }
   }
 
   private responseGeneration(note: MeetingNote, requestedGeneration: number): number {
@@ -448,35 +515,50 @@ class MeetingNotesSaveQueue {
   }
 
   private applySuccess(note: MeetingNote, pending: PendingWrite): void {
+    if (!this.isCurrent()) return;
     const generation = this.responseGeneration(note, pending.generation);
     this.callbacks.recordGenerationFloor(generation);
     if (generation < this.lastAppliedWrite) return;
 
-    const authoritativeBody = normalizeBody(note.body);
-    const duplicate = generation === this.lastAppliedWrite && authoritativeBody === this.savedBody;
+    const responseBody = normalizeBody(note.body);
+    const duplicate = generation === this.lastAppliedWrite && responseBody === this.savedBody;
+    const accepted = duplicate ? undefined : this.callbacks.onSaved(note, this.meetingId);
+    const authoritativeBody = accepted ? normalizeBody(accepted.body) : responseBody;
+    // The server can canonicalize pasted whitespace differently. Only a
+    // successful acknowledgement of this exact draft may replace its text.
+    if (
+      note.writeApplied !== false &&
+      generation === pending.generation &&
+      this.revision === pending.revision &&
+      authoritativeBody !== pending.body
+    ) {
+      this.draftBody = authoritativeBody;
+      // An export already waiting on this PUT cannot include a different
+      // writer's text without giving the user a chance to review it.
+      if (authoritativeBody !== responseBody) this.externalChanges++;
+    }
     this.lastAppliedWrite = generation;
     this.savedBody = authoritativeBody;
     if (generation >= this.lastErrorWrite) {
       this.error = null;
     }
-    if (!duplicate) {
-      this.callbacks.onSaved(note, this.meetingId);
-    }
     this.queueLatestDraftIfNeeded();
   }
 
-  private applyError(error: unknown, pending: PendingWrite): void {
-    if (pending.generation < this.lastAppliedWrite || pending.generation < this.lastErrorWrite) {
-      return;
+  private applyError(error: unknown, pending?: PendingWrite): void {
+    if (!this.isCurrent()) return;
+    if (pending) {
+      if (pending.generation < this.lastAppliedWrite || pending.generation < this.lastErrorWrite) return;
+      this.lastErrorWrite = pending.generation;
     }
     const saveError = error instanceof Error ? error : new Error(String(error));
-    this.lastErrorWrite = pending.generation;
     this.error = saveError;
     this.callbacks.onError(saveError, this.meetingId);
   }
 
   private queueLatestDraftIfNeeded(): void {
-    if (this.snapshot.status === "oversized") return;
+    this.queuedBody = null;
+    if (!this.isCurrent() || this.snapshot.status === "oversized") return;
     const latestBody = normalizeBody(this.draftBody);
     if (
       latestBody !== this.savedBody &&
@@ -505,16 +587,14 @@ class MeetingNotesSaveQueue {
       error: this.error,
       isDirty,
       status,
-      teardownSafe: status !== "oversized" && canKeepaliveWorkspaceMeetingNote(body, this.callbacks.writerId),
+      teardownSafe: status !== "oversized" && canKeepaliveWorkspaceMeetingNote(body, this.writerId),
     };
   }
 
   private emit(): void {
     this.snapshot = this.buildSnapshot();
     this.listeners.forEach((listener) => listener());
-    if (this.isPrunable()) {
-      this.onPrunable(this);
-    }
+    this.prune();
   }
 
   private async drain(): Promise<void> {
@@ -522,7 +602,7 @@ class MeetingNotesSaveQueue {
       return;
     }
 
-    while (this.queuedBody !== null) {
+    while (this.isCurrent() && this.queuedBody !== null) {
       const body = this.queuedBody;
       this.queuedBody = null;
 
@@ -531,19 +611,15 @@ class MeetingNotesSaveQueue {
         continue;
       }
 
-      const pending = {
-        body,
-        generation: this.nextGeneration(),
-      };
+      const pending = this.beginWrite(body);
+      if (!pending) return;
       this.inFlightWrite = pending;
       this.emit();
       try {
-        const note = await runInMeetingSaveLane(this.meetingId, () =>
-          this.callbacks.saveNote(this.meetingId, body, {
-            writerId: this.callbacks.writerId,
-            generation: pending.generation,
-          }),
-        );
+        const note = await this.callbacks.saveNote(this.meetingId, body, {
+          writerId: this.writerId,
+          generation: pending.generation,
+        });
         this.applySuccess(note, pending);
       } catch (error) {
         this.applyError(error, pending);
@@ -569,73 +645,52 @@ export function useMeetingNotesAutosave({
   onSaved,
   saveNote,
   saveNoteOnTeardown = saveWorkspaceMeetingNoteOnTeardown,
+  scope = saveNote,
   writerId,
 }: UseMeetingNotesAutosaveOptions): UseMeetingNotesAutosaveResult {
   const [stableWriterId] = useState(() => writerId || persistentMeetingNoteWriterId());
-  const callbacks: MeetingNotesQueueCallbacks = {
-    nextWriteGeneration: (floor) => nextWriteGeneration?.(floor) ?? nextPersistentMeetingNoteGeneration(floor),
-    onError,
-    onSaved,
-    recordGenerationFloor: nextWriteGeneration ? () => undefined : recordMeetingNoteGenerationFloor,
-    saveNote,
-    saveNoteOnTeardown,
-    writerId: stableWriterId,
-  };
-  const callbackRef = useRef(callbacks);
-  callbackRef.current = callbacks;
-
-  const queues = useRef(new Map<string, MeetingNotesSaveQueue>());
-  const activeQueue = useRef<MeetingNotesSaveQueue | null>(null);
+  const sessions = useSyncExternalStore(subscribeBackendSession, meetingNoteSessions, meetingNoteSessions);
   const queue = useMemo(() => {
-    const existing = queues.current.get(meetingId);
-    if (existing) return existing;
-    const created = new MeetingNotesSaveQueue(meetingId, initialBody, callbackRef, (candidate) => {
-      if (
-        activeQueue.current !== candidate &&
-        candidate.isPrunable() &&
-        queues.current.get(candidate.meetingId) === candidate
-      ) {
-        queues.current.delete(candidate.meetingId);
-      }
+    let queues = sessions.get(scope);
+    if (!queues) {
+      queues = new Map();
+      sessions.set(scope, queues);
+    }
+    const key = stableWriterId + ":" + meetingId;
+    const existing = queues.get(key);
+    if (existing?.isCurrent()) return existing;
+    return new MeetingNotesSaveQueue(meetingId, initialBody, stableWriterId, queues, key);
+  }, [initialBody, meetingId, scope, sessions, stableWriterId]);
+
+  // Keep the departing queue bound to its own client, including late replies.
+  useLayoutEffect(() => {
+    queue.setCallbacks({
+      nextWriteGeneration: nextWriteGeneration ?? nextPersistentMeetingNoteGeneration,
+      onError,
+      onSaved,
+      recordGenerationFloor: nextWriteGeneration ? () => undefined : recordMeetingNoteGenerationFloor,
+      saveNote,
+      saveNoteOnTeardown,
     });
-    queues.current.set(meetingId, created);
-    return created;
-  }, [initialBody, meetingId]);
+  });
+  useLayoutEffect(() => queue.attach(), [queue]);
 
   useEffect(() => {
     queue.hydrate(initialBody);
   }, [initialBody, queue]);
 
   useEffect(() => {
-    activeQueue.current = queue;
-    queues.current.forEach((candidate, id) => {
-      if (candidate !== queue && candidate.isPrunable()) {
-        queues.current.delete(id);
-      }
-    });
-
-    const handlePageHide = () => {
-      queue.flushForTeardown();
-    };
-    window.addEventListener("pagehide", handlePageHide);
-    return () => {
-      window.removeEventListener("pagehide", handlePageHide);
-      queue.flush();
-    };
-  }, [queue]);
-
-  useEffect(() => {
-    // Restart the delay whenever the draft text or dirtiness changes, exactly
-    // as a render-driven effect would, but without rendering the owner.
+    // Immediate saves (export, pagehide) consume the typing timer. In-flight
+    // changes are coalesced by the queue and failures wait for explicit retry.
     let handle: number | null = null;
-    let scheduledFor: Pick<MeetingNotesAutosaveSnapshot, "body" | "isDirty"> | null = null;
+    let scheduledFor: string | null = null;
     const schedule = () => {
-      const snapshot = queue.getSnapshot();
-      if (scheduledFor && scheduledFor.body === snapshot.body && scheduledFor.isDirty === snapshot.isDirty) return;
-      scheduledFor = { body: snapshot.body, isDirty: snapshot.isDirty };
+      const { body, status } = queue.getSnapshot();
+      const target = status === "dirty" ? body : null;
+      if (scheduledFor === target) return;
+      scheduledFor = target;
       if (handle !== null) window.clearTimeout(handle);
-      handle =
-        snapshot.isDirty && snapshot.status !== "oversized" ? window.setTimeout(queue.requestSave, debounceMs) : null;
+      handle = target === null ? null : window.setTimeout(queue.requestSave, debounceMs);
     };
     schedule();
     const unsubscribe = queue.subscribe(schedule);
@@ -647,6 +702,7 @@ export function useMeetingNotesAutosave({
 
   return useMemo(
     () => ({
+      flush: queue.flush,
       getSnapshot: queue.getSnapshot,
       retry: queue.requestSave,
       setBody: queue.setBody,

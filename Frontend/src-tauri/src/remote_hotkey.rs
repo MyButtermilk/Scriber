@@ -64,6 +64,10 @@ impl Binding {
     }
 }
 
+pub(super) fn supports(shortcut: &str) -> bool {
+    Binding::parse(shortcut).is_ok()
+}
+
 #[derive(Default)]
 struct Chords {
     bindings: Vec<Binding>,
@@ -262,6 +266,17 @@ pub struct Monitor {
     stopping: Arc<AtomicBool>,
 }
 
+// Only presses already delivered to the shell can need a final release,
+// including when the real release is still pending in the Windows queue.
+pub(super) fn release_delivered(
+    delivered: Vec<u32>,
+    mut dispatch: impl FnMut(u32, bool, Option<crate::dictation_target::DictationTarget>),
+) {
+    for id in delivered {
+        dispatch(id, false, None);
+    }
+}
+
 impl Monitor {
     pub fn start(
         shortcuts: &[String],
@@ -391,11 +406,7 @@ impl Monitor {
                 STATE.with(|cell| {
                     cell.borrow_mut().take();
                 });
-                // Release only presses actually delivered to the dispatcher,
-                // including a release still pending in the Windows queue.
-                for id in delivered {
-                    dispatch(id, false, None);
-                }
+                release_delivered(delivered, dispatch);
             })
             .map_err(|err| err.to_string())?;
         match ready_rx.recv() {

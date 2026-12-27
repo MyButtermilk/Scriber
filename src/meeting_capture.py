@@ -21,6 +21,7 @@ from src.data.meeting_store import MeetingStore
 from src.runtime.audio_frame_pipe import (
     AUDIO_FRAME_FLAG_END_OF_STREAM,
     AUDIO_FRAME_HEADER_LEN,
+    AudioFrameHeader,
     AudioFrameSequenceGuard,
     decode_audio_frame_header,
 )
@@ -208,7 +209,7 @@ class MeetingAudioRecorder:
         sample_rate: int = 16_000,
         chunk_seconds: int = 30,
         reader_factory: Callable[..., BinaryIO] = open,
-        on_pcm: Callable[[str, bytes, Any], None] | None = None,
+        on_pcm: Callable[[str, bytes, AudioFrameHeader, float], None] | None = None,
         on_checkpoint: Callable[[dict[str, Any]], None] | None = None,
         reader_open_timeout_seconds: float = 2.0,
     ) -> None:
@@ -423,7 +424,10 @@ class MeetingAudioRecorder:
                     writer.writeframesraw(payload)
                     if self.on_pcm is not None:
                         try:
-                            self.on_pcm(source, payload, header)
+                            # The preview can attach after many packets. Use this track's
+                            # WAV position, including any persisted or resume offset.
+                            start_ms = (chunk_start_frame + chunk_frames) * 1000 / self.sample_rate
+                            self.on_pcm(source, payload, header, start_ms)
                         except Exception as exc:
                             # Live preview is best-effort; the durable writer above is authoritative.
                             logger.debug("Meeting live-preview callback failed: {}", type(exc).__name__)

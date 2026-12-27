@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/backend", () => ({ apiUrl: (path: string) => path }));
+vi.mock("@/lib/backend", () => ({
+  apiUrl: (path: string) => path,
+  isTauriRuntime: () => "__TAURI_INTERNALS__" in window,
+}));
 
 class UploadRequest {
   static requests: UploadRequest[] = [];
@@ -10,6 +13,7 @@ class UploadRequest {
   } = {};
   onload?: () => void;
   onerror?: () => void;
+  onabort?: () => void;
   ontimeout?: () => void;
   status = 200;
   responseText = "";
@@ -61,6 +65,13 @@ const settle = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
 };
 
+function desktopImports(invoke: (command: string, ...args: unknown[]) => unknown, document = 17) {
+  vi.stubGlobal("__TAURI_INTERNALS__", {
+    invoke: (command: string, ...args: unknown[]) =>
+      command === "file_import_document" ? Promise.resolve(document) : invoke(command, ...args),
+  });
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -69,6 +80,178 @@ afterEach(() => {
 });
 
 describe("file upload queue", () => {
+  it("protects the desktop queue before dispatch and releases it only after every batch settles", async () => {
+    const admission = Promise.withResolvers<void>();
+    const invoke = vi.fn().mockReturnValueOnce(admission.promise).mockResolvedValue(undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const first = store.startFileUploadBatch(files("one.wav", "two.wav", "third.wav"), options);
+    const extra = store.startFileUploadBatch(files("fourth.wav"), options);
+    expect(UploadRequest.requests).toHaveLength(0);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(invoke.mock.calls[0].slice(0, 2)).toEqual([
+      "set_file_import_active",
+      { document: 17, active: true, revision: 1 },
+    ]);
+    admission.resolve();
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(2));
+    const [one, two] = UploadRequest.requests;
+    one.upload.onload?.();
+    expect(store.removeFileImport(store.getFileUploadSnapshot().items[2].id)).toBe(true);
+    two.finish(idB);
+    await settle();
+    expect(UploadRequest.requests).toHaveLength(3);
+    expect(UploadRequest.requests[2].file).toMatchObject({ name: "fourth.wav" });
+    one.onerror?.();
+    expect(await first).toMatchObject({ canceled: 1, failures: [{ recovery: { kind: "unconfirmed" } }] });
+    expect(invoke).toHaveBeenCalledOnce();
+    UploadRequest.requests[2].finish(idD);
+    await extra;
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls[1].slice(0, 2)).toEqual([
+      "set_file_import_active",
+      {
+        document: 17,
+        active: false,
+        revision: 2,
+        notice: { failed: false, unconfirmed: true, duplicate: false },
+      },
+    ]);
+    expect(store.isFileUploadActive()).toBe(false);
+  });
+
+  it("keeps a single import protected through server preparation and orders rapid consecutive batches", async () => {
+    const release = Promise.withResolvers<void>();
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(release.promise)
+      .mockResolvedValue(undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const first = store.startFileUploadBatch(files("one.wav"), options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(1));
+    UploadRequest.requests[0].upload.onload?.();
+    expect(invoke).toHaveBeenCalledOnce();
+    UploadRequest.requests[0].finish(idA);
+    await first;
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    const next = store.startFileUploadBatch(files("next.wav"), options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(2));
+    release.resolve();
+    UploadRequest.requests[1].ontimeout?.();
+    await next;
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(4));
+    expect(invoke.mock.calls.map((call) => call[1])).toEqual([
+      { document: 17, active: true, revision: 1 },
+      { document: 17, active: false, revision: 2 },
+      { document: 17, active: true, revision: 3 },
+      { document: 17, active: false, revision: 4, notice: { failed: false, unconfirmed: true, duplicate: false } },
+    ]);
+  });
+
+  it("releases a withdrawn selection without making any file requests", async () => {
+    const admission = Promise.withResolvers<void>();
+    const invoke = vi.fn().mockReturnValueOnce(admission.promise).mockResolvedValue(undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(files("withdrawn.wav"), options);
+    expect(store.removeFileImport(store.getFileUploadSnapshot().items[0].id)).toBe(true);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    admission.resolve();
+    expect(await batch).toMatchObject({ canceled: 1 });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls[1][1]).toEqual({ document: 17, active: false, revision: 2 });
+    expect(UploadRequest.requests).toHaveLength(0);
+  });
+
+  it("fails closed on a stalled desktop admission and retires any late acknowledgement", async () => {
+    const admission = Promise.withResolvers<void>();
+    const invoke = vi.fn().mockReturnValueOnce(admission.promise).mockResolvedValue(undefined);
+    vi.spyOn(console, "debug").mockImplementation(() => undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    vi.useFakeTimers();
+    const batch = store.startFileUploadBatch(files("aborted.wav"), options);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(UploadRequest.requests).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await batch).toMatchObject({ failures: [{ recovery: { kind: "importInterrupted" } }] });
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    admission.resolve();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(UploadRequest.requests).toHaveLength(0);
+    expect(invoke.mock.calls[1][1]).toMatchObject({ document: 17, active: false, revision: 2 });
+    expect(store.getFileUploadSnapshot().status).toBe("failed");
+    expect(store.isFileUploadActive()).toBe(false);
+  });
+
+  it("does not reserve a document or start transfers after a stalled identity request times out", async () => {
+    const identity = Promise.withResolvers<number>();
+    const invoke = vi.fn().mockReturnValue(identity.promise);
+    vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    vi.useFakeTimers();
+    const batch = store.startFileUploadBatch(files("delayed.wav"), options);
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+    expect(invoke.mock.calls[0][0]).toBe("file_import_document");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await batch).toMatchObject({ failures: [{ recovery: { kind: "importInterrupted" } }] });
+    identity.resolve(17);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(UploadRequest.requests).toHaveLength(0);
+    expect(store.isFileUploadActive()).toBe(false);
+  });
+
+  it.each([
+    ["file_import_update_reserved", "Installing update"],
+    ["file_import_stale", "Scriber service unavailable"],
+    ["Unsupported command", "Scriber service unavailable"],
+  ])("blocks the whole selection when the shell reports %s", async (code, title) => {
+    const invoke = vi.fn().mockRejectedValue(code);
+    const debug = vi.spyOn(console, "debug").mockImplementation(() => undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = await store.startFileUploadBatch(files("private.wav", "two.wav", "three.wav"), options);
+    expect(batch.failures.map(({ recovery }) => recovery.title)).toEqual([title, title, title]);
+    expect(JSON.stringify(debug.mock.calls)).not.toMatch(/private|Unsupported command/);
+    expect(UploadRequest.requests).toHaveLength(0);
+    expect(store.isFileUploadActive()).toBe(false);
+  });
+
+  it("reports all hidden outcomes as flags only and never retries a duplicate or lost acknowledgement", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    desktopImports(invoke);
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(files("private.wav", "copy.wav", "pending.wav"), options);
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(2));
+    UploadRequest.requests[0].finish(idA, 413);
+    UploadRequest.requests[1].reply(409, { duplicate: match });
+    await vi.waitFor(() => expect(UploadRequest.requests).toHaveLength(3));
+    const last = UploadRequest.requests[2];
+    last.upload.onload?.();
+    last.onabort?.();
+    last.finish(idC);
+    await batch;
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(invoke.mock.calls[1][1]).toEqual({
+      document: 17,
+      active: false,
+      revision: 2,
+      notice: { failed: true, unconfirmed: true, duplicate: true },
+    });
+    expect(JSON.stringify(invoke.mock.calls)).not.toMatch(/private|\.wav|Existing audio|aaaaaaaa/i);
+    expect(UploadRequest.requests).toHaveLength(3);
+  });
+
   it("updates matching import notices and discards a late hit on a deleted transcript", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const store = await import("./file-upload-store");
@@ -272,6 +455,41 @@ describe("file upload queue", () => {
     expect(UploadRequest.requests).toHaveLength(1);
   });
 
+  it("updates both active uploads without recounting a large waiting queue on each progress event", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const batch = store.startFileUploadBatch(Array<File>(400).fill(new File(["audio"], "sample.wav")), options);
+    const before = store.getFileUploadSnapshot();
+    const waiting = before.items.slice(2);
+    let reads = 0;
+    for (const item of waiting) {
+      const { progress } = item;
+      Object.defineProperty(item, "progress", { get: () => (++reads, progress) });
+    }
+    for (let loaded = 1; loaded < 100; loaded++) {
+      for (const request of UploadRequest.requests) {
+        request.upload.onprogress?.({ lengthComputable: true, loaded, total: 100 });
+      }
+    }
+    const during = store.getFileUploadSnapshot();
+    const progressReads = reads;
+    expect(during.items[0].progress).toBe(99);
+    expect(during.items[1].progress).toBe(99);
+    expect(during.items[2]).toBe(waiting[0]);
+    expect(before.items[0].progress).toBe(0);
+    expect(during.progress).toBe(0);
+    for (const item of waiting.slice(1)) store.removeFileImport(item.id);
+    expect(store.getFileUploadSnapshot().progress).toBe(66);
+    UploadRequest.requests[0].upload.onprogress?.({ lengthComputable: false, loaded: 100, total: 0 });
+    expect(store.getFileUploadSnapshot().progress).toBe(33);
+    store.removeFileImport(waiting[0].id);
+    expect(store.getFileUploadSnapshot().progress).toBe(50);
+    UploadRequest.requests[0].finish(idA);
+    UploadRequest.requests[1].finish(idB);
+    expect((await batch).canceled).toBe(398);
+    expect(progressReads).toBe(0);
+  });
+
   it("publishes only changed progress and still enters server processing after rounded 100%", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
     const { startFileUploadBatch, getFileUploadSnapshot, subscribeFileUpload } = await import("./file-upload-store");
@@ -323,6 +541,7 @@ describe("file upload queue", () => {
 
   it.each([
     [200, { id: "token=private", status: "processing" }, "unconfirmed", "unconfirmed"],
+    [200, { id: idA, status: "processing", admissionPending: true }, "unconfirmed", "unconfirmed"],
     [507, { message: "Full: secret token=private" }, "disk", "failed"],
     [500, { message: "Failed to extract audio from video. token=private" }, "fileAudio", "failed"],
   ] as const)(
