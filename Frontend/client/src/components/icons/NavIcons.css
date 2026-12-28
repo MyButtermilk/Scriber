@@ -1,63 +1,61 @@
 /* The parts of a navigation icon answer the pointer on their link, each in the
    way the thing itself would move. Lengths are units of the 24-unit grid. */
-@media (prefers-reduced-motion: no-preference) {
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   .neu-nav-item [class*="icon-"] {
     transform-box: view-box;
     transform-origin: center;
-    transition:
-      transform 300ms var(--ease-bounce),
-      opacity var(--duration-quick) var(--ease-smooth-out);
   }
+
+  .neu-nav-item [class*="icon-"],
   .neu-nav-item svg [opacity] {
     transition:
-      transform 300ms var(--ease-bounce),
+      transform var(--duration-quick) var(--ease-smooth-out),
       opacity var(--duration-quick) var(--ease-smooth-out);
   }
 
-  .neu-nav-item:is(:hover, :focus-visible) {
+  .neu-nav-item:hover {
     /* The fine strings light up, as in the large signs. */
     svg [opacity] {
       opacity: 1;
     }
     .icon-lift {
-      transform: translateY(-1.5px);
+      transform: translateY(-0.75px);
     }
     .icon-shift {
-      transform: translateX(1.75px);
+      transform: translateX(1px);
     }
     .icon-from-left {
-      transform: translateX(1.4px);
+      transform: translateX(0.75px);
     }
     .icon-from-right {
-      transform: translateX(-1.4px);
+      transform: translateX(-0.75px);
     }
-    /* An eighth of a turn puts every tooth in the place of the next one. */
     .icon-turn {
-      transform: rotate(45deg);
+      transform: rotate(12deg);
     }
     .icon-swell {
-      transform: scale(1.16);
+      transform: scale(1.08);
     }
     .icon-wave-near {
-      transform: scale(1.13);
+      transform: scale(1.06);
     }
     .icon-wave-far {
-      transform: scale(1.07);
+      transform: scale(1.035);
     }
     .icon-bars {
-      transform: scaleY(0.8);
+      transform: scaleY(0.9);
     }
     .icon-bars-between {
-      transform: scaleY(1.24);
+      transform: scaleY(1.12);
     }
     .icon-spin {
-      transform: scaleX(0.7);
+      transform: scaleX(0.85);
     }
     .icon-blink {
       opacity: 0.35;
     }
     .icon-unlock {
-      transform: rotate(-14deg);
+      transform: rotate(-8deg);
     }
   }
 

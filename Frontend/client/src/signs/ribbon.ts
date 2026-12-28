@@ -53,6 +53,8 @@ export interface Ribbon {
 
 export interface SignGeometry {
   sign: Sign;
+  /** Evenly spaced samples along each of the separate outer hairlines. */
+  threads: Float32Array[];
   /** Share of the strings of the drawing. */
   density: number;
   ribbons: Ribbon[];
@@ -82,14 +84,19 @@ export function signGeometry(sign: Sign, density = 1): SignGeometry {
       points += ribbon.rows * ribbon.columns;
       return ribbon;
     });
-    geometry = { sign, density, ribbons, points };
+    const threads = sign.art.threads ? sampleStrings(sign.art.threads, undefined, 6) : [];
+    geometry = { sign, density, ribbons, threads, points };
     sizes.set(density, geometry);
   }
   return geometry;
 }
 
 function buildRibbon(band: Band, sign: Sign, start: number, density: number): Ribbon {
-  const [first, second] = band.edges ? pair(band) : [sampleStrings(band.center!, band.at, STEP)[0], undefined];
+  // The rigid yoke has a tight radius. Give its brass edges a finer contour
+  // without changing the distance between the moving strings' control points.
+  const [first, second] = band.edges
+    ? pair(band)
+    : [sampleStrings(band.center!, band.at, band.strings ? STEP : 6)[0], undefined];
   // A stretch of a longer line keeps the positions of the whole line, so that
   // width, light and folds of neighbouring faces stay aligned.
   const total = first.length / 2;

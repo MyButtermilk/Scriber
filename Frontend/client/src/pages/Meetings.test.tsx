@@ -726,9 +726,13 @@ function recordFrames() {
     "Path2D",
     class {
       arc() {}
+      moveTo() {}
+      quadraticCurveTo() {}
     },
   );
-  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(canvas as never);
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(function (this: HTMLCanvasElement) {
+    return Object.create(canvas, { canvas: { value: this } });
+  });
   const spies = [
     vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(240),
     vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(160),

@@ -2,7 +2,7 @@ import type { LucideIcon } from "lucide-react";
 import {
   GlobeIcon,
   KeyIcon,
-  MeetingsIcon,
+  MeetingControlsIcon,
   MicrophoneIcon,
   SpeechIcon,
   SummaryIcon,
@@ -15,7 +15,7 @@ export const SETTINGS_SECTION_ICONS = {
   transcription: MicrophoneIcon,
   providers: SpeechIcon,
   cleanup: VocabularyIcon,
-  meetings: MeetingsIcon,
+  meetings: MeetingControlsIcon,
   summarization: SummaryIcon,
   apiKeys: KeyIcon,
   language: GlobeIcon,

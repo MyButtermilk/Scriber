@@ -221,7 +221,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const [voice] = useState(() => createSoundSource());
   const updateLevel = useCallback((rms: number) => voice.setRms(rms > 1 ? rms / 100 : rms), [voice]);
   const signRef = useRef<SoundSignHandle>(null);
-  const wasRecording = useRef(false);
+  const wasRecording = useRef(isRecording);
   useEffect(() => {
     if (isRecording !== wasRecording.current) signRef.current?.burst(isRecording ? 9 : 5);
     wasRecording.current = isRecording;

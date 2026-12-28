@@ -10,7 +10,7 @@ const STRING = { strokeWidth: "1", opacity: "0.5" };
 export const MicrophoneIcon = createLucideIcon("scriber-microphone", [
   ["rect", { x: "8.25", y: "2.25", width: "7.5", height: "12", rx: "3.75", className: "icon-lift", key: "capsule" }],
   ["path", { d: "M12 5.75v5", ...STRING, className: "icon-lift", key: "string" }],
-  ["path", { d: "M4.75 11.5a7.25 7.25 0 0 0 14.5 0M12 18.75v3", key: "stand" }],
+  ["path", { d: "M5 11a7 7 0 0 0 14 0M12 18v3.5M9 21.5h6", key: "stand" }],
 ]);
 
 export const MeetingsIcon = createLucideIcon("scriber-meetings", [
@@ -49,8 +49,8 @@ export const YouTubeIcon = createLucideIcon("scriber-youtube", [
 export const PodcastsIcon = createLucideIcon("scriber-podcasts", [
   ["path", { d: "M5.31 17.27A9 9 0 1 1 18.69 17.27", className: "icon-wave-far", key: "far" }],
   ["path", { d: "M7.06 14.84A6.1 6.1 0 1 1 16.94 14.84", ...STRING, className: "icon-wave-near", key: "string" }],
-  ["circle", { cx: "12", cy: "11.25", r: "2.9", key: "source" }],
-  ["path", { d: "M12 14.15v7.1", key: "stem" }],
+  ["circle", { cx: "12", cy: "11.25", r: "2.15", key: "source" }],
+  ["path", { d: "M7.6 11a4.4 4.4 0 0 0 8.8 0M12 15.4v5.85M9.25 21.25h5.5", key: "stand" }],
 ]);
 
 export const SettingsIcon = createLucideIcon("scriber-settings", [
@@ -88,14 +88,20 @@ export const SearchIcon = createLucideIcon("scriber-search", [
 ]);
 
 export const SpeechIcon = createLucideIcon("scriber-speech", [
-  ["path", { d: "M3 9v6M9 3.75v16.5M15 6.75v10.5M21 9.25v5.5", className: "icon-bars", key: "bars" }],
-  ["path", { d: "M6 7v10M12 8.25v7.5M18 5v14", ...STRING, className: "icon-bars-between", key: "strings" }],
+  ["path", { d: "M3 10v4M9 5v14M15 6v12M21 10v4", className: "icon-bars", key: "bars" }],
+  ["path", { d: "M6 8v8M12 3v18M18 7v10", ...STRING, className: "icon-bars-between", key: "strings" }],
 ]);
 
 export const VocabularyIcon = createLucideIcon("scriber-vocabulary", [
   ["path", { d: "M3 5.5h13.5M3 11h7", key: "lines" }],
-  ["path", { d: "M3 16.5h4", ...STRING, key: "string" }],
+  ["path", { d: "M3 16.5h4", ...STRING, className: "icon-shift", key: "string" }],
   ["path", { d: "M10.25 15.75l4 4L21.5 9.25", className: "icon-lift", key: "check" }],
+]);
+
+export const MeetingControlsIcon = createLucideIcon("scriber-meeting-controls", [
+  ["path", { d: "M2.5 7h10M19.5 7h2M2.5 17h2M11.5 17h10", key: "tracks" }],
+  ["circle", { cx: "16", cy: "7", r: "3.25", className: "icon-from-right", key: "upper" }],
+  ["circle", { cx: "8", cy: "17", r: "3.25", className: "icon-from-left", key: "lower" }],
 ]);
 
 export const SummaryIcon = createLucideIcon("scriber-summary", [

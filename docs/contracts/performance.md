@@ -158,9 +158,16 @@ Already implemented and should not be regressed:
 - Section signs (`Frontend/client/src/signs/`) show the level events of the
   running session on one canvas per stage. They open no device, read no layout
   per frame and never re-render the page. Build a sign's geometry once per
-  string density and share it. `SignPlayer` schedules frames only while a
-  string still moves: levels wake it only while the sign listens, a closed sign
-  comes to rest without swinging past it, and hidden or offscreen signs stop
+  string density and share it. Match the visible canvas to the display pixel
+  size up to 3× CSS resolution. Observe its physical box where available.
+  Recheck pixel density on window focus and pointer entry so display changes
+  need no polling. Resolve fine strokes in exact 2:1 passes before
+  compositing. Reuse up to two detached buffers per sign, each capped
+  at 2.5 million pixels. Use display pixels for engraving density and CSS
+  pixels for the reach of a pluck. Hover on the strings or brass runs on the
+  same frame loop and settles under a stationary pointer. It never advances
+  job progress. Levels wake `SignPlayer` only while the sign listens, a closed
+  sign comes to rest without swinging past it, and hidden or offscreen signs stop
   and forget what they heard. An unchanged level or progress value must not
   repaint. Cap the drawing at 60 frames per second. Reduced motion keeps every
   position and size and shows the level through brightness alone. A sample

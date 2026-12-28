@@ -19,7 +19,7 @@ export function useMeetingSign(recording: boolean, listening: boolean, holdMs: n
     };
   }, [listening, sources]);
 
-  const wasRecording = useRef(false);
+  const wasRecording = useRef(recording);
   useEffect(() => {
     if (recording !== wasRecording.current) signRef.current?.burst(recording ? 9 : 5);
     wasRecording.current = recording;

@@ -103,7 +103,7 @@ export const meetingsSign: Sign = {
     // The left ring passes over the right one below and under it above.
     over: [[0, 0.276, 0.7, 2, 3]],
     threads: arc(590, 420, 330, 150, 318) + arc(960, 600, 330, -32, 140),
-    cores: [{ x: 768, y: 512, radius: 32, ring: 50 }],
+    cores: [{ x: 768, y: 512, radius: 32, ring: 50, response: "pulse" }],
   },
 };
 
@@ -291,6 +291,7 @@ export const youtubeSign: Sign = {
         radius: 120,
         ring: 162,
         shells: 4,
+        response: "play",
         d: "M-73 -106A28 28 0 0 1 -31 -131L123 -28A33 33 0 0 1 123 28L-31 131A28 28 0 0 1 -73 106Z",
       },
     ],
@@ -345,29 +346,37 @@ const wave = (radius: number, from: number, to: number, width: number, ink: Ink,
       },
     ],
   );
-const stem = (from: number, to: number, ink: Ink): Band => ({
-  ink,
-  part: "still",
-  strings: 9,
-  center: `M768 ${from}C756 ${(from * 2 + to) / 3} 780 ${(from + to * 2) / 3} 768 ${to}`,
-  width: [
-    [0, 6],
-    [0.3, 40],
-    [1, 0],
-  ],
-  shade: [
-    [0, 0.5],
-    [0.3, 0.9],
-    [1, 0.7],
-  ],
-});
+
+const brass = { ink: "near", part: "still", strings: 0 } as const;
+const pedestal = (top: number, base: number, radius: number, width: number): Band[] => [
+  {
+    ...brass,
+    center: `M768 ${top}V${base}`,
+    width,
+    shade: [
+      [0, 0.42],
+      [0.5, 0.76],
+      [1, 0.55],
+    ],
+  },
+  { ...brass, center: `M${768 - radius} ${base}H${768 + radius}`, width: width - 2 },
+];
+
+// The yoke meets the progress ring at two pivots.
+const podcastStand: Band[] = [
+  ...pedestal(708, 900, 96, 18),
+  { ...brass, center: "M608 536V548A160 160 0 0 0 928 548V536", width: 14 },
+  { ...brass, center: "M608 548H640", width: 12 },
+  { ...brass, center: "M896 548H928", width: 12 },
+];
+
 export const podcastsSign: Sign = {
   name: "podcasts",
   motion: breathMotion,
   art: {
-    bands: [stem(676, 948, "near"), ...wave(410, 148, 392, 112, "near", 12), ...wave(262, 142, 398, 90, "far", 9)],
+    bands: [...podcastStand, ...wave(410, 148, 392, 112, "near", 12), ...wave(262, 142, 398, 90, "far", 9)],
     threads: arc(560, 400, 340, 160, 310) + arc(1000, 600, 320, -60, 90),
-    cores: [{ x: 768, y: 548, radius: 84, ring: 128, shells: 4 }],
+    cores: [{ x: 768, y: 548, radius: 84, ring: 128, shells: 4, response: "microphone" }],
   },
 };
 
@@ -408,57 +417,25 @@ const microphoneSign: Sign = {
   motion: breathMotion,
   art: {
     bands: [
-      ...twist(
-        {
-          strings: 17,
-          center: "M428 470C428 668 580 810 768 810S1108 668 1108 470",
-          width: [
-            [0, 0],
-            [0.16, 74],
-            [0.33, 34],
-            [0.55, 128],
-            [0.76, 34],
-            [0.9, 70],
-            [1, 0],
-          ],
-        },
-        [
-          {
-            ink: "far",
-            light: -1,
-            fold: [0.25, 0.42],
-            flip: true,
-            shade: [
-              [0, 0.7],
-              [0.2, 0.5],
-              [0.42, 0.2],
-            ],
-          },
-          {
-            ink: "far",
-            fold: [0.68, 0.84],
-            shade: [
-              [0.25, 0.4],
-              [0.5, 0.95],
-              [0.84, 0.4],
-            ],
-          },
-          {
-            ink: "far",
-            light: -1,
-            shade: [
-              [0.68, 0.2],
-              [0.9, 0.6],
-              [1, 0.7],
-            ],
-          },
+      ...pedestal(790, 926, 132, 28),
+      { ...brass, center: "M460 444H580", width: 20 },
+      { ...brass, center: "M956 444H1076", width: 20 },
+      {
+        ink: "far",
+        strings: 4,
+        center: "M460 406V482A308 308 0 0 0 1076 482V406",
+        width: [
+          [0, 26],
+          [0.24, 50],
+          [0.5, 36],
+          [0.76, 50],
+          [1, 26],
         ],
-      ),
-      stem(850, 1010, "far"),
-      ...loop(frame(768, 398, 172, 298, 172), 128, "near", "near"),
+      },
+      ...loop(frame(768, 398, 172, 274, 172), 118, "near", "near"),
     ],
     threads: arc(560, 400, 330, 160, 300) + arc(1000, 620, 320, -60, 80),
-    cores: [{ x: 768, y: 398, radius: 26, ring: 44 }],
+    cores: [{ x: 768, y: 398, radius: 26, ring: 44, response: "pulse" }],
   },
 };
 
@@ -471,6 +448,7 @@ const providersSign: Sign = {
       const x = 768 + (index - 5) * 98;
       return {
         ink: index % 2 ? "far" : "near",
+        control: 0,
         strings: 5,
         center: `M${x} ${512 - height / 2}V${512 + height / 2}`,
         width: [
@@ -486,8 +464,8 @@ const providersSign: Sign = {
         ],
       };
     }),
-    threads: arc(560, 420, 350, 150, 280) + arc(980, 610, 350, -30, 100),
-    cores: [{ x: 768, y: 512, radius: 24, ring: 44 }],
+    threads: arc(534, 444, 362, 157, 280) + arc(1002, 580, 362, -23, 100),
+    cores: [{ x: 768, y: 512, radius: 24, ring: 44, response: "meter" }],
   },
 };
 
@@ -498,6 +476,7 @@ const wordsSign: Sign = {
     bands: [
       ...[300, 440, 580, 720].map((y, index): Band => ({
         ink: "core",
+        line: index,
         part: "still",
         strings: 0,
         center: `M330 ${y}H${[900, 780, 620, 700][index]}`,
@@ -544,7 +523,7 @@ const wordsSign: Sign = {
       ),
     ],
     threads: arc(560, 460, 360, 150, 290) + arc(960, 580, 360, -30, 100),
-    cores: [{ x: 1258, y: 210, radius: 20, ring: 38 }],
+    cores: [{ x: 1258, y: 210, radius: 20, ring: 38, response: "spark" }],
   },
 };
 
@@ -610,7 +589,7 @@ const summarizationSign: Sign = {
       ],
     ),
     threads: arc(620, 380, 330, 150, 290) + arc(920, 640, 330, -30, 110),
-    cores: [{ x: 768, y: 512, radius: 34, ring: 58 }],
+    cores: [{ x: 768, y: 512, radius: 34, ring: 58, response: "spark" }],
   },
 };
 
@@ -622,6 +601,7 @@ const keysSign: Sign = {
       {
         ink: "far",
         part: "still",
+        control: 0,
         strings: 13,
         center: "M690 512H1290",
         width: [
@@ -639,11 +619,12 @@ const keysSign: Sign = {
       ...[1000, 1096, 1192].map((x, index): Band => ({
         ink: "near",
         part: "still",
-        strings: 7,
+        control: 0,
+        strings: 4,
         center: `M${x} 516V${[680, 628, 662][index]}`,
         width: [
-          [0, 44],
-          [1, 16],
+          [0, 48],
+          [1, 30],
         ],
         shade: [
           [0, 0.4],
@@ -654,7 +635,7 @@ const keysSign: Sign = {
       ...loop(ellipse(520, 512, 210, 210), 140, "near", "far"),
     ],
     threads: arc(440, 420, 310, 140, 290) + arc(900, 420, 340, 220, 350),
-    cores: [{ x: 520, y: 512, radius: 30, ring: 52 }],
+    cores: [{ x: 520, y: 512, radius: 30, ring: 52, response: "key" }],
   },
 };
 
@@ -701,11 +682,11 @@ const languageSign: Sign = {
           [1, 0.5],
         ],
       },
-      ...loop(ellipse(768, 512, 152, 346), 84, "far", "near"),
+      ...loop(ellipse(768, 512, 152, 346), 84, "far", "near", 8).map((band) => ({ ...band, control: 0 })),
       ...loop(ellipse(768, 512, 366, 366), 140, "near", "far"),
     ],
     threads: arc(560, 370, 330, 150, 290) + arc(980, 660, 330, -30, 110),
-    cores: [{ x: 768, y: 512, radius: 28, ring: 48 }],
+    cores: [{ x: 768, y: 512, radius: 28, ring: 48, response: "meridian" }],
   },
 };
 
@@ -763,14 +744,14 @@ const updatesSign: Sign = {
   name: "updates",
   motion: breathMotion,
   art: {
-    bands: [...turn(192, "near"), ...turn(12, "far")],
+    bands: [...turn(192, "near"), ...turn(12, "far")].map((band) => ({ ...band, control: 0 })),
     threads: arc(600, 400, 340, 150, 290) + arc(940, 630, 340, -30, 110),
-    cores: [{ x: 768, y: 512, radius: 30, ring: 52 }],
+    cores: [{ x: 768, y: 512, radius: 30, ring: 52, response: "turn" }],
   },
 };
 
 /** A slider: the lane runs under its ring on the left and over it on the right. */
-const slider = (x: number, y: number, ink: Ink, ring: Ink): Band[] => {
+const slider = (x: number, y: number, ink: Ink, ring: Ink, control: number): Band[] => {
   const at = (x - 290) / 956;
   const [under, over] = twist(
     {
@@ -805,17 +786,18 @@ const slider = (x: number, y: number, ink: Ink, ring: Ink): Band[] => {
       },
     ],
   );
-  return [under, ...loop(ellipse(x, y, 118, 118), 78, ring, ring, 9), over];
+  const knob = loop(ellipse(x, y, 118, 118), 78, ring, ring, 7);
+  return [under, ...knob.map((band) => ({ ...band, control })), over];
 };
 const meetingSettingsSign: Sign = {
   name: "meeting-settings",
   motion: breathMotion,
   art: {
-    bands: [...slider(944, 356, "near", "far"), ...slider(592, 668, "far", "near")],
+    bands: [...slider(944, 356, "near", "far", 0), ...slider(592, 668, "far", "near", 1)],
     threads: arc(560, 420, 350, 150, 280) + arc(980, 610, 350, -30, 100),
     cores: [
-      { x: 944, y: 356, radius: 20, ring: 36 },
-      { x: 592, y: 668, radius: 20, ring: 36 },
+      { x: 944, y: 356, radius: 20, ring: 36, response: "slider" },
+      { x: 592, y: 668, radius: 20, ring: 36, response: "slider" },
     ],
   },
 };

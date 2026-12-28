@@ -27,8 +27,10 @@ export function JobStage({ jobs, importing = null, ...props }: JobStageProps) {
   const known = useRef(new Map<string, number>());
 
   // Only a new share is a report. A search recreates the list of jobs without one.
+  const previousImport = useRef(importing);
   useEffect(() => {
-    if (importing !== null) signal.pulse(PUSH);
+    if (importing !== null && importing !== previousImport.current) signal.pulse(PUSH);
+    previousImport.current = importing;
   }, [importing, signal]);
 
   useEffect(() => {

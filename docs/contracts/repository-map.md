@@ -413,9 +413,14 @@
   adds the progress of transcription jobs. A page supplies its sign, its colors
   through `data-page-accent` and its sound sources. `catalog.ts` describes the
   signs, `shapes.ts` and `ribbon.ts` turn them into woven bands of strings,
-  `motion.ts` maps sound onto a sign, `strings.ts` owns the plucked strings and
-  `player.ts` the frame loop. Add a section by adding a catalog entry; do not
-  build a second header or animation. The small sidebar signs live in
+  `motion.ts` maps sound onto a sign, `strings.ts` owns the plucked strings,
+  `accents.ts` handles contact with gold outlines, symbols and written lines,
+  and `player.ts` draws them in one frame loop. In settings, `Band.control`
+  links a moving part to its own gold detail by index. `raster.ts` smooths
+  the fine strokes for the current display. Opening or switching sections
+  leaves the sign at rest. A fine pointer must cross the drawing to play it.
+  Recording and job events have their own feedback. Add a section through
+  the catalog and reuse the shared header. The small sidebar signs live in
   `components/icons/NavIcons.tsx` and follow the same shapes. Color values stay
   in `styles/palette.css`.
 - `Frontend/client/src/hooks/use-browser-youtube-import.ts` owns one-shot

@@ -1,4 +1,6 @@
+import { pulse, SignAccents } from "./accents";
 import { LevelTrail, type SoundSource } from "./level";
+import { SignRaster } from "./raster";
 import { signGeometry, type Ribbon, type SignGeometry } from "./ribbon";
 import { SignStrings } from "./strings";
 import type { Core, Ink, Sign } from "./types";
@@ -8,14 +10,20 @@ export const SIGN_HEIGHT = 1024;
 const FRAME_MS = 1000 / 60;
 const CALM_FRAME_MS = 100;
 const TOLERANCE_MS = 1.5;
-/** A spring for opening and closing: quick, with one small overshoot. */
-const OPEN_SPRING = 150;
-const OPEN_DAMPING = 19;
+/** Critical damping lets a change in recording or job state settle without a bounce. */
+const OPEN_SPRING = 300;
+const OPEN_DAMPING = 2 * Math.sqrt(OPEN_SPRING);
 /** The strings lose light across a ribbon, away from its lit edge. */
 const FALL = [1, 0.88, 0.75, 0.62];
 /** How far the shade of a ribbon reaches onto the one below. */
 const CONTACT = [26, 13];
 const INKS = ["near", "far", "spark", "core"] as const;
+
+// Edge snapping can move either side by half a pixel. Larger discrepancies
+// mean the reported box is in different units, for example under emulated DPI.
+function displayPixels(ideal: number, measured?: number) {
+  return measured && Math.abs(measured - ideal) < 1 ? measured : Math.max(1, Math.round(ideal));
+}
 
 export interface SignState {
   /** The sign follows its sound sources. */
@@ -27,18 +35,18 @@ export interface SignState {
 /** Draws one sign. It owns no React state and schedules frames only while
  * something is moving: sound, a string that still rings, or a change of state. */
 export class SignPlayer {
-  private readonly ctx: CanvasRenderingContext2D | null;
+  private readonly raster: SignRaster;
   private geometry: SignGeometry;
   private strings: SignStrings;
   private readonly voiceTrail = new LevelTrail();
   private readonly othersTrail = new LevelTrail();
   private readonly calm = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   private readonly release: (() => void)[] = [];
-  private readonly threads?: Path2D;
+  private readonly accents: SignAccents;
   private readonly cores: { core: Core; path: Path2D }[] = [];
   /** Five colors from deep shade to the highlight, for each ink. */
   private ramps: Partial<Record<Ink, string[]>> = {};
-  /** One gradient for each span of each ribbon, valid until the colors change. */
+  /** One gradient for each span, rebuilt when colors or visible detail change. */
   private paints: { film: CanvasGradient; string: CanvasGradient }[][] = [];
   private frame = 0;
   private lastFrame = 0;
@@ -50,7 +58,10 @@ export class SignPlayer {
   private shown = 0;
   private state: SignState = { listening: false, progress: null };
   private scale = 0;
-  private hairline = 1;
+  /** Sign units per CSS pixel, independent of display and backing resolution. */
+  private unit = 1;
+  private displayScale = 0;
+
   /** Dark strings on a light panel instead of bright ones on a dark one. */
   private day = false;
   private onScreen = true;
@@ -66,18 +77,19 @@ export class SignPlayer {
     private readonly voice?: SoundSource,
     private readonly others?: SoundSource,
   ) {
-    // WebView2 can turn a desynchronized canvas into an opaque rectangle.
-    this.ctx = canvas.getContext("2d", { alpha: true });
+    this.raster = new SignRaster(canvas);
     this.geometry = signGeometry(sign);
     this.strings = new SignStrings(this.geometry);
+    this.accents = new SignAccents(this.geometry);
     if (this.ctx) {
-      if (sign.art.threads) this.threads = new Path2D(sign.art.threads);
       this.cores = (sign.art.cores ?? []).map((core) => ({ core, path: corePath(core) }));
     }
     if (voice) this.release.push(voice.subscribe(this.hear));
     if (others) this.release.push(others.subscribe(this.hear));
     const changed = () => {
       this.strings.still();
+      this.accents.still();
+      this.still = "";
       this.wake();
     };
     this.calm?.addEventListener?.("change", changed);
@@ -88,27 +100,49 @@ export class SignPlayer {
     );
   }
 
-  /** CSS pixels of the canvas. */
-  resize(width: number, height: number) {
+  private get ctx() {
+    return this.raster.context;
+  }
+
+  private get hairline() {
+    return this.unit * 0.6;
+  }
+
+  /** Use the browser's physical pixel count where available. Rounding a
+   * fractional CSS width before multiplying by the display scale can lose a pixel. */
+  resize(width: number, height: number, measured?: ResizeObserverSize) {
     if (!width || !height) return;
-    const ratio = Math.min(window.devicePixelRatio || 1, 3);
-    const pixelWidth = Math.round(width * ratio);
-    const pixelHeight = Math.round(height * ratio);
-    if (this.canvas.width === pixelWidth && this.canvas.height === pixelHeight && this.scale) return;
-    this.canvas.width = pixelWidth;
-    this.canvas.height = pixelHeight;
-    this.scale = pixelWidth / SIGN_WIDTH;
-    // A small sign carries fewer strings, so that each one stays visible.
-    const density = Math.min(1, Math.max(0.5, Math.round((10 * width) / SIGN_WIDTH / 0.26) / 10));
+    const ratio = Math.min(3, window.devicePixelRatio || 1);
+    const pixelWidth = displayPixels(width * ratio, measured?.inlineSize);
+    const pixelHeight = displayPixels(height * ratio, measured?.blockSize);
+    // Choose the engraving density in display pixels, not in the larger buffer.
+    // Group similar sizes so resizing the window can reuse paths and gradients.
+    const detail = Math.round(pixelWidth / SIGN_WIDTH / 0.03);
+    const displayScale = detail * 0.03;
+    if (
+      this.canvas.width === pixelWidth &&
+      this.canvas.height === pixelHeight &&
+      this.displayScale === displayScale &&
+      this.scale
+    )
+      return;
+    this.raster.resize(pixelWidth, pixelHeight);
+    if (!this.ctx) return;
+    this.scale = this.ctx.canvas.width / SIGN_WIDTH;
+    this.unit = SIGN_WIDTH / width;
+    const density = Math.min(1, Math.max(0.5, detail / 10));
     if (density !== this.geometry.density) {
       this.geometry = signGeometry(this.geometry.sign, density);
       this.strings = new SignStrings(this.geometry);
       // An open sign stays open, also when no sound asks for another frame.
       this.strings.update(this.open, this.time, this.voiceTrail.slots, this.othersTrail.slots, 0, this.reduced);
     }
-    // About a finger's breadth on screen, whatever the size of the sign.
-    this.strings.limit = Math.min(110, Math.max(44, (9 * SIGN_WIDTH) / width));
-    this.hairline = (0.5 * ratio) / this.scale;
+    // The width on screen sets the reach of a pluck independently of sampling.
+    this.strings.limit = 3 * this.unit;
+    if (this.displayScale !== displayScale) {
+      this.displayScale = displayScale;
+      if (this.ramps.core) this.paints = this.geometry.ribbons.map((ribbon) => this.gradients(ribbon));
+    }
     // Setting the size clears the canvas, so paint before the browser does.
     this.paint();
   }
@@ -130,28 +164,38 @@ export class SignPlayer {
     this.paint();
   }
 
-  private gradients({ band, spans, x, y, shade }: Ribbon) {
+  private gradients({ band, spans, x, y, shade, gx, gy, nx, ny }: Ribbon) {
     const ramp = this.ramps[band.ink]!;
     return spans.slice(1).map((to, index) => {
       const from = spans[index];
       const middle = (from + to) >> 1;
-      const paint = (light: (value: number) => number) => {
+      const paint = (light: (value: number) => number, wire = false) => {
+        const color = (i: number) => {
+          const ink = mix(ramp, light(shade[i]));
+          if (!wire || !band.strings) return ink;
+          // Where a ribbon turns edge-on, a dense set of parallel strokes
+          // produces moiré. Ease their contrast down over the last two pixels.
+          const spacing = Math.abs(gx[i] * nx[i] + gy[i] * ny[i]) * this.displayScale;
+          const t = clamp((spacing - 0.65) / 1.3);
+          const opacity = Math.round(42 + 58 * t * t * (3 - 2 * t));
+          return opacity === 100 ? ink : `color-mix(in srgb, ${ink} ${opacity}%, transparent)`;
+        };
         const gradient = this.ctx!.createLinearGradient(x[from], y[from], x[to], y[to]);
-        gradient.addColorStop(0, mix(ramp, light(shade[from])));
-        if (middle > from && middle < to)
-          gradient.addColorStop((middle - from) / (to - from), mix(ramp, light(shade[middle])));
-        gradient.addColorStop(1, mix(ramp, light(shade[to])));
+        gradient.addColorStop(0, color(from));
+        if (middle > from && middle < to) gradient.addColorStop((middle - from) / (to - from), color(middle));
+        gradient.addColorStop(1, color(to));
         return gradient;
       };
       // Polished metal: a deep tone for most of the way, a narrow highlight.
       return this.day
-        ? { film: paint((value) => 0.45 + value * 0.4), string: paint((value) => 0.14 + 0.6 * value ** 1.25) }
-        : { film: paint((value) => value * 0.6), string: paint((value) => 0.27 + 0.73 * value ** 1.5) };
+        ? { film: paint((value) => 0.45 + value * 0.4), string: paint((value) => 0.14 + 0.6 * value ** 1.25, true) }
+        : { film: paint((value) => value * 0.6), string: paint((value) => 0.27 + 0.73 * value ** 1.5, true) };
     });
   }
 
   /** A sign outside the window schedules no frames. */
   show(onScreen: boolean) {
+    if (this.onScreen === onScreen) return;
     this.onScreen = onScreen;
     this.awake();
   }
@@ -171,6 +215,7 @@ export class SignPlayer {
     this.voiceTrail.reset();
     this.othersTrail.reset();
     this.strings.still();
+    this.accents.still();
   };
 
   update(state: SignState) {
@@ -187,20 +232,21 @@ export class SignPlayer {
 
   /** The pointer moved between two points, in CSS pixels of the canvas. */
   strum(ax: number, ay: number, bx: number, by: number) {
-    if (this.reduced || !this.scale) return;
-    const unit = SIGN_WIDTH / this.canvas.clientWidth;
-    if (this.strings.strum(ax * unit, ay * unit, bx * unit, by * unit)) this.wake();
+    if (this.reduced || !this.scale || !this.onScreen || document.hidden) return;
+    const { unit } = this;
+    const plucked = this.strings.strum(ax * unit, ay * unit, bx * unit, by * unit);
+    const brushed = this.accents.brush(this.geometry, ax * unit, ay * unit, bx * unit, by * unit, unit);
+    if (plucked || brushed) this.wake();
   }
 
-  /** The pointer left. Whatever it held rings out. */
-  letGo() {
-    if (this.strings.release()) this.wake();
+  leave() {
+    this.accents.leave();
   }
 
   /** A strike from the core outwards, or from a point in CSS pixels of the canvas. */
   burst(energy = 7, at?: { x: number; y: number }) {
-    if (this.reduced || !this.scale) return;
-    const unit = SIGN_WIDTH / this.canvas.clientWidth;
+    if (this.reduced || !this.scale || !this.onScreen || document.hidden) return;
+    const { unit } = this;
     this.strings.burst(at ? at.x * unit : SIGN_WIDTH / 2, at ? at.y * unit : SIGN_HEIGHT / 2, energy);
     this.wake();
   }
@@ -292,10 +338,12 @@ export class SignPlayer {
         ? this.othersTrail.advance(active ? this.others.read(now, this.since) : 0, now, delta, calm)
         : false;
     this.strings.update(this.open, this.time, this.voiceTrail.slots, this.othersTrail.slots, seconds, calm);
+    const brushing = this.accents.advance(delta);
     return (
       opening ||
       heard ||
       answered ||
+      brushing ||
       this.strings.ringing ||
       this.work !== working ||
       (progress !== null && this.shown !== progress)
@@ -307,27 +355,36 @@ export class SignPlayer {
     const { near, core } = this.ramps;
     if (!ctx || !scale || !near || !core) return;
     const { ribbons, sign } = geometry;
-    const { over, fade, bands } = sign.art;
+    const { over, fade } = sign.art;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = "source-over";
     ctx.globalAlpha = 1;
-    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.lineJoin = "round";
     ctx.lineCap = "butt";
-    if (this.threads) {
-      ctx.globalAlpha = 0.62;
-      ctx.lineWidth = Math.max(2, this.hairline);
-      ctx.strokeStyle = core[2];
-      ctx.stroke(this.threads);
-      ctx.globalAlpha = 1;
-    }
-    let lines = 0;
-    for (const { line } of bands) if (line !== undefined) lines = Math.max(lines, line + 1);
+    const light = core[this.day ? 0 : 4];
+    for (const thread of this.accents.threads) thread.draw(ctx, this.hairline, core[2], light);
+    const { lines } = this.accents;
     for (let index = 0; index < ribbons.length; index++) {
-      const { band, columns } = ribbons[index];
-      const written = band.line === undefined ? 1 : 1 + (clamp(this.shown * lines - band.line) - 1) * this.work;
-      if (written > 0.02) this.ribbon(index, 0, Math.max(1, Math.round((columns - 1) * written)), index > 0);
+      const { band, columns, x, y } = ribbons[index];
+      if (band.line === undefined) {
+        const control = band.control === undefined ? undefined : this.accents.cores[band.control];
+        const moving = control && control.phase < 1;
+        if (moving) control.move(ctx, x[0]);
+        this.ribbon(index, 0, columns - 1, index > 0);
+        if (moving) ctx.setTransform(scale, 0, 0, scale, 0, 0);
+        continue;
+      }
+      const line = lines[band.line];
+      const written = 1 + (clamp(this.shown * lines.length - band.line) - 1) * this.work;
+      line.end = written > 0.02 ? Math.max(1, Math.round((columns - 1) * written)) : -1;
+      if (line.end < 0) continue;
+      const lift = this.unit * pulse(line.phase);
+      if (lift) ctx.translate(0, -lift);
+      this.ribbon(index, 0, line.end, index > 0);
+      line.draw(ctx, x[0], x[line.end], y[0], light);
+      if (lift) ctx.setTransform(scale, 0, 0, scale, 0, 0);
     }
     if (over)
       for (const [index, from, to, ...under] of over) {
@@ -355,10 +412,12 @@ export class SignPlayer {
     }
     // With reduced motion the strings grow brighter and nothing changes its size.
     const level = this.reduced ? 0 : Math.max(this.voiceTrail.level, this.othersTrail.level) * Math.min(1, this.open);
-    for (const { core: shape, path } of this.cores) {
+    for (const [index, { core: shape, path }] of this.cores.entries()) {
       const { x, y, radius = 100, ring } = shape;
+      const control = this.accents.cores[index];
+      const { phase, offset } = control;
       const size = 1 + ((radius || (ring ?? 0)) > 70 ? 0.08 : 0.22) * level;
-      ctx.setTransform(scale * size, 0, 0, scale * size, scale * x, scale * y);
+      ctx.setTransform(scale * size, 0, 0, scale * size, scale * (x + offset), scale * y);
       if (ring) {
         ctx.beginPath();
         ctx.arc(0, 0, ring, 0, Math.PI * 2);
@@ -380,22 +439,44 @@ export class SignPlayer {
         continue;
       }
       if (shape.shells) {
+        // A short broadcast above the capsule follows the wave in the grille.
+        // The yoke, pivots and progress ring stay in their original positions.
+        if (shape.response === "microphone" && ring && phase > 0.32 && phase < 1) {
+          const travel = (phase - 0.32) / 0.68;
+          ctx.beginPath();
+          ctx.arc(0, 0, ring + 10 + 48 * (1 - (1 - travel) ** 2), -0.75 * Math.PI, -0.25 * Math.PI);
+          ctx.globalAlpha = 0.75 * pulse(travel);
+          ctx.strokeStyle = core[this.day ? 1 : 3];
+          ctx.lineWidth = this.hairline * 1.9;
+          ctx.lineCap = "round";
+          ctx.stroke();
+          ctx.lineCap = "butt";
+        }
         // Fine contours instead of a solid body, closing in on a small centre.
-        ctx.strokeStyle = this.day ? core[1] : core[3];
         for (let shell = 0; shell < shape.shells; shell++) {
-          const share = 1 - (shell / shape.shells) * (1 - 0.32 * level);
-          ctx.setTransform(scale * size * share, 0, 0, scale * size * share, scale * x, scale * y);
-          ctx.lineWidth = Math.max(3, this.hairline * 2.2) / share;
-          ctx.globalAlpha = 1 - 0.35 * (shell / shape.shells);
+          // The microphone diaphragm sends one wave outwards. The play
+          // contours move a little to the right, led by the innermost one.
+          const wave = pulse(phase, 0.11 * (shape.shells - 1 - shell));
+          const swell = shape.response === "microphone" ? (10 * wave) / radius : 0;
+          const push = shape.response === "play" ? (9 + shell * 2) * wave : 0;
+          const share = 1 - (shell / shape.shells) * (1 - 0.32 * level) + swell;
+          ctx.setTransform(scale * size * share, 0, 0, scale * size * share, scale * (x + push), scale * y);
+          ctx.strokeStyle = wave
+            ? mix(core, this.day ? 0.25 - wave * 0.25 : 0.75 + wave * 0.25)
+            : core[this.day ? 1 : 3];
+          ctx.lineWidth = (Math.max(3, this.hairline * 2) * (1 + 0.48 * wave)) / share;
+          ctx.globalAlpha = 1 - 0.35 * (shell / shape.shells) * (1 - wave);
           ctx.stroke(path);
         }
         ctx.globalAlpha = 1;
       } else {
+        if (phase < 1) control.highlight(ctx, core[this.day ? 1 : 3], this.hairline);
         ctx.fillStyle = core[this.day ? 2 : 3];
         ctx.fill(path);
       }
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
     }
+    this.raster.present();
   }
 
   /** One stretch of a ribbon. It is strung like an instrument: a thin film
@@ -406,7 +487,7 @@ export class SignPlayer {
     const { band, start, rows, columns, spans } = ribbon;
     const last = start + (rows - 1) * columns;
     const solid = band.strings === 0;
-    const film = this.day ? 0.36 : 0.42;
+    const film = this.day ? 0.42 : 0.48;
     const glow = this.reduced ? (ribbon.others ? this.othersTrail : this.voiceTrail).level : 0;
     if (contact) {
       if (to - from > 8) {

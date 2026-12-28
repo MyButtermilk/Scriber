@@ -24,7 +24,7 @@ beforeEach(() => {
 
 const job = { id: "job", type: "file", status: "processing" } as TranscriptHistoryItem;
 
-function mount() {
+function mount(initialImport: number | null = null) {
   const client = new QueryClient();
   const feed = mediaProgressFor(client);
   const ui = (jobs: TranscriptHistoryItem[], importing: number | null = null) => (
@@ -34,7 +34,7 @@ function mount() {
       </JobStage>
     </QueryClientProvider>
   );
-  const view = render(ui([job]));
+  const view = render(ui([job], initialImport));
   const pushes = vi.spyOn(shown.voice as SoundSource, "pulse");
   return { feed, pushes, show: (...state: Parameters<typeof ui>) => view.rerender(ui(...state)) };
 }
@@ -81,6 +81,14 @@ it("keeps the last measurement when the connection drops or a job ends", () => {
   expect(shown.progress).toBe(0);
   show([]);
   expect(shown.progress).toBeNull();
+});
+
+it("reopens a running import at its current share without a new pulse", () => {
+  const { pushes, show } = mount(0.4);
+  expect(shown.progress).toBe(0.2);
+  expect((shown.voice as SoundSource).read(clock)).toBe(0);
+  show([job], 0.5);
+  expect(pushes).toHaveBeenCalledOnce();
 });
 
 it("shows only a new share of an import as movement", () => {

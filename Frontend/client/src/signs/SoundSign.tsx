@@ -24,9 +24,47 @@ interface Props {
   ref?: Ref<SoundSignHandle>;
 }
 
+function watchSize(canvas: HTMLCanvasElement, surface: HTMLElement, player: SignPlayer) {
+  let box: DOMRectReadOnly | undefined;
+  let density: MediaQueryList | undefined;
+  let ratio = 0;
+  const checkDensity = () => resize();
+  function resize(entry?: ResizeObserverEntry) {
+    const next = window.devicePixelRatio || 1;
+    if (next !== ratio) {
+      ratio = next;
+      density?.removeEventListener?.("change", checkDensity);
+      density = window.matchMedia?.(`(resolution: ${ratio}dppx)`);
+      density?.addEventListener?.("change", checkDensity);
+    } else if (!entry) return;
+    if (entry) box = entry.contentRect;
+    player.resize(
+      box?.width ?? canvas.clientWidth,
+      box?.height ?? canvas.clientHeight,
+      entry?.devicePixelContentBoxSize?.[0],
+    );
+  }
+
+  // A centred canvas can gain a physical pixel when just its parent changes
+  // width. Observe the snapped box where the browser provides it.
+  const observer = typeof ResizeObserver === "function" ? new ResizeObserver(([entry]) => resize(entry)) : null;
+  const physical =
+    typeof ResizeObserverEntry !== "undefined" && "devicePixelContentBoxSize" in ResizeObserverEntry.prototype;
+  observer?.observe(canvas, { box: physical ? "device-pixel-content-box" : "content-box" });
+  // A display change at the same window size can arrive without a media event.
+  window.addEventListener("focus", checkDensity);
+  surface.addEventListener("pointerenter", checkDensity);
+  checkDensity();
+  return () => {
+    observer?.disconnect();
+    density?.removeEventListener?.("change", checkDensity);
+    window.removeEventListener("focus", checkDensity);
+    surface.removeEventListener("pointerenter", checkDensity);
+  };
+}
+
 /** The sign of a section. Its lines follow the real sound or the real progress
- * of a job, and answer the pointer like the strings of a guitar: it takes them
- * along until they slip off and ring, and a press strikes them all. The strings
+ * of a job. Each crossing plucks a string once, like brushing a harp. The strings
  * react on the closest `[data-strings]` ancestor, so that a panel stays one
  * surface even where text or a button lies on top of the drawing. */
 export const SoundSign = memo(function SoundSign({
@@ -49,20 +87,8 @@ export const SoundSign = memo(function SoundSign({
     if (!canvas) return;
     const current = new SignPlayer(canvas, sign, voice, others);
     player.current = current;
-    const observer =
-      typeof ResizeObserver === "function"
-        ? new ResizeObserver(() => current.resize(canvas.clientWidth, canvas.clientHeight))
-        : null;
-    observer?.observe(canvas);
-    // Another display can have another pixel density at the same size.
-    let density: MediaQueryList | undefined;
-    const watchDensity = () => {
-      density?.removeEventListener?.("change", watchDensity);
-      density = window.matchMedia?.(`(resolution: ${window.devicePixelRatio}dppx)`);
-      density?.addEventListener?.("change", watchDensity);
-      current.resize(canvas.clientWidth, canvas.clientHeight);
-    };
-    watchDensity();
+    const surface = canvas.closest<HTMLElement>("[data-strings]") ?? canvas;
+    const stopWatchingSize = watchSize(canvas, surface, current);
     // A contrast theme of Windows replaces the colors without a change of our theme.
     const contrast = window.matchMedia?.("(forced-colors: active)");
     const recolor = () => current.refreshInk();
@@ -74,9 +100,8 @@ export const SoundSign = memo(function SoundSign({
         : null;
     sight?.observe(canvas);
 
-    const surface = canvas.closest<HTMLElement>("[data-strings]") ?? canvas;
     const frame = canvas.parentElement ?? canvas;
-    let last: { x: number; y: number } | null = null;
+    const hover = window.matchMedia?.("(hover: hover) and (pointer: fine)");
     /** Where the pointer is on the canvas, or null beside the visible drawing,
      * which may be cropped. Only strings that can be seen answer. */
     const locate = (event: PointerEvent) => {
@@ -89,34 +114,57 @@ export const SoundSign = memo(function SoundSign({
       )
         return null;
       const box = canvas.getBoundingClientRect();
-      return { x: event.clientX - box.left, y: event.clientY - box.top };
+      if (
+        event.clientX < box.left ||
+        event.clientX > box.right ||
+        event.clientY < box.top ||
+        event.clientY > box.bottom
+      )
+        return null;
+      return {
+        x: event.clientX - box.left,
+        y: event.clientY - box.top,
+        left: box.left,
+        top: box.top,
+        id: event.pointerId,
+      };
     };
-    const move = (event: PointerEvent) => {
-      if (event.pointerType === "touch") return;
-      const next = locate(event);
-      if (!next) return leave();
-      if (last) current.strum(last.x, last.y, next.x, next.y);
-      last = next;
-    };
+    let last: ReturnType<typeof locate> = null;
     const leave = () => {
       last = null;
-      current.letGo();
+      current.leave();
+    };
+    const move = (event: PointerEvent) => {
+      if (!hover?.matches || event.pointerType === "touch") return leave();
+      const next = locate(event);
+      // Scrolling or reflow can move the drawing beneath a stationary pointer.
+      if (last && next && last.id === next.id && last.left === next.left && last.top === next.top)
+        current.strum(last.x, last.y, next.x, next.y);
+      else if (last) current.leave();
+      last = next;
     };
     const press = (event: PointerEvent) => {
+      leave();
       const at = locate(event);
       if (!at) return;
-      current.letGo();
       current.burst(13, at);
     };
     surface.addEventListener("pointermove", move, { passive: true });
     surface.addEventListener("pointerdown", press, { passive: true });
     surface.addEventListener("pointerleave", leave, { passive: true });
+    surface.addEventListener("pointercancel", leave, { passive: true });
+    hover?.addEventListener?.("change", leave);
+    document.addEventListener("visibilitychange", leave);
+    window.addEventListener("blur", leave);
     return () => {
       surface.removeEventListener("pointermove", move);
       surface.removeEventListener("pointerdown", press);
       surface.removeEventListener("pointerleave", leave);
-      observer?.disconnect();
-      density?.removeEventListener?.("change", watchDensity);
+      surface.removeEventListener("pointercancel", leave);
+      hover?.removeEventListener?.("change", leave);
+      document.removeEventListener("visibilitychange", leave);
+      window.removeEventListener("blur", leave);
+      stopWatchingSize();
       contrast?.removeEventListener?.("change", recolor);
       sight?.disconnect();
       current.destroy();

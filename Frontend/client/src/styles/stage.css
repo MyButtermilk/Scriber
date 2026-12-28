@@ -57,12 +57,13 @@
   );
 }
 
+/* Centre in layout so the compositor doesn't resample the finished canvas
+   at a fractional offset. Keep the centre even when the edges are cropped. */
 .sound-sign {
   position: absolute;
-  top: 50%;
-  left: 50%;
+  inset: 0;
+  place-self: unsafe center;
   aspect-ratio: 3 / 2;
-  transform: translate(-50%, -50%);
   pointer-events: none;
 }
 
@@ -72,9 +73,11 @@
 
 /* The wave of this sign starts far to the left and must not be cut off. */
 .file-drop .stage-art > .sound-sign {
-  width: min(106%, calc(var(--stage-height) * 1.37));
+  --sign-width: min(106%, calc(var(--stage-height) * 1.37));
+  width: var(--sign-width);
   height: auto;
-  transform: translate(-44%, -50%);
+  /* Inset just the left edge to shift the centre by 6% of the sign. */
+  left: calc(var(--sign-width) * 0.12);
 }
 
 .stage-body {

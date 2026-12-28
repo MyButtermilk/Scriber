@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pulse, SignAccents } from "./accents";
 import { DELAY_SLOTS, LevelTrail, createSoundSource, signLevelFromRms } from "./level";
 import * as catalog from "./catalog";
 import { signGeometry } from "./ribbon";
@@ -71,62 +72,149 @@ for (const sign of signs)
     assert.deepEqual(shape(strings), rest);
   });
 
-test("a plucked string swings, bounces back and falls still", () => {
-  const strings = new SignStrings(signGeometry(catalog.meetingsSign));
+test("a slow crossing gives only the touched string a short, local pluck", () => {
+  const strings = new SignStrings(
+    signGeometry({
+      name: "straight",
+      art: { bands: [{ ink: "near", center: "M120 512H1416", strings: 3, width: 80 }] },
+    }),
+  );
   const rest = shape(strings);
-  assert.equal(strings.strum(100, 100, 120, 100), 0, "nothing to touch there");
-  assert.equal(strings.ringing, false);
-  assert.ok(strings.strum(330, 200, 420, 520) > 3);
-  strings.release();
-  let seconds = 0;
-  let widest = 0;
-  while (strings.ringing && seconds < 5) {
+  const { columns } = strings.geometry.ribbons[0];
+  const center = 2 * columns + Math.floor(columns / 2);
+  assert.equal(strings.strum(767, 511, 769, 511), 0);
+  assert.equal(strings.strum(768, 511, 768, 513), 1);
+  strings.update(0, 0, silence, silence, 1 / 60, false);
+  assert.ok(strings.py[center] > 512, "the attack follows the direction across the string");
+  assert.ok(strings.heat[0][2] > 0 && strings.heat[0].filter(Boolean).length === 1);
+  assert.equal(strings.py[center + 20], 512, "the first movement stays near the crossing");
+  assert.equal(strings.strum(768, 513, 768, 514), 0, "a vibrating string cannot catch the same stroke twice");
+  let counterSwing = 0;
+  let peak = 0;
+  let frames = 1;
+  for (; strings.ringing && frames < 18; frames++) {
     strings.update(0, 0, silence, silence, 1 / 60, false);
-    seconds += 1 / 60;
-    widest = Math.max(widest, farthest(rest, shape(strings)));
+    peak = Math.max(peak, strings.py[center] - 512);
+    counterSwing = Math.max(counterSwing, 512 - strings.py[center]);
   }
-  assert.ok(widest > 25 && widest <= strings.limit * 1.16, `swing of ${widest}`);
-  assert.ok(seconds > 0.6 && seconds < 2.6, `rings for ${seconds} s`);
-  strings.update(0, 0, silence, silence, 0, false);
+  assert.ok(peak > strings.limit * 0.25 && peak <= strings.limit);
+  assert.ok(counterSwing > 0 && counterSwing < peak * 0.35, `return of ${counterSwing} after ${peak}`);
+  assert.equal(strings.ringing, false);
   assert.deepEqual(shape(strings), rest);
+  assert.ok(strings.heat[0].every((value) => value === 0));
 });
 
-test("a slow pointer takes a string along until it slips off", () => {
-  const strings = new SignStrings(signGeometry(catalog.meetingsSign));
+test("fast strokes and rapid reversals stay small at every sign size and settle without a release", () => {
+  for (const width of [180, 364, 440]) {
+    const strings = new SignStrings(signGeometry(catalog.meetingsSign));
+    const rest = shape(strings);
+    const scale = width / 1536;
+    strings.limit = 3 / scale;
+    assert.equal(strings.strum(100, 100, 120, 100), 0);
+    assert.equal(strings.ringing, false);
+    let widest = 0;
+    for (let k = 0; k < 12; k++) {
+      const hits = k % 2 ? strings.strum(420, 520, 330, 200) : strings.strum(330, 200, 420, 520);
+      assert.ok(hits > 3);
+      strings.update(0, 0, silence, silence, 1 / 60, false);
+      widest = Math.max(widest, scale * farthest(rest, shape(strings)));
+    }
+    assert.ok(widest > 1 && widest <= 3.01, `swing of ${widest} CSS px at ${width}px`);
+    for (let frame = 0; frame < 18 && strings.ringing; frame++) strings.update(0, 0, silence, silence, 1 / 60, false);
+    assert.equal(strings.ringing, false);
+    assert.deepEqual(shape(strings), rest);
+  }
+});
+
+test("the podcast holder is straight and stays fixed as the sound waves respond", () => {
+  const strings = new SignStrings(signGeometry(catalog.podcastsSign));
+  const { ribbons } = strings.geometry;
+  const stand = ribbons.filter(({ band }) => band.part === "still");
+  assert.ok(stand.some(({ x, y }) => x.every((value) => value === 768) && y[0] < 740 && y.at(-1)! > 860));
+  assert.equal(strings.strum(630, 812, 906, 812), 0);
+  assert.equal(strings.ringing, false);
+  const holder = () =>
+    stand.flatMap(({ start, columns, rows }) => {
+      const end = start + columns * rows;
+      return [...strings.px.subarray(start, end), ...strings.py.subarray(start, end)];
+    });
+  const fixed = holder();
   const rest = shape(strings);
-  const settle = () => {
-    let frames = 0;
-    for (; strings.ringing && frames < 300; frames++) strings.update(0, 0, silence, silence, 1 / 60, false);
-    return frames;
-  };
-  const bend = () => farthest(rest, shape(strings));
-  // Find the outer edge of the left ring on the way in from the left.
-  let x = 60;
-  while (!strings.strum(x, 512, x + 1, 512)) assert.ok(++x < 700, "a string is on the way");
-  strings.strum(x + 1, 512, x + 16, 512);
-  assert.ok(settle() < 300, "a string that is held still needs no frames");
-  assert.ok(Math.abs(bend() - 16) < 4, `bent by ${bend()}`);
-  strings.strum(x + 16, 512, x + 32, 512);
-  settle();
-  assert.ok(Math.abs(bend() - 32) < 5, `follows to ${bend()}`);
-  // Going back leaves the string where it belongs.
-  strings.strum(x + 32, 512, x - 20, 512);
-  settle();
-  strings.update(0, 0, silence, silence, 0, false);
-  assert.deepEqual(shape(strings), rest);
-  // Letting go makes it ring, too.
-  strings.strum(x - 20, 512, x + 20, 512);
-  settle();
-  assert.equal(strings.release(), true);
-  assert.ok(settle() > 30);
-  strings.update(0, 0, silence, silence, 0, false);
-  assert.deepEqual(shape(strings), rest);
+  strings.burst(768, 812, 13);
+  strings.update(1, 0.3, loud, loud, 1 / 60, false);
+  assert.ok(farthest(shape(strings), rest) > 8, "the sound waves respond");
+  assert.deepEqual(holder(), fixed);
 });
 
 test("a stroke across the microphone button touches no string", () => {
   const strings = new SignStrings(signGeometry(catalog.liveSign));
   assert.equal(strings.strum(640, 400, 640, 620), 0);
   assert.ok(strings.strum(300, 300, 300, 700) > 10);
+});
+
+test("a fast crossing only excites the touched outer thread of the current sign", () => {
+  for (const sign of signs) {
+    const geometry = signGeometry(sign);
+    const mounted = new SignAccents(geometry);
+    const other = new SignAccents(geometry);
+    assert.ok(geometry.threads.length >= 2, sign.name);
+    const [x, y] = geometry.threads[0].slice(24, 26);
+    assert.equal(mounted.brush(geometry, x, y, x, y, 4), false);
+    assert.equal(mounted.brush(geometry, x - 12, y - 10, x + 12, y + 10, 4), true, sign.name);
+    assert.equal(mounted.threads[0].phase, 0);
+    assert.ok(
+      mounted.threads.slice(1).every((item) => item.phase === 1),
+      sign.name,
+    );
+    assert.equal(other.advance(17), false);
+    assert.equal(mounted.advance(100), true);
+    assert.ok(pulse(mounted.threads[0].phase) > 0);
+    assert.equal(mounted.advance(280), false);
+    assert.equal(mounted.threads[0].phase, 1);
+  }
+});
+
+test("the live microphone cutout and the space between the podcast and stand stay quiet", () => {
+  const live = signGeometry(catalog.liveSign);
+  const podcast = signGeometry(catalog.podcastsSign);
+  assert.equal(new SignAccents(live).brush(live, 640, 400, 640, 620, 4), false);
+  assert.equal(new SignAccents(podcast).brush(podcast, 630, 812, 906, 812, 4), false);
+});
+
+test("a single sweep can brush both outer arcs and the microphone even if both endpoints miss", () => {
+  const geometry = signGeometry(catalog.podcastsSign);
+  const accents = new SignAccents(geometry);
+  assert.equal(accents.brush(geometry, 110, 475, 1450, 475, 4), true);
+  assert.deepEqual(
+    accents.threads.map((thread) => thread.phase),
+    [0, 0],
+  );
+  assert.equal(accents.cores[0].phase, 0);
+  accents.still();
+  assert.equal(accents.advance(17), false);
+});
+
+test("settings controls only move attached parts and need another entry to replay", () => {
+  for (const sign of Object.values(settingsSigns)) {
+    const geometry = signGeometry(sign, 0.5);
+    const accents = new SignAccents(geometry);
+    for (const { band } of geometry.ribbons) {
+      if (band.control !== undefined) assert.ok(accents.cores[band.control], sign.name);
+    }
+    for (const control of accents.cores) {
+      const { x, y, ring } = control.core;
+      assert.equal(accents.brush(geometry, x - ring! - 12, y, x, y, 7), true, sign.name);
+      assert.equal(control.phase, 0, sign.name);
+      assert.ok(
+        accents.cores.every((other) => other === control || other.phase === 1),
+        sign.name,
+      );
+      for (let i = 0; i < 18; i++) accents.advance(17);
+      assert.equal(control.phase, 1, sign.name);
+      assert.equal(accents.brush(geometry, x, y, x + 3, y, 7), false, sign.name);
+      accents.leave();
+    }
+  }
 });
 
 test("a small sign keeps its shape with fewer strings", () => {

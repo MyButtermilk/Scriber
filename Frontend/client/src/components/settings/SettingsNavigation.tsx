@@ -63,7 +63,7 @@ export function SettingsNavigation({ active, onChoose }: { active: SettingsSecti
                 onChoose(section);
               }}
             >
-              <Icon aria-hidden="true" size={18} strokeWidth={active === section ? 1.85 : 1.65} />
+              <Icon aria-hidden="true" size={18} strokeWidth={active === section ? 1.9 : 1.75} />
               {t(labels[section])}
             </a>
           );

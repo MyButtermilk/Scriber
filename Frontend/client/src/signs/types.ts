@@ -28,6 +28,8 @@ export interface Band {
   part?: string;
   /** Written in this order while a job reports progress. */
   line?: number;
+  /** Index of the gold detail that moves this part when brushed. */
+  control?: number;
 }
 
 /** A stretch of a band that passes over other bands although it is drawn before
@@ -42,6 +44,8 @@ export interface Core {
   d?: string;
   /** Number of nested contours that draw the shape instead of a solid fill. */
   shells?: number;
+  /** One short response when the pointer brushes this symbol. */
+  response?: "pulse" | "play" | "microphone" | "meter" | "spark" | "slider" | "key" | "meridian" | "turn";
   /** Radius of the ring around it, which fills up with the progress of a job. */
   ring?: number;
 }

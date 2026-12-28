@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ComponentProps, type ReactNode, type Ref } from "react";
+import type { ComponentProps, ReactNode, Ref } from "react";
 import { cn } from "@/lib/utils";
 import type { SoundSource } from "./level";
 import { SoundSign, type SoundSignHandle } from "./SoundSign";
@@ -34,19 +34,12 @@ export function Stage({
   children,
   ...props
 }: StageProps) {
-  const own = useRef<SoundSignHandle>(null);
-  // One quiet strike when the section or its sign appears.
-  useEffect(() => own.current?.burst(3.5), [sign]);
   return (
     <div className="stage-host">
       <section {...props} className={cn("stage", className)} data-size={size} data-strings>
         <div className="stage-art">
           <SoundSign
-            ref={(handle) => {
-              own.current = handle;
-              if (typeof signRef === "function") signRef(handle);
-              else if (signRef) signRef.current = handle;
-            }}
+            ref={signRef}
             sign={sign}
             voice={voice}
             others={others}
