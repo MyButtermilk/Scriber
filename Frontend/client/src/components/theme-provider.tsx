@@ -6,10 +6,8 @@ type Theme = "dark" | "light" | "system";
 type ResolvedTheme = "dark" | "light";
 
 type ThemeTransitionOptions = {
-  origin?: {
-    x: number;
-    y: number;
-  };
+  /** Decides when the page changes its colours. The choice itself is saved at once. */
+  present?: (commit: () => void) => void;
 };
 
 type ThemeProviderProps = {
@@ -36,19 +34,6 @@ const initialState: ThemeProviderState = {
 };
 
 const ThemeProviderContext = createContext<ThemeProviderState>(initialState);
-const THEME_TRANSITION_DURATION_MS = 760;
-const THEME_REVEAL_OVERSCAN_PX = 2;
-const THEME_REVEAL_ACTIVE_DATASET_KEY = "themeRevealActive";
-
-type ViewTransition = {
-  ready: Promise<void>;
-  finished: Promise<void>;
-};
-
-type DocumentWithViewTransition = Document & {
-  startViewTransition?: (updateCallback: () => void) => ViewTransition;
-};
-
 const VALID_THEMES = new Set<Theme>(["dark", "light", "system"]);
 
 function normalizeTheme(value: unknown, fallback: Theme = "system"): Theme {
@@ -84,46 +69,6 @@ function applyThemeClass(theme: ResolvedTheme) {
   root.classList.remove("light", "dark");
   root.classList.add(theme);
   root.style.colorScheme = theme;
-}
-
-function setThemeRevealActive(active: boolean) {
-  const root = window.document.documentElement;
-  if (active) {
-    root.dataset[THEME_REVEAL_ACTIVE_DATASET_KEY] = "true";
-    return;
-  }
-  delete root.dataset[THEME_REVEAL_ACTIVE_DATASET_KEY];
-}
-
-function themeRevealRadius(origin: { x: number; y: number }): number {
-  return (
-    Math.hypot(Math.max(origin.x, window.innerWidth - origin.x), Math.max(origin.y, window.innerHeight - origin.y)) +
-    THEME_REVEAL_OVERSCAN_PX
-  );
-}
-
-function circularThemeReveal(origin: { x: number; y: number }, transition: ViewTransition, current: () => boolean) {
-  const endRadius = themeRevealRadius(origin);
-  const clipPath = [
-    `circle(0px at ${origin.x}px ${origin.y}px)`,
-    `circle(${endRadius}px at ${origin.x}px ${origin.y}px)`,
-  ];
-
-  void transition.ready
-    .then(() => {
-      if (!current()) return;
-      window.document.documentElement.animate(
-        { clipPath },
-        {
-          duration: THEME_TRANSITION_DURATION_MS,
-          easing: "cubic-bezier(0.16, 1, 0.3, 1)",
-          pseudoElement: "::view-transition-new(root)",
-        },
-      );
-    })
-    .catch(() => {
-      // A skipped transition is acceptable; the theme class has already been committed.
-    });
 }
 
 async function initializeDesktopWindowFrame() {
@@ -173,14 +118,12 @@ export function ThemeProvider({
       if (event.key !== null && event.key !== storageKey) return;
       const nextTheme = event.key === null ? fallbackTheme : normalizeTheme(event.newValue, fallbackTheme);
       preference.current = { theme: nextTheme };
-      setThemeRevealActive(false);
       setTheme(nextTheme);
     };
     window.addEventListener("storage", handleStorage);
     return () => {
       window.removeEventListener("storage", handleStorage);
       preference.current = { theme: preference.current.theme };
-      setThemeRevealActive(false);
     };
   }, [defaultTheme, storageKey]);
 
@@ -200,50 +143,25 @@ export function ThemeProvider({
   }, [theme]);
 
   const updateTheme = useCallback<ThemeProviderState["setTheme"]>(
-    (nextTheme, { origin } = {}) => {
-      // The WebView can defer a snapshot beyond the next keypress. Resolve the
-      // second intent from the latest choice, even if its paint is still pending.
+    (nextTheme, { present } = {}) => {
+      // The page may still be waiting to change. Resolve a second press from
+      // the latest choice.
       const selected =
         typeof nextTheme === "function" ? nextTheme(resolveEffectiveTheme(preference.current.theme)) : nextTheme;
       const choice = { theme: normalizeTheme(selected) };
       preference.current = choice;
       writeStoredTheme(storageKey, choice.theme);
       let committed = false;
-      const current = () => preference.current === choice;
       const commit = () => {
-        if (committed || !current()) return;
+        if (committed || preference.current !== choice) return;
         committed = true;
         const effective = resolveEffectiveTheme(choice.theme);
         applyThemeClass(effective);
         setResolvedTheme(effective);
         setTheme(choice.theme);
       };
-      const doc = document as DocumentWithViewTransition;
-      if (!origin || !doc.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        setThemeRevealActive(false);
-        commit();
-        return;
-      }
-
-      setThemeRevealActive(true);
-      const finish = () => {
-        if (!current()) return;
-        commit();
-        setThemeRevealActive(false);
-      };
-      try {
-        const transition = doc.startViewTransition(commit);
-        circularThemeReveal(origin, transition, current);
-        const timeout = window.setTimeout(finish, THEME_TRANSITION_DURATION_MS + 140);
-        const done = () => {
-          window.clearTimeout(timeout);
-          finish();
-        };
-        void transition.finished.then(done, done);
-      } catch {
-        // Older WebViews may expose the API but reject a transition in this window.
-        finish();
-      }
+      if (present) present(commit);
+      else commit();
     },
     [storageKey],
   );

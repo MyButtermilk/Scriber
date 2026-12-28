@@ -132,22 +132,8 @@
   --font-size-ui-body: 0.875rem;
 }
 
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-
-::view-transition-old(root) {
-  z-index: 1;
-}
-
-::view-transition-new(root) {
-  z-index: 2;
-}
-
-/* DWM's native border cannot participate in a document View Transition.
-   This document-owned inset frame can, so its color follows the reveal edge. */
+/* The native border keeps its colour until the window repaints. This inset
+   frame belongs to the page and changes together with the theme. */
 .app-window-frame {
   position: relative;
   isolation: isolate;
@@ -173,6 +159,17 @@
   pointer-events: none;
   box-shadow: inset 0 0 0 1px var(--app-window-frame);
   content: "";
+}
+
+/* The page changes its colours behind these layers, during the eclipse. */
+.theme-reveal-overlay > * {
+  /* The parent must not isolate them, because the dusk multiplies the page. */
+  position: fixed;
+  z-index: 2147483647;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 html[data-theme-reveal-active="true"] *,

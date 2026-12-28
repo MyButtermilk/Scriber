@@ -34,32 +34,54 @@ import { dismiss } from "@/hooks/use-toast";
 
 type ResolvedTheme = "dark" | "light";
 
-type Deferred = {
-  promise: Promise<void>;
-  resolve: () => void;
-  reject: (reason?: unknown) => void;
-};
-
-function deferred(): Deferred {
-  let resolve!: () => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
+/** Runs animation frames on a clock that the test moves. */
+function installFrames() {
+  let now = performance.now();
+  let frames = new Map<number, FrameRequestCallback>();
+  let id = 0;
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.set((id += 1), callback);
+    return id;
   });
-  return { promise, resolve, reject };
+  vi.stubGlobal("cancelAnimationFrame", (handle: number) => frames.delete(handle));
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  return {
+    pending: () => frames.size,
+    run(seconds: number) {
+      act(() => {
+        for (let frame = 0; frame < seconds * 60; frame += 1) {
+          now += 1000 / 60;
+          const due = [...frames.values()];
+          frames = new Map();
+          for (const callback of due) callback(now);
+        }
+      });
+    },
+  };
 }
 
-function installAnimateSpy() {
-  const animation = { cancel: vi.fn() } as unknown as Animation;
-  const animate = vi.fn(
-    (_keyframes: Keyframe[] | PropertyIndexedKeyframes, _options?: number | KeyframeAnimationOptions) => animation,
-  );
-  Object.defineProperty(document.documentElement, "animate", {
-    configurable: true,
-    value: animate,
+/** jsdom does not draw. The switch only needs a context that accepts its calls. */
+function installCanvas() {
+  const gradient = { addColorStop: () => undefined };
+  const answers: Record<string, unknown> = {
+    getTransform: () => ({ a: 1 }),
+    createLinearGradient: () => gradient,
+    createRadialGradient: () => gradient,
+    createImageData: (width: number, height: number) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+  };
+  const context = new Proxy({} as Record<string, unknown>, {
+    get: (target, key: string) => target[key] ?? answers[key] ?? (() => undefined),
   });
-  return animate;
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as never);
+  vi.stubGlobal(
+    "Path2D",
+    class {
+      moveTo() {}
+      lineTo() {}
+      arc() {}
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(20, 700, 72, 34));
 }
 
 function ThemeControl({ target }: { target: ResolvedTheme }) {
@@ -67,14 +89,7 @@ function ThemeControl({ target }: { target: ResolvedTheme }) {
   return (
     <>
       <output data-testid="resolved-theme">{resolvedTheme}</output>
-      <button
-        type="button"
-        onClick={() =>
-          setTheme(target, {
-            origin: { x: 100, y: 100 },
-          })
-        }
-      >
+      <button type="button" onClick={() => setTheme(target)}>
         Switch to {target}
       </button>
     </>
@@ -100,7 +115,7 @@ async function flushMicrotasks(rounds = 12) {
   }
 }
 
-describe("ThemeProvider circular reveal", () => {
+describe("ThemeProvider and the eclipse switch", () => {
   beforeEach(() => {
     desktopThemeBoundary.runtime.enabled = false;
     desktopThemeBoundary.setWindowTheme.mockClear();
@@ -129,8 +144,7 @@ describe("ThemeProvider circular reveal", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
-    Reflect.deleteProperty(document, "startViewTransition");
-    Reflect.deleteProperty(document.documentElement, "animate");
+    vi.restoreAllMocks();
     document.documentElement.classList.remove("dark", "light");
     document.documentElement.style.colorScheme = "";
     delete document.documentElement.dataset.themeRevealActive;
@@ -149,60 +163,165 @@ describe("ThemeProvider circular reveal", () => {
     return screen.getByRole("switch");
   }
 
-  it("reverses an immediate second switch even before a view transition takes its snapshot", async () => {
-    const snapshots: Array<() => void> = [];
-    const requests: Deferred[] = [];
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: (update: () => void) => {
-        const transition = deferred();
-        requests.push(transition);
-        snapshots.push(update);
-        return { ready: transition.promise, finished: transition.promise };
-      },
-    });
-    const animate = installAnimateSpy();
-    const button = renderToggle();
-    fireEvent.click(button);
-    expect(localStorage.getItem("scriber-theme")).toBe("dark");
-    fireEvent.click(button);
-    expect(localStorage.getItem("scriber-theme")).toBe("light");
-    // A tardy callback from the first click must neither reapply dark nor
-    // attach a stale animation to a more recent transition.
+  /** The motion loads when the pointer approaches. */
+  async function approach(button: HTMLElement) {
+    fireEvent.pointerEnter(button);
     await act(async () => {
-      for (const snapshot of snapshots.reverse()) snapshot();
-      for (const request of requests) request.resolve();
+      await import("@/lib/eclipse-switch");
       await flushMicrotasks();
     });
-    expect(animate.mock.calls.length).toBeLessThanOrEqual(1);
-    expect(button).toHaveAttribute("aria-checked", "false");
-    expect(document.documentElement).toHaveClass("light");
-    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
-  });
+  }
 
-  it("responds immediately without covering the workspace if view transitions are unavailable", () => {
-    vi.useFakeTimers();
+  const overlay = () => document.querySelector(".theme-reveal-overlay");
+
+  function expectSettled(button: HTMLElement, theme: ResolvedTheme) {
+    expect(button).toHaveAttribute("aria-checked", String(theme === "dark"));
+    expect(localStorage.getItem("scriber-theme")).toBe(theme);
+    expect(document.documentElement).toHaveClass(theme);
+    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
+    expect(overlay()).toBeNull();
+  }
+
+  it("answers at once, changes the page during totality and leaves nothing behind", async () => {
+    installCanvas();
+    const frames = installFrames();
     const button = renderToggle();
+    await approach(button);
     fireEvent.click(button);
     expect(button).toHaveAttribute("aria-checked", "true");
-    expect(document.documentElement).toHaveClass("dark");
-    expect(document.querySelector(".theme-reveal-overlay")).toBeNull();
-    fireEvent.click(button);
-    act(() => {
-      vi.runAllTimers();
-    });
-    expect(button).toHaveAttribute("aria-checked", "false");
-    expect(localStorage.getItem("scriber-theme")).toBe("light");
+    expect(localStorage.getItem("scriber-theme")).toBe("dark");
+    frames.run(0.2);
     expect(document.documentElement).toHaveClass("light");
+    expect(overlay()).toHaveAttribute("aria-hidden", "true");
+    let covered = "";
+    for (let step = 0; step < 90 && !document.documentElement.classList.contains("dark"); step += 1) {
+      frames.run(1 / 60);
+      covered = (overlay()!.children[1] as HTMLElement).style.opacity;
+    }
+    expect(document.documentElement).toHaveClass("dark");
+    expect(Number(covered)).toBe(1);
+    frames.run(6);
+    expectSettled(button, "dark");
+    expect(frames.pending()).toBe(0);
+    fireEvent.click(button);
+    frames.run(6);
+    expectSettled(button, "light");
+    expect(frames.pending()).toBe(0);
   });
 
-  it("announces the mode consistently even when the transition API throws", () => {
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: () => {
-        throw new Error("Cannot snapshot this WebView");
-      },
+  it("reverses a second press at any moment", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    await approach(button);
+    for (const seconds of [0, 0.15, 0.6, 1.2]) {
+      fireEvent.click(button);
+      frames.run(seconds);
+      fireEvent.click(button);
+      expect(localStorage.getItem("scriber-theme")).toBe("light");
+      frames.run(6);
+      expectSettled(button, "light");
+    }
+  });
+
+  it("counts a press that arrives before the motion has loaded", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    act(() => {
+      // All three arrive before React renders again.
+      button.click();
+      button.click();
+      button.click();
     });
+    await approach(button);
+    frames.run(6);
+    expectSettled(button, "dark");
+  });
+
+  it("follows the pointer and decides by position when it lets go", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    button.setPointerCapture = vi.fn();
+    await approach(button);
+    // The stub track is 72 by 34 pixels, so the moon travels 38 pixels.
+    const drag = (from: number, to: number) => {
+      fireEvent.pointerDown(button, { button: 0, clientX: from });
+      fireEvent.pointerMove(button, { clientX: to });
+      fireEvent.pointerMove(button, { clientX: to });
+      for (let rest = 0; rest < 8; rest += 1) fireEvent.pointerMove(button, { clientX: to });
+      frames.run(0.1);
+      const position = Number((button.firstElementChild as HTMLElement).style.getPropertyValue("--moon"));
+      fireEvent.pointerUp(button, { clientX: to });
+      fireEvent.click(button);
+      frames.run(6);
+      return position;
+    };
+    expect(drag(37, 47)).toBeCloseTo(10 / 38);
+    expectSettled(button, "light");
+    expect(drag(37, 67)).toBeCloseTo(30 / 38);
+    expectSettled(button, "dark");
+    expect(drag(75, 45)).toBeCloseTo(8 / 38);
+    expectSettled(button, "light");
+  });
+
+  it("finishes at once when the window is hidden", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    await approach(button);
+    fireEvent.click(button);
+    frames.run(0.2);
+    expect(overlay()).not.toBeNull();
+    vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expectSettled(button, "dark");
+  });
+
+  it("lets a change from another window win over a running eclipse", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    await approach(button);
+    fireEvent.click(button);
+    frames.run(6);
+    fireEvent.click(button);
+    frames.run(0.05);
+    localStorage.setItem("scriber-theme", "dark");
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "scriber-theme", newValue: "dark" }));
+    });
+    frames.run(6);
+    expectSettled(button, "dark");
+  });
+
+  it("changes at once without an overlay when nothing can be drawn", () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const button = renderToggle();
+    fireEvent.click(button);
+    expectSettled(button, "dark");
+    fireEvent.click(button);
+    expectSettled(button, "light");
+  });
+
+  it("changes at once for reduced motion", () => {
+    installCanvas();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("reduced-motion"),
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const button = renderToggle();
+    fireEvent.click(button);
+    expectSettled(button, "dark");
+  });
+
+  it("keeps its name and the focus while it announces the mode", () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const button = renderToggle();
     expect(button).toHaveAccessibleName("Dark mode");
     button.focus();
@@ -211,7 +330,6 @@ describe("ThemeProvider circular reveal", () => {
     expect(button).toHaveAccessibleName("Dark mode");
     expect(button).toHaveAttribute("aria-checked", "true");
     expect(button).toHaveAttribute("title", "Switch to light mode");
-    expect(document.documentElement).not.toHaveAttribute("data-theme-reveal-active");
   });
 
   it("initializes the theme-invariant desktop frame once on startup", async () => {
