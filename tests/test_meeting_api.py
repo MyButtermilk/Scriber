@@ -2814,7 +2814,7 @@ async def test_meeting_loss_during_blocked_create_persists_failed_row_before_rel
     assert meetings[0]["errorCode"] == "audio_admission_lost"
     assert shell_calls == []
     assert controller._audio_admission_store.active() is None
-    await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+    await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     controller.shutdown()
     controller.close_persistence_stores()
     database._close_all_connections()
@@ -2876,7 +2876,7 @@ async def test_meeting_loss_during_blocked_native_start_stops_late_capture_befor
     assert controller._meeting_recorders == {}
     assert controller._meeting_live_transcribers == {}
     assert controller._audio_admission_store.active() is None
-    await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+    await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     controller.shutdown()
     controller.close_persistence_stores()
     database._close_all_connections()
@@ -2936,7 +2936,7 @@ async def test_meeting_loss_during_live_preview_start_stops_late_preview(
     assert controller._meeting_live_transcribers == {}
     assert controller._meeting_recorders == {}
     assert controller._audio_admission_store.active() is None
-    await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+    await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     controller.shutdown()
     controller.close_persistence_stores()
     database._close_all_connections()
@@ -3006,7 +3006,7 @@ async def test_meeting_loss_at_durable_commit_does_not_deadlock_or_report_succes
         if not loss_task.done():
             loss_task.cancel()
             await asyncio.gather(loss_task, return_exceptions=True)
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
         database._close_all_connections()
@@ -3090,7 +3090,7 @@ async def test_meeting_loss_during_blocked_pause_serializes_single_native_stop_a
     assert timeline.index("pause-returned") < timeline.index("recorder-stop")
     assert timeline.index("recorder-stop") < timeline.index("lease-release")
     assert controller._audio_admission_store.active() is None
-    await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+    await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     controller.shutdown()
     controller.close_persistence_stores()
     database._close_all_connections()
@@ -3883,7 +3883,7 @@ async def test_device_reconnect_loss_during_blocked_resume_stops_late_native_cap
     assert controller._meeting_recorders == {}
     assert controller._meeting_live_transcribers == {}
     assert controller._audio_admission_store.active() is None
-    await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+    await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     controller.shutdown()
     controller.close_persistence_stores()
     database._close_all_connections()

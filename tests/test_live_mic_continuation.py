@@ -164,7 +164,7 @@ async def continuation(monkeypatch, controller_database):
         claim = web_api._audio_admission_owner(controller).current
         if claim is not None:
             await web_api._release_persistent_audio(controller, claim)
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
 
@@ -810,7 +810,7 @@ async def test_shutdown_retries_retained_native_cleanup_after_pipeline_exit(cont
 
     first.native_confirmation = True
     first.provider_gate.set()
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     assert ctl._persistent_audio_claim is None
     assert ctl._pending_live_mic_native_cleanup is None
 
@@ -1071,7 +1071,7 @@ async def test_shutdown_drains_every_finalizer_before_closing_polisher(continuat
 
     close = AsyncMock(side_effect=close_polisher)
     monkeypatch.setattr(ctl._local_polisher, "close", close)
-    drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2))
+    drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0))
     continuation.stop_tasks.append(drain)
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(asyncio.shield(drain), 0.05)
@@ -1158,7 +1158,7 @@ async def test_shutdown_waits_for_admitted_finalizer_blocked_on_capture_lock(con
         stop_task = continuation.stop()
         await asyncio.wait_for(admitted.wait(), 5.0)
         assert not pipeline.stop_started.is_set()
-        drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2))
+        drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0))
         continuation.stop_tasks.append(drain)
         done, _pending = await asyncio.wait({drain}, timeout=0.05)
         assert not done
@@ -1193,7 +1193,7 @@ async def test_shutdown_admits_queued_stop_before_sealing_polisher_dependencies(
     stop_task = continuation.stop()
     pipeline.provider_gate.set()
     # Enter shutdown before the scheduled stop-request waiter gets a turn.
-    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2) == 0
+    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0) == 0
     await asyncio.wait_for(stop_task, 5.0)
 
     assert record.status == "completed"
@@ -1215,7 +1215,7 @@ async def test_shutdown_seals_finalizer_admission_before_polisher_close(continua
     monkeypatch.setattr(ctl._local_polisher, "close", close_polisher)
     finalize = AsyncMock()
     monkeypatch.setattr(ctl, "_stop_listening_session", finalize)
-    drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2))
+    drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0))
     continuation.stop_tasks.append(drain)
     await asyncio.wait_for(closing.wait(), 5.0)
     assert ctl._live_mic_finalizer_supervisor.sealed

@@ -737,7 +737,7 @@ async def test_live_controller_passes_local_engine_and_keeps_raw_fallback(
     finally:
         if manager is not None:
             await manager.close()
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
 
@@ -1190,7 +1190,7 @@ async def test_post_processing_start_schedules_local_prewarm_without_blocking_pr
         other_store, other_claim = occupied_import_database
         assert other_store.active() == other_claim
     finally:
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
 

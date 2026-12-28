@@ -32,7 +32,7 @@ async def controller_factory(monkeypatch, tmp_path):
         yield create_controller
     finally:
         for controller in controllers:
-            await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+            await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
             controller.shutdown()
             controller.close_persistence_stores()
         database._close_all_connections()

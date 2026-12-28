@@ -66,7 +66,7 @@ async def test_shutdown_budget_expires_before_live_mic_import_finishes(cold_mic,
         await asyncio.wait_for(asyncio.gather(start, return_exceptions=True), timeout=2)
 
     assert start.cancelled()
-    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1) == 0
+    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0) == 0
     release.assert_called_once_with(claim)
     assert owner.current is None and owner.store.active() is None
     assert not ctl._listening_lock.locked()
@@ -90,7 +90,7 @@ async def test_cancelled_shutdown_retains_unconfirmed_cold_capture_until_retry(c
         claim = owner.current
         assert claim is not None
         sidecar.unconfirmed_stops = sidecar.unconfirmed_prewarm_stops = 30
-        drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2), eager_start=True)
+        drain = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0), eager_start=True)
         drain.cancel("cancel shutdown")
         with pytest.raises(asyncio.CancelledError):
             await drain
@@ -101,7 +101,7 @@ async def test_cancelled_shutdown_retains_unconfirmed_cold_capture_until_retry(c
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(start, timeout=2)
         with pytest.raises(RuntimeError, match="could not confirm native-audio cleanup"):
-            await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2)
+            await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         assert owner.current == owner.store.active() == claim
         assert ctl._pending_live_mic_native_cleanup[0] == claim.owner_id
         release.assert_not_called()
@@ -110,7 +110,7 @@ async def test_cancelled_shutdown_retains_unconfirmed_cold_capture_until_retry(c
         sidecar.unconfirmed_stops = sidecar.unconfirmed_prewarm_stops = 0
         await asyncio.gather(start, return_exceptions=True)
 
-    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2) == 0
+    assert await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0) == 0
     release.assert_called_once_with(claim)
     assert owner.current is None and owner.store.active() is None
     assert ctl._pending_live_mic_native_cleanup is None

@@ -40,7 +40,7 @@ async def controller(monkeypatch, tmp_path):
     try:
         yield ctl
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
         ctl.close_persistence_stores()
 

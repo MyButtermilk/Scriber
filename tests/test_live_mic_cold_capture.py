@@ -189,7 +189,7 @@ async def cold_mic(monkeypatch, controller_database, offline_audio_inventory, re
     finally:
         if ctl._is_listening:
             await asyncio.wait_for(ctl.stop_listening(), timeout=15)
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 

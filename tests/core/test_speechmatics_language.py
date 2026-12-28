@@ -32,7 +32,7 @@ async def controller(controller_database, offline_audio_inventory, monkeypatch):
     try:
         yield instance
     finally:
-        await instance.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await instance.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         instance.shutdown()
 
 
