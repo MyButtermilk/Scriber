@@ -513,8 +513,12 @@
   DPI-dependent non-client row above the WebView. Request the rounded Windows
   corner preference once before the hidden main window is revealed. The main
   HWND frame must remain theme-invariant so the document-owned frame and every
-  visible edge participate in the circular light/dark View Transition instead
-  of changing color after it finishes.
+  visible edge darken and brighten with the page during a theme change.
+  The theme switch is an eclipse: `lib/eclipse-art.ts` paints the resting
+  switch at startup and `lib/eclipse-switch.ts` loads its motion on first
+  approach. The choice is saved at once, the page changes its colors behind an
+  opaque cover during totality, and the overlay is removed afterwards. Reduced
+  motion, forced colors and a hidden window change the theme immediately.
   Motion follows the shared transitions.dev Refine/Polish tokens in `:root`.
   Reusable text/icon swaps, success checks, tooltips, error shakes, and animated
   checkboxes live under `Frontend/client/src/components/ui`; history skeletons,

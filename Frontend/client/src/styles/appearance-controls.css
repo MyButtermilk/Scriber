@@ -66,151 +66,69 @@ aside[data-collapsed="false"] .sidebar-controls {
 }
 
 .magic-theme-toggle {
-  --sky-radius: 17px;
-  --sky-gap: 3px;
+  --sky-radius: 16px;
+  --sky-gap: 2px;
   --disc-radius: calc(var(--sky-radius) - var(--sky-gap));
   display: grid;
   place-items: center;
   flex: none;
-  width: calc(4 * var(--sky-radius));
   min-height: 44px;
   border-radius: var(--sky-radius);
   cursor: pointer;
+  /* A horizontal drag moves the moon. */
+  touch-action: pan-y;
 }
 aside[data-collapsed="true"] .magic-theme-toggle {
   --sky-radius: 13px;
-  --sky-gap: 2px;
 }
 .theme-sky {
   position: relative;
   display: block;
-  width: 100%;
+  width: calc(4.24 * var(--sky-radius));
   height: calc(2 * var(--sky-radius));
-  overflow: hidden;
   border-radius: var(--sky-radius);
-  background: linear-gradient(170deg, #317db6 6%, #68b7ed 52%, #b9e2f5);
-  box-shadow:
-    inset 0 2px 4px #0f375757,
-    inset 0 0 0 1px #082c4a26,
-    0 1px 1px #fff;
 }
-.magic-theme-toggle[aria-checked="true"] .theme-sky {
-  background: linear-gradient(162deg, #081929 4%, #143355 50%, #286183);
-  box-shadow:
-    inset 0 2px 5px #000509a6,
-    inset 0 0 0 1px #dceefc45,
-    0 1px 2px #0004;
+[aria-checked="true"] > .theme-sky {
+  --moon: 1;
 }
-
+/* The canvas paints the sky, the sun and the moon with room for their glow. */
+.theme-sky canvas {
+  position: absolute;
+  inset: calc(-1.6 * var(--sky-radius));
+  width: calc(100% + 3.2 * var(--sky-radius));
+  height: calc(100% + 3.2 * var(--sky-radius));
+  max-width: none;
+  pointer-events: none;
+}
 .theme-disc {
   position: absolute;
   top: var(--sky-gap);
-  left: var(--sky-gap);
+  left: calc(var(--sky-gap) + var(--moon, 0) * 2.24 * var(--sky-radius));
   width: calc(2 * var(--disc-radius));
   height: calc(2 * var(--disc-radius));
   border-radius: var(--disc-radius);
-  background: radial-gradient(circle at 42% 23%, #ffe483, #ffb417 57%, #f58617);
-  box-shadow:
-    inset 0 1px 1px #fff9,
-    inset 0 -1.5px 2px #df59166b,
-    0 1px 3px #7449136b,
-    0 0 0 5px #fff2,
-    0 0 0 10px #fff1;
 }
-.magic-theme-toggle[aria-checked="true"] .theme-disc {
-  transform: translateX(calc(2 * var(--sky-radius)));
-  background: radial-gradient(circle at 38% 30%, #fffcf0, #e1e9ee 56%, #9aafbd);
-  box-shadow:
-    inset 0 1px 1px #fff,
-    inset 0 -1.5px 2px #5269825c,
-    0 1px 3px #030e1e8c,
-    0 0 0 5px #d2e8ff19,
-    0 0 0 10px #b1dbff12;
-}
-.theme-sky svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  color: #fff;
-  pointer-events: none;
-}
-.theme-stars,
-.theme-moon {
-  opacity: 0;
-}
-.theme-stars {
-  transform: translateY(-13px);
-}
-.theme-moon {
-  transform: rotate(-60deg);
-}
-.magic-theme-toggle[aria-checked="true"] .theme-clouds {
-  opacity: 0;
-  transform: translateY(14px);
-}
-.magic-theme-toggle[aria-checked="true"] .theme-sun {
-  opacity: 0;
-  transform: rotate(50deg);
-}
-.magic-theme-toggle[aria-checked="true"] :is(.theme-stars, .theme-moon) {
-  opacity: 1;
-  transform: none;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .theme-disc {
-    transition: transform 420ms cubic-bezier(0.22, 0.84, 0.19, 1);
-  }
-  .theme-horizon g,
-  .theme-disc svg {
-    transition:
-      opacity 0.22s ease,
-      transform 0.38s var(--ease-smooth-out);
-  }
-}
-
 .magic-theme-toggle:focus-visible {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 1px;
+  outline: none;
 }
-@media (prefers-reduced-motion: no-preference) and (hover: hover) and (pointer: fine) {
-  .magic-theme-toggle[aria-checked="false"]:hover .theme-sun {
-    transform: rotate(22.5deg);
-  }
-  .magic-theme-toggle[aria-checked="false"]:hover .theme-clouds {
-    transform: translateX(1.6px);
-  }
-  .magic-theme-toggle[aria-checked="true"]:hover .theme-moon {
-    transform: rotate(-12deg);
-  }
-  .magic-theme-toggle[aria-checked="true"]:hover .theme-stars {
-    transform: translateY(-1.5px);
-  }
+.magic-theme-toggle:focus-visible .theme-sky {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
 }
 
 @media (forced-colors: active) {
   .language-compact svg {
     color: ButtonText;
   }
-  .theme-sky,
-  .magic-theme-toggle[aria-checked="true"] .theme-sky {
+  .theme-sky {
     forced-color-adjust: none;
     background: Canvas;
     box-shadow: inset 0 0 0 1px ButtonText;
   }
-  .theme-horizon {
+  .theme-sky canvas {
     display: none;
   }
-  .theme-disc,
-  .magic-theme-toggle[aria-checked="true"] .theme-disc {
+  .theme-disc {
     background: ButtonText;
-    box-shadow: none;
-  }
-  .theme-disc svg {
-    fill: Canvas;
-    fill-opacity: 1;
-  }
-  .theme-sun path {
-    stroke: Canvas;
   }
 }

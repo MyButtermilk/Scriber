@@ -9026,8 +9026,8 @@ async def exercise_rapid_theme_change(
         {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
         timeout=5,
     )
-    # A browser may defer a native view-transition callback until after a
-    # second press. Both presses must count, including with the sidebar folded.
+    # The motion of the switch loads on first use, so both presses can arrive
+    # before it is ready. Both must count, including with the sidebar folded.
     rapid = await cdp.evaluate(r"""(async () => {
         const button=document.querySelector('button.magic-theme-toggle');
         const startedDark=document.documentElement.classList.contains('dark');
@@ -9035,13 +9035,13 @@ async def exercise_rapid_theme_change(
         button.click();
         button.click();
         await new Promise(resolve=>requestAnimationFrame(resolve));
-        return {startedDark, stored:localStorage.getItem('scriber-theme'),native:!!document.startViewTransition};
+        return {startedDark, stored:localStorage.getItem('scriber-theme')};
     })()""")
     if rapid["stored"] != ("dark" if rapid["startedDark"] else "light"):
         raise RuntimeError(f"Second press did not reverse the theme: {rapid}")
     settled = await wait_for_interaction_state(
         cdp,
-        label="native-theme-change",
+        label="theme-change-double-press",
         timeout_sec=timeout_sec,
         expression=r"""
     (() => {
@@ -9052,7 +9052,7 @@ async def exercise_rapid_theme_change(
       const disc=button.querySelector('.theme-disc').getBoundingClientRect();
       const center=disc.x+disc.width/2;
       const delta=Math.abs(center-(dark?sky.right-sky.height/2:sky.left+sky.height/2));
-      return {ok:!root.dataset.themeRevealActive && document.activeElement===button
+      return {ok:!root.dataset.themeRevealActive && !document.querySelector('.theme-reveal-overlay') && document.activeElement===button
         && button.ariaChecked===String(dark) && delta<.1 && localStorage.getItem('scriber-theme')===(dark?'dark':'light'),
         dark,delta};
     })()""",
@@ -9062,11 +9062,6 @@ async def exercise_rapid_theme_change(
 (() => {
   const toggle = document.querySelector('button.magic-theme-toggle[role="switch"]');
   if (!toggle) return { ok: false, reason: 'missing theme toggle' };
-  window.__scriberSmokeOriginalStartViewTransition = document.startViewTransition;
-  Object.defineProperty(document, 'startViewTransition', {
-    configurable: true,
-    value: undefined
-  });
   const startedDark = document.documentElement.classList.contains('dark');
   window.__scriberSmokeThemeStartedDark = startedDark;
   toggle.click();
@@ -9136,15 +9131,6 @@ async def exercise_rapid_theme_change(
   const expectedStoredTheme = startedDark ? 'dark' : 'light';
   const revealActive = document.documentElement.dataset.themeRevealActive === 'true';
   const overlays = document.querySelectorAll('.theme-reveal-overlay').length;
-  const original = window.__scriberSmokeOriginalStartViewTransition;
-  if (original) {
-    Object.defineProperty(document, 'startViewTransition', {
-      configurable: true,
-      value: original
-    });
-  } else {
-    delete document.startViewTransition;
-  }
   return {
     ok: finalDark === startedDark
       && storedTheme === expectedStoredTheme
@@ -9166,7 +9152,7 @@ async def exercise_rapid_theme_change(
         raise RuntimeError(f"Rapid theme change resolved to stale state: {final_state}")
     return {
         "name": "rapid-theme-change",
-        "nativeSwitch": {**rapid, **settled},
+        "doublePress": {**rapid, **settled},
         "ok": True,
         "initial": initial,
         "firstToggle": first_toggle,
