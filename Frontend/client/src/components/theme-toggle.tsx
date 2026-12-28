@@ -114,6 +114,11 @@ export function ThemeToggle() {
   function handlePointerMove(event: PointerEvent<HTMLButtonElement>) {
     const current = drag.current;
     if (!current) return;
+    if (!(event.buttons & 1)) {
+      // The button was released outside the switch before the drag began.
+      finishDrag(event, true);
+      return;
+    }
     if (!current.moved) {
       if (Math.abs(event.clientX - current.startX) <= DRAG_THRESHOLD) return;
       current.moved = true;

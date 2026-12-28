@@ -248,9 +248,9 @@ describe("ThemeProvider and the eclipse switch", () => {
     // The stub track is 72 by 34 pixels, so the moon travels 38 pixels.
     const drag = (from: number, to: number) => {
       fireEvent.pointerDown(button, { button: 0, clientX: from });
-      fireEvent.pointerMove(button, { clientX: to });
-      fireEvent.pointerMove(button, { clientX: to });
-      for (let rest = 0; rest < 8; rest += 1) fireEvent.pointerMove(button, { clientX: to });
+      fireEvent.pointerMove(button, { buttons: 1, clientX: to });
+      fireEvent.pointerMove(button, { buttons: 1, clientX: to });
+      for (let rest = 0; rest < 8; rest += 1) fireEvent.pointerMove(button, { buttons: 1, clientX: to });
       frames.run(0.1);
       const position = Number((button.firstElementChild as HTMLElement).style.getPropertyValue("--moon"));
       fireEvent.pointerUp(button, { clientX: to });
@@ -264,6 +264,24 @@ describe("ThemeProvider and the eclipse switch", () => {
     expectSettled(button, "dark");
     expect(drag(75, 45)).toBeCloseTo(8 / 38);
     expectSettled(button, "light");
+  });
+
+  it("forgets a press that was released outside the switch", async () => {
+    installCanvas();
+    const frames = installFrames();
+    const button = renderToggle();
+    button.setPointerCapture = vi.fn();
+    await approach(button);
+    fireEvent.pointerDown(button, { button: 0, clientX: 37 });
+    // The release happened elsewhere. The pointer returns with no button held.
+    fireEvent.pointerMove(button, { buttons: 0, clientX: 70 });
+    fireEvent.pointerMove(button, { buttons: 0, clientX: 75 });
+    expect(button.setPointerCapture).not.toHaveBeenCalled();
+    expect(frames.pending()).toBe(0);
+    expectSettled(button, "light");
+    fireEvent.click(button);
+    frames.run(6);
+    expectSettled(button, "dark");
   });
 
   it("finishes at once when the window is hidden", async () => {
