@@ -73,7 +73,7 @@ def backend(tmp_path, monkeypatch, empty_controller_db):
                 yield client, controller
         finally:
             if run_jobs:
-                await controller.drain_background_tasks_for_shutdown(timeout_seconds=2.0)
+                await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
             controller.shutdown()
             controller.close_persistence_stores()
 

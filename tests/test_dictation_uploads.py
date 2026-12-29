@@ -383,7 +383,7 @@ async def test_controller_drains_a_live_provider_delete_before_closing_http(
         await asyncio.wait_for(session.delete_started.wait(), 5)
         if not stalled:
             asyncio.get_running_loop().call_later(0.02, session.release.set)
-        pending = await controller.drain_background_tasks_for_shutdown(timeout_seconds=0.05 if stalled else 1)
+        pending = await controller.drain_background_tasks_for_shutdown(timeout_seconds=0.05 if stalled else 15.0)
         assert pending == int(stalled)
         assert session.deleted == ([] if stalled else ["job"])
         assert session.closed

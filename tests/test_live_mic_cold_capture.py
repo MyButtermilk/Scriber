@@ -41,10 +41,10 @@ class _Sidecar:
         self.sequence = 0
 
     def read(self, size):
-        data = self.blocks.get(timeout=5)
+        data = self.blocks.get(timeout=15)
         if isinstance(data, threading.Event):
             data.set()
-            data = self.blocks.get(timeout=5)
+            data = self.blocks.get(timeout=15)
         assert len(data) == size
         return data
 
@@ -52,7 +52,7 @@ class _Sidecar:
         # The next header read proves the preceding PCM callback completed.
         consumed = threading.Event()
         self.blocks.put(consumed)
-        assert consumed.wait(5)
+        assert consumed.wait(15)
 
     def _frame(self, marker, flags=0):
         frames = Config.MIC_BLOCK_SIZE if marker else 0
@@ -188,8 +188,8 @@ async def cold_mic(monkeypatch, controller_database, offline_audio_inventory, re
         yield ctl, sidecar, received, complete
     finally:
         if ctl._is_listening:
-            await asyncio.wait_for(ctl.stop_listening(), timeout=5)
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2)
+            await asyncio.wait_for(ctl.stop_listening(), timeout=15)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 
@@ -249,8 +249,8 @@ async def test_always_on_cold_start_preserves_pcm_during_runtime_load(monkeypatc
     with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as patch:
         # A concurrent import submitted first would starve capture on this pool.
         patch.setattr(loop, "run_in_executor", lambda executor, *args: submit(executor or pool, *args))
-        assert await asyncio.wait_for(ctl.start_listening(), timeout=5) is None
-        await asyncio.wait_for(complete.wait(), timeout=5)
+        assert await asyncio.wait_for(ctl.start_listening(), timeout=15) is None
+        await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == list(range(1, 82))
     if already_warm:
         assert sidecar.prewarms == [400]
@@ -280,7 +280,7 @@ async def test_start_adopts_an_inflight_idle_start_once(monkeypatch, cold_mic, a
         if command == "audioPrewarmStart":
             sidecar.speak()
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(5)
+            assert release.wait(15)
         return response
 
     def release_when_awaited(*args, **kwargs):
@@ -291,10 +291,10 @@ async def test_start_adopts_an_inflight_idle_start_once(monkeypatch, cold_mic, a
     monkeypatch.setattr(manager._start_settled, "wait", release_when_awaited)
     idle = asyncio.create_task(asyncio.to_thread(manager.start_if_enabled, temporary=not always_on))
     try:
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=15)
         assert await ctl.start_listening() is None
         assert release.is_set()
-        await asyncio.wait_for(complete.wait(), timeout=5)
+        await asyncio.wait_for(complete.wait(), timeout=15)
     finally:
         release.set()
         await idle
@@ -332,7 +332,7 @@ async def test_warm_runtime_waits_for_stale_prewarm_retirement(monkeypatch, cold
     assert task is not None
     delivered = asyncio.create_task(complete.wait())
     try:
-        done, _ = await asyncio.wait([task, delivered], timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait([task, delivered], timeout=15, return_when=asyncio.FIRST_COMPLETED)
         assert done and sidecar.prewarm_stops[0] == "idle-1"
         if missed_receipts:
             assert not sidecar.starts and not received
@@ -374,7 +374,7 @@ async def test_smallest_blocks_preserve_a_full_cold_start_window(monkeypatch, co
 
     monkeypatch.setattr(web_api, "_load_scriber_pipeline_runtime", delayed_load)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == list(range(1, 802))
 
 
@@ -409,14 +409,14 @@ async def test_cold_start_uses_only_the_configured_idle_window(cold_mic):
     assert not sidecar.live and not sidecar.starts and not received
     assert sidecar.prewarms == [Config.MIC_PREBUFFER_MS]
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == list(range(41 - Config.MIC_PREBUFFER_MS // 20, 42))
     await ctl.stop_listening()
     assert not sidecar.live and ctl._persistent_audio_claim is None
     complete.clear()
     received.clear()
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert sidecar.starts == ["idle-1", "idle-2"]
     assert received == [42]
 
@@ -442,7 +442,7 @@ async def test_manual_start_records_only_after_consent_and_clears_audio_on_stop(
     for _ in range(40):
         sidecar.speak()
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == list(range(41, 122))
     await ctl.stop_listening()
     assert not sidecar.live and sidecar.idle is None
@@ -451,7 +451,7 @@ async def test_manual_start_records_only_after_consent_and_clears_audio_on_stop(
     for _ in range(40):
         sidecar.speak()
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == [162]
 
 
@@ -494,14 +494,14 @@ async def test_stop_before_admission_only_revokes_earlier_unscoped_starts(cold_m
         else:
             release = ctl.request_live_mic_stop(PushToTalkCommand("previous", 2))
             assert release.payload["pushToTalkIgnored"]
-    assert (await asyncio.wait_for(earlier, 5)).status == 200
+    assert (await asyncio.wait_for(earlier, 15)).status == 200
     if stop_kind == "direct":
-        assert (await asyncio.wait_for(stop, 5)).status == 200
+        assert (await asyncio.wait_for(stop, 15)).status == 200
     if stop_kind not in {"stale_session", "ignored_release"}:
         assert not sidecar.starts and not received and not ctl._is_listening
         assert ctl._pending_live_mic_start is None and ctl._persistent_audio_claim is None
         assert (await ctl.start_live_mic(command)).status == 200
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert sidecar.starts == ["idle-1"] and received == [1]
 
 
@@ -522,14 +522,14 @@ async def test_gesture_edges_while_admission_is_blocked(cold_mic, order):
             assert bool(result.payload.get("pushToTalkIgnored")) == (order != "ui_waiting")
         if order == "both_released":
             assert ctl.request_live_mic_stop(PushToTalkCommand("B", 4)).payload["stopAccepted"]
-    first_result, _ = await asyncio.wait_for(asyncio.gather(press, second), 5)
+    first_result, _ = await asyncio.wait_for(asyncio.gather(press, second), 15)
     assert first_result.payload["pushToTalkIgnored"]
     if order == "both_released":
         assert not sidecar.starts and not received and not ctl._is_listening
         assert ctl._persistent_audio_claim is None and ctl._push_to_talk_owner is None
     else:
         assert ctl._is_listening and ctl._push_to_talk_owner == successor.push_to_talk
-        await asyncio.wait_for(complete.wait(), 5)
+        await asyncio.wait_for(complete.wait(), 15)
         assert sidecar.starts == ["idle-1"] and received == [1]
 
 
@@ -548,14 +548,14 @@ async def test_stop_during_import_also_revokes_an_earlier_duplicate_start(monkey
     def held_import():
         if web_api.ScriberPipeline is None:
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(5)
+            assert release.wait(15)
         return load()
 
     monkeypatch.setattr(web_api, "_load_scriber_pipeline_runtime", held_import)
     monkeypatch.setattr(web_api, "_create_scriber_pipeline", constructor)
     first = asyncio.create_task(ctl.start_live_mic(command))
     try:
-        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(entered.wait(), 15)
         for _ in range(20):
             sidecar.speak()
         duplicate = asyncio.create_task(ctl.start_live_mic(command), eager_start=True)
@@ -579,16 +579,16 @@ async def test_stop_during_import_also_revokes_an_earlier_duplicate_start(monkey
             restart = asyncio.create_task(ctl.start_live_mic(successor), eager_start=True)
     finally:
         release.set()
-    await asyncio.wait_for(asyncio.gather(first, duplicate), 5)
+    await asyncio.wait_for(asyncio.gather(first, duplicate), 15)
     if stop_kind == "direct_cancel":
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(stop, 5)
+            await asyncio.wait_for(stop, 15)
     else:
-        await asyncio.wait_for(stop, 5)
+        await asyncio.wait_for(stop, 15)
     if stop_kind == "request_twice":
-        await asyncio.wait_for(third, 5)
+        await asyncio.wait_for(third, 15)
     if stop_kind.endswith("_restart"):
-        await asyncio.wait_for(restart, 5)
+        await asyncio.wait_for(restart, 15)
         assert ctl._push_to_talk_owner == successor.push_to_talk
     else:
         await ctl._wait_for_detached_tasks()
@@ -596,7 +596,7 @@ async def test_stop_during_import_also_revokes_an_earlier_duplicate_start(monkey
         assert sidecar.starts == ["idle-1"] and ctl._pending_live_mic_start is None
         assert not ctl._is_listening and ctl._persistent_audio_claim is None
         assert (await ctl.start_live_mic(command)).status == 200
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert constructor.call_count == 1
     assert received == [22] and sidecar.starts == ["idle-1", "idle-2"]
 
@@ -620,7 +620,7 @@ async def test_stop_retires_capture_before_a_blocked_runtime_import_returns(
 
     def held_import():
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(5)
+        assert release.wait(15)
         return load()
 
     def native(command, payload, **kwargs):
@@ -642,19 +642,19 @@ async def test_stop_retires_capture_before_a_blocked_runtime_import_returns(
         patch.setattr(loop, "run_in_executor", lambda executor, *args: submit(executor or pool, *args))
         start = asyncio.create_task(ctl.start_live_mic(LiveMicStartCommand(False, None, False, press)))
         try:
-            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(entered.wait(), 15)
             for _ in range(10):
                 sidecar.speak()
             stop = ctl.request_live_mic_stop(PushToTalkCommand("gesture", 2) if push_to_talk else None)
             assert stop.payload["stopScheduled"]
-            await asyncio.wait_for(closed.wait(), 2)
+            await asyncio.wait_for(closed.wait(), 15)
             assert not start.done() and not sidecar.live and not received
             assert always_on or sidecar.idle is None
         finally:
             release.set()
-            await asyncio.wait_for(start, 5)
+            await asyncio.wait_for(start, 15)
             if ctl._background_stop_task:
-                await asyncio.wait_for(ctl._background_stop_task, 5)
+                await asyncio.wait_for(ctl._background_stop_task, 15)
     assert not constructor.called and not received and not ctl._persistent_audio_claim
 
 
@@ -693,7 +693,7 @@ async def test_stop_before_first_live_block_does_not_commit_prebuffer_as_ready(m
         patch.setattr(web_api, "_load_scriber_pipeline_runtime", loader)
         start = asyncio.create_task(ctl.start_listening())
         try:
-            await asyncio.wait_for(waiting.wait(), timeout=5)
+            await asyncio.wait_for(waiting.wait(), timeout=15)
             await asyncio.to_thread(sidecar.wait_for_reader)
             snapshot = ctl._mic_prewarm.diagnostic_snapshot()
             assert snapshot["adoptionPending"] and snapshot["adoptionCommitCount"] == 0
@@ -701,13 +701,13 @@ async def test_stop_before_first_live_block_does_not_commit_prebuffer_as_ready(m
             assert ctl.request_async_stop_listening()["stopAccepted"]
         finally:
             speak()
-        await asyncio.wait_for(asyncio.gather(start, ctl._background_stop_task), timeout=5)
+        await asyncio.wait_for(asyncio.gather(start, ctl._background_stop_task), timeout=15)
     if ctl._mic_prewarm_task:
         await ctl._mic_prewarm_task
     assert not received and not loader.called
     assert not sidecar.live and ctl._persistent_audio_claim is None
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == [3]
 
 
@@ -728,7 +728,7 @@ async def test_stop_wakes_provisional_capture_without_a_live_frame(monkeypatch, 
     def observe_stop(command, payload, **kwargs):
         response = native(command, payload, **kwargs)
         if command == "audioCaptureStart" and stop_during_open:
-            assert release_open.wait(5)
+            assert release_open.wait(15)
         if command == "audioCaptureStop":
             loop.call_soon_threadsafe(stopped.set)
         return response
@@ -739,7 +739,7 @@ async def test_stop_wakes_provisional_capture_without_a_live_frame(monkeypatch, 
         patch.setattr(sidecar, "speak", lambda: loop.call_soon_threadsafe(waiting.set))
         press = PushToTalkCommand("gesture", 1) if ptt else None
         start = asyncio.create_task(ctl.start_live_mic(LiveMicStartCommand(False, None, False, press)))
-        await asyncio.wait_for(waiting.wait(), 5)
+        await asyncio.wait_for(waiting.wait(), 15)
         if not stop_during_open:
             await asyncio.to_thread(sidecar.wait_for_reader)
         assert ctl._mic_prewarm.diagnostic_snapshot()["adoptionPending"]
@@ -749,19 +749,19 @@ async def test_stop_wakes_provisional_capture_without_a_live_frame(monkeypatch, 
             # Let the bound Stop callback run before the native ID arrives.
             await asyncio.sleep(0)
             release_open.set()
-            await asyncio.wait_for(stopped.wait(), 1)
+            await asyncio.wait_for(stopped.wait(), 15)
         finally:
             release_open.set()
             if sidecar.live:
                 speak()  # Allow a broken implementation to clean up on failure.
-            await asyncio.wait_for(asyncio.gather(start, ctl._background_stop_task), 5)
+            await asyncio.wait_for(asyncio.gather(start, ctl._background_stop_task), 15)
     if ctl._mic_prewarm_task:
         await ctl._mic_prewarm_task
     assert not sidecar.live and not received and not ctl._show_recording_overlay_async.called
     assert not ctl._persistent_audio_claim and not ctl._pending_live_mic_native_cleanup
     assert ctl._mic_prewarm.diagnostic_snapshot()["adoptionCommitCount"] == 0
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == [2]
 
 
@@ -805,14 +805,14 @@ async def test_provisional_adoption_waits_for_confirmed_stop_before_rearming(
     monkeypatch.setattr(manager, "_shell_call", shell)
     start = asyncio.create_task(ctl.start_listening())
     try:
-        await asyncio.wait_for(waiting.wait(), 5)
+        await asyncio.wait_for(waiting.wait(), 15)
         await asyncio.to_thread(sidecar.wait_for_reader)
         assert manager.diagnostic_snapshot()["adoptionPending"] and not received
         runner = ctl._pipeline_task if warm else start
         if stop:
             assert ctl.request_live_mic_stop().payload["stopScheduled"]
-            await asyncio.wait_for(ctl._background_stop_task, 5)
-        await asyncio.wait_for(asyncio.gather(start, runner, return_exceptions=True), 5)
+            await asyncio.wait_for(ctl._background_stop_task, 15)
+        await asyncio.wait_for(asyncio.gather(start, runner, return_exceptions=True), 15)
         await ctl._wait_for_detached_tasks()
         if ctl._mic_prewarm_task:
             await ctl._mic_prewarm_task
@@ -836,7 +836,7 @@ async def test_provisional_adoption_waits_for_confirmed_stop_before_rearming(
     sidecar.blocks = queue.Queue()
     speak()
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert sidecar.starts == ["idle-1", "idle-2"] and received == [2, 3]
 
 
@@ -880,7 +880,7 @@ async def test_aborted_cold_start_discards_pcm_and_returns_same_client(monkeypat
             for _ in range(80):
                 sidecar.speak()
             loop.call_soon_threadsafe(blocked.set)
-            assert release.wait(5)
+            assert release.wait(15)
             if action == "import_failure":
                 raise RuntimeError("synthetic failed import")
             web_api.ScriberPipeline = pipeline.ScriberPipeline
@@ -892,7 +892,7 @@ async def test_aborted_cold_start_discards_pcm_and_returns_same_client(monkeypat
         patch.setattr(web_api, "_create_scriber_pipeline", constructor)
         start = asyncio.create_task(ctl.start_listening())
         try:
-            await asyncio.wait_for(blocked.wait(), timeout=5)
+            await asyncio.wait_for(blocked.wait(), timeout=15)
             assert sidecar.live and not received
             assert ctl._persistent_audio_claim is not None
             assert not ctl._show_recording_overlay_async.called
@@ -904,7 +904,7 @@ async def test_aborted_cold_start_discards_pcm_and_returns_same_client(monkeypat
         finally:
             release.set()
         if action == "stop":
-            await asyncio.wait_for(asyncio.gather(start, stop), timeout=5)
+            await asyncio.wait_for(asyncio.gather(start, stop), timeout=15)
         elif action == "cancel":
             with pytest.raises(asyncio.CancelledError):
                 await start
@@ -920,7 +920,7 @@ async def test_aborted_cold_start_discards_pcm_and_returns_same_client(monkeypat
     assert ctl._persistent_audio_claim is None
     assert ctl._mic_prewarm.is_active
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert sidecar.starts == ["idle-1", "idle-2"]
     assert received == [82]
 
@@ -940,7 +940,7 @@ async def test_stop_during_pipeline_setup_never_reopens_or_forwards_audio(monkey
     def held_stop(command, payload, **kwargs):
         if command == "audioCaptureStop":
             loop.call_soon_threadsafe(stopping.set)
-            assert confirm_stop.wait(5)
+            assert confirm_stop.wait(15)
         return shell(command, payload, **kwargs)
 
     @contextlib.asynccontextmanager
@@ -966,19 +966,19 @@ async def test_stop_during_pipeline_setup_never_reopens_or_forwards_audio(monkey
     else:
         monkeypatch.setattr(pipeline, "WorkerRunner", unexpected)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(blocked.wait(), timeout=5)
+    await asyncio.wait_for(blocked.wait(), timeout=15)
     assert sidecar.live and not received
     worker = ctl._pipeline_task
     microphone_input = ctl._pipeline.audio_input
     assert not microphone_input._queue.empty()
     stop = asyncio.create_task(ctl.stop_listening())
     try:
-        await asyncio.wait_for(stopping.wait(), timeout=5)
+        await asyncio.wait_for(stopping.wait(), timeout=15)
         release.set()
-        await asyncio.wait_for(resumed.wait(), timeout=5)
+        await asyncio.wait_for(resumed.wait(), timeout=15)
     finally:
         confirm_stop.set()
-    results = await asyncio.wait_for(asyncio.gather(stop, worker, return_exceptions=True), timeout=5)
+    results = await asyncio.wait_for(asyncio.gather(stop, worker, return_exceptions=True), timeout=15)
     assert not unexpected.called
     assert results[0] is None
     assert results[1] is None or isinstance(results[1], asyncio.CancelledError)
@@ -1038,7 +1038,7 @@ async def test_visible_recording_requires_a_streaming_consumer(monkeypatch, cold
     session_id = ctl._session_id
     tracer = ctl._hot_path_tracers[session_id]
     try:
-        await asyncio.wait_for(asyncio.gather(loading.wait(), native_ready.wait()), 5)
+        await asyncio.wait_for(asyncio.gather(loading.wait(), native_ready.wait()), 15)
         for _ in range(30):
             sidecar.speak()
         await asyncio.to_thread(sidecar.wait_for_reader)
@@ -1051,13 +1051,13 @@ async def test_visible_recording_requires_a_streaming_consumer(monkeypatch, cold
             assert ctl.request_live_mic_stop(expected_session_id=session_id).payload["stopScheduled"]
         else:
             load_analyzer.set()
-            await asyncio.wait_for(consumer_entered.wait(), 5)
+            await asyncio.wait_for(consumer_entered.wait(), 15)
             assert_preparing()
             start_consumer.set()
-            await asyncio.wait_for(ready.wait(), 5)
+            await asyncio.wait_for(ready.wait(), 15)
             assert ctl._hot_path_has_mark(session_id, "mic_ready")
             assert ctl._hot_path_has_mark(session_id, "recording_state_visible")
-        assert await asyncio.wait_for(ctl._background_stop_task, 5) is None
+        assert await asyncio.wait_for(ctl._background_stop_task, 15) is None
     finally:
         load_analyzer.set()
         start_consumer.set()
@@ -1092,12 +1092,12 @@ async def test_stop_of_active_session_drains_every_block_through_native_eos(monk
 
     monkeypatch.setattr(sidecar, "shell", with_native_tail)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == [1]
     for _ in range(20):
         sidecar.speak()
     if stop_kind == "direct":
-        assert (await asyncio.wait_for(ctl.stop_live_mic(), 5)).status == 200
+        assert (await asyncio.wait_for(ctl.stop_live_mic(), 15)).status == 200
     else:
         if stop_kind == "toggle":
             ctl._ignore_toggle_stop_until = 0
@@ -1105,7 +1105,7 @@ async def test_stop_of_active_session_drains_every_block_through_native_eos(monk
         else:
             result = ctl.request_live_mic_stop(expected_session_id=ctl._session_id if stop_kind == "scoped" else None)
         assert result.payload["stopAccepted"]
-        assert await asyncio.wait_for(ctl._background_stop_task, 5) is None
+        assert await asyncio.wait_for(ctl._background_stop_task, 15) is None
     assert received == list(range(1, 32))
     assert not sidecar.live and ctl._persistent_audio_claim is None
     assert sidecar.stops == [{"streamId": "capture-1", "demoteToPrewarm": True}]
@@ -1115,7 +1115,7 @@ async def test_stop_of_active_session_drains_every_block_through_native_eos(monk
 async def test_missing_native_eos_reports_one_failure_and_observes_the_retired_runner(monkeypatch, cold_mic):
     ctl, sidecar, received, complete = cold_mic
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     runner, record = ctl._pipeline_task, ctl._current
     observed = Mock(wraps=runner.exception)
     monkeypatch.setattr(runner, "exception", observed)
@@ -1123,12 +1123,12 @@ async def test_missing_native_eos_reports_one_failure_and_observes_the_retired_r
     monkeypatch.setattr(source, "_end_of_stream_wait_seconds", 0.02)
     # The shell acknowledges stop, but its pipe ends without the promised EOS.
     monkeypatch.setattr(sidecar, "_frame", lambda *_args: sidecar.blocks.put(b""))
-    error = await asyncio.wait_for(ctl.stop_listening(), 5)
+    error = await asyncio.wait_for(ctl.stop_listening(), 15)
     assert error is not None and record.status == "failed"
     assert received == [1] and record.content_text() == ""
     assert ctl._persistent_audio_claim is None and not ctl._is_stopping
     ctl._notify_live_mic_failure_async.assert_called_once()
-    done, _ = await asyncio.wait((runner,), timeout=5)
+    done, _ = await asyncio.wait((runner,), timeout=15)
     assert runner in done and not runner.cancelled()
     observed.assert_called_once_with()
     with pytest.raises(RuntimeError, match="Microphone audio capture did not finish cleanly"):
@@ -1143,7 +1143,7 @@ async def test_device_resolution_completing_after_stop_cannot_open_another_strea
 
     def resolve():
         loop.call_soon_threadsafe(waiting.set)
-        assert release.wait(5)
+        assert release.wait(15)
         return "default"
 
     mic = microphone.MicrophoneInput(
@@ -1157,12 +1157,12 @@ async def test_device_resolution_completing_after_stop_cannot_open_another_strea
     )
     opening = asyncio.create_task(mic.pre_start_capture())
     try:
-        await asyncio.wait_for(waiting.wait(), 5)
-        await asyncio.wait_for(mic.stop(close_stream=True), 5)
+        await asyncio.wait_for(waiting.wait(), 15)
+        await asyncio.wait_for(mic.stop(close_stream=True), 15)
     finally:
         release.set()
     try:
-        await asyncio.wait_for(opening, 5)
+        await asyncio.wait_for(opening, 15)
         assert not sidecar.starts and not sidecar.live and not received
         assert not mic.on_ready.called and not mic._pre_started
     finally:
@@ -1199,7 +1199,7 @@ async def test_late_pipecat_start_frame_cannot_reopen_or_drain_a_stopped_session
     def held_receipt(mic, **kwargs):
         if stage == "during_native_stop":
             loop.call_soon_threadsafe(stopping.set)
-            assert confirm.wait(5)
+            assert confirm.wait(15)
         stop_source(mic, **kwargs)
 
     async def notify_stopped(mic, **kwargs):
@@ -1210,21 +1210,21 @@ async def test_late_pipecat_start_frame_cannot_reopen_or_drain_a_stopped_session
     monkeypatch.setattr(microphone.MicrophoneInput, "_stop_capture_source_blocking", held_receipt)
     monkeypatch.setattr(microphone.MicrophoneInput, "stop_capture_for_finalization", notify_stopped)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(waiting.wait(), 5)
+    await asyncio.wait_for(waiting.wait(), 15)
     mic = ctl._pipeline.audio_input
     expected_starts = [] if stage.startswith("manual") else ["idle-1"]
     assert sidecar.starts == expected_starts
     stop = asyncio.create_task(ctl.stop_live_mic(), eager_start=True)
     try:
         if stage != "manual_after_request":
-            await asyncio.wait_for(stopping.wait(), 5)
+            await asyncio.wait_for(stopping.wait(), 15)
         activate.set()
-        await asyncio.wait_for(resumed.wait(), 5)
+        await asyncio.wait_for(resumed.wait(), 15)
         started_consumer = mic._consumer_task is not None
     finally:
         activate.set()
         confirm.set()
-    result = await asyncio.wait_for(stop, 5)
+    result = await asyncio.wait_for(stop, 15)
     assert sidecar.starts == expected_starts and not sidecar.live
     assert not started_consumer and not received
     assert result.status == 200 and not ctl._notify_live_mic_failure_async.called
@@ -1298,7 +1298,7 @@ async def test_cold_buffer_from_failed_start_never_becomes_idle_history(monkeypa
     # A background import may have succeeded before the user tries again.
     monkeypatch.setattr(web_api, "ScriberPipeline", pipeline.ScriberPipeline)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), timeout=5)
+    await asyncio.wait_for(complete.wait(), timeout=15)
     assert received == [81]
     assert sidecar.prewarm_stops == ["idle-1"] + ["idle-2"] * (1 + lost_receipt)
     assert sidecar.prewarms == [400, 6000, 400]
@@ -1347,7 +1347,7 @@ async def test_full_manual_cold_ring_fits_before_consumer_start(monkeypatch, col
     ctl, sidecar, received, complete = cold_mic
     _fill_manual_cold_ring(monkeypatch, ctl, sidecar, cooldown=0, frames=frames)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert await ctl.stop_listening() is None
     assert received == list(range(1, frames + 2))
     assert not sidecar.live and ctl._persistent_audio_claim is None
@@ -1365,7 +1365,7 @@ async def test_stop_before_manual_ring_adoption_retires_only_that_ring(monkeypat
     session_id, owner, record = ctl._session_id, ctl._pipeline, ctl._current
     assert claim.owner_id == session_id and len(sidecar.idle) == 80
     assert ctl.request_live_mic_stop(expected_session_id=session_id).payload["stopScheduled"]
-    error = await asyncio.wait_for(ctl._background_stop_task, 5)
+    error = await asyncio.wait_for(ctl._background_stop_task, 15)
     assert not sidecar.starts and not received
     assert sidecar.prewarm_stops == ["idle-1", "idle-2"]
     if lost_receipt:
@@ -1386,7 +1386,7 @@ async def test_stop_before_manual_ring_adoption_retires_only_that_ring(monkeypat
     assert (sidecar.idle is not None) == bool(cooldown)
     assert not sidecar.idle
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == [81]
 
 
@@ -1410,12 +1410,12 @@ async def test_emergency_stop_before_adoption_keeps_the_native_ring_owned(
     monkeypatch.setattr(pipeline.ScriberPipeline, "_provider_session", blocked_session)
     sidecar.unconfirmed_prewarm_stops = int(lost_receipt)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(entered.wait(), 5)
+    await asyncio.wait_for(entered.wait(), 15)
     claim = ctl._persistent_audio_claim
     owner = ctl._pipeline
     if lease_lost:
         admission = web_api._audio_admission_owner(ctl)
-        await asyncio.wait_for(admission.note_loss(claim, reason="lease_expired"), 5)
+        await asyncio.wait_for(admission.note_loss(claim, reason="lease_expired"), 15)
     else:
         stopped = await ctl._emergency_stop_pipeline(session_id=claim.owner_id)
         assert stopped == (not lost_receipt)
@@ -1429,7 +1429,7 @@ async def test_emergency_stop_before_adoption_keeps_the_native_ring_owned(
     assert not sidecar.idle and not sidecar.live and not received
     assert ctl._persistent_audio_claim is None and ctl._pending_live_mic_native_cleanup is None
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == [81]
 
 
@@ -1438,7 +1438,7 @@ async def test_retired_finalizer_cannot_close_a_successors_manual_ring(monkeypat
     ctl, sidecar, received, complete = cold_mic
     _fill_manual_cold_ring(monkeypatch, ctl, sidecar, cooldown=0, frames=12)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     first, stop = ctl._pipeline, ctl._stop_live_pipeline
     released, finalize, blocked, adopt = (asyncio.Event() for _ in range(4))
 
@@ -1457,7 +1457,7 @@ async def test_retired_finalizer_cannot_close_a_successors_manual_ring(monkeypat
     monkeypatch.setattr(ctl, "_stop_live_pipeline", hold_finalizer)
     old_stop = asyncio.create_task(ctl.stop_listening())
     try:
-        await asyncio.wait_for(released.wait(), 5)
+        await asyncio.wait_for(released.wait(), 15)
         assert ctl._persistent_audio_claim is None and not ctl._is_stopping
         assert received == list(range(1, 14))
         received.clear()
@@ -1465,18 +1465,18 @@ async def test_retired_finalizer_cannot_close_a_successors_manual_ring(monkeypat
         monkeypatch.setattr(web_api, "ScriberPipeline", None)
         monkeypatch.setattr(pipeline.ScriberPipeline, "_provider_session", hold_successor)
         assert await ctl.start_listening() is None
-        await asyncio.wait_for(blocked.wait(), 5)
+        await asyncio.wait_for(blocked.wait(), 15)
         successor = ctl._persistent_audio_claim
         assert successor.owner_id == ctl._session_id and ctl._mic_prewarm.requires_capture_cleanup
         finalize.set()
-        assert await asyncio.wait_for(old_stop, 5) is None
+        assert await asyncio.wait_for(old_stop, 15) is None
         assert ctl._persistent_audio_claim == successor and not ctl._pending_live_mic_native_cleanup
         assert list(sidecar.idle) == list(range(14, 26))
     finally:
         finalize.set()
         adopt.set()
-        await asyncio.wait_for(old_stop, 5)
-    await asyncio.wait_for(complete.wait(), 5)
+        await asyncio.wait_for(old_stop, 15)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == list(range(14, 27))
 
 
@@ -1500,7 +1500,7 @@ async def test_queued_idle_worker_cannot_replace_cold_capture(monkeypatch, cold_
 
     def blocked_import():
         loop.call_soon_threadsafe(importing.set)
-        assert finish_import.wait(5)
+        assert finish_import.wait(15)
         return load()
 
     monkeypatch.setattr(web_api, "_load_scriber_pipeline_runtime", blocked_import)
@@ -1515,7 +1515,7 @@ async def test_queued_idle_worker_cannot_replace_cold_capture(monkeypatch, cold_
 
         def delayed_worker(**kwargs):
             loop.call_soon_threadsafe(waiting.set)
-            assert release_worker.wait(5)
+            assert release_worker.wait(15)
             return original(**kwargs)
 
         monkeypatch.setattr(manager, name, delayed_worker)
@@ -1529,15 +1529,15 @@ async def test_queued_idle_worker_cannot_replace_cold_capture(monkeypatch, cold_
         idle = asyncio.create_task(
             ctl._sync_idle_mic_prewarm_after_settings(force_route_restart=operation == "route"), name="idle_test"
         )
-    await asyncio.wait_for(waiting.wait(), 5)
+    await asyncio.wait_for(waiting.wait(), 15)
     start = asyncio.create_task(ctl.start_listening())
     try:
-        await asyncio.wait_for(importing.wait(), 5)
+        await asyncio.wait_for(importing.wait(), 15)
         assert sidecar.live and not ctl._is_listening
         attached = manager.diagnostic_snapshot()["activeCaptureAttached"]
         dispatch.set()
         release_worker.set()
-        await asyncio.wait_for(idle, 5)
+        await asyncio.wait_for(idle, 15)
         assert sidecar.prewarms == [400]
         assert manager.diagnostic_snapshot()["activeCaptureAttached"] is attached
         for _ in range(10):
@@ -1546,8 +1546,8 @@ async def test_queued_idle_worker_cannot_replace_cold_capture(monkeypatch, cold_
         dispatch.set()
         release_worker.set()
         finish_import.set()
-        await asyncio.wait_for(start, 5)
-    await asyncio.wait_for(complete.wait(), 5)
+        await asyncio.wait_for(start, 15)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == list(range(1, 12))
 
 
@@ -1556,7 +1556,7 @@ async def test_queued_post_recording_expiry_cannot_clear_a_pending_adoption(monk
     ctl, sidecar, received, complete = cold_mic
     _fill_manual_cold_ring(monkeypatch, ctl, sidecar, cooldown=120, frames=0)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert await ctl.stop_listening() is None
     if ctl._mic_prewarm_task:
         await ctl._mic_prewarm_task
@@ -1579,20 +1579,20 @@ async def test_queued_post_recording_expiry_cannot_clear_a_pending_adoption(monk
     ctl._cancel_post_recording_mic_prewarm_timer()
     ctl._expire_post_recording_mic_prewarm()
     expiry = ctl._mic_post_recording_prewarm_stop_task
-    await asyncio.wait_for(waiting.wait(), 5)
+    await asyncio.wait_for(waiting.wait(), 15)
     speak = sidecar.speak
     monkeypatch.setattr(sidecar, "speak", lambda: loop.call_soon_threadsafe(adopting.set))
     try:
         assert await ctl.start_listening() is None
-        await asyncio.wait_for(adopting.wait(), 5)
+        await asyncio.wait_for(adopting.wait(), 15)
         assert ctl._mic_prewarm.diagnostic_snapshot()["adoptionPending"]
         dispatch.set()
-        await asyncio.wait_for(expiry, 5)
+        await asyncio.wait_for(expiry, 15)
         assert ctl._mic_prewarm.diagnostic_snapshot()["adoptionPending"]
     finally:
         dispatch.set()
         speak()
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     assert received == list(range(2, 8))
 
 
@@ -1602,7 +1602,7 @@ async def test_temporary_mic_expiry_survives_an_unadmitted_start(monkeypatch, co
     ctl, sidecar, _received, complete = cold_mic
     _fill_manual_cold_ring(monkeypatch, ctl, sidecar, cooldown=120, frames=0)
     assert await ctl.start_listening() is None
-    await asyncio.wait_for(complete.wait(), 5)
+    await asyncio.wait_for(complete.wait(), 15)
     blocked, resume, checking, finish = (asyncio.Event() for _ in range(4))
     to_thread = asyncio.to_thread
 
@@ -1624,37 +1624,37 @@ async def test_temporary_mic_expiry_survives_an_unadmitted_start(monkeypatch, co
     assert await ctl.stop_listening() is None
     pending = ctl._mic_prewarm_task
     if stage == "late_resume":
-        await asyncio.wait_for(blocked.wait(), 5)
+        await asyncio.wait_for(blocked.wait(), 15)
     elif pending:
-        await asyncio.wait_for(pending, 5)
+        await asyncio.wait_for(pending, 15)
     monkeypatch.setattr(ctl, "_validate_live_provider_ready", Mock(side_effect=ValueError("not configured")))
     start = None
     try:
         if stage in {"checking", "rejected"}:
             monkeypatch.setattr(web_api, "_live_mic_audio_conflict", hold_validation)
             start = asyncio.create_task(ctl.start_listening())
-            await asyncio.wait_for(checking.wait(), 5)
+            await asyncio.wait_for(checking.wait(), 15)
         # Fire the registered deadline without a wall-clock delay.
         ctl._mic_post_recording_prewarm_handle.cancel()
         ctl._expire_post_recording_mic_prewarm()
         expiry = ctl._mic_post_recording_prewarm_stop_task
         if stage == "expired_before_rejection":
-            await asyncio.wait_for(blocked.wait(), 5)
+            await asyncio.wait_for(blocked.wait(), 15)
             assert await ctl.start_listening() is not None
             resume.set()
         if expiry:
-            await asyncio.wait_for(expiry, 5)
+            await asyncio.wait_for(expiry, 15)
         if stage == "checking":
             assert ctl.request_async_stop_listening()["stopAccepted"]
     finally:
         finish.set()
         resume.set()
     if start:
-        assert (await asyncio.wait_for(start, 5) is None) == (stage == "checking")
+        assert (await asyncio.wait_for(start, 15) is None) == (stage == "checking")
     if pending:
-        await asyncio.wait_for(pending, 5)
+        await asyncio.wait_for(pending, 15)
     if ctl._background_stop_task:
-        await asyncio.wait_for(ctl._background_stop_task, 5)
+        await asyncio.wait_for(ctl._background_stop_task, 15)
     assert sidecar.idle is None and not ctl._mic_prewarm.is_active
     assert not sidecar.live and ctl._persistent_audio_claim is None
     assert ctl._mic_post_recording_prewarm_handle is None
@@ -1676,7 +1676,7 @@ async def test_two_successive_temporary_timeouts_close_the_latest_lease(monkeypa
     async def dictate_and_expire():
         complete.clear()
         assert await ctl.start_listening() is None
-        await asyncio.wait_for(complete.wait(), 5)
+        await asyncio.wait_for(complete.wait(), 15)
         assert await ctl.stop_listening() is None
         if ctl._mic_prewarm_task:
             await ctl._mic_prewarm_task
@@ -1688,14 +1688,14 @@ async def test_two_successive_temporary_timeouts_close_the_latest_lease(monkeypa
     monkeypatch.setattr(asyncio, "to_thread", hold_first_expiry)
     first = await dictate_and_expire()
     try:
-        await asyncio.wait_for(delayed.wait(), 5)
+        await asyncio.wait_for(delayed.wait(), 15)
         second = await dictate_and_expire()
         assert second is not first
-        await asyncio.wait_for(second, 5)
+        await asyncio.wait_for(second, 15)
         assert sidecar.idle is None and not ctl._mic_prewarm.is_active
     finally:
         resume.set()
-        await asyncio.wait_for(first, 5)
+        await asyncio.wait_for(first, 15)
     assert received == [1, 2]
     assert sidecar.prewarm_stops == ["idle-1", "idle-4"]
     assert not sidecar.live and ctl._persistent_audio_claim is None

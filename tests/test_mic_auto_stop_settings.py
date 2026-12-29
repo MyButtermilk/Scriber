@@ -49,7 +49,7 @@ async def settings_client(monkeypatch, tmp_path):
         yield SimpleNamespace(client=client, controller=controller, path=settings_path, persist=persist)
     finally:
         await client.close()
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
 

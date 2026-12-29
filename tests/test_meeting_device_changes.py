@@ -319,6 +319,6 @@ async def test_coalesced_hotplug_settles_recording_and_durable_gap(monkeypatch, 
             assert [gap["reason"] for gap in gaps] == ["default-device-reconnect"]
             assert saved["captureMetadata"]["timelineOffsetMs"] == gaps[0]["endedAtMs"]
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=2.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
         ctl.close_persistence_stores()

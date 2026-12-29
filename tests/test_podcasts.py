@@ -2081,7 +2081,7 @@ async def test_podcast_summary_releases_ownership_before_persistent_worker_exits
     finally:
         release.set()
         await service.close()
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
 

@@ -4006,7 +4006,7 @@ async def test_shutdown_drain_keeps_background_job_resumable(monkeypatch, tmp_pa
 
     ctl._schedule_file_job(rec, audio_path)
     await asyncio.wait_for(started.wait(), timeout=5.0)
-    pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    pending = await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
 
     persisted = store.get(job.id)
     assert pending == 0

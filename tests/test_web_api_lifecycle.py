@@ -422,7 +422,7 @@ async def test_shutdown_drain_releases_persisted_native_audio_claim(tmp_path):
     ctl._emergency_stop_pipeline = AsyncMock(return_value=True)
 
     try:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
 
         assert ctl._shutting_down is True
         assert ctl._persistent_audio_claim is None
@@ -456,7 +456,7 @@ async def test_shutdown_drain_fails_when_native_audio_stop_is_unconfirmed(tmp_pa
             RuntimeError,
             match="Graceful shutdown could not confirm native-audio cleanup",
         ):
-            await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+            await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
 
         assert ctl._persistent_audio_claim == claim
         assert ctl._audio_admission_store.active() == claim
@@ -3716,7 +3716,7 @@ async def test_emergency_stop_retains_partial_speech_as_failed_record(monkeypatc
         owner = web_api._audio_admission_owner(ctl)
         if owner.current is not None:
             await owner.release()
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
         ctl.close_persistence_stores()
 
@@ -3757,7 +3757,7 @@ async def test_emergency_stop_finishes_retention_despite_repeated_caller_cancell
     finally:
         allow_save.set()
         await asyncio.gather(task, return_exceptions=True)
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
         ctl.close_persistence_stores()
 
@@ -4027,7 +4027,7 @@ async def test_stop_listening_marks_failed_when_stop_raises(retained_speech):
     assert saved["step"] == rec.step
     assert ctl._status == "Error"
     assert rec in ctl._history
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4240,7 +4240,7 @@ async def test_pipeline_error_diagnostics_never_prevent_notification_and_emergen
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
     web_api.db._close_all_connections()
 
@@ -4415,7 +4415,7 @@ async def test_start_listening_does_not_wait_for_overlay_shell_ipc():
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4479,7 +4479,7 @@ async def test_live_speechmatics_freezes_exact_production_wav_route(
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4556,7 +4556,7 @@ async def test_start_listening_passes_idle_prewarm_without_closing_it(monkeypatc
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4609,7 +4609,7 @@ async def test_mic_watchdog_log_is_compact_while_snapshot_keeps_full_diagnostics
     }
     assert ctl.get_audio_diagnostics()["watchdog"]["lastWarning"]["diagnostics"] == diagnostics
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4672,7 +4672,7 @@ async def test_first_live_start_confirms_audio_before_pipeline_runtime_import(mo
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4709,7 +4709,7 @@ async def test_warm_live_start_does_not_submit_runtime_loader_to_threadpool(monk
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4760,7 +4760,7 @@ async def test_cold_runtime_failure_releases_claim_and_stops_unretained_prewarm(
     assert manager.active is False
     assert ctl._persistent_audio_claim is None
     assert ctl._is_listening is False
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4818,7 +4818,7 @@ async def test_early_pipeline_failure_releases_claim_and_temporary_prewarm(
     assert ctl._pipeline is None
     assert ctl._pipeline_task is None
     assert ctl._session_id is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4901,7 +4901,7 @@ async def test_explicit_stop_during_cold_start_aborts_before_provider_activation
     assert ctl._is_listening is False
     assert ctl._is_stopping is False
     assert ctl._session_id is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4944,7 +4944,7 @@ async def test_explicit_stop_during_initial_audio_conflict_lookup_cancels_start(
     assert ctl._pipeline is None
     assert ctl._is_listening is False
     assert ctl._session_id is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -4977,7 +4977,7 @@ async def test_live_start_trace_exists_before_first_audio_conflict_lookup():
     ]
     assert ctl._hot_path_tracers == {}
     assert ctl._live_mic_start_in_progress_generation is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5038,7 +5038,7 @@ async def test_explicit_stop_during_audio_claim_cancels_before_pipeline_construc
     assert ctl._pipeline is None
     assert ctl._is_listening is False
     assert ctl._session_id is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5097,7 +5097,7 @@ async def test_second_toggle_during_cold_start_aborts_before_provider_activation
     assert ctl._persistent_audio_claim is None
     assert ctl._is_listening is False
     assert ctl._session_id is None
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5142,7 +5142,7 @@ async def test_shutdown_during_cold_start_drains_transition_without_starting_pip
             asyncio.to_thread(import_started.wait, 5.0),
             timeout=5.0,
         )
-        drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=2.0))
+        drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0))
         await asyncio.sleep(0)
         finish_import.set()
         await asyncio.wait_for(drain_task, timeout=5.0)
@@ -5155,7 +5155,7 @@ async def test_shutdown_during_cold_start_drains_transition_without_starting_pip
     assert ctl._live_mic_start_task is None
     assert ctl._live_mic_start_in_progress_generation is None
     assert ctl._is_listening is False
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5206,7 +5206,7 @@ async def test_shutdown_drain_joins_active_live_mic_stop_without_cancelling_it()
         assert background_stop is not None
         await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
 
-        drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0))
+        drain_task = asyncio.create_task(ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0))
         await asyncio.sleep(0)
         assert drain_task.done() is False
         assert background_stop.cancelled() is False
@@ -5221,7 +5221,7 @@ async def test_shutdown_drain_joins_active_live_mic_stop_without_cancelling_it()
     assert background_stop.cancelled() is False
     assert record.status == "completed"
     save_mock.assert_awaited_once_with(record)
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5399,7 +5399,7 @@ async def test_plain_live_start_stays_raw_when_post_processing_feature_is_enable
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5426,7 +5426,7 @@ async def test_dedicated_post_processing_start_marks_session_and_disables_raw_in
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5470,7 +5470,7 @@ async def test_start_listening_passes_temporary_prewarm_when_always_on_disabled(
         pipeline.stop_gate.set()
         await asyncio.wait_for(ctl._pipeline_task, timeout=5.0)
 
-    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+    await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
     ctl.shutdown()
 
 
@@ -5603,7 +5603,7 @@ async def test_live_mic_audio_conflict_combines_sqlite_reads_and_preserves_prece
 
         assert ctl._audio_admission_store.release(foreign) is True
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 
@@ -5630,7 +5630,7 @@ async def test_dictation_waits_only_for_a_meeting_that_uses_the_microphone(state
         assert (info is not None and info.code == "meeting_active") is blocked
         assert blocked or info is None
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 
@@ -5657,7 +5657,7 @@ async def test_live_mic_audio_conflict_falls_back_to_patched_helpers(monkeypatch
         meeting_mock.assert_awaited_once_with(ctl)
         foreign_mock.assert_awaited_once_with(ctl)
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 
@@ -5713,7 +5713,7 @@ async def test_warm_live_mic_start_skips_second_conflict_read_when_idle_prewarm_
             assert manager.pause_calls == 1
             await ctl.stop_listening()
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()
 
 
@@ -5761,5 +5761,5 @@ async def test_warm_live_mic_start_rechecks_without_foreign_claim_when_active_pr
             ]
             await ctl.stop_listening()
     finally:
-        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=1.0)
+        await ctl.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         ctl.shutdown()

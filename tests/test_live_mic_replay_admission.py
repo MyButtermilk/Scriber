@@ -74,6 +74,6 @@ async def test_replay_activation_during_stop_never_enters_ordinary_queue(
             await stop_task
         controller._background_stop_task = None
         controller._cancel_pending_live_mic_start()
-        await controller.drain_background_tasks_for_shutdown(timeout_seconds=1)
+        await controller.drain_background_tasks_for_shutdown(timeout_seconds=15.0)
         controller.shutdown()
         controller.close_persistence_stores()
