@@ -1,3 +1,4 @@
+import { getCurrentLocale } from "@/i18n";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import {
@@ -21,7 +22,7 @@ const sources = {
     sizeError: meetingExportNativeLimitErrorMessage,
   },
   transcript: {
-    validate: transcriptExportApiPath,
+    validate: (path: string) => transcriptExportApiPath(path, getCurrentLocale()),
     downloadError: transcriptExportDownloadErrorMessage,
     sizeError: transcriptExportNativeLimitErrorMessage,
   },

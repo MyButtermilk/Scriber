@@ -291,7 +291,22 @@ export default function Podcasts() {
             : undefined,
         );
       }
-      if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) setNewThisVisit(new Set());
+      if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) {
+        setNewThisVisit(new Set());
+        // The playing episode is pinned separately from the reloaded list.
+        setPlayer((current) =>
+          current?.page && current.subscription === selected?.id
+            ? {
+                ...current,
+                episode: {
+                  ...current.episode,
+                  readAt: current.episode.readAt || new Date().toISOString(),
+                  isUnread: false,
+                },
+              }
+            : current,
+        );
+      }
       if (variables.removedSubscriptionId) {
         forgetPodcastSubscription(variables.removedSubscriptionId);
         if (variables.removedSubscriptionId === selected?.id) selectedChange("");
@@ -693,6 +708,7 @@ export default function Podcasts() {
           <AlertDialogFooter>
             <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
+              disabled={pending}
               onClick={() => {
                 if (removeId)
                   change({

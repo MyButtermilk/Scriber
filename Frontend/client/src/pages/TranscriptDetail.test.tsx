@@ -6,6 +6,7 @@ import { Route, Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider } from "@/i18n";
 import type { TranscriptDetailResponse } from "@/lib/api-types";
+import { ApiRequestError } from "@/lib/request-errors";
 import TranscriptDetail from "./TranscriptDetail";
 import { AppScrollContainerContext } from "@/contexts/AppScrollContainerContext";
 import ReactMarkdown from "react-markdown";
@@ -145,13 +146,33 @@ it("shows a summary while it is written and replaces it with the stored one", as
   expect(document.querySelector("[aria-busy='true']")).toBeNull();
 });
 
+it("keeps a deleted transcript hidden, even when a later request fails", async () => {
+  const records: Record<string, TranscriptDetailResponse | Error> = { a: completed("a", "Private words.") };
+  const { client } = mountRoute(records, "/transcript/a");
+  await screen.findByText("Private words.");
+  const refetch = () => act(() => client.refetchQueries({ queryKey: ["/api/transcripts", "a"], exact: true }));
+  for (const failure of ["404: Record gone", "503: Storage busy"]) {
+    records.a = new ApiRequestError(failure);
+    await refetch();
+    expect(await screen.findByText("Transcript not found")).toBeVisible();
+    expect(screen.queryByText("Private words.")).toBeNull();
+  }
+  records.a = completed("a", "Fresh words.");
+  await refetch();
+  expect(await screen.findByText("Fresh words.")).toBeVisible();
+});
+
 /** Mount the keyed transcript route exactly as App.tsx declares it. */
-function mountRoute(records: Record<string, TranscriptDetailResponse>, path: string) {
+function mountRoute(records: Record<string, TranscriptDetailResponse | Error>, path: string) {
   const client = new QueryClient({
     defaultOptions: {
       queries: {
         retry: false,
-        queryFn: async ({ queryKey }) => records[String(queryKey[1])] ?? null,
+        queryFn: async ({ queryKey }) => {
+          const record = records[String(queryKey[1])] ?? null;
+          if (record instanceof Error) throw record;
+          return record;
+        },
       },
     },
   });
@@ -728,13 +749,13 @@ describe("completed transcript", () => {
     mountRoute({ p: completed("p", "Podcast words.") }, "/transcript/p");
     await screen.findByText("Podcast words.");
     await waitFor(() =>
-      expect(screen.getByRole("link", { name: "Go back" }).closest("[data-page-accent]")).toHaveAttribute(
+      expect(screen.getByRole("link", { name: /Go back$/ }).closest("[data-page-accent]")).toHaveAttribute(
         "data-page-accent",
         "podcasts",
       ),
     );
     await waitFor(() =>
-      expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute(
+      expect(screen.getByRole("link", { name: /Go back$/ })).toHaveAttribute(
         "href",
         `/podcasts?subscription=${encodeURIComponent("sub 1/2")}`,
       ),
@@ -759,7 +780,7 @@ describe("completed transcript", () => {
   it("labels direct meeting transcript links as Meetings", async () => {
     mountRoute({ m: completed("m", "Follow up tomorrow.", { type: "meeting" }) }, "/transcript/m");
     await screen.findByText("Follow up tomorrow.");
-    const back = screen.getByRole("link", { name: "Go back" });
+    const back = screen.getByRole("link", { name: /Go back$/ });
     expect(back).toHaveAttribute("href", "/meetings");
     expect(back).toHaveTextContent("Meetings");
     expect(back.closest("[data-page-accent]")).toHaveAttribute("data-page-accent", "meetings");
@@ -771,7 +792,7 @@ describe("completed transcript", () => {
     await waitFor(() =>
       expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes("/api/podcasts/"))).toBe(true),
     );
-    expect(screen.getByRole("link", { name: "Go back" })).toHaveAttribute("href", "/file");
+    expect(screen.getByRole("link", { name: /Go back$/ })).toHaveAttribute("href", "/file");
   });
 
   it("Ctrl+F expands the transcript, focuses search, cycles matches, and Escape clears them", async () => {
@@ -1063,7 +1084,7 @@ describe("failed transcript", () => {
       const reads = () => client.getQueryState(["/api/transcripts", "gone"])?.dataUpdateCount;
       await act(() => vi.advanceTimersByTimeAsync(10_000));
       expect(reads()).toBe(1);
-      expect(screen.getByText("Could not load transcript")).toBeVisible();
+      expect(screen.getByText("Transcript not found")).toBeVisible();
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       await act(() => vi.advanceTimersByTimeAsync(10));
       expect(reads()).toBe(2);

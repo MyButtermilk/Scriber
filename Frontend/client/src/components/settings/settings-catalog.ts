@@ -63,7 +63,7 @@ export function outlookSyncErrorMessage(value: string | undefined, t: Translate)
 }
 
 export function localizedSettingsError(error: unknown, fallback: string, locale: "de" | "en", t: Translate): string {
-  const raw = error instanceof Error ? error.message.trim() : String(error || "").trim();
+  const raw = (error instanceof Error ? error.message : String(error || "")).replace(/^4\d{2}: /, "").trim();
   if (!raw) return t(fallback);
   if (locale === "en") return raw;
   const translated = t(raw);

@@ -244,6 +244,8 @@ export const componentTranslations = {
   Transcript: "Transkript",
   "Transcript history layout": "Layout des Transkriptverlaufs",
   "Transcript not found": "Transkript nicht gefunden",
+  "This transcript may have been deleted or the link is no longer valid.":
+    "Dieses Transkript wurde möglicherweise gelöscht, oder der Link ist nicht mehr gültig.",
   "Tray action failed.": "Tray-Aktion fehlgeschlagen.",
   "Tray action": "Tray-Aktion",
   "Tray recording state": "Tray-Aufnahmestatus",

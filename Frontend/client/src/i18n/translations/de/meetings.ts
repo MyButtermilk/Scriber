@@ -604,6 +604,8 @@ export const meetingsTranslations = {
   "Meeting import cancelled": "Meeting-Import abgebrochen",
   "This note is too large for a shutdown save. Wait for Saved before closing Scriber.":
     "Diese Notiz ist zu groß, um sie beim Beenden zuverlässig zu speichern. Warte auf „Gespeichert“, bevor du Scriber schließt.",
+  "The transcription provider changed. Review the settings and confirm the import again.":
+    "Der Transkriptionsdienst hat sich geändert. Prüfe die Einstellungen und bestätige den Import erneut.",
   "{{count}} matching sample": "{{count}} passende Aufnahme",
   "{{count}} matching samples": "{{count}} passende Aufnahmen",
 } satisfies TranslationCatalog;

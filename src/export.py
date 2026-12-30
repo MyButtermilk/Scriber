@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import codecs
 import html
 import io
 import re
+import unicodedata
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -158,11 +160,10 @@ def _build_export_blocks(
             if transcript_block.start_label is not None:
                 spans.append(_InlineSpan(f"[{transcript_block.start_label}] "))
             if transcript_block.speaker is not None and not transcript_block.continued:
-                label = (
-                    f"[{transcript_block.speaker}]: "
-                    if transcript_block.legacy_speaker
-                    else f"{transcript_block.speaker}: "
-                )
+                speaker = transcript_block.speaker
+                if "numbered_speaker" in labels and (numbered := _GENERIC_SPEAKER_RE.fullmatch(speaker)):
+                    speaker = f"{labels['numbered_speaker']} {numbered[1]}"
+                label = f"[{speaker}]: " if transcript_block.legacy_speaker else f"{speaker}: "
                 spans.append(_InlineSpan(label, bold=True))
             if transcript_block.text or not spans:
                 spans.append(_InlineSpan(transcript_block.text))
@@ -587,6 +588,26 @@ def _pdf_escape_match(match: re.Match[bytes]) -> bytes:
     return _PDF_ESCAPE_BYTES[match.group(0)[0]]
 
 
+_PDF_SUBSTITUTES = str.maketrans({"ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ı": "i", "→": "->", "≤": "<=", "≥": ">="})
+
+
+def _pdf_substitute(error: UnicodeError) -> tuple[str, int]:
+    """Show a readable equivalent where the standard PDF fonts lack a character."""
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    replacement = ""
+    for character in error.object[error.start : error.end]:
+        plain = unicodedata.normalize("NFKD", character.translate(_PDF_SUBSTITUTES))
+        # Combining accents and zero-width characters have no glyph of their own.
+        plain = "".join(part for part in plain if unicodedata.category(part) not in ("Mn", "Cf"))
+        if plain or unicodedata.category(character) not in ("Mn", "Cf"):
+            replacement += plain.encode("cp1252", "replace").decode("cp1252") or "?"
+    return replacement, error.end
+
+
+codecs.register_error("scriber-pdf", _pdf_substitute)
+
+
 def _pdf_clean_text(value: str) -> str:
     text = value if type(value) is str else str(value)
     if "\r" in text:
@@ -597,7 +618,7 @@ def _pdf_clean_text(value: str) -> str:
         text = text.replace("\u2028", "\n")
     if "\u2029" in text:
         text = text.replace("\u2029", "\n")
-    return text
+    return text if text.isascii() else unicodedata.normalize("NFC", text)
 
 
 def _pdf_standard_width_table(specification: str) -> tuple[int, ...]:
@@ -651,7 +672,7 @@ _PDF_HELVETICA_BOLD_WIDTHS_256 = (0,) * 32 + _PDF_HELVETICA_BOLD_WIDTHS
 
 
 def _pdf_width(text: str, font: str, size: float) -> float:
-    encoded = text.encode("cp1252", errors="replace")
+    encoded = text.encode("cp1252", errors="scriber-pdf")
     if font == "F5":
         return len(encoded) * size * 0.60
     widths = _PDF_HELVETICA_BOLD_WIDTHS_256 if font in ("F2", "F4") else _PDF_HELVETICA_WIDTHS_256
@@ -724,7 +745,7 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
                 continue
 
             space_width = space_widths[pending_space[1]] if pending_space and line else 0.0
-            encoded_token = token.encode("cp1252", errors="replace")
+            encoded_token = token.encode("cp1252", errors="scriber-pdf")
             token_width = len(encoded_token) * size * 0.60 if is_mono else sum(map(width_lookup, encoded_token)) * scale
             if line and line_width + space_width + token_width > width:
                 finish_line()
@@ -755,7 +776,7 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
 
 
 def _pdf_literal(value: str) -> bytes:
-    encoded = _pdf_clean_text(value).encode("cp1252", errors="replace")
+    encoded = _pdf_clean_text(value).encode("cp1252", errors="scriber-pdf")
     if _PDF_NEEDS_ESCAPE_BYTES_RE.search(encoded) is None:
         return b"(" + encoded + b")"
     return b"(" + _PDF_NEEDS_ESCAPE_BYTES_RE.sub(_pdf_escape_match, encoded) + b")"

@@ -549,6 +549,14 @@ def release_idle_cohere() -> None:
         release(cohere.MODEL_ID)
 
 
+def _missing_key_provider(provider: str) -> str:
+    """Name the cloud provider whose access key still has to be added."""
+    provider = (provider or "").strip().lower()
+    if _wa().Config.SERVICE_API_KEY_MAP.get(provider) and not _wa().Config.get_api_key(provider).strip():
+        return _service_label(provider)
+    return ""
+
+
 def _provider_readiness_error(provider: str, *, model: str | None = None) -> str | None:
     provider = (provider or "").strip().lower()
     if provider == "onnx_local":
@@ -566,9 +574,8 @@ def _provider_readiness_error(provider: str, *, model: str | None = None) -> str
             pass
         return "Local ONNX transcription is unavailable in this Scriber build. Switch provider or install a build with local ONNX support."
 
-    api_key_attr = _wa().Config.SERVICE_API_KEY_MAP.get(provider)
-    if api_key_attr and not _wa().Config.get_api_key(provider).strip():
-        return f"{_service_label(provider)} API Key is missing."
+    if missing := _missing_key_provider(provider):
+        return f"{missing} API Key is missing."
     return None
 
 
@@ -831,6 +838,7 @@ class _TranscriptDocumentRenderer:
             summary_format=command.summary_format,
             date=command.date,
             duration=command.duration,
+            document_labels=command.document_labels,
         )
 
 

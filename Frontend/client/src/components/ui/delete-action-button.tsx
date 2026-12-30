@@ -73,8 +73,12 @@ export function DeleteActionButton({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>) => {
-      event.stopPropagation();
-      if (event.key === "Escape" && confirming) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.stopPropagation();
+        // Holding Enter clicks repeatedly and would confirm its own first click.
+        if (event.repeat) event.preventDefault();
+      } else if (event.key === "Escape" && confirming) {
+        event.stopPropagation();
         event.preventDefault();
         disarm();
       }
@@ -95,7 +99,7 @@ export function DeleteActionButton({
       data-label={isConfirming ? t("Confirm?") : t("Delete")}
       data-confirming={isConfirming ? "true" : undefined}
       title={isConfirming ? t("Confirm deletion") : title}
-      aria-label={isConfirming ? `${t("Confirm deletion")}: ${ariaLabel}` : ariaLabel}
+      aria-label={isConfirming ? `${t("Confirm?")} ${t("Confirm deletion")}: ${ariaLabel}` : ariaLabel}
       aria-busy={loading || undefined}
     >
       {loading ? <WavePhysicsLoader size="micro" /> : <Trash2 className="delete-pill__icon" strokeWidth={2.1} />}

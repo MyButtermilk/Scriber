@@ -173,6 +173,14 @@ it("ignores stale requests, clears only the draft and discards changes on cancel
   expect(request).toHaveBeenCalledTimes(2);
 });
 
+it("drops invisible characters that came with a pasted title", async () => {
+  const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ items: [sample] }));
+  mount(request);
+  fireEvent.change(screen.getByLabelText("Title includes any of"), { target: { value: "Ha\u200bfen" } });
+  await screen.findByText(sample.title);
+  expect(JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body)).rules.include).toEqual(["Hafen"]);
+});
+
 it("keeps invalid limits and oversized terms local, validates the preview, and retains an unconfirmed draft", async () => {
   const request = vi
     .fn<typeof fetch>()

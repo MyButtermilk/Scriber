@@ -188,6 +188,9 @@
   dialog alone. Keep each draft separate from the confirmed shortcut.
   Use the keyboard layout for letters and physical codes for the number
   row and keypad. Block unsupported keys before saving.
+- Dictation, post-processing and Meetings need distinct shortcuts. The
+  settings route checks a changed set as a whole before it writes, so swaps
+  work and older profiles with a conflict stay editable elsewhere.
 - For a lost single-shortcut PUT reply, serialize one uncached
   `GET /api/settings` with the writes and bound it to ten seconds. Require
   the requested binding to match the display value and any raw value in

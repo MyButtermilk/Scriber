@@ -151,7 +151,7 @@ describe("YouTube page", () => {
     mount();
     expect(readText).not.toHaveBeenCalled();
     const input = screen.getByLabelText("YouTube URL or search terms");
-    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    fireEvent.click(screen.getByRole("button", { name: "Paste link" }));
     await waitFor(() => expect(input).toHaveValue("https://youtu.be/abcdefghijk"));
     expect(input).toHaveFocus();
     expect(request).not.toHaveBeenCalled();
@@ -163,7 +163,7 @@ describe("YouTube page", () => {
     const value = "https://user:pass@youtube.com/video";
     vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText: async () => value } });
     mount();
-    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    fireEvent.click(screen.getByRole("button", { name: "Paste link" }));
     await screen.findByText("No YouTube link found on the clipboard.");
     expect(document.body.textContent).not.toContain(value);
     expect(screen.getByLabelText("YouTube URL or search terms")).toHaveValue("");
@@ -179,7 +179,7 @@ describe("YouTube page", () => {
       });
     vi.stubGlobal("navigator", { ...window.navigator, clipboard: { readText } });
     mount();
-    fireEvent.click(screen.getByRole("button", { name: "Paste YouTube link" }));
+    fireEvent.click(screen.getByRole("button", { name: "Paste link" }));
     const input = screen.getByLabelText("YouTube URL or search terms");
     fireEvent.change(input, { target: { value: "my search" } });
     await act(async () => finish("https://youtu.be/abcdefghijk"));

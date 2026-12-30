@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 
 export interface SavedDesktopSupportBundle {
   status: "saved";
@@ -40,14 +40,18 @@ function downloadInBrowser(blob: Blob, filename: string): void {
 }
 
 export async function saveSupportBundle(): Promise<SupportBundleSaveResult> {
-  const response = await fetchWithTimeout(
+  const { filename, blob } = await fetchAndReadWithTimeout(
     apiUrl("/api/runtime/support-bundle"),
     { method: "POST", credentials: "include" },
     120_000,
+    async (response) => {
+      if (!response.ok) throw new Error((await response.text()) || response.statusText);
+      return {
+        filename: supportBundleFilename(response.headers.get("Content-Disposition")),
+        blob: await response.blob(),
+      };
+    },
   );
-  if (!response.ok) throw new Error((await response.text()) || response.statusText);
-  const filename = supportBundleFilename(response.headers.get("Content-Disposition"));
-  const blob = await response.blob();
   if (!isTauriRuntime()) {
     downloadInBrowser(blob, filename);
     return { status: "saved", desktop: false, filename };

@@ -111,3 +111,31 @@ async def test_invalid_shortcut_rejected_before_applying_any_setting(monkeypatch
 def test_shortcuts_keep_their_key_when_normalized(display, stored):
     assert web_api._normalize_hotkey_for_backend(display) == stored
     assert web_api._normalize_hotkey_for_backend(web_api._hotkey_to_display(stored)) == stored
+
+
+@pytest.mark.asyncio
+async def test_shortcuts_are_unique_among_active_actions(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setattr(web_api.db, "_DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(Config, "HOTKEY", "ctrl+shift+d")
+    monkeypatch.setattr(Config, "POST_PROCESSING_HOTKEY", "ctrl+shift+f")
+    monkeypatch.setattr(Config, "MEETING_HOTKEY", "ctrl+shift+m")
+    monkeypatch.setattr(Config, "POST_PROCESSING_ENABLED", False)
+    monkeypatch.setattr(Config, "persist_settings_files", Mock())
+    monkeypatch.setattr(Config, "persist_json_settings", Mock())
+    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
+    controller = ScriberWebController(asyncio.get_running_loop())
+    try:
+        for payload in ({"hotkey": "Shift + Ctrl + M"}, {"hotkey": 7}):
+            with pytest.raises(ValueError):
+                await controller.update_settings(payload)
+            assert Config.HOTKEY == "ctrl+shift+d"
+        # A shortcut of a disabled action is free until that action is enabled.
+        await controller.update_settings({"hotkey": "Ctrl + Shift + F"})
+        with pytest.raises(ValueError):
+            await controller.update_settings({"postProcessingEnabled": True})
+        await controller.update_settings({"hotkey": "Ctrl + Shift + M", "meetingHotkey": "Ctrl + Shift + F"})
+        assert (Config.HOTKEY, Config.MEETING_HOTKEY) == ("ctrl+shift+m", "ctrl+shift+f")
+    finally:
+        controller.shutdown()

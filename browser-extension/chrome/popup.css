@@ -50,6 +50,7 @@ h1 {
 .video-title {
   min-height: 40px;
   margin: 18px 0 14px;
+  overflow-wrap: anywhere;
   color: #39455a;
   font-size: 13px;
   line-height: 1.5;
@@ -74,7 +75,7 @@ button:hover:not(:disabled) {
 }
 
 button:focus-visible {
-  outline: 3px solid rgba(23, 105, 224, 0.28);
+  outline: 3px solid #1769e0;
   outline-offset: 2px;
 }
 
@@ -86,7 +87,7 @@ button:disabled {
 .status {
   min-height: 30px;
   margin: 12px 2px 0;
-  color: #6a7588;
+  color: #5d6a80;
   font-size: 11px;
   line-height: 1.45;
 }

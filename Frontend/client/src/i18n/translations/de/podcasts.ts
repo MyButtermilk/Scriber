@@ -224,5 +224,7 @@ export const podcastTranslations: TranslationCatalog = {
   "Storage full": "Speicher voll",
   "Summary failed": "Zusammenfassung fehlgeschlagen",
   "Processing failed": "Verarbeitung fehlgeschlagen",
+  "You already subscribe to this podcast. Open it to change its options.":
+    "Diesen Podcast hast du bereits abonniert. Öffne ihn, um seine Optionen zu ändern.",
   "Open Settings": "Einstellungen öffnen",
 };

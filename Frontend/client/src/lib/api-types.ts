@@ -1181,6 +1181,8 @@ export interface SettingsResponse extends SharedSettings {
   sonioxMode?: "realtime" | "async" | string;
   sonioxRegion?: "us" | "eu" | string;
   sonioxRealtimeModel?: string;
+  /** Name of the selected transcription provider while its access key is missing. */
+  missingSpeechProvider?: string;
   transcriptionProviderModels?: Record<string, string>;
   favoriteMicAvailable?: boolean;
   postProcessingHotkeyRaw?: string;

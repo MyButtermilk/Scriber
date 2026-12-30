@@ -17,6 +17,7 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { cn } from "@/lib/utils";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import { useI18n } from "@/i18n";
+import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import { SETTINGS_SECTION_IDS, type SettingsSectionKey } from "@/lib/settings-presentation";
 import { settingsSigns } from "@/signs/catalog";
 import { Stage } from "@/signs/Stage";
@@ -706,7 +707,7 @@ export function HotkeyCaptureDialog({
       <DialogTrigger asChild>
         <Button variant="outline" className={triggerClassName} disabled={disabled}>
           <Keyboard className="mr-2 h-4 w-4 text-muted-foreground" />
-          {value}
+          {hotkeyKeyLabels(value, t).join(" + ")}
         </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-[425px]">
@@ -721,7 +722,7 @@ export function HotkeyCaptureDialog({
           aria-label={captureAriaLabel}
         >
           {draft ? (
-            <p className="text-lg font-medium text-primary">{draft}</p>
+            <p className="text-lg font-medium text-primary">{hotkeyKeyLabels(draft, t).join(" + ")}</p>
           ) : (
             <p role="alert" className="px-4 text-center text-ui-caption text-destructive">
               {t("This key cannot be used as a shortcut. Press another key.")}

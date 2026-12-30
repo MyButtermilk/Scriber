@@ -467,6 +467,11 @@ export const transcriptionTranslations = {
   "Failed to resume transcription.": "Die Transkription konnte nicht fortgesetzt werden.",
   "This transcription cannot be safely resumed from its saved progress.":
     "Diese Transkription kann nicht sicher vom gespeicherten Fortschritt aus fortgesetzt werden.",
+  "Add your API key for {{provider}} to create the final transcript.":
+    "Füge deinen API-Schlüssel für {{provider}} hinzu, um das endgültige Transkript zu erstellen.",
+  "Selected input": "Ausgewählter Eingang",
+  "Setup required": "Einrichtung erforderlich",
+  "Set up {{provider}}": "{{provider}} einrichten",
   "Some joins between audio parts need review.": "Einige Übergänge zwischen Audioteilen müssen geprüft werden.",
   "Check these times in the original recording:": "Prüfe diese Zeitstellen in der Originalaufnahme:",
 } satisfies TranslationCatalog;

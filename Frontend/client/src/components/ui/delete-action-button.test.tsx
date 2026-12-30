@@ -49,6 +49,14 @@ describe("DeleteActionButton", () => {
     expectDisarmed(button());
   });
 
+  it("does not let a held Enter confirm its own first click", () => {
+    const { button, onClick } = renderButton();
+    fireEvent.click(button());
+    expect(fireEvent.keyDown(button(), { key: "Enter", repeat: true })).toBe(false);
+    expect(onClick).not.toHaveBeenCalled();
+    expectArmed(button());
+  });
+
   it("disarms on Escape without deleting", () => {
     const { button, onClick } = renderButton();
     fireEvent.click(button());

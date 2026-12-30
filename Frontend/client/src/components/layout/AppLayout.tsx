@@ -295,23 +295,32 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
     [queryClient],
   );
 
+  const beforeCommand = useRef<Element | null>(null);
+  const handleOpenCommandPalette = useCallback(() => {
+    beforeCommand.current = document.activeElement;
+    setMobileNavOpen(false);
+    setCommandOpen(true);
+  }, []);
+  useEffect(() => {
+    // Radix returns the focus only to a DialogTrigger, which the palette lacks.
+    if (commandOpen || !(beforeCommand.current instanceof HTMLElement)) return;
+    if (document.activeElement === document.body) beforeCommand.current.focus({ preventScroll: true });
+    beforeCommand.current = null;
+  }, [commandOpen]);
+
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey) return;
       if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
-        setMobileNavOpen(false);
-        setCommandOpen((open) => !open);
+        if (commandOpen) setCommandOpen(false);
+        // Never cover another open dialog.
+        else if (mobileNavOpen || !document.body.dataset.modalOpen) handleOpenCommandPalette();
       }
     };
     document.addEventListener("keydown", down);
     return () => document.removeEventListener("keydown", down);
-  }, []);
-
-  const handleOpenCommandPalette = useCallback(() => {
-    setMobileNavOpen(false);
-    setCommandOpen(true);
-  }, []);
+  }, [commandOpen, mobileNavOpen, handleOpenCommandPalette]);
 
   useLayoutEffect(() => {
     // The narrow reader scrolls the document. Its sticky toolbar must clear

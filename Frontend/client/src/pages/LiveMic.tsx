@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useIsRouteActive } from "@/contexts/RouteActiveContext";
 import { Link } from "wouter";
-import { CalendarClock, Mic, Square } from "lucide-react";
+import { CalendarClock, KeyRound, Mic, Square } from "lucide-react";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,6 +44,7 @@ import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query"
 import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period";
 import { useLiveMicCommand, useMicActivity, useMicCaptureId } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence, isLiveMicCaptureStatus, liveMicSessionId } from "@/lib/runtime-message-state";
+import { SETTINGS_SECTION_IDS } from "@/lib/settings-presentation";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { liveSign } from "@/signs/catalog";
 import { createSoundSource } from "@/signs/level";
@@ -661,6 +662,13 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const meetingInUse = !canStop && !toggleAction && meeting?.usesMicrophone && meeting;
   const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
   const controlBusy = toggleAction !== null || micStartPending || isPreparing;
+  const setupProvider =
+    isConnected && !canStop && !meetingInUse && !toggleAction && settings?.defaultSttService
+      ? settings.missingSpeechProvider
+      : "";
+  // An empty profile has no recording that could have stopped.
+  const [hadSession, setHadSession] = useState(false);
+  if (hasActiveSession && !hadSession) setHadSession(true);
 
   function recordingPrompt() {
     if (toggleAction === "start")
@@ -718,6 +726,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         status: t("Reconnecting to Scriber"),
         action: t(isTranscribing ? "Start next recording" : "Start recording"),
       };
+    if (setupProvider)
+      return {
+        status: isTranscribing ? t("Transcribing") : t("Setup required"),
+        action: t("Set up {{provider}}", { provider: setupProvider }),
+      };
     if (isTranscribing)
       return {
         status: t("Transcribing"),
@@ -748,9 +761,11 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     ? "recording"
     : controlBusy || isTranscribing
       ? "pending"
-      : isConnected
-        ? "ready"
-        : "offline";
+      : !isConnected
+        ? "offline"
+        : setupProvider
+          ? "setup"
+          : "ready";
   const placeholder = hasActiveSession
     ? t(
         liveStatus(status) ||
@@ -790,10 +805,13 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                 </span>
               )}
             </div>
-            {meetingInUse ? (
-              <Link href={meetingInUse.path} className="recorder-trigger">
+            {meetingInUse || setupProvider ? (
+              <Link
+                href={meetingInUse ? meetingInUse.path : `/settings#${SETTINGS_SECTION_IDS.apiKeys}`}
+                className="recorder-trigger"
+              >
                 <span className="recorder-disc">
-                  <CalendarClock aria-hidden="true" />
+                  {meetingInUse ? <CalendarClock aria-hidden="true" /> : <KeyRound aria-hidden="true" />}
                 </span>
                 <span className="recorder-action">{prompt.action}</span>
               </Link>
@@ -840,7 +858,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
                     ? t("Preparing microphone.")
                     : isTranscribing
                       ? t("Transcribing recording.")
-                      : t("Recording stopped.")}
+                      : hadSession && t("Recording stopped.")}
           </p>
           <LiveTranscript
             recording={isRecording}

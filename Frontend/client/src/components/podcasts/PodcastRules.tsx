@@ -58,7 +58,9 @@ function draftOf(rules: PodcastRuleSet) {
 
 function terms(text: string) {
   // Match the feed's whitespace normalization, including pasted nonbreaking spaces.
+  // Pasted zero-width characters are invisible and never intended.
   const lines = text
+    .replace(/\p{Cf}/gu, "")
     .split("\n")
     .map((line) => line.trim().replace(/\s+/gu, " "))
     .filter(Boolean);

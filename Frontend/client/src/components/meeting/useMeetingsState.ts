@@ -87,6 +87,18 @@ function selectWorkspace(detail: MeetingDetail | null) {
   return detail;
 }
 
+interface MeetingImportCandidate {
+  file: File;
+  title: string;
+  durationSeconds: number | null;
+}
+
+// Keeps the chosen recording during the detour from the import dialog to the settings.
+let parkedImport: MeetingImportCandidate | null = null;
+export function parkMeetingImport(candidate: MeetingImportCandidate | null) {
+  parkedImport = candidate;
+}
+
 export function useMeetingsState(selectedId: string) {
   const { t, formatDate, formatRelativeDate, formatFullDateTime, formatNumber, localeTag } = useI18n();
   const newMeetingSetupEnabled = isNewMeetingSetupEnabled(selectedId);
@@ -105,7 +117,6 @@ export function useMeetingsState(selectedId: string) {
   const levelSink = useRef<MeetingLevelSink | null>(null);
   const meetingImportRef = useRef<HTMLInputElement>(null);
   const meetingImportIdRef = useRef("");
-  const meetingImportExplicitCancelRef = useRef(false);
   const speakerAssignmentRequestIdRef = useRef(0);
   const [speakerAssignmentRequest, setSpeakerAssignmentRequest] = useState<MeetingSpeakerAssignmentFocusRequest | null>(
     null,
@@ -126,11 +137,10 @@ export function useMeetingsState(selectedId: string) {
     (Extract<MeetingExportResult, { status: "saved" }> & { meetingId: string }) | null
   >(null);
   const lastExport = savedExport?.meetingId === selectedId ? savedExport : null;
-  const [meetingImportCandidate, setMeetingImportCandidate] = useState<{
-    file: File;
-    title: string;
-    durationSeconds: number | null;
-  } | null>(null);
+  const [meetingImportCandidate, setMeetingImportCandidate] = useState(selectedId ? null : parkedImport);
+  useEffect(() => {
+    if (!selectedId) parkedImport = null;
+  }, [selectedId]);
   const [meetingImportId, setMeetingImportId] = useState("");
   const [meetingImportProgress, setMeetingImportProgress] = useState<MeetingImportProgressView>({
     importId: "",
@@ -608,10 +618,7 @@ export function useMeetingsState(selectedId: string) {
           } else if (message.phase === "failed" || message.phase === "canceled") {
             meetingImportIdRef.current = "";
             setMeetingImportId("");
-            if (message.phase === "canceled") {
-              meetingImportExplicitCancelRef.current = false;
-              setMeetingImportCandidate(null);
-            }
+            if (message.phase === "canceled") setMeetingImportCandidate(null);
           }
         }
       }
@@ -659,7 +666,6 @@ export function useMeetingsState(selectedId: string) {
       toast({ title: t("Meeting created"), description: t("Scriber is preparing the transcript and speaker names.") });
     } else if (["failed", "canceled"].includes(job.state)) {
       meetingImportIdRef.current = "";
-      meetingImportExplicitCancelRef.current = false;
       setMeetingImportId("");
       if (job.state === "canceled") setMeetingImportCandidate(null);
     }
@@ -693,7 +699,6 @@ export function useMeetingsState(selectedId: string) {
     levelSink,
     meetingImportRef,
     meetingImportIdRef,
-    meetingImportExplicitCancelRef,
     speakerAssignmentRequestIdRef,
     speakerAssignmentRequest,
     setSpeakerAssignmentRequest,

@@ -226,6 +226,7 @@ export function remindDesktopUpdateLater(version?: string): DesktopUpdateStatus 
   const deferredUntil = new Date(Date.now() + REMIND_LATER_HOURS * 60 * 60 * 1000).toISOString();
   const nextCache: DesktopUpdateCache = {
     ...(cache || {}),
+    dismissedVersion: cache?.dismissedVersion === targetVersion ? undefined : cache?.dismissedVersion,
     deferredVersion: targetVersion,
     deferredUntil,
   };

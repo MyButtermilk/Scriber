@@ -21,6 +21,7 @@ import type {
   LocalPolishingVariant,
   MeetingTranscriptionMode,
   PostProcessingEngine,
+  SettingsResponse,
   SettingsUpdatePayload,
 } from "@/lib/api-types";
 import {
@@ -138,6 +139,9 @@ function useHotkeyCapture(
   };
   const onKeyDown = useCallback(
     (event: HotkeyCaptureEvent) => {
+      // Tab leaves the capture area, and the dialog's buttons keep their keys.
+      if (document.activeElement !== captureRef.current) return;
+      if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
       event.preventDefault?.();
       event.stopPropagation?.();
       if (event.key === "Escape") {
@@ -147,7 +151,7 @@ function useHotkeyCapture(
       if (HOTKEY_MODIFIER_KEYS.has(event.key)) return;
       setDraft(hotkeyDisplayFromKeyboardEvent(event));
     },
-    [setActive],
+    [captureRef, setActive],
   );
 
   useEffect(() => {
@@ -379,9 +383,23 @@ export function useSettingsController() {
     toast({ title: t("Saved"), description, duration });
   }
 
+  function warnIfUnavailable(
+    status: DesktopHotkeyStatus | null | undefined,
+    field: "hotkey" | "postProcessingHotkey" | "meetingHotkey",
+  ) {
+    // The shell reports a shortcut that Windows refused as an empty string.
+    if (!status || status.captureSuspended || status[field] !== "") return;
+    toast({
+      title: t("Saved, shortcut unavailable"),
+      description: t("Windows could not register this shortcut. Choose another key combination."),
+      variant: "destructive",
+      duration: 6000,
+    });
+  }
+
   async function refreshHotkeys() {
     try {
-      await refreshGlobalHotkey();
+      return await refreshGlobalHotkey();
     } catch (error) {
       settingsError(error, t("Saved, hotkey refresh failed"), 5000);
     }
@@ -402,6 +420,7 @@ export function useSettingsController() {
         apiKeys,
         ...(provider === "Soniox" ? { sonioxRegion } : {}),
       });
+      refreshMeetingProfiles();
       if (finish(true)) saved(t("{{provider}} settings updated.", { provider }));
     } catch {
       if (finish(false))
@@ -845,7 +864,8 @@ export function useSettingsController() {
     try {
       await updateSettings({ postProcessingEnabled: enabled });
       saved(enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."));
-      await refreshHotkeys();
+      const status = await refreshHotkeys();
+      if (enabled) warnIfUnavailable(status, "postProcessingHotkey");
     } catch (error) {
       if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
     }
@@ -920,6 +940,7 @@ export function useSettingsController() {
         if (status?.meetingHotkey) setValue(status.meetingHotkey);
         saved(successDescription);
       }
+      if (field !== "postProcessingHotkey" || updated.postProcessingEnabled) warnIfUnavailable(status, field);
     } catch (e) {
       if (!ownsDialog() || session !== getBackendSession()) return;
       if (field === "meetingHotkey") settingsError(e, t("Meeting hotkey save failed"), 5000);
@@ -1102,6 +1123,13 @@ export function useSettingsController() {
       setDiagnosticLoggingEnabled(settings.diagnosticLoggingEnabled !== false);
     } catch (error) {
       settingsError(error);
+      // The change may have been saved although its response was lost.
+      const current = await fetchJsonWithTimeout<SettingsResponse>(
+        apiUrl("/api/settings"),
+        { credentials: "include", cache: "no-store" },
+        10_000,
+      ).catch(() => null);
+      if (current) setDiagnosticLoggingEnabled(current.diagnosticLoggingEnabled !== false);
     } finally {
       diagnosticLoggingSavingRef.current = false;
       setDiagnosticLoggingSaving(false);

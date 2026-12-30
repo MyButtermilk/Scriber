@@ -234,6 +234,15 @@ async def create_import(request: web.Request) -> web.Response:
         if expected_bytes <= 0:
             raise ValueError("Meeting recording size must be greater than zero.")
         provider = Config.MEETING_FINAL_PROVIDER
+        # Optional for older clients: the provider the user confirmed.
+        if raw.get("expectedFinalProvider") not in (None, provider):
+            return web.json_response(
+                {
+                    "code": "meeting_import_provider_changed",
+                    "message": "The transcription provider changed. Review the settings and confirm the import again.",
+                },
+                status=409,
+            )
         deps.validate_provider_ready(provider)
         limits = deps.upload_limits(provider, source_is_video=extension in VIDEO_EXTENSIONS)
         # Meeting's resumable protocol still admits the original recording.

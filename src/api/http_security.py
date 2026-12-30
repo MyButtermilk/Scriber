@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import ntpath
 import os
+import re
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -24,6 +26,19 @@ SESSION_TOKEN_QUERY = "scriberToken"
 ALLOWED_ORIGINS_ENV = "SCRIBER_ALLOWED_ORIGINS"
 _DEFAULT_ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "tauri.localhost"})
 _DEFAULT_ALLOWED_CUSTOM_ORIGINS = frozenset({"tauri://localhost"})
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]')
+# Keep the longest suffix intact under the native Save As byte limit.
+_FILENAME_STEM_BYTES = 180 - len(" - Zusammenfassung.docx")
+
+
+def attachment_filename_stem(title: str, fallback: str) -> str:
+    """Keep a document title recognizable in a Windows-safe file name."""
+    # Truncation can turn a legal title into a Windows device name.
+    stem = _INVALID_FILENAME_CHARS.sub("_", title).strip()[:_FILENAME_STEM_BYTES]
+    stem = stem.encode("utf-8")[:_FILENAME_STEM_BYTES].decode("utf-8", errors="ignore")
+    if ntpath.isreserved(stem.strip(" .")):
+        stem = ("_" + stem).encode("utf-8")[:_FILENAME_STEM_BYTES].decode("utf-8", errors="ignore")
+    return stem.rstrip(" .") or fallback
 
 
 def attachment_content_disposition(filename: str) -> str:
@@ -41,10 +56,13 @@ def attachment_content_disposition(filename: str) -> str:
     )
     raw_stem = cleaned[: -len(raw_suffix)] if raw_suffix else cleaned
     ascii_stem = "".join(
-        character if character.isascii() and (character.isalnum() or character in " .-_") else "_"
+        character if character.isascii() and (character.isalnum() or character in " .-_+#") else "_"
         for character in raw_stem
     ).strip(" ._")
     ascii_fallback = f"{ascii_stem or 'download'}{ascii_suffix}"
+    # Transliteration and trimming can uncover a Windows device name again.
+    if ntpath.isreserved(ascii_fallback):
+        ascii_fallback = "_" + ascii_fallback
     encoded = quote(cleaned, safe="")
     return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded}"
 

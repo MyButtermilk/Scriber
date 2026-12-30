@@ -118,7 +118,7 @@ it("links to the correct settings sections without displaying device IDs or maki
   expect(container.innerHTML).not.toContain("endpoint");
   expect(screen.queryByText("Favorite input")).toBeNull();
   for (const [label, target] of [
-    ["Microphone · Choose input", "setting-mic"],
+    ["Microphone · Selected input", "setting-mic"],
     ["Provider · Soniox Async", "setting-provider-filter"],
     ["Language · German", "setting-language"],
   ]) {
@@ -145,7 +145,7 @@ it("updates favorite microphone status from shared microphone state without fetc
         />
       </LocaleProvider>,
     );
-    expect(screen.getByRole("link", { name: "Microphone · Choose input" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Microphone · Selected input" })).toBeVisible();
 
     act(() => {
       publishMicrophoneState({

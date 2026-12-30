@@ -65,6 +65,7 @@ async def test_internal_transcript_view_skips_detail_only_storage_reads(summary_
     monkeypatch.setattr(summary_controller._transcript_artifacts, "get_completion_evidence", forbidden)
     view = await summary_controller.transcript_view(record.id)
     assert view.content == record.content and view.summary == record.summary
+    assert view.created_at == record.created_at
     assert view.summary_status == "failed" and view.status == "completed"
 
 

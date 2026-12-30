@@ -718,7 +718,10 @@ creates a replacement Meeting for the same claimed import.
 The REST contract is deliberately small:
 
 - `POST /api/meeting-imports` accepts filename, byte size, title, language, and
-  profile id and returns `201` with the import id and upload URL.
+  profile id and returns `201` with the import id and upload URL. The optional
+  `expectedFinalProvider` is the provider the user confirmed. If it no longer
+  matches, the route returns `409` with `meeting_import_provider_changed`
+  before it creates a job.
 - `PUT /api/meeting-imports/{id}/content` streams only the binary body. This
   removes multipart field-order ambiguity. Exactly one PUT may claim a
   `created` job; neither an interrupted nor a committed upload can be

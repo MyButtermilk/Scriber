@@ -406,13 +406,18 @@ export function useSettingsState() {
     meetingProfilesQuery.data?.profiles[0];
   const meetingCostEstimate = selectedMeetingProfile?.costEstimate;
   const finalOnlyHourlyCost = meetingCostEstimate?.finalPerMeetingHour;
-  const liveAndFinalHourlyCost =
-    finalOnlyHourlyCost == null ? null : finalOnlyHourlyCost + (meetingCostEstimate?.livePreviewPerMeetingHour ?? 0.24);
+  // Live text that cannot run without its access key costs nothing.
+  const liveHourlyCost = selectedMeetingProfile?.livePreviewWarning
+    ? 0
+    : (meetingCostEstimate?.livePreviewPerMeetingHour ?? 0.24);
+  const liveAndFinalHourlyCost = finalOnlyHourlyCost == null ? null : finalOnlyHourlyCost + liveHourlyCost;
   const missingActiveCredentialRequirements = uniqueCredentialRequirements([
     missingSelectedCredentialRequirement,
     missingSummarizationCredentialRequirement,
-    postProcessingEngine === "cloud" ? missingPostProcessingCredentialRequirement : null,
-    postProcessingEngine === "cloud" ? missingPostProcessingFallbackCredentialRequirement : null,
+    postProcessingEnabled && postProcessingEngine === "cloud" ? missingPostProcessingCredentialRequirement : null,
+    postProcessingEnabled && postProcessingEngine === "cloud"
+      ? missingPostProcessingFallbackCredentialRequirement
+      : null,
   ]);
 
   const hasAnyManagedCloudSttCredential = API_CREDENTIAL_SPECS.some(
@@ -1255,6 +1260,7 @@ export function useSettingsState() {
     selectedMeetingFinalOption,
     meetingCostEstimate,
     finalOnlyHourlyCost,
+    liveHourlyCost,
     liveAndFinalHourlyCost,
     missingActiveCredentialRequirements,
     hasAnyManagedCloudSttCredential,

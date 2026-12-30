@@ -691,3 +691,19 @@ async def test_create_app_serves_an_import_through_the_real_controller_adapter(t
     finally:
         await client.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_import_stops_before_a_job_when_the_confirmed_provider_changed(harness, monkeypatch) -> None:
+    monkeypatch.setattr(meeting_import_routes.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
+    client = await _client(harness)
+    try:
+        body = {"filename": "meeting.wav", "byteSize": 4, "expectedFinalProvider": "onnx_local"}
+        rejected = await client.post("/api/meeting-imports", json=body)
+        assert rejected.status == 409
+        assert (await rejected.json())["code"] == "meeting_import_provider_changed"
+        assert harness.store.list_inbox() == []
+        accepted = await client.post("/api/meeting-imports", json={**body, "expectedFinalProvider": "soniox_async"})
+        assert accepted.status == 201
+    finally:
+        await client.close()

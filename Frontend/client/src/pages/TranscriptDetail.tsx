@@ -49,7 +49,7 @@ import { FileTranscriptRetryButton } from "@/components/file-transcript-retry-bu
 import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
 import { useSocketConnected } from "@/contexts/WebSocketContext";
 import { useMediaQuery } from "@/hooks/use-media-query";
-import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
+import { ApiRequestError, friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
 import { prepareSummaryHtml } from "@/lib/summary-html";
 import { summaryTableOfContentsTitle } from "@/lib/summary-document-language";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-export";
@@ -179,6 +179,8 @@ function transcriptStatusChanged(data: TranscriptDetailResponse, snapshot: Trans
   return false;
 }
 
+const isNotFound = (error: unknown) => error instanceof ApiRequestError && error.httpStatus === 404;
+
 export default function TranscriptDetail() {
   const { id } = useParams();
   const [, setLocation] = useLocation();
@@ -210,6 +212,10 @@ export default function TranscriptDetail() {
     },
   });
   const transcriptData = transcriptQuery.data;
+  useEffect(() => {
+    // Replace the cached text of a deleted transcript, so that no later error shows it again.
+    if (isNotFound(transcriptQuery.error)) queryClient.setQueryData(["/api/transcripts", id], null);
+  }, [id, queryClient, transcriptQuery.error]);
   const statusPollInterval = transcriptStatusPollInterval(
     transcriptData,
     isWsConnected,
@@ -228,7 +234,8 @@ export default function TranscriptDetail() {
           { credentials: "include", signal },
           8000,
         );
-      } catch {
+      } catch (error) {
+        if (isNotFound(error)) queryClient.setQueryData(["/api/transcripts", id], null);
         return null;
       }
     },
@@ -377,7 +384,7 @@ export default function TranscriptDetail() {
             : await saveTranscriptPdfExport({
                 transcriptId: id,
                 variant: format === "summary-pdf" ? "summary" : "full",
-                fallbackName: `${title}.pdf`,
+                fallbackName: format === "summary-pdf" ? `${title} - ${t("Summary")}.pdf` : `${title}.pdf`,
               });
         if (result.status === "saved") {
           toast({
@@ -450,7 +457,7 @@ export default function TranscriptDetail() {
     { format: "docx", label: t("Export as DOCX"), Icon: FileText },
   ] as const;
   const exportItems = exportOptions.map(({ format, label, Icon }) => {
-    if (format === "summary-pdf" && !hasSummary) return null;
+    if (format === "summary-pdf" ? !hasSummary : !hasText) return null;
     return (
       <DropdownMenuItem
         key={format}
@@ -530,7 +537,7 @@ export default function TranscriptDetail() {
             <div className="reader-origin">
               <Link
                 href={backLink}
-                aria-label={t("Go back")}
+                aria-label={`${source} · ${t("Go back")}`}
                 title={t("Go back")}
                 onClick={(event) => {
                   if (!window.history.state?.fromTranscriptHistory || window.history.length < 2) return;
@@ -662,8 +669,12 @@ export default function TranscriptDetail() {
           )}
           {(transcriptQuery.isError || transcriptData === null) && (
             <QueryErrorState
-              title={t("Could not load transcript")}
-              description={t("Please retry loading this transcript.")}
+              title={transcriptData === null ? t("Transcript not found") : t("Could not load transcript")}
+              description={
+                transcriptData === null
+                  ? t("This transcript may have been deleted or the link is no longer valid.")
+                  : t("Please retry loading this transcript.")
+              }
               onRetry={() => transcriptQuery.refetch()}
             />
           )}

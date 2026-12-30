@@ -43,7 +43,7 @@ import { toast } from "@/hooks/use-toast";
 import { consoleSign } from "@/signs/catalog";
 import { Stage } from "@/signs/Stage";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 
 import {
   copySupportBundleFile,
@@ -151,9 +151,16 @@ export default function DebugConsole() {
     [],
   );
 
+  const allDates = dateFilter === ALL_DATES_VALUE;
   const formatter = useMemo(
-    () => new Intl.DateTimeFormat(localeTag, { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-    [localeTag],
+    () =>
+      new Intl.DateTimeFormat(localeTag, {
+        ...(allDates && { year: "numeric", month: "2-digit", day: "2-digit" }),
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      }),
+    [localeTag, allDates],
   );
   const indexedLogs = useMemo(() => indexRuntimeLogs(logs), [logs]);
   const live = autoRefresh && loggingEnabled && !loadFailed && !!lastUpdated;
@@ -259,15 +266,15 @@ export default function DebugConsole() {
     setError(null);
     setActionStatus(null);
     try {
-      const res = await fetchWithTimeout(
+      const [res, bodyText] = await fetchAndReadWithTimeout(
         apiUrl("/api/runtime/logs"),
         {
           method: "DELETE",
           credentials: "include",
         },
         30_000,
+        async (response) => [response, await response.text()] as const,
       );
-      const bodyText = await res.text();
       let payload: RuntimeLogsClearResponse | null = null;
       try {
         payload = bodyText ? (JSON.parse(bodyText) as RuntimeLogsClearResponse) : null;
@@ -313,6 +320,8 @@ export default function DebugConsole() {
     if (waitingForSearch) return;
     const text = displayedLogs.map((item) => formatLogLine(item, formatter)).join("\n");
     if (!text) return;
+    setError(null);
+    setActionStatus(null);
     try {
       await navigator.clipboard.writeText(text);
       setActionStatus({
@@ -326,6 +335,8 @@ export default function DebugConsole() {
 
   const copyLogDetail = useCallback(async (text: string, key: string) => {
     if (!text) return;
+    setError(null);
+    setActionStatus(null);
     try {
       await navigator.clipboard.writeText(text);
       setCopiedLogDetailKey(key);
@@ -345,6 +356,8 @@ export default function DebugConsole() {
     if (supportRequest.current) return;
     supportRequest.current = true;
     setSupportBundleLoading(true);
+    setLastSupportBundle(null);
+    setActionStatus(null);
     setError(null);
     try {
       const result = await saveSupportBundle();
@@ -537,7 +550,7 @@ export default function DebugConsole() {
                 type="button"
                 size="sm"
                 variant="outline"
-                aria-label={t("Log settings")}
+                aria-label={t("View options")}
                 title={t("Log settings")}
                 aria-expanded={advanced}
                 aria-controls="log-settings"

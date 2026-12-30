@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useEffectEvent, useCallback } from "react";
 import type { RuntimeLogsResponse, RuntimeLogEntry } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 
 export function useRuntimeLogs(autoRefresh: boolean) {
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
@@ -14,20 +14,23 @@ export function useRuntimeLogs(autoRefresh: boolean) {
   const request = useRef<AbortController | null>(null);
   const snapshot = useRef("");
 
-  const loadLogs = useCallback(async (interactive = true) => {
+  const loadLogs = useCallback(async (interactive = true, wanted = () => true) => {
     if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
     if (interactive) setLoading(true);
     try {
-      const response = await fetchWithTimeout(
+      const text = await fetchAndReadWithTimeout(
         apiUrl("/api/runtime/logs?limit=1200"),
         { credentials: "include", signal: controller.signal },
         8000,
+        (response) => {
+          if (!response.ok) throw new Error(response.statusText);
+          return response.text();
+        },
       );
-      if (!response.ok) throw new Error(response.statusText);
-      const text = await response.text();
-      if (controller.signal.aborted) return;
+      // Polling may have been paused while this request was running.
+      if (controller.signal.aborted || !wanted()) return;
       // Keep the virtualizer and search index intact on identical refreshes.
       if (!text || text !== snapshot.current) {
         const payload = JSON.parse(text) as RuntimeLogsResponse;
@@ -40,7 +43,7 @@ export function useRuntimeLogs(autoRefresh: boolean) {
       setLastUpdated(new Date());
       setLoadFailed(false);
     } catch {
-      if (!controller.signal.aborted) setLoadFailed(true);
+      if (!controller.signal.aborted && wanted()) setLoadFailed(true);
     } finally {
       if (request.current === controller) {
         request.current = null;
@@ -69,13 +72,13 @@ export function useRuntimeLogs(autoRefresh: boolean) {
       window.clearTimeout(timer);
       if (document.visibilityState === "hidden") return;
       timer = window.setTimeout(async () => {
-        await loadLogs(false);
+        await loadLogs(false, () => active);
         if (active) schedule();
       }, 2500);
     };
     let active = true;
     const visibilityChanged = () => {
-      if (document.visibilityState === "visible") void loadLogs(false);
+      if (document.visibilityState === "visible") void loadLogs(false, () => active);
       schedule();
     };
     schedule();

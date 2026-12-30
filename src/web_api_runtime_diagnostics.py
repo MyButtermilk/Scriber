@@ -831,6 +831,7 @@ class _WebApiRuntimeDiagnosticsMixin:
             summary_updated_at=record.summary_updated_at,
             status=record.status,
             date=record.date,
+            created_at=record.created_at,
             duration=record.duration,
         )
 

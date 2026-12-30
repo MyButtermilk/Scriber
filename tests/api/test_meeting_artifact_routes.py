@@ -6,6 +6,7 @@ from email import policy
 from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 from aiohttp import web
@@ -175,6 +176,75 @@ async def test_exports_and_email_share_one_request_resolved_artifact_boundary(tm
 
     assert rendered == ["pdf"]
     assert provider_calls == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("Budget 1.2", "Budget 12"),
+        ("C++", "C#"),
+        ("Gespräch über Rücklagen", "Gesprch ber Rcklagen"),
+        ("李伟", "Łódź"),
+        ("Teil " + "x" * 60 + " 1", "Teil " + "x" * 60 + " 2"),
+    ],
+)
+async def test_every_meeting_download_keeps_distinct_titles_apart(tmp_path: Path, first: str, second: str) -> None:
+    playback = tmp_path / "meetings" / "test" / "final" / "playback.opus"
+    playback.parent.mkdir(parents=True)
+    playback.write_bytes(b"OggS")
+    detail = {"id": "test", "language": "en", "segments": []}
+    app = web.Application()
+    register_meeting_artifact_routes(
+        app,
+        deps=lambda: MeetingArtifactDeps(
+            store=_InMemoryMeetingArtifactStore(detail),
+            storage_root=tmp_path,
+            renderer=_StubRenderer(),
+            fallback_language="en",
+        ),
+    )
+    async with TestClient(TestServer(app)) as client:
+        for title in (first, second):
+            detail["title"] = title
+            for path, name in {
+                "export/md": f"{title}.md",
+                "export/pdf": f"{title}.pdf",
+                "export/audio": f"{title} - audio.opus",
+                "export-email?attachment=pdf": f"{title} - email draft.eml",
+            }.items():
+                response = await client.get(f"/api/meetings/test/{path}")
+                assert response.status == 200
+                assert unquote(response.headers["Content-Disposition"].split("UTF-8''")[1]) == name
+            message = BytesParser(policy=policy.default).parsebytes(await response.read())
+            (part,) = message.iter_attachments()
+            assert part.get_filename() == f"{title}.pdf"
+            document = await client.get("/api/meetings/test/export/document")
+            assert (await document.json())["filename"] == f"{title}.pdf"
+
+
+@pytest.mark.asyncio
+async def test_meeting_file_names_stay_valid_on_windows(tmp_path: Path) -> None:
+    detail = {"id": "test", "language": "en", "segments": []}
+    app = web.Application()
+    register_meeting_artifact_routes(
+        app,
+        deps=lambda: MeetingArtifactDeps(
+            store=_InMemoryMeetingArtifactStore(detail),
+            storage_root=tmp_path,
+            renderer=_StubRenderer(),
+            fallback_language="en",
+        ),
+    )
+    async with TestClient(TestServer(app)) as client:
+        for title, name in {
+            'Q1: "Plan" / Ziel?': "Q1_ _Plan_ _ Ziel_.md",
+            "CON": "_CON.md",
+            " ... ": "meeting.md",
+        }.items():
+            detail["title"] = title
+            response = await client.get("/api/meetings/test/export/md")
+            assert unquote(response.headers["Content-Disposition"].split("UTF-8''")[1]) == name
 
 
 def test_store_adapter_matches_the_meeting_artifact_port(assert_protocol_contract) -> None:

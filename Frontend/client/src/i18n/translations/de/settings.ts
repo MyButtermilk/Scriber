@@ -1,6 +1,11 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const settingsTranslations = {
+  "Each shortcut can only be used once. Choose another key combination.":
+    "Jedes Kürzel kann nur einmal verwendet werden. Wähle eine andere Tastenkombination.",
+  "Saved, shortcut unavailable": "Gespeichert, Kürzel nicht verfügbar",
+  "Windows could not register this shortcut. Choose another key combination.":
+    "Windows konnte dieses Kürzel nicht registrieren. Wähle eine andere Tastenkombination.",
   "Local dictation in Remote Desktop (experimental)": "Lokal diktieren in Remote Desktop (experimentell)",
   "Windows: keep dictation hotkeys local in the classic Remote Desktop client, including full screen. Enable clipboard sharing to paste into the remote text field. Requires a modifier with a letter, digit, function key, Space, Enter, Tab or Escape.":
     "Windows: Diktierkürzel im klassischen Remote-Desktop-Client lokal verwenden, auch im Vollbild. Aktiviere die Freigabe der Zwischenablage zum Einfügen ins entfernte Textfeld. Erfordert eine Zusatztaste mit Buchstabe, Ziffer, Funktionstaste, Leertaste, Enter, Tab oder Escape.",
@@ -656,10 +661,11 @@ export const settingsTranslations = {
   "Connect Outlook": "Outlook verbinden",
 
   // API keys and summarization.
-  "Credential required before model selection.": "Vor der Modellauswahl sind Anmeldedaten erforderlich.",
+  "You only need credentials for the cloud features you use.":
+    "Du brauchst nur Zugangsdaten für die Cloud-Funktionen, die du nutzt.",
+  "Your current selection needs:": "Deine aktuelle Auswahl benötigt:",
+  "Local models work without an API key.": "Lokale Modelle kommen ohne API-Schlüssel aus.",
   "Key missing": "Schlüssel fehlt",
-  "below, or choose a model that already has credentials.":
-    "unten oder wähle ein Modell aus, für das bereits Anmeldedaten hinterlegt sind.",
   "No cloud STT credentials are saved yet.": "Noch keine Cloud-STT-Anmeldedaten gespeichert.",
   "Used for OpenAI STT and summarization.": "Wird für OpenAI-STT und Zusammenfassungen verwendet.",
   "One key unlocks Gemini STT, summaries, and cleanup.":

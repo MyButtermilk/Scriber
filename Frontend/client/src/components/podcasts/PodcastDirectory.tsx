@@ -29,6 +29,13 @@ interface PodcastDirectoryProps {
   requestErrorMessage: (error: Error, fallback: string) => string;
 }
 
+/** The address without the spelling differences that lead to the same feed. */
+function feedKey(address: string) {
+  const url = URL.parse(address);
+  if (url) url.hash = "";
+  return url?.href;
+}
+
 // Keep typing and directory responses independent of the episode list and stream.
 export function PodcastDirectory({
   subscriptions,
@@ -78,8 +85,11 @@ export function PodcastDirectory({
   const empty = libraryReady && !subscriptions.length;
   const welcome = empty && !submitted && !rss;
   const feeds = results?.length ? new Set(subscriptions.map((item) => item.feedUrl)) : undefined;
+  const knownFeed = rss && !!feedUrl && subscriptions.some((item) => feedKey(item.feedUrl) === feedKey(feedUrl.trim()));
   function edit() {
     draft.current++;
+    // Automatic processing can cost money. It belongs to one choice only.
+    setAutomatic(false);
     setProblem(null);
   }
   function switchMode() {
@@ -111,11 +121,12 @@ export function PodcastDirectory({
         setFeedUrl("");
         setRss(false);
         clearSearch();
-        setAutomatic(false);
         return true;
       },
       (error) => {
-        if (revision === draft.current) setProblem(error);
+        if (revision !== draft.current) return;
+        setProblem(error);
+        if (!rss) setAutomatic(false);
       },
     );
   }
@@ -158,6 +169,8 @@ export function PodcastDirectory({
             onKeyDown={(event) => {
               if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
               event.preventDefault();
+              // A subscription that was already sent cannot be canceled here.
+              if (pending) return;
               if (rss) switchMode();
               else clearSearch();
             }}
@@ -173,6 +186,7 @@ export function PodcastDirectory({
               type="button"
               className="podcast-clear"
               aria-label={t("Close search results")}
+              disabled={pending}
               onClick={clearSearch}
             >
               <X aria-hidden="true" />
@@ -182,7 +196,7 @@ export function PodcastDirectory({
         <Button
           type="submit"
           className="podcast-submit"
-          disabled={rss ? pending || !feedUrl.trim() : query.trim().length < 2 || search.isFetching}
+          disabled={rss ? pending || knownFeed || !feedUrl.trim() : query.trim().length < 2 || search.isFetching}
           aria-label={t(rss ? "Subscribe" : "Search")}
           aria-busy={rss ? pending : search.isFetching}
           aria-describedby={rss ? "podcast-subscription-note" : undefined}
@@ -200,6 +214,7 @@ export function PodcastDirectory({
           type="button"
           variant="ghost"
           className="podcast-rss"
+          disabled={pending}
           onClick={switchMode}
           aria-label={t(rss ? "Cancel" : "Add RSS feed")}
           title={t(rss ? "Cancel" : "Add RSS feed")}
@@ -241,19 +256,23 @@ export function PodcastDirectory({
           <>
             {(rss || !!results?.length) && (
               <div className="podcast-subscribe-options">
-                <label>
-                  <Switch
-                    aria-describedby="podcast-subscription-note"
-                    checked={automatic}
-                    onCheckedChange={setAutomatic}
-                    disabled={pending}
-                  />
-                  {t("Transcribe new episodes automatically")}
-                </label>
+                {!knownFeed && (
+                  <label>
+                    <Switch
+                      aria-describedby="podcast-subscription-note"
+                      checked={automatic}
+                      onCheckedChange={setAutomatic}
+                      disabled={pending}
+                    />
+                    {t("Transcribe new episodes automatically")}
+                  </label>
+                )}
                 <p id="podcast-subscription-note" role="status">
-                  {automatic
-                    ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
-                    : t("Choose episodes yourself or preview rules after subscribing.")}
+                  {knownFeed
+                    ? t("You already subscribe to this podcast. Open it to change its options.")
+                    : automatic
+                      ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
+                      : t("Choose episodes yourself or preview rules after subscribing.")}
                 </p>
               </div>
             )}

@@ -1,6 +1,6 @@
 import { ChevronDown, FileText, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { formatCapacity, formatImportBytes } from "./meeting-helpers";
+import { formatCapacity, formatImportBytes, setupProblem } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
@@ -28,7 +28,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
                 : t("Live text + accurate transcript")
               : t("Loading transcription settings…")}
           </p>
-          {selectedProfile && (
+          {selectedProfile?.available && (
             <>
               <p className="mt-1 text-ui-caption leading-5 text-muted-foreground">
                 {selectedProfile.transcriptionMode === "final_only"
@@ -47,7 +47,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
             </>
           )}
           {selectedProfile && !selectedProfile.available && (
-            <p className="mb-3 text-xs text-warning">{t(selectedProfile.unavailableReason)}</p>
+            <p className="mb-3 text-xs text-warning">{setupProblem(selectedProfile.unavailableReason, t)}</p>
           )}
           <Button
             type="button"

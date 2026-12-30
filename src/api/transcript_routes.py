@@ -13,13 +13,15 @@ The port below is what remains, and it names no private members.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
 from aiohttp import web
 from loguru import logger
 
-from src.api.http_security import attachment_content_disposition
+from src.api.http_security import attachment_content_disposition, attachment_filename_stem
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class TranscriptView:
     summary_status: str = "idle"
     summary_running: bool = False
     summary_updated_at: str = ""
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,7 @@ class TranscriptDocumentRenderCommand:
     summary_format: str
     date: str
     duration: str
+    document_labels: dict[str, str] | None = None
 
 
 class TranscriptDocumentRendererPort(Protocol):
@@ -176,6 +180,13 @@ _SUMMARY_MESSAGE = {
     "already_running": "A summary is already running for this transcript",
 }
 _EXPORT_FORMATS = ("pdf", "docx")
+_GERMAN_EXPORT_LABELS = {
+    "date": "Datum",
+    "duration": "Dauer",
+    "summary": "Zusammenfassung",
+    "transcript": "Transkript",
+    "numbered_speaker": "Sprecher",
+}
 
 
 def _service(request: web.Request) -> TranscriptRoutesService:
@@ -337,9 +348,24 @@ async def stop_transcript(request: web.Request) -> web.Response:
     return web.json_response({"message": "Transcription is not running"}, status=400)
 
 
-def _export_filename_stem(title: str) -> str:
-    safe_title = "".join(c for c in (title or "transcript") if c.isalnum() or c in " -_").strip()[:50]
-    return safe_title or "transcript"
+def _export_date(view: TranscriptView, *, german: bool) -> str:
+    """Keep archived documents anchored to the recorded local date and time."""
+    if view.created_at:
+        try:
+            created = datetime.fromisoformat(view.created_at)
+        except ValueError:
+            pass
+        else:
+            day = created.strftime("%d.%m.%Y") if german else created.date().isoformat()
+            if len(view.created_at) <= 10:
+                return day
+            return f"{day}, {created.timetz().isoformat(timespec='minutes')}"
+
+    # Older rows may only have a display label. Never infer a date from the
+    # export clock or translate arbitrary stored text.
+    if german and (match := re.fullmatch(r"(Today|Yesterday)(, (?:[01][0-9]|2[0-3]):[0-5][0-9])?", view.date)):
+        return ("Heute" if match[1] == "Today" else "Gestern") + (match[2] or "")
+    return view.date
 
 
 async def export_transcript_document(request: web.Request) -> web.StreamResponse:
@@ -370,7 +396,7 @@ async def export_transcript_document(request: web.Request) -> web.StreamResponse
             "content": view.content or "",
             "summary": view.summary or "",
             "summaryFormat": "html" if summary_format == "html" else "markdown",
-            "filenameStem": _export_filename_stem(view.title),
+            "filenameStem": attachment_filename_stem(view.title, "Transcript"),
         },
         headers={"Cache-Control": "private, no-store"},
     )
@@ -402,24 +428,33 @@ async def export_transcript(request: web.Request) -> web.StreamResponse:
     elif not view.content:
         return web.json_response({"message": "Transcript has no content to export"}, status=400)
 
+    # Only localize the document's own labels. The saved transcript, summary
+    # and user-supplied names are independent of the current UI language.
+    labels = _GERMAN_EXPORT_LABELS.copy() if request.query.get("locale") == "de" else None
+    fallback = labels["transcript"] if labels else "Transcript"
     try:
         data, content_type, ext = await service.renderer.render(
             TranscriptDocumentRenderCommand(
                 export_format=export_format,
-                title=view.title or "Transcript",
+                title=view.title if view.title.strip() else fallback,
                 content="" if variant == "summary" else view.content,
                 summary=view.summary,
                 summary_format=view.summary_format or "markdown",
-                date=view.date,
+                date=_export_date(view, german=labels is not None),
                 duration=view.duration,
+                document_labels=labels,
             )
         )
-        stem = _export_filename_stem(view.title)
-        filename = f"{stem} - Summary.{ext}" if variant == "summary" else f"{stem}.{ext}"
+        stem = attachment_filename_stem(view.title, fallback)
+        summary_label = labels["summary"] if labels else "Summary"
+        filename = f"{stem} - {summary_label}.{ext}" if variant == "summary" else f"{stem}.{ext}"
         return web.Response(
             body=data,
             content_type=content_type,
-            headers={"Content-Disposition": attachment_content_disposition(filename)},
+            headers={
+                "Content-Disposition": attachment_content_disposition(filename),
+                "Access-Control-Expose-Headers": "Content-Disposition",
+            },
         )
     except ImportError as e:
         return web.json_response({"message": str(e)}, status=500)

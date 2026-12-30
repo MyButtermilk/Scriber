@@ -311,7 +311,7 @@ const FileIntake = memo(function FileIntake({
         jobs={jobs}
         importing={importing}
       >
-        <input {...getInputProps({ accept: PICKER_ACCEPT })} />
+        <input {...getInputProps({ accept: PICKER_ACCEPT, hidden: true })} />
         <div className="stage-heading">
           <h2>
             {isDragActive ? t("Release to import") : isUploading ? t("Add more files") : t("Drop audio or video here")}

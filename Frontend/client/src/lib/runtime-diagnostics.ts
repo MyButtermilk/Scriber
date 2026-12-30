@@ -149,7 +149,7 @@ export function indexRuntimeLogs(logs: readonly RuntimeLogEntry[]): IndexedLog[]
         if (cachedSearch === null) {
           cachedSearch = [
             entry.message,
-            entry.source,
+            `${entry.source}:${entry.line}`,
             entry.component,
             entry.level,
             level === entry.level ? "" : level,

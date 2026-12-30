@@ -21,7 +21,7 @@ export function SidebarSearch({ compact = false, onOpenCommandPalette }: Sidebar
         !compact && "px-2.5 text-left",
         !onOpenCommandPalette && "pointer-events-none opacity-60",
       )}
-      aria-label={label}
+      aria-label={compact ? label : undefined}
       title={`${label} (${shortcut})`}
       aria-keyshortcuts="Control+K Meta+K"
       disabled={!onOpenCommandPalette}

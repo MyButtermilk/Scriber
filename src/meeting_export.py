@@ -32,6 +32,7 @@ _EXPORT_LABELS: dict[str, dict[str, str]] = {
         "estimated_segments": "{count} segment(s) use estimated intervals",
         "timestamped_transcript": "Timestamped transcript",
         "estimated_timing": "estimated timing",
+        "time_to": "to",
         "email_subject": "Meeting follow-up: {title}",
         "hello": "Hello,",
         "email_intro": "Here is the follow-up for {title}.",
@@ -66,6 +67,7 @@ _EXPORT_LABELS: dict[str, dict[str, str]] = {
         "estimated_segments": "{count} Segment(e) verwenden geschätzte Zeitintervalle",
         "timestamped_transcript": "Transkript mit Zeitstempeln",
         "estimated_timing": "geschätzte Zeit",
+        "time_to": "bis",
         "email_subject": "Besprechungsnachbereitung: {title}",
         "hello": "Hallo,",
         "email_intro": "hier ist die Nachbereitung zu {title}.",
@@ -100,6 +102,7 @@ _EXPORT_LABELS: dict[str, dict[str, str]] = {
         "estimated_segments": "{count} segmento(s) usan intervalos estimados",
         "timestamped_transcript": "Transcripción con marcas de tiempo",
         "estimated_timing": "tiempo estimado",
+        "time_to": "a",
         "email_subject": "Seguimiento de la reunión: {title}",
         "hello": "Hola,",
         "email_intro": "Aquí está el seguimiento de {title}.",
@@ -134,6 +137,7 @@ _EXPORT_LABELS: dict[str, dict[str, str]] = {
         "estimated_segments": "{count} segment(s) utilisent des intervalles estimés",
         "timestamped_transcript": "Transcription horodatée",
         "estimated_timing": "horaire estimé",
+        "time_to": "à",
         "email_subject": "Suivi de la réunion : {title}",
         "hello": "Bonjour,",
         "email_intro": "Voici le suivi de {title}.",
@@ -168,6 +172,7 @@ _EXPORT_LABELS: dict[str, dict[str, str]] = {
         "estimated_segments": "{count} segmento/i usa/usano intervalli stimati",
         "timestamped_transcript": "Trascrizione con marcatori temporali",
         "estimated_timing": "tempo stimato",
+        "time_to": "a",
         "email_subject": "Seguito della riunione: {title}",
         "hello": "Buongiorno,",
         "email_intro": "Ecco il seguito di {title}.",
@@ -407,7 +412,7 @@ def build_meeting_transcript_text(detail: dict[str, Any], *, fallback_language: 
         speaker = segment.get("speakerLabel") or segment.get("source") or labels["meeting"]
         timing_note = f" ({labels['estimated_timing']})" if segment.get("alignmentQuality") == "estimated" else ""
         paragraphs.append(
-            f"{format_offset(start_ms)} to {format_offset(end_ms)}{timing_note} | {speaker}\n"
+            f"{format_offset(start_ms)} {labels['time_to']} {format_offset(end_ms)}{timing_note} | {speaker}\n"
             f"{str(segment.get('text', '')).strip()}"
         )
     return "\n\n".join(paragraphs)

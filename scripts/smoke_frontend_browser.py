@@ -6827,8 +6827,10 @@ async def exercise_settings_desktop_controls(
       };
     }
     if (!window.__scriberSmokeHotkeyDispatched) {
+      const capture = dialog.querySelector('[aria-label="Hotkey capture area"]');
+      if (!capture || document.activeElement !== capture) return { ok: false, step: 'waiting-for-hotkey-focus' };
       window.__scriberSmokeHotkeyDispatched = true;
-      window.dispatchEvent(new KeyboardEvent('keydown', {
+      capture.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'H',
         code: 'KeyH',
         ctrlKey: true,
@@ -6953,7 +6955,7 @@ async def exercise_history_delete(cdp: CdpClient, *, timeout_sec: float) -> dict
     return { ok: false, waitingForConfirmation: true };
   }
   if (steps[kind] === 'armed') {
-    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm deletion: ${label}"]`);
+    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm? Confirm deletion: ${label}"]`);
     if (!confirm) return { ok: false, reason: 'missing confirmation', title };
     confirm.click();
     steps[kind] = 'confirmed';
@@ -9200,7 +9202,7 @@ async def exercise_history_return(cdp: CdpClient, *, timeout_sec: float, filtere
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const back = document.querySelector('a[aria-label="Go back"]');
+  const back = document.querySelector('a[title="Go back"]');
   if (!back || location.pathname !== "/transcript/" + window.__scriberReturnTarget.id) return { ok: false };
   back.click();
   return { ok: true };
@@ -9461,7 +9463,7 @@ async def exercise_history_interactions(
         timeout_sec=timeout_sec,
         expression="""(() => {
           const text = document.body?.innerText || '';
-          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Could not load transcript')
+          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Transcript not found')
             && !text.includes('Synthetic summary for browser smoke.') && !text.includes('Synthetic Recording 00002')};
         })()""",
     )

@@ -69,9 +69,9 @@ function CredentialSettings({ ctrl, hidden }: PanelProps & { hidden: boolean }) 
             <div className="flex gap-2">
               <Key className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
               <div>
-                <p className="font-semibold">{t("Credential required before model selection.")}</p>
+                <p className="font-semibold">{t("You only need credentials for the cloud features you use.")}</p>
                 <p className="mt-1">
-                  {t("Save")}{" "}
+                  {t("Your current selection needs:")}{" "}
                   {ctrl.missingActiveCredentialRequirements.map((requirement, index) => (
                     <span key={requirement.provider}>
                       {index > 0 ? ", " : ""}
@@ -83,8 +83,8 @@ function CredentialSettings({ ctrl, hidden }: PanelProps & { hidden: boolean }) 
                         {t(requirement.label)}
                       </button>
                     </span>
-                  ))}{" "}
-                  {t("below, or choose a model that already has credentials.")}
+                  ))}
+                  . {t("Local models work without an API key.")}
                 </p>
               </div>
             </div>

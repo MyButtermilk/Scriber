@@ -85,7 +85,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
   const localReady = !checkingLocal && localStatusKnown && localOption?.available === true;
   const localStatus = checkingLocal ? t("Checking…") : t("Unavailable");
   const showLocalHelp = !checkingLocal && !localReady && (localFinal || cohere);
-  const finalAvailable = !localFinal || localReady;
+  const finalAvailable = localFinal
+    ? localReady
+    : meetingProfilesQuery.data?.finalProviderOptions?.find((option) => option.id === selectedMeetingFinalOption.value)
+        ?.available !== false;
   const fiveHourSupported = localFinal ? localOption?.fiveHourSupported : selectedMeetingFinalOption.fiveHourSupported;
 
   return (
@@ -317,7 +320,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     {t("During meeting")}{" "}
                     <strong className="block text-ui-caption font-semibold tabular-nums text-foreground">
                       {formatMeetingHourlyCost(
-                        meetingTranscriptionMode === "live_final" ? meetingCostEstimate?.livePreviewPerMeetingHour : 0,
+                        meetingTranscriptionMode === "live_final" ? ctrl.liveHourlyCost : 0,
                         localeTag,
                         t,
                       )}

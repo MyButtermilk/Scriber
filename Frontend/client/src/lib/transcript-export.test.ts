@@ -21,6 +21,16 @@ test("transcript export paths are restricted to one transcript and supported for
   assert.throws(() => transcriptExportApiPath("/api/transcripts/abc/export/exe"));
 });
 
+test("German document labels apply only to rendered exports after validating the path", () => {
+  const base = "/api/transcripts/file_123/export/";
+  assert.equal(transcriptExportApiPath(base + "pdf", "de"), base + "pdf?locale=de");
+  assert.equal(transcriptExportApiPath(base + "docx", "de"), base + "docx?locale=de");
+  assert.equal(transcriptExportApiPath(base + "pdf?variant=summary", "de"), base + "pdf?variant=summary&locale=de");
+  assert.equal(transcriptExportApiPath(base + "pdf", "en"), base + "pdf");
+  assert.equal(transcriptExportApiPath(base + "document", "de"), base + "document");
+  assert.throws(() => transcriptExportApiPath(base + "pdf?locale=de", "de"));
+});
+
 test("transcript download errors expose only a bounded HTTP status", () => {
   assert.ok(transcriptExportDownloadErrorMessage().length > 0);
   assert.match(transcriptExportDownloadErrorMessage(503), /503/);

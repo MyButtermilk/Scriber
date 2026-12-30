@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { meetingEmailDraftPath } from "@/lib/meeting-export-utils";
 import { mergeMeetingImportProgress } from "@/lib/meeting-import-cache";
-import { formatImportBytes, formatImportDuration } from "./meeting-helpers";
+import { formatImportBytes, formatImportDuration, setupProblem } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
@@ -41,8 +41,8 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
     deleteMeetingMutation,
     exportMutation,
     reprocessMutation,
-    selectedProfile: meetingImportProfile,
-    finalProviderCapability,
+    meetingImportProfile,
+    meetingImportCapability,
     meetingImportBusy,
   } = ctrl;
   const finalStage = meetingImportCandidate ? meetingImportProfile?.stages.find((stage) => stage.id === "final") : null;
@@ -119,15 +119,15 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Maximum duration")}</span>
                       <span className="font-medium">
-                        {finalProviderCapability?.maxDurationSeconds != null
-                          ? formatImportDuration(finalProviderCapability.maxDurationSeconds, t)
+                        {meetingImportCapability?.maxDurationSeconds != null
+                          ? formatImportDuration(meetingImportCapability.maxDurationSeconds, t)
                           : t("No published duration limit")}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Speaker names")}</span>
                       <span className="text-right font-medium">
-                        {finalProviderCapability?.batchDiarization
+                        {meetingImportCapability?.batchDiarization
                           ? t("Included")
                           : t("Added on this device · up to 60 min")}
                       </span>
@@ -155,6 +155,9 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     </div>
                   </div>
                 )}
+                {meetingImportProfile && !meetingImportProfile.available && (
+                  <p className="mt-2 text-xs text-warning">{setupProblem(meetingImportProfile.unavailableReason, t)}</p>
+                )}
                 {ctrl.meetingImportExceedsProviderDuration && (
                   <div
                     className="mt-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2.5 text-xs leading-5 text-warning"
@@ -180,6 +183,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={meetingImportProgress.percentage}
+                    aria-label={t("{{title}} import progress", { title: meetingImportCandidate.title })}
                   >
                     <div
                       className="h-full origin-left rounded-full bg-primary transition-transform duration-200 motion-reduce:transition-none"
@@ -199,7 +203,12 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
             <Button
               type="button"
               variant="outline"
-              disabled={meetingImportBusy && (!meetingImportId || ctrl.meetingImportCancelMutation.isPending)}
+              disabled={
+                meetingImportBusy &&
+                (!meetingImportId ||
+                  (ctrl.meetingImportCancelMutation.isPending &&
+                    ctrl.meetingImportCancelMutation.variables === meetingImportId))
+              }
               onClick={() => {
                 if (meetingImportBusy && meetingImportId) {
                   ctrl.meetingImportCancelMutation.mutate(meetingImportId);

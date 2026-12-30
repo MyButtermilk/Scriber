@@ -26,13 +26,15 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
 
   const favoriteMicAvailable =
     typeof settings?.favoriteMicAvailable === "boolean" ? settings.favoriteMicAvailable : micState.favoriteMicAvailable;
-  const effectiveMicDevice = micState.resolvedMicDevice ?? settings?.micDevice;
+  const effectiveMicDevice = micState.resolvedMicDevice || settings?.micDevice;
   const mic =
     settings?.favoriteMic && favoriteMicAvailable
       ? t("Favorite input")
-      : effectiveMicDevice === "default"
+      : settings?.micDevice === "default" || effectiveMicDevice === "default"
         ? t("Default")
-        : t("Choose input");
+        : effectiveMicDevice
+          ? t("Selected input")
+          : t("Choose input");
   const providerName = cohere
     ? `${COHERE_TRANSCRIBE_2.name} · ${t("Local ONNX")}`
     : provider

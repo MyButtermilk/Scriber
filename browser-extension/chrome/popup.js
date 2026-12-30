@@ -50,10 +50,15 @@
     document.documentElement.appendChild(launcher);
     launcher.click();
     launcher.remove();
+    // The app sends no confirmation, so leave room for another attempt.
+    setTimeout(() => {
+      startButton.textContent = "Erneut versuchen";
+      startButton.disabled = false;
+    }, 2000);
   });
-})().catch((error) => {
-  const statusElement = document.getElementById("status");
-  if (statusElement) {
-    statusElement.textContent = `Die aktive Seite konnte nicht gelesen werden: ${String(error?.message || error)}`;
-  }
+})().catch(() => {
+  document.getElementById("video-title").textContent =
+    "Die aktive Seite konnte nicht gelesen werden.";
+  document.getElementById("status").textContent =
+    "Laden Sie das YouTube-Video neu und öffnen Sie die Erweiterung erneut.";
 });

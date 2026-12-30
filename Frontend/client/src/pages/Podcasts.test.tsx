@@ -1078,6 +1078,23 @@ describe("Podcasts", () => {
     expect(request.mock.calls.every(([method]) => method === "GET")).toBe(true);
   });
 
+  it("recognizes a subscribed feed and never carries automatic processing over to another one", async () => {
+    mount([subscription({ feedUrl: "https://example.com/feed" })]);
+    fireEvent.click(await screen.findByRole("button", { name: "Add podcast" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
+    const feed = screen.getByRole("textbox", { name: "Podcast RSS feed URL" });
+    const automatic = () => screen.queryByRole("switch", { name: "Transcribe new episodes automatically" });
+    fireEvent.change(feed, { target: { value: "https://example.com/first.xml" } });
+    fireEvent.click(automatic()!);
+    expect(automatic()).toBeChecked();
+    fireEvent.change(feed, { target: { value: "HTTPS://EXAMPLE.com/feed#latest" } });
+    expect(screen.getByText(/You already subscribe to this podcast/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Subscribe" })).toBeDisabled();
+    expect(automatic()).toBeNull();
+    fireEvent.change(feed, { target: { value: "https://example.com/second.xml" } });
+    expect(automatic()).not.toBeChecked();
+  });
+
   it("can subscribe to RSS without starting automatic processing", async () => {
     request.mockResolvedValue({ json: async () => ({ id: "e".repeat(32) }) });
     mount();
@@ -1146,7 +1163,7 @@ describe("Podcasts", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add podcast" }));
     fireEvent.click(screen.getByRole("button", { name: "Add RSS feed" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Podcast RSS feed URL" }), {
-      target: { value: added.feedUrl },
+      target: { value: "https://example.com/redirects-to-new" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
     expect(await screen.findByText(newEpisode.title)).toBeVisible();

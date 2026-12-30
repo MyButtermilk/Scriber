@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowLeft, FileUp, Library } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/hooks/use-toast";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { PageIntro } from "@/components/page-intro";
@@ -17,6 +18,9 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
   // Route changes and socket reconnects retain the same workspace.
   return <MeetingWorkspace key={session.revision} selectedId={params?.id || ""} />;
 }
+
+// Match src/api/upload_policy.py.
+const MEDIA_FILE = /\.(mp3|m4a|wav|ogg|flac|aac|mp4|mov|webm|avi|mkv|m4v|flv|wmv)$/i;
 
 function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   const ctrl = useMeetingsController(selectedId);
@@ -98,14 +102,21 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
                 ref={meetingImportRef}
                 type="file"
                 accept="audio/*,video/*,.m4a,.m4v,.mkv,.webm,.opus,.flac,.wav,.mp3,.mp4,.mov,.avi"
-                className="sr-only"
-                tabIndex={-1}
+                hidden
                 disabled={importBlocked}
                 aria-label={t("Import meeting recording")}
                 onChange={(event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (!file) return;
+                  if (!file.size || !MEDIA_FILE.test(file.name)) {
+                    toast({
+                      variant: "destructive",
+                      title: file.name,
+                      description: file.size ? t("Choose a supported audio or video file.") : t("The file is empty."),
+                    });
+                    return;
+                  }
                   const title = file.name.replace(/\.[^.]+$/, "");
                   setMeetingImportCandidate({ file, title, durationSeconds: null });
                   setMeetingImportProgress({

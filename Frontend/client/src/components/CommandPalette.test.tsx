@@ -48,10 +48,10 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false) {
+function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false, settings = {}) {
   const client = new QueryClient({ defaultOptions: queryClient.getDefaultOptions() });
   if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "live", state: "recording" } });
-  client.setQueryData(["/api/settings"], {});
+  client.setQueryData(["/api/settings"], settings);
   client.setQueryData(["/api/transcripts", { limit: 8 }], { items: recent });
   return render(
     <QueryClientProvider client={client}>
@@ -91,6 +91,15 @@ function routeFetch() {
   });
   return searches;
 }
+
+it("offers setup instead of a recording that cannot start without a key", async () => {
+  routeFetch();
+  mount([], false, { defaultSttService: "soniox", missingSpeechProvider: "Soniox", hotkey: "Ctrl + Space" });
+  fireEvent.click(await screen.findByRole("option", { name: "Set up Soniox" }));
+  expect(screen.queryByText("Start recording")).toBeNull();
+  expect(start).not.toHaveBeenCalled();
+  expect(window.location.hash).toBe("#settings-api-keys");
+});
 
 function optionNames(): string[] {
   return screen.getAllByRole("option").map((option) => option.textContent || "");

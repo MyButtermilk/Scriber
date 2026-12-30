@@ -12,7 +12,7 @@ import {
   CommandShortcut,
   CommandSeparator,
 } from "@/components/ui/command";
-import { Mic, Square, CircleX, type LucideIcon } from "lucide-react";
+import { KeyRound, Mic, Square, CircleX, type LucideIcon } from "lucide-react";
 import { apiUrl } from "@/lib/backend";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
@@ -25,7 +25,9 @@ import {
 import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { pageAccent, transcriptHome } from "@/lib/route-titles";
+import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import { foldSearchText } from "@/lib/transcript-content";
+import { openSettingsSection } from "@/lib/open-settings-section";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
 import {
@@ -164,14 +166,25 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     { path: "/debug", label: t("Debug Console"), icon: ConsoleIcon, keywords: ["debug", "logs", "diagnose"] },
   ];
   const visibleNavigation = navigationItems.filter((item) => matchesSearch(item.label, item.keywords));
-  const recordingLabel =
-    phase === "queued" ? t("Cancel next recording") : isRecording ? t("Stop recording") : t("Start recording");
+  const setupProvider = phase === "idle" && settings?.defaultSttService ? settings.missingSpeechProvider : "";
+  const recordingLabel = setupProvider
+    ? t("Set up {{provider}}", { provider: setupProvider })
+    : phase === "queued"
+      ? t("Cancel next recording")
+      : isRecording
+        ? t("Stop recording")
+        : t("Start recording");
   const showRecordingAction =
     phase !== null &&
     (isRecording || !meeting?.usesMicrophone) &&
     matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
   const handleToggleRecording = async () => {
+    if (setupProvider) {
+      openSettingsSection("apiKeys", setLocation);
+      onOpenChange(false);
+      return;
+    }
     if (phase !== null && (await run(isRecording ? "stop" : "start"))) onOpenChange(false);
   };
 
@@ -283,9 +296,17 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         {showRecordingAction && (
           <CommandGroup heading={t("Actions")}>
             <CommandItem disabled={pending !== null} value="action:toggle-recording" onSelect={handleToggleRecording}>
-              {isRecording ? <Square className="size-[18px] text-destructive" /> : <Mic className="size-[18px]" />}
+              {isRecording ? (
+                <Square className="size-[18px] text-destructive" />
+              ) : setupProvider ? (
+                <KeyRound className="size-[18px]" />
+              ) : (
+                <Mic className="size-[18px]" />
+              )}
               <span>{recordingLabel}</span>
-              {recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
+              {!setupProvider && recordingHotkey && (
+                <CommandShortcut>{hotkeyKeyLabels(recordingHotkey, t).join(" + ")}</CommandShortcut>
+              )}
             </CommandItem>
           </CommandGroup>
         )}

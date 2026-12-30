@@ -90,6 +90,13 @@ afterEach(() => {
 });
 
 describe("update checks and recovery", () => {
+  it("replaces a skip with a reminder for the same version", async () => {
+    const updates = await import("./desktop-updates");
+    const { version } = await updates.checkDesktopUpdate();
+    expect(updates.skipDesktopUpdateVersion(version).dismissed).toBe(true);
+    expect(updates.remindDesktopUpdateLater(version)).toMatchObject({ dismissed: false, deferred: true });
+  });
+
   it("preserves skipped versions across an outage and permits a retry even inside the weekly interval", async () => {
     vi.useFakeTimers();
     const updates = await import("./desktop-updates");
