@@ -1,4 +1,34 @@
 import type { QueryClient } from "@tanstack/react-query";
+import type { TranscriptDetailResponse } from "@/lib/api-types";
+import { ApiRequestError } from "@/lib/request-errors";
+
+export type ReaderDetail = TranscriptDetailResponse | { missing: true; type?: TranscriptDetailResponse["type"] };
+
+export function isMissingTranscript(error: unknown) {
+  return error instanceof ApiRequestError && error.httpStatus === 404;
+}
+
+// A refetch error normally keeps the last successful data. After a confirmed
+// 404 retain only the return destination until a new detail read succeeds.
+export function markTranscriptMissing(client: QueryClient, id: string) {
+  const key = ["/api/transcripts", id];
+  client.setQueryData<ReaderDetail>(key, (previous) => ({ missing: true, type: previous?.type }));
+  client.setQueriesData({ queryKey: [...key, "status"], exact: true }, null);
+}
+
+export async function prefetchTranscriptDetail(client: QueryClient, id: string) {
+  const queryKey = ["/api/transcripts", id];
+  try {
+    // prefetchQuery swallows a 404 that the next hover can overwrite before the reader mounts.
+    await client.fetchQuery({ queryKey });
+  } catch (error) {
+    // Ignore errors already handled by the reader or superseded by a newer response.
+    if (!isMissingTranscript(error) || client.getQueryState(queryKey)?.error !== error) return;
+    markTranscriptMissing(client, id);
+    // setQueryData marks the entry fresh. Let the next intent check for recovery.
+    void client.invalidateQueries({ queryKey, exact: true, refetchType: "none" });
+  }
+}
 
 type Selection = ReadonlySet<string> | "all";
 type Deleted = (id: string) => void;

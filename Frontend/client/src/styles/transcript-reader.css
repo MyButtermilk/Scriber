@@ -124,11 +124,11 @@
   padding: 0 0.5rem 0 0;
   min-height: 3.375rem;
 }
-[data-transcript-section-header] > h3 {
+[data-transcript-section-header] > h2 {
   flex: 1;
   min-width: 0;
 }
-[data-transcript-section-header] > h3 button {
+[data-transcript-section-header] > h2 button {
   min-width: 0;
   padding: 1rem;
   gap: 0.75rem;
@@ -136,14 +136,14 @@
   line-height: 1.4;
   border-radius: calc(var(--radius-card) - 1px);
 }
-[data-transcript-section-header] > h3 button:hover {
+[data-transcript-section-header] > h2 button:hover {
   text-decoration: none;
   color: hsl(var(--primary));
 }
-[data-transcript-section-header] > h3 button:focus-visible {
+[data-transcript-section-header] > h2 button:focus-visible {
   outline-offset: -3px;
 }
-[data-transcript-section-header] > h3 .t-acc-chevron {
+[data-transcript-section-header] > h2 .t-acc-chevron {
   order: -1;
 }
 .reader-copy {
@@ -313,7 +313,7 @@
     white-space: nowrap;
     clip-path: inset(50%);
   }
-  [data-transcript-section-header] > h3 button {
+  [data-transcript-section-header] > h2 button {
     padding-inline: 0.875rem 0;
     gap: 0.5rem;
   }

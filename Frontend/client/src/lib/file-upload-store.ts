@@ -5,6 +5,7 @@ import { mayHaveStarted, mediaRecovery, type MediaRecovery } from "./media-recov
 import { translateNow, type TranslationValues } from "@/i18n";
 import { readMediaDuplicate, type MediaDuplicate } from "./media-duplicates";
 import { updateMediaEstimate, type MediaEstimateState } from "./media-estimate";
+import { registerFileMatchHandler, type FileMatchChange } from "./file-match-events";
 
 export type FileUploadStatus =
   "idle" | "uploading" | "server_processing" | "completed" | "failed" | "unconfirmed" | "duplicate";
@@ -186,13 +187,15 @@ function takeRestart(id: string) {
   return entry;
 }
 
-// A delete may overtake a pending HTTP reply. Remember it only for the
-// uploads in flight at that instant, never in the durable history.
-const checking = new Set<Set<string>>();
+// The matched ID is unknown until the 409 arrives. Keep intervening events
+// only for the requests already in flight, with deletion taking precedence.
+const checking = new Set<Map<string, FileMatchChange>>();
 
-export function updateFileMatch(transcriptId: string, change: "completed" | "deleted") {
+registerFileMatchHandler((transcriptId, change) => {
   const remove = change === "deleted";
-  if (remove) for (const deleted of checking) deleted.add(transcriptId);
+  for (const changes of checking) {
+    if (changes.get(transcriptId) !== "deleted") changes.set(transcriptId, change);
+  }
   if (!snapshot.duplicateFiles) return;
   const items: FileUploadQueueItem[] = [];
   let changed = false;
@@ -206,7 +209,7 @@ export function updateFileMatch(transcriptId: string, change: "completed" | "del
     else items.push({ ...item, duplicate: { ...item.duplicate, status: "completed" } });
   }
   if (changed) publishItems(items);
-}
+});
 
 class FileUploadError extends Error {
   constructor(
@@ -493,19 +496,20 @@ function queueFile(
           resolve({ failure: { fileName: file.name, recovery: blocked } });
           return;
         }
-        const deleted = new Set<string>();
-        checking.add(deleted);
+        const changes = new Map<string, FileMatchChange>();
+        checking.add(changes);
         try {
           const text = getServerProcessingText(file);
           const reply = await uploadSingleFile(file, id, text, policy);
           if ("duplicate" in reply) {
-            if (deleted.has(reply.duplicate.id)) {
+            const change = changes.get(reply.duplicate.id);
+            if (change === "deleted") {
               throw new FileUploadError("History changed", undefined, false, 409, "duplicate_check_unavailable");
             }
             if (policy === "check") retainRestart(id, file, text);
             updateQueueItem(id, {
               status: "duplicate",
-              duplicate: reply.duplicate,
+              duplicate: change === "completed" ? { ...reply.duplicate, status: "completed" } : reply.duplicate,
               statusText: "Already in history",
               statusValues: undefined,
               progress: 100,
@@ -537,7 +541,7 @@ function queueFile(
           });
           resolve({ failure });
         } finally {
-          checking.delete(deleted);
+          checking.delete(changes);
         }
       },
     });

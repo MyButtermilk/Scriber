@@ -28,9 +28,14 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
-import { memo, useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import { useReaderPanels } from "@/components/transcript/useReaderPanels";
-import { onTranscriptDeleted } from "@/lib/transcript-cache";
+import {
+  isMissingTranscript,
+  markTranscriptMissing,
+  onTranscriptDeleted,
+  type ReaderDetail,
+} from "@/lib/transcript-cache";
 import { apiUrl } from "@/lib/backend";
 import { youtubeSourceLink } from "@/lib/youtube-source";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
@@ -50,7 +55,7 @@ import { useAppScrollContainerRef } from "@/contexts/AppScrollContainerContext";
 import { useSocketConnected } from "@/contexts/WebSocketContext";
 import { useMediaQuery } from "@/hooks/use-media-query";
 import { friendlyError, isFailureOnlyContent } from "@/lib/request-errors";
-import { prepareSummaryHtml } from "@/lib/summary-html";
+import { nestSummaryHeadings, prepareSummaryHtml } from "@/lib/summary-html";
 import { summaryTableOfContentsTitle } from "@/lib/summary-document-language";
 import { saveTranscriptExport, saveTranscriptPdfExport } from "@/lib/transcript-export";
 import { markPodcastTranscriptRead } from "@/lib/podcast-progress";
@@ -63,6 +68,31 @@ import type { SettingsResponse, TranscriptDetailResponse } from "@/lib/api-types
 import { useI18n } from "@/i18n";
 
 const MemoizedMarkdown = memo(ReactMarkdown);
+const summaryPlugins = [nestSummaryHeadings];
+
+type ExportFormat = "pdf" | "docx" | "summary-pdf";
+
+function useMissingTranscript(id: string | undefined) {
+  const client = useQueryClient();
+  useLayoutEffect(() => {
+    if (!id) return;
+    const key = ["/api/transcripts", id];
+    const statusKey = [...key, "status"];
+    const cache = client.getQueryCache();
+    const detail = cache.find({ queryKey: key, exact: true });
+    const status = cache.find({ queryKey: statusKey, exact: true });
+
+    // History may have prefetched the detail before the reader mounted.
+    if (isMissingTranscript(detail?.state.error)) markTranscriptMissing(client, id);
+    return cache.subscribe((event) => {
+      if (event.type !== "updated" || (event.query !== detail && event.query !== status)) return;
+      if (event.action.type !== "error" || !isMissingTranscript(event.action.error)) return;
+      // The other read may still be returning an earlier snapshot.
+      void client.cancelQueries({ queryKey: event.query === status ? key : statusKey, exact: true });
+      markTranscriptMissing(client, id);
+    });
+  }, [client, id]);
+}
 
 function normalizeSummaryMarkdown(text: string): string {
   return (text || "")
@@ -194,22 +224,24 @@ export default function TranscriptDetail() {
   const queryClient = useQueryClient();
   const isWsConnected = useSocketConnected();
 
-  const transcriptQuery = useQuery<TranscriptDetailResponse>({
+  const transcriptQuery = useQuery<ReaderDetail>({
     queryKey: ["/api/transcripts", id],
     enabled: !!id,
     staleTime: 0,
     refetchIntervalInBackground: true,
     refetchInterval: (query) => {
-      // Bound the automatic retries for missing or deleted transcripts.
+      // Retry transient failures only. A removed record will stay missing.
       // Once loaded, lightweight status polling below detects changes without
       // transferring the full transcript body on every tick.
-      if (!query.state.data && query.state.status === "error") {
+      if (!query.state.data && query.state.status === "error" && !isMissingTranscript(query.state.error)) {
         return query.state.errorUpdateCount < 3 ? 1500 : false;
       }
       return false;
     },
   });
-  const transcriptData = transcriptQuery.data;
+  const detail = transcriptQuery.data;
+  const missing = isMissingTranscript(transcriptQuery.error) || (!!detail && "missing" in detail);
+  const transcriptData = missing ? undefined : detail;
   const statusPollInterval = transcriptStatusPollInterval(
     transcriptData,
     isWsConnected,
@@ -219,6 +251,7 @@ export default function TranscriptDetail() {
     queryKey: ["/api/transcripts", id, "status"],
     enabled: Boolean(id) && Boolean(transcriptData) && statusPollInterval !== false,
     staleTime: 0,
+    retry: false,
     refetchIntervalInBackground: true,
     refetchInterval: statusPollInterval,
     queryFn: async ({ signal }) => {
@@ -228,11 +261,13 @@ export default function TranscriptDetail() {
           { credentials: "include", signal },
           8000,
         );
-      } catch {
+      } catch (error) {
+        if (isMissingTranscript(error)) throw error;
         return null;
       }
     },
   });
+  useMissingTranscript(id);
   const lastHandledStatusPollRef = useRef(0);
   useEffect(() => {
     if (!transcriptData || !transcriptStatusQuery.data || transcriptQuery.isFetching) return;
@@ -262,7 +297,7 @@ export default function TranscriptDetail() {
         10_000,
       ),
   });
-  const podcastEpisode = transcriptData?.type === "file" ? podcastEpisodeQuery.data?.episode : null;
+  const podcastEpisode = detail?.type === "file" ? podcastEpisodeQuery.data?.episode : null;
   const needsAutoSummarySetting = Boolean(
     transcriptData &&
     transcriptData.type !== "mic" &&
@@ -285,7 +320,7 @@ export default function TranscriptDetail() {
         10_000,
       ),
   });
-  const transcript: TranscriptDetailResponse = transcriptQuery.data || {
+  const transcript: TranscriptDetailResponse = transcriptData || {
     id: id || "",
     title: t("Transcript"),
     date: "",
@@ -363,10 +398,13 @@ export default function TranscriptDetail() {
   const transcriptCopy = useCopyFeedback(transcriptContent, t("Transcript content has been copied."));
   const summaryCopy = useCopyFeedback(summaryCopyText, t("Summary has been copied."));
 
+  const canExport = useCallback(
+    (format: ExportFormat) => hasExportableContent && (format === "summary-pdf" ? hasSummary : hasText),
+    [hasExportableContent, hasSummary, hasText],
+  );
   const handleExport = useCallback(
-    async (format: "pdf" | "docx" | "summary-pdf") => {
-      if (!id || exportPending.current || !hasExportableContent) return;
-      if (format === "summary-pdf" && !hasSummary) return;
+    async (format: ExportFormat) => {
+      if (!id || exportPending.current || !canExport(format)) return;
       exportPending.current = true;
       setIsExporting(true);
       try {
@@ -377,7 +415,7 @@ export default function TranscriptDetail() {
             : await saveTranscriptPdfExport({
                 transcriptId: id,
                 variant: format === "summary-pdf" ? "summary" : "full",
-                fallbackName: `${title}.pdf`,
+                fallbackName: format === "summary-pdf" ? `${title} - ${t("Summary")}.pdf` : `${title}.pdf`,
               });
         if (result.status === "saved") {
           toast({
@@ -398,10 +436,13 @@ export default function TranscriptDetail() {
         setIsExporting(false);
       }
     },
-    [hasExportableContent, hasSummary, id, t, transcript?.title],
+    [canExport, id, t, transcript?.title],
   );
 
-  const home = transcriptHome(transcript.type, !!podcastEpisode);
+  const home = transcriptHome(
+    detail?.type ?? transcript.type,
+    !!podcastEpisode || window.history.state?.fromPodcasts === true,
+  );
   useReaderOrigin(transcriptData ? home : "");
   const backLink = podcastEpisode?.subscriptionId
     ? `/podcasts?subscription=${encodeURIComponent(podcastEpisode.subscriptionId)}`
@@ -441,29 +482,26 @@ export default function TranscriptDetail() {
   );
 
   const copyActions = [
-    { ...transcriptCopy, text: transcriptContent, label: t("Copy transcript"), section: "transcript" },
-    { ...summaryCopy, text: summaryCopyText, label: t("Copy summary"), section: "summary" },
-  ].filter((action) => action.text);
+    { ...transcriptCopy, available: hasText, label: t("Copy transcript"), section: "transcript" },
+    { ...summaryCopy, available: !!summaryCopyText, label: t("Copy summary"), section: "summary" },
+  ].filter((action) => action.available);
   const exportOptions = [
     { format: "pdf", label: t("Export as PDF"), Icon: FileText },
     { format: "summary-pdf", label: t("Export summary as PDF"), Icon: ScrollText },
     { format: "docx", label: t("Export as DOCX"), Icon: FileText },
   ] as const;
   const exportItems = exportOptions.map(({ format, label, Icon }) => {
-    if (format === "summary-pdf" && !hasSummary) return null;
+    if (!canExport(format)) return null;
     return (
-      <DropdownMenuItem
-        key={format}
-        disabled={isExporting || !hasExportableContent}
-        onSelect={() => void handleExport(format)}
-      >
+      <DropdownMenuItem key={format} disabled={isExporting} onSelect={() => void handleExport(format)}>
         {isExporting ? <WavePhysicsLoader className="mr-2" size="inline" /> : <Icon className="w-4 h-4 mr-2" />}
         {label}
       </DropdownMenuItem>
     );
   });
 
-  const source = t(routeTitleSource(home));
+  const fromHistory = window.history.state?.fromTranscriptHistory && window.history.length >= 2;
+  const source = missing && fromHistory ? t("Back to history") : t(routeTitleSource(home));
   // A stored title such as "Live Mic 2026-12-23 22:57" only repeats the source and the date beside it.
   const untitledDictation = transcript.type === "mic" && /^Live Mic(?: [\d-]+ [\d:]+)?$/.test(transcript.title);
   const title = untitledDictation ? t("Dictation") : transcript.title || t("Transcript");
@@ -530,10 +568,10 @@ export default function TranscriptDetail() {
             <div className="reader-origin">
               <Link
                 href={backLink}
-                aria-label={t("Go back")}
+                aria-label={`${source} · ${t("Go back")}`}
                 title={t("Go back")}
                 onClick={(event) => {
-                  if (!window.history.state?.fromTranscriptHistory || window.history.length < 2) return;
+                  if (!fromHistory) return;
                   event.preventDefault();
                   window.history.back();
                 }}
@@ -545,7 +583,7 @@ export default function TranscriptDetail() {
             </div>
             {find.open && <TranscriptFindBar {...find.bar} />}
             <div className="reader-actions">
-              {podcastEpisode && (
+              {transcriptData && podcastEpisode && (
                 <ListenInReader
                   id={podcastEpisode.id}
                   subscription={podcastEpisode.subscriptionId}
@@ -620,7 +658,7 @@ export default function TranscriptDetail() {
                   onComplete={() => queryClient.invalidateQueries({ queryKey: ["/api/transcripts"] })}
                 />
               )}
-              {(hasContent || transcript.status !== "processing") && (
+              {transcriptData && (hasContent || transcript.status !== "processing") && (
                 <DropdownMenu modal={false}>
                   <DropdownMenuTrigger asChild>
                     <Button
@@ -660,12 +698,35 @@ export default function TranscriptDetail() {
               {metadata}
             </div>
           )}
-          {(transcriptQuery.isError || transcriptData === null) && (
+          {missing ? (
             <QueryErrorState
-              title={t("Could not load transcript")}
-              description={t("Please retry loading this transcript.")}
-              onRetry={() => transcriptQuery.refetch()}
-            />
+              heading="h2"
+              title={t("Transcript not found")}
+              description={t("This transcript may have been deleted or the link is no longer valid.")}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => (fromHistory ? window.history.back() : setLocation(backLink, { replace: true }))}
+              >
+                <ArrowLeft aria-hidden="true" />
+                {fromHistory
+                  ? t("Back to history")
+                  : home === "/"
+                    ? t("Back to Live Mic")
+                    : t("Back to {{section}}", { section: source })}
+              </Button>
+            </QueryErrorState>
+          ) : (
+            (transcriptQuery.isError || transcriptData === null) && (
+              <QueryErrorState
+                heading="h2"
+                title={t("Could not load transcript")}
+                description={t("Please retry loading this transcript.")}
+                onRetry={() => transcriptQuery.refetch()}
+              />
+            )
           )}
 
           {transcript.status === "processing" && <TranscriptProgressDisplay item={transcript} reader />}
@@ -696,6 +757,7 @@ export default function TranscriptDetail() {
           )}
           {isFailedTranscript && transcript.type === "meeting" && (
             <QueryErrorState
+              heading="h2"
               title={t("Transcription failed")}
               description={t("Open the meeting to check the recording and recovery options.")}
             />
@@ -770,7 +832,7 @@ export default function TranscriptDetail() {
                           <TranscriptSummaryDocument prepared={preparedSummaryHtml} />
                         ) : (
                           <div className="summary-document summary-document--markdown">
-                            <MemoizedMarkdown>{summaryCopyText}</MemoizedMarkdown>
+                            <MemoizedMarkdown rehypePlugins={summaryPlugins}>{summaryCopyText}</MemoizedMarkdown>
                           </div>
                         )
                       ) : isSummaryStepStale ? (

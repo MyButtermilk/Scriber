@@ -254,15 +254,18 @@ describe("file upload queue", () => {
 
   it("updates matching import notices and discards a late hit on a deleted transcript", async () => {
     vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const { updateFileMatch } = await import("./file-match-events");
+    // History events before the first import cannot affect a later batch.
+    updateFileMatch(idA, "deleted");
     const store = await import("./file-upload-store");
     const result = store.startFileUploadBatch(files("copy-a.wav", "copy-b.wav", "copy-c.wav"), options);
     const [first, second, third] = store.getFileUploadSnapshot().items;
     UploadRequest.requests[0].reply(409, { duplicate: { ...match, status: "processing" } });
     UploadRequest.requests[1].reply(409, { duplicate: { ...match, id: idB } });
     await settle();
-    store.updateFileMatch(idA, "completed");
+    updateFileMatch(idA, "completed");
     expect(store.getFileUploadSnapshot().items[0].duplicate?.status).toBe("completed");
-    store.updateFileMatch(idA, "deleted");
+    updateFileMatch(idA, "deleted");
     UploadRequest.requests[2].reply(409, { duplicate: match });
     const batch = await result;
     expect(batch.duplicateIds).toEqual([first.id, second.id]);
@@ -271,6 +274,38 @@ describe("file upload queue", () => {
     expect(store.restartFileImport(first.id)).toBeNull();
     expect(store.restartFileImport(third.id)).toBeNull();
     expect(UploadRequest.requests).toHaveLength(3);
+  });
+
+  it("applies completion to late duplicate checks only while each upload is in flight", async () => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const { updateFileMatch } = await import("./file-match-events");
+    const processing = { ...match, status: "processing" };
+    const result = store.startFileUploadBatch(files("one.wav", "two.wav", "queued.wav"), options);
+    updateFileMatch(idA, "completed");
+    UploadRequest.requests[0].reply(409, { duplicate: processing });
+    UploadRequest.requests[1].reply(409, { duplicate: { ...processing, id: idB } });
+    await settle();
+    UploadRequest.requests[2].reply(409, { duplicate: processing });
+    expect(await result).toMatchObject({ responses: [], failures: [] });
+    const items = store.getFileUploadSnapshot().items;
+    expect(items.map((item) => item.duplicate?.status)).toEqual(["completed", "processing", "processing"]);
+    expect(items.every((item) => item.canRestart)).toBe(true);
+    expect(UploadRequest.requests).toHaveLength(3);
+  });
+
+  it.each([true, false])("a deletion wins over completion before a 409 (deleted first=%s)", async (deletedFirst) => {
+    vi.stubGlobal("XMLHttpRequest", UploadRequest);
+    const store = await import("./file-upload-store");
+    const { updateFileMatch } = await import("./file-match-events");
+    const result = store.startFileUploadBatch(files("copy.wav"), options);
+    updateFileMatch(idA, deletedFirst ? "deleted" : "completed");
+    updateFileMatch(idA, deletedFirst ? "completed" : "deleted");
+    UploadRequest.requests[0].reply(409, { duplicate: { ...match, status: "processing" } });
+    expect(await result).toMatchObject({ responses: [], failures: [{ recovery: { kind: "duplicateCheck" } }] });
+    expect(store.getFileUploadSnapshot().duplicateFiles).toBe(0);
+    expect(store.restartFileImport(store.getFileUploadSnapshot().items[0].id)).toBeNull();
+    expect(UploadRequest.requests).toHaveLength(1);
   });
 
   it("keeps a duplicate across navigation and new batches without reporting a new admission", async () => {

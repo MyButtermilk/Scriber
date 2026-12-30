@@ -134,7 +134,7 @@
   min-width: 0;
   flex: 1 1 min(calc(100% - 2rem), 15rem);
 }
-.query-error h3 {
+.query-error :is(h2, h3) {
   font-weight: 600;
 }
 .query-error p {

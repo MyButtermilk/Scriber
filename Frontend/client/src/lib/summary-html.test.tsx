@@ -3,6 +3,34 @@ import { describe, expect, it } from "vitest";
 import { prepareSummaryHtml } from "./summary-html";
 
 describe("prepareSummaryHtml editorial structure", () => {
+  it("maps legacy deep headings to safe markup and bounds accessible depth at six", () => {
+    const prepared = prepareSummaryHtml(
+      '<h5 onclick="bad()">First</h5><h6 aria-level="1"><strong>Nested</strong></h6>' +
+        "<h2>Root</h2><h3>Part</h3><h4>A</h4><h5>B</h5><h6>C</h6>",
+    );
+    const document = new DOMParser().parseFromString(prepared.html, "text/html");
+    const headings = Array.from(document.querySelectorAll("h2, h3, h4"));
+    expect(headings.map((heading) => heading.getAttribute("aria-level"))).toEqual(["3", "4", "3", "4", "5", "6", "6"]);
+    expect(headings[1].querySelector("strong")?.textContent).toBe("Nested");
+    expect(prepared.html).not.toMatch(/<h[56]|onclick|bad/);
+    expect(prepared.plainText).toContain("First\n\nNested\n\nRoot");
+  });
+
+  it("counts only visible safe headings and retains source levels and unique anchors", () => {
+    const prepared = prepareSummaryHtml(
+      '<h2> </h2><h4 aria-level="1" id="bad" onclick="bad()">Overview</h4>' +
+        "<script>bad()</script><h4>Overview</h4><h2>Details</h2><h4><strong>Next</strong></h4>",
+    );
+    const document = new DOMParser().parseFromString(prepared.html, "text/html");
+    const headings = Array.from(document.querySelectorAll("h2, h3, h4"));
+    expect(headings.map((heading) => heading.getAttribute("aria-level"))).toEqual(["3", "3", "3", "4"]);
+    expect(headings.map((heading) => heading.id)).toEqual(prepared.outline.map((heading) => heading.id));
+    expect(prepared.outline.map((heading) => heading.level)).toEqual([4, 4, 2, 4]);
+    expect(headings[1].id).toBe("summary-overview-2");
+    expect(prepared.html).not.toMatch(/bad|script|onclick/);
+    expect(prepared.plainText).toBe("Overview\n\nOverview\n\nDetails\n\nNext");
+  });
+
   it("replaces model-supplied classes with app-owned overview and compact takeaway hooks", () => {
     const prepared = prepareSummaryHtml(`
       <section class="model-card">

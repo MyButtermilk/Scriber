@@ -117,7 +117,7 @@ export function YoutubeSearch({
               variant="ghost"
               size="sm"
               onClick={pasteLink}
-              aria-label={t("Paste YouTube link")}
+              aria-label={t("Paste link")}
               title={t("Paste YouTube link")}
             >
               <ClipboardPaste aria-hidden="true" />

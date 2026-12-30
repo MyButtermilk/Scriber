@@ -176,7 +176,7 @@ it("accepts a pasted channel handle only on request, and locally rejects a malfo
   mount();
   click("Subscriptions (0)");
   expect(readText).not.toHaveBeenCalled();
-  click("Paste YouTube link");
+  click("Paste link");
   await waitFor(() => expect(screen.getByLabelText("YouTube channel")).toHaveValue("@Science"));
   expect(request).not.toHaveBeenCalled();
   submit("https://youtube.com/channel/wrong?key=private", true);

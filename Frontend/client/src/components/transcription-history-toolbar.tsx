@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useState, type RefObject } from "react";
 import { LayoutGrid, LayoutList } from "lucide-react";
 
 import { TranscriptHistorySearch } from "@/components/transcript-history-search";
@@ -37,7 +37,10 @@ export function TranscriptionHistoryToolbar({
   onViewModeChange,
 }: TranscriptionHistoryToolbarProps) {
   const { formatNumber, t } = useI18n();
-  if (!showControls) return <SectionHeading title={title} />;
+  // A slow first page can resolve to an empty history after Ctrl+F. Keep
+  // the active control mounted until focus leaves this group.
+  const [controlsFocused, setControlsFocused] = useState(false);
+  if (!showControls && !controlsFocused) return <SectionHeading title={title} />;
   const formattedTotal = total === undefined ? undefined : formatNumber(total);
   return (
     <header className="transcription-history-toolbar">
@@ -46,7 +49,13 @@ export function TranscriptionHistoryToolbar({
         count={formattedTotal}
         countLabel={formattedTotal && `${formattedTotal} ${itemLabel}`}
       />
-      <div className="transcription-history-controls">
+      <div
+        className="transcription-history-controls"
+        onFocus={() => setControlsFocused(true)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setControlsFocused(false);
+        }}
+      >
         <TranscriptHistorySearch
           inputRef={searchRef}
           value={searchValue}

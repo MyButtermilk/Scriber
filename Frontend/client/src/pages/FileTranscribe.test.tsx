@@ -496,7 +496,8 @@ describe("File transcription recovery", () => {
         },
       },
     );
-    const upload = screen.getByRole("button", { name: "Upload file for transcription" });
+    const upload = screen.getByRole("button", { name: "Browse files" });
+    expect(document.querySelector('input[type="file"]')).toHaveAttribute("hidden");
     const summary = screen.getByText("Audio up to 2 GB · large files are optimized automatically");
     expect(upload).toHaveAccessibleDescription(expect.stringContaining(summary.textContent ?? ""));
     expect(upload).not.toContainElement(screen.getByRole("button", { name: "Upload limits" }));
@@ -521,7 +522,7 @@ describe("File transcription recovery", () => {
     expect(fireEvent.keyDown(window, { key: "o", ctrlKey: true })).toBe(true);
     expect(picker).toHaveBeenCalledTimes(1);
     dialog.unmount();
-    fireEvent.click(screen.getByRole("button", { name: "Upload file for transcription" }));
+    fireEvent.click(screen.getByRole("button", { name: "Browse files" }));
     expect(picker).toHaveBeenCalledTimes(2);
   });
 
