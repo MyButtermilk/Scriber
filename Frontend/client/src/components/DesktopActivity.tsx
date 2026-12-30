@@ -16,6 +16,7 @@ import {
 } from "@/lib/runtime-message-state";
 import {
   checkDesktopUpdateIfDue,
+  consumeDesktopUpdateReminder,
   desktopUpdateInstallErrorMessage,
   getCachedDesktopUpdateStatus,
   installDesktopUpdate,
@@ -141,6 +142,7 @@ export function DesktopActivity() {
   const maybeNotify = useCallback(
     (status: DesktopUpdateStatus) => {
       if (!shouldNotifyDesktopUpdate(status) || !status.version) {
+        if (status.deferred) notifiedVersionRef.current = null;
         if (updateNotice.current) dismiss(updateNotice.current);
         updateNotice.current = null;
         return;
@@ -190,7 +192,7 @@ export function DesktopActivity() {
       if (busy === busyRef.current) return;
       busyRef.current = busy;
       if (!busy) {
-        maybeNotify(getCachedDesktopUpdateStatus());
+        maybeNotify(consumeDesktopUpdateReminder());
         if (deferredCheck.current) checkIfDue();
       } else if (updateNotice.current) {
         dismiss(updateNotice.current);

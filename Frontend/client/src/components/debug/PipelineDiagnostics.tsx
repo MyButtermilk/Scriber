@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { useI18n } from "@/i18n";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import type { PostProcessingDiagnostic, PostProcessingDiagnosticsResponse, RuntimeLogEntry } from "@/lib/api-types";
 import { runtimeLatencySamples } from "@/lib/runtime-diagnostics";
 
@@ -37,15 +37,12 @@ function PostProcessingDetails({ autoRefresh }: { autoRefresh: boolean }) {
   const { t, formatNumber } = useI18n();
   const { data, isPending, isError, refetch } = useQuery({
     queryKey: ["/api/runtime/post-processing-diagnostics", 8],
-    queryFn: async ({ signal }) => {
-      const response = await fetchWithTimeout(
+    queryFn: ({ signal }) =>
+      fetchJsonWithTimeout<PostProcessingDiagnosticsResponse>(
         apiUrl("/api/runtime/post-processing-diagnostics?limit=8"),
         { credentials: "include", signal },
         5000,
-      );
-      if (!response.ok) throw new Error(response.statusText);
-      return (await response.json()) as PostProcessingDiagnosticsResponse;
-    },
+      ),
     refetchInterval: autoRefresh ? 2500 : false,
     gcTime: 0,
     retry: false,

@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect, useEffectEvent, useCallback } from "react";
 import type { RuntimeLogsResponse, RuntimeLogEntry } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
+
+type Refresh = "manual" | "automatic" | "after-delete";
 
 export function useRuntimeLogs(autoRefresh: boolean) {
   const [logs, setLogs] = useState<RuntimeLogEntry[]>([]);
@@ -11,22 +13,28 @@ export function useRuntimeLogs(autoRefresh: boolean) {
   const [loading, setLoading] = useState(true);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const request = useRef<AbortController | null>(null);
+  const request = useRef<{ controller: AbortController; kind: Refresh } | null>(null);
   const snapshot = useRef("");
 
-  const loadLogs = useCallback(async (interactive = true) => {
-    if (request.current) return;
+  const loadLogs = useCallback(async (kind: Refresh = "manual") => {
+    if (request.current) {
+      // Only a fresh request can reconcile an unacknowledged deletion.
+      if (kind !== "after-delete") return;
+      request.current.controller.abort();
+    }
     const controller = new AbortController();
-    request.current = controller;
-    if (interactive) setLoading(true);
+    request.current = { controller, kind };
+    setLoading(kind !== "automatic");
     try {
-      const response = await fetchWithTimeout(
+      const text = await fetchAndReadWithTimeout(
         apiUrl("/api/runtime/logs?limit=1200"),
-        { credentials: "include", signal: controller.signal },
+        { credentials: "include", signal: controller.signal, cache: "no-store" },
         8000,
+        (response) => {
+          if (!response.ok) throw new Error(response.statusText);
+          return response.text();
+        },
       );
-      if (!response.ok) throw new Error(response.statusText);
-      const text = await response.text();
       if (controller.signal.aborted) return;
       // Keep the virtualizer and search index intact on identical refreshes.
       if (!text || text !== snapshot.current) {
@@ -42,7 +50,7 @@ export function useRuntimeLogs(autoRefresh: boolean) {
     } catch {
       if (!controller.signal.aborted) setLoadFailed(true);
     } finally {
-      if (request.current === controller) {
+      if (request.current?.controller === controller) {
         request.current = null;
         setLoading(false);
       }
@@ -51,13 +59,13 @@ export function useRuntimeLogs(autoRefresh: boolean) {
 
   const reconnect = useEffectEvent(() => {
     // Keep a paused snapshot stable, even if a manual refresh was aborted.
-    if (autoRefresh || !lastUpdated) void loadLogs(!lastUpdated);
+    if (autoRefresh || !lastUpdated) void loadLogs(lastUpdated ? "automatic" : "manual");
     else setLoading(false);
   });
   useEffect(() => {
     reconnect();
     return () => {
-      request.current?.abort();
+      request.current?.controller.abort();
       request.current = null;
     };
   }, []);
@@ -69,13 +77,13 @@ export function useRuntimeLogs(autoRefresh: boolean) {
       window.clearTimeout(timer);
       if (document.visibilityState === "hidden") return;
       timer = window.setTimeout(async () => {
-        await loadLogs(false);
+        await loadLogs("automatic");
         if (active) schedule();
       }, 2500);
     };
     let active = true;
     const visibilityChanged = () => {
-      if (document.visibilityState === "visible") void loadLogs(false);
+      if (document.visibilityState === "visible") void loadLogs("automatic");
       schedule();
     };
     schedule();
@@ -84,12 +92,16 @@ export function useRuntimeLogs(autoRefresh: boolean) {
       active = false;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
+      if (request.current?.kind === "automatic") {
+        request.current.controller.abort();
+        request.current = null;
+      }
     };
   }, [autoRefresh, loadLogs]);
 
   function resetSnapshot() {
     // A GET started before clearing the files must not restore stale rows.
-    request.current?.abort();
+    request.current?.controller.abort();
     request.current = null;
     snapshot.current = "";
     setLogs([]);

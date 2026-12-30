@@ -10,7 +10,10 @@ export const diagnosticsTranslations = {
   Success: "Erfolg",
   "Could not load diagnostics.": "Diagnose konnte nicht geladen werden.",
   "Could not refresh logs.": "Protokolle konnten nicht aktualisiert werden.",
+  "Log deletion was not confirmed. Check the current logs before trying again.":
+    "Das Löschen wurde nicht bestätigt. Prüfe die aktuellen Protokolle vor einem erneuten Versuch.",
   "Support bundle": "Supportpaket",
+  "The transfer was interrupted. Try again.": "Die Übertragung wurde unterbrochen. Versuche es erneut.",
   "Search logs": "Protokolle suchen",
   "Log settings": "Ansicht und Filter",
   "View options": "Ansicht",
@@ -45,6 +48,7 @@ export const diagnosticsTranslations = {
   "Clipboard restored": "Zwischenablage wiederhergestellt",
   "No sample": "Kein Messwert",
   "Logging is off": "Protokollierung aus",
+  "Diagnostic logging status unknown": "Status der Diagnoseprotokollierung unbekannt",
   "From activation to microphone readiness": "Von der Aktivierung bis zum bereiten Mikrofon",
   "From stop until the first paste request returns. The target app may show the text later.":
     "Vom Stopp bis zur Rückkehr des ersten Einfügeaufrufs. Die Ziel-App kann den Text erst später anzeigen.",

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { translateNow } from "@/i18n";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
-import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
+import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 
 export interface SavedDesktopSupportBundle {
   status: "saved";
@@ -17,10 +18,7 @@ export interface SavedBrowserSupportBundle {
   filename: string;
 }
 
-export type SupportBundleSaveResult =
-  | SavedDesktopSupportBundle
-  | SavedBrowserSupportBundle
-  | { status: "cancelled" };
+export type SupportBundleSaveResult = SavedDesktopSupportBundle | SavedBrowserSupportBundle | { status: "cancelled" };
 
 export function supportBundleFilename(disposition: string | null): string {
   const match = disposition?.match(/filename="?([^";]+)"?/i);
@@ -40,14 +38,20 @@ function downloadInBrowser(blob: Blob, filename: string): void {
 }
 
 export async function saveSupportBundle(): Promise<SupportBundleSaveResult> {
-  const response = await fetchWithTimeout(
+  const { filename, blob } = await fetchAndReadWithTimeout(
     apiUrl("/api/runtime/support-bundle"),
     { method: "POST", credentials: "include" },
     120_000,
+    async (response) => {
+      if (!response.ok) throw new Error((await response.text()) || response.statusText);
+      const filename = supportBundleFilename(response.headers.get("Content-Disposition"));
+      // Chromium may surface a timed-out body as a generic "Failed to fetch".
+      const blob = await response.blob().catch(() => {
+        throw new Error(translateNow("The transfer was interrupted. Try again."));
+      });
+      return { filename, blob };
+    },
   );
-  if (!response.ok) throw new Error((await response.text()) || response.statusText);
-  const filename = supportBundleFilename(response.headers.get("Content-Disposition"));
-  const blob = await response.blob();
   if (!isTauriRuntime()) {
     downloadInBrowser(blob, filename);
     return { status: "saved", desktop: false, filename };

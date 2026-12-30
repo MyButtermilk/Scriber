@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   install: vi.fn(),
   isConnected: true,
   check: vi.fn().mockResolvedValue({ status: {} }),
+  reminder: vi.fn(() => ({ version: "9.0.0" })),
   toast: vi.fn().mockReturnValue({ id: "update-toast" }),
   dismiss: vi.fn(),
   t: (key: string) => key,
@@ -25,6 +26,7 @@ vi.mock("@/i18n", () => ({ useI18n: () => ({ t: mocks.t }) }));
 vi.mock("@/hooks/use-toast", () => ({ toast: mocks.toast, dismiss: mocks.dismiss }));
 vi.mock("@/lib/desktop-updates", () => ({
   checkDesktopUpdateIfDue: mocks.check,
+  consumeDesktopUpdateReminder: mocks.reminder,
   installDesktopUpdate: mocks.install,
   getCachedDesktopUpdateStatus: () => ({ version: "9.0.0" }),
   publishDesktopUpdateStatusToTray: vi.fn(),
@@ -81,6 +83,20 @@ it("invalidates stale idle on disconnect and waits for a new state before acting
   expect(mocks.check).toHaveBeenCalledOnce();
   view.unmount();
   expect(desktopUpdateActivity()).toBe("unconfirmed");
+});
+
+it("refreshes local reminders when recording ends between polls without checking the network", () => {
+  client.setQueryData(MEETING_LIST_QUERY_KEY, { items: [], activeMeeting: null });
+  render(
+    <QueryClientProvider client={client}>
+      <DesktopActivity />
+    </QueryClientProvider>,
+  );
+  receive({ type: "state", recordingState: "recording", listening: true });
+  expect(mocks.reminder).not.toHaveBeenCalled();
+  receive({ type: "state", recordingState: "idle" });
+  expect(mocks.reminder).toHaveBeenCalledOnce();
+  expect(mocks.check).not.toHaveBeenCalled();
 });
 
 it("uses the current meeting on startup and holds update prompts until both audio paths are idle", async () => {
