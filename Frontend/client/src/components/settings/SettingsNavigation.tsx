@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { X } from "lucide-react";
 import { SearchIcon } from "@/components/icons/NavIcons";
 import { isTauriRuntime } from "@/lib/backend";
@@ -144,6 +144,7 @@ function normalize(text: string) {
 export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
   const { t } = useI18n();
   const id = useId();
+  const container = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
@@ -181,6 +182,18 @@ export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
     setQuery(text);
     setActive(0);
   }
+  useEffect(() => {
+    if (!visible) return;
+    // Choosing a palette entry moves focus to the page without another blur here.
+    const close = ({ target }: FocusEvent) => {
+      if (target instanceof Element && !container.current?.contains(target) && !target.closest('[role="dialog"]')) {
+        setQuery("");
+        setActive(0);
+      }
+    };
+    document.addEventListener("focusin", close);
+    return () => document.removeEventListener("focusin", close);
+  }, [visible]);
   function choose(item: (typeof index)[number]) {
     change("");
     onChoose(item.section, item.anchor);
@@ -203,8 +216,11 @@ export function SettingsSearch({ onChoose }: { onChoose: Navigate }) {
   }
   return (
     <div
+      ref={container}
       className="settings-search"
       onBlur={(event) => {
+        // The global palette returns focus and the selected range on dismissal.
+        if (event.relatedTarget instanceof Element && event.relatedTarget.closest("[cmdk-root]")) return;
         if (!event.currentTarget.contains(event.relatedTarget)) change("");
       }}
     >

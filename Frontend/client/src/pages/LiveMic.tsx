@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, memo, useMemo, useRef } from "react";
 import { useSharedWebSocket, type ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import { useIsRouteActive } from "@/contexts/RouteActiveContext";
 import { Link } from "wouter";
-import { CalendarClock, Mic, Square } from "lucide-react";
+import { CalendarClock, KeyRound, Mic, Square } from "lucide-react";
 import { useActiveMeeting } from "@/lib/active-meeting-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -45,6 +45,8 @@ import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period"
 import { useLiveMicCommand, useMicActivity, useMicCaptureId } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence, isLiveMicCaptureStatus, liveMicSessionId } from "@/lib/runtime-message-state";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
+import { recordingSettingPath, SETTINGS_SECTION_IDS } from "@/lib/settings-presentation";
+import { missingSpeechProvider } from "@/lib/transcription-credentials";
 import { liveSign } from "@/signs/catalog";
 import { createSoundSource } from "@/signs/level";
 import type { SoundSignHandle } from "@/signs/SoundSign";
@@ -175,6 +177,19 @@ const INPUT_WARNING_ACTIONS_BY_CODE: Record<string, InputWarningAction[]> = {
 
 interface LiveMicStageProps {
   onSessionFinished: () => void;
+}
+
+function RecordingAnnouncement({ message }: { message?: string }) {
+  const { t } = useI18n();
+  const [wasActive, setWasActive] = useState(false);
+  useEffect(() => {
+    if (message) setWasActive(true);
+  }, [message]);
+  return (
+    <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {message ?? (wasActive ? t("Recording stopped.") : "")}
+    </p>
+  );
 }
 
 // Recording controls, live text, elapsed time and warnings update at stream
@@ -661,6 +676,8 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const meetingInUse = !canStop && !toggleAction && meeting?.usesMicrophone && meeting;
   const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
   const controlBusy = toggleAction !== null || micStartPending || isPreparing;
+  const setupProvider =
+    isConnected && !canStop && !meetingInUse && !toggleAction ? missingSpeechProvider(settings) : undefined;
 
   function recordingPrompt() {
     if (toggleAction === "start")
@@ -718,6 +735,16 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         status: t("Reconnecting to Scriber"),
         action: t(isTranscribing ? "Start next recording" : "Start recording"),
       };
+    if (setupProvider)
+      return {
+        status: isTranscribing ? t("Transcribing") : t("Setup required"),
+        action: t("Set up {{provider}}", { provider: setupProvider }),
+        hint: (
+          <Link className="underline underline-offset-4" href={recordingSettingPath("setting-onnx")}>
+            {t("Choose a local model instead")}
+          </Link>
+        ),
+      };
     if (isTranscribing)
       return {
         status: t("Transcribing"),
@@ -748,15 +775,19 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     ? "recording"
     : controlBusy || isTranscribing
       ? "pending"
-      : isConnected
-        ? "ready"
-        : "offline";
+      : setupProvider
+        ? "setup"
+        : isConnected
+          ? "ready"
+          : "offline";
   const placeholder = hasActiveSession
     ? t(
         liveStatus(status) ||
           (isTranscribing ? "Transcribing..." : isPreparing ? "Preparing microphone..." : "Listening"),
       )
-    : t("Your transcript will appear here.");
+    : setupProvider
+      ? t("Add your {{provider}} credentials to start dictating.", { provider: setupProvider })
+      : t("Your transcript will appear here.");
 
   function currentNotice(): DictationHelp | null {
     if (nativeCleanupPending) return dictationNotice("stopping");
@@ -784,16 +815,19 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           <div className="recorder-console">
             <div className="recorder-readout">
               <span className="recorder-status">{prompt.status}</span>
-              {!meetingInUse && (
+              {!meetingInUse && (!setupProvider || isTranscribing) && (
                 <span role="timer" className="recorder-clock">
                   {clock}
                 </span>
               )}
             </div>
-            {meetingInUse ? (
-              <Link href={meetingInUse.path} className="recorder-trigger">
+            {meetingInUse || setupProvider ? (
+              <Link
+                href={meetingInUse ? meetingInUse.path : `/settings#${SETTINGS_SECTION_IDS.apiKeys}`}
+                className="recorder-trigger"
+              >
                 <span className="recorder-disc">
-                  <CalendarClock aria-hidden="true" />
+                  {meetingInUse ? <CalendarClock aria-hidden="true" /> : <KeyRound aria-hidden="true" />}
                 </span>
                 <span className="recorder-action">{prompt.action}</span>
               </Link>
@@ -829,19 +863,21 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         }
       >
         <div className="recorder-document">
-          <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-            {nativeCleanupPending
-              ? t("Microphone stop not confirmed")
-              : micStartPending
-                ? t("Next recording queued. Starts as soon as the microphone is ready.")
-                : isRecording
-                  ? t("Recording started.")
-                  : isPreparing
-                    ? t("Preparing microphone.")
-                    : isTranscribing
-                      ? t("Transcribing recording.")
-                      : t("Recording stopped.")}
-          </p>
+          <RecordingAnnouncement
+            message={
+              nativeCleanupPending
+                ? t("Microphone stop not confirmed")
+                : micStartPending
+                  ? t("Next recording queued. Starts as soon as the microphone is ready.")
+                  : isRecording
+                    ? t("Recording started.")
+                    : isPreparing
+                      ? t("Preparing microphone.")
+                      : isTranscribing
+                        ? t("Transcribing recording.")
+                        : undefined
+            }
+          />
           <LiveTranscript
             recording={isRecording}
             active={hasActiveSession}

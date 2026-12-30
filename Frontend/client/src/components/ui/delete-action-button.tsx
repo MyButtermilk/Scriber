@@ -29,6 +29,7 @@ export function DeleteActionButton({
 }: DeleteActionButtonProps) {
   const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
+  const enterHeld = useRef(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const clearResetTimer = useCallback(() => {
@@ -45,7 +46,10 @@ export function DeleteActionButton({
 
   // A busy or disabled button must never stay armed.
   useEffect(() => {
-    if (disabled || loading) disarm();
+    if (disabled || loading) {
+      enterHeld.current = false;
+      disarm();
+    }
   }, [disabled, loading, disarm]);
 
   useEffect(() => clearResetTimer, [clearResetTimer]);
@@ -73,8 +77,15 @@ export function DeleteActionButton({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>) => {
-      event.stopPropagation();
-      if (event.key === "Escape" && confirming) {
+      if (event.key === "Enter") {
+        event.stopPropagation();
+        // Native buttons click on each Enter keydown, including auto-repeat.
+        if (event.repeat || enterHeld.current) event.preventDefault();
+        enterHeld.current = true;
+      } else if (event.key === " ") {
+        event.stopPropagation();
+      } else if (event.key === "Escape" && confirming) {
+        event.stopPropagation();
         event.preventDefault();
         disarm();
       }
@@ -90,12 +101,18 @@ export function DeleteActionButton({
       className={cn("delete-pill ui-pressable ui-hit-target", isConfirming && "is-confirming")}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
-      onBlur={confirming ? disarm : undefined}
+      onKeyUp={(event) => {
+        if (event.key === "Enter") enterHeld.current = false;
+      }}
+      onBlur={() => {
+        enterHeld.current = false;
+        if (confirming) disarm();
+      }}
       disabled={disabled}
       data-label={isConfirming ? t("Confirm?") : t("Delete")}
       data-confirming={isConfirming ? "true" : undefined}
       title={isConfirming ? t("Confirm deletion") : title}
-      aria-label={isConfirming ? `${t("Confirm deletion")}: ${ariaLabel}` : ariaLabel}
+      aria-label={isConfirming ? `${t("Confirm?")} ${t("Confirm deletion")}: ${ariaLabel}` : ariaLabel}
       aria-busy={loading || undefined}
     >
       {loading ? <WavePhysicsLoader size="micro" /> : <Trash2 className="delete-pill__icon" strokeWidth={2.1} />}

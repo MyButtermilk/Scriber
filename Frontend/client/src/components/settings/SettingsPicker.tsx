@@ -87,6 +87,7 @@ export function MicrophonePicker({ ctrl }: { ctrl: SettingsController }) {
   const selection = useRef(0);
   const current = options.find((option) => option.value === selected);
   const label = t("Select input device");
+  const displayValue = current?.label || fallback;
   function close(restoreFocus = true) {
     selection.current++;
     setExpanded(false);
@@ -120,14 +121,13 @@ export function MicrophonePicker({ ctrl }: { ctrl: SettingsController }) {
         <button
           ref={trigger}
           type="button"
-          aria-label={label}
-          aria-describedby={id + "-selection"}
+          aria-label={`${label} – ${displayValue}`}
           aria-expanded={expanded}
           aria-controls={expanded ? id : undefined}
           disabled={!options.length}
           onClick={() => (expanded ? close() : setExpanded(true))}
         >
-          <span id={id + "-selection"}>{current?.label || fallback}</span>
+          <span>{displayValue}</span>
           <ChevronDown size={16} aria-hidden="true" />
         </button>
         {expanded && (

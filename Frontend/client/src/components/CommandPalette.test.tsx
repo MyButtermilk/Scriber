@@ -48,10 +48,10 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
-function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false) {
+function mount(recent: TranscriptHistoryItem[] = [], withMeeting = false, settings = {}) {
   const client = new QueryClient({ defaultOptions: queryClient.getDefaultOptions() });
   if (withMeeting) client.setQueryData(["/api/meetings"], { activeMeeting: { id: "live", state: "recording" } });
-  client.setQueryData(["/api/settings"], {});
+  client.setQueryData(["/api/settings"], settings);
   client.setQueryData(["/api/transcripts", { limit: 8 }], { items: recent });
   return render(
     <QueryClientProvider client={client}>
@@ -95,6 +95,46 @@ function routeFetch() {
 function optionNames(): string[] {
   return screen.getAllByRole("option").map((option) => option.textContent || "");
 }
+
+it.each([{ hotkey: "Ctrl + Space" }, { hotkeyRaw: "ctrl+space" }])(
+  "localizes the recording shortcut in the palette for %j",
+  async (settings) => {
+    routeFetch();
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, "de");
+    mount([], false, settings);
+    const action = await screen.findByText("Aufnahme starten", undefined, { timeout: 3_000 });
+    expect(action.closest('[role="option"]')).toHaveTextContent("Strg + Leertaste");
+  },
+);
+
+it("offers setup when a new user searches for recording without a provider key", async () => {
+  routeFetch();
+  mount([], false, { defaultSttService: "soniox", apiKeys: { soniox: "" }, hotkey: "Ctrl + Space" });
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "start recording" } });
+  const setup = await screen.findByRole("option", { name: "Set up Soniox" });
+  expect(screen.queryByText("Start recording")).toBeNull();
+  expect(setup).not.toHaveTextContent("Ctrl + Space");
+  fireEvent.click(setup);
+  expect(start).not.toHaveBeenCalled();
+  expect(window.location.hash).toBe("#settings-api-keys");
+});
+
+it("asks a mounted Settings page to switch sections before closing the palette", async () => {
+  routeFetch();
+  window.history.replaceState(null, "", "/settings");
+  const change = vi.fn((event: Event) => event.preventDefault());
+  window.addEventListener("scriber-open-settings-section", change);
+  try {
+    mount([], false, { defaultSttService: "soniox", apiKeys: { soniox: "" } });
+    fireEvent.click(await screen.findByRole("option", { name: "Set up Soniox" }));
+    expect(change).toHaveBeenCalledOnce();
+    expect(change.mock.calls[0][0]).toMatchObject({ detail: { section: "apiKeys" } });
+    expect(start).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener("scriber-open-settings-section", change);
+    window.history.replaceState(null, "", "/");
+  }
+});
 
 it("links directly to the active meeting without offering an inadmissible start", async () => {
   routeFetch();
@@ -321,7 +361,7 @@ it("offers Stop when first opened after an unconfirmed native cleanup", async ()
   vi.mocked(fetch).mockResolvedValueOnce(
     Response.json({ sessionId: null, listening: false, recordingState: "failed", nativeCleanupPending: true }),
   );
-  mount();
+  mount([], false, { defaultSttService: "soniox", apiKeys: { soniox: "" } });
   fireEvent.click(await screen.findByRole("option", { name: "Stop recording" }));
   await waitFor(() => expect(stop).toHaveBeenCalledOnce());
   expect(start).not.toHaveBeenCalled();

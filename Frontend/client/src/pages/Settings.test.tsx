@@ -1,5 +1,6 @@
 import { SettingsConfirmation } from "@/components/SettingsConfirmation";
 import { act, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { LANGUAGE_STORAGE_KEY, LocaleProvider, translateNow } from "@/i18n";
@@ -7,7 +8,7 @@ import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { invalidateSettingsBootstrap, loadSettingsBootstrapResources } from "@/lib/settings-bootstrap";
 import { settingsWriterFor } from "@/lib/settings-writer";
 import { resetSharedMicrophoneState, useSharedMicrophoneState } from "@/lib/microphone-state";
-import { getAutostartStatus, type HotkeyCaptureOwner } from "@/lib/backend";
+import { getAutostartStatus, type DesktopHotkeyStatus, type HotkeyCaptureOwner } from "@/lib/backend";
 import {
   defaultPostProcessingPrompt,
   SETTINGS_SECTION_IDS,
@@ -151,18 +152,316 @@ it("hydrates all fields synchronously from a shared settings response while devi
   expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(1);
 });
 
+it.each(["", "configured"])(
+  "shares the current key status with the recorder when the cached value is %s",
+  async (cached) => {
+    const key = ["/api/settings"];
+    client.setQueryData(key, { apiKeys: { soniox: cached } }, { updatedAt: Date.now() - 22_000 });
+    const soniox = cached ? "" : "saved";
+    settingsFetch.mockResolvedValueOnce(
+      Response.json({ ...cloudCleanup, defaultSttService: "soniox", apiKeys: { soniox } }),
+    );
+    mount("apiKeys");
+    await waitFor(() => expect(client.getQueryData(key)).toMatchObject({ apiKeys: { soniox } }));
+  },
+);
+
+it("invalidates old recording credentials while a separate settings read is pending or fails", async () => {
+  const key = ["/api/settings"];
+  client.setQueryData(key, { apiKeys: { soniox: "" } }, { updatedAt: Date.now() - 22_000 });
+  let finish!: (response: Response) => void;
+  settingsFetch.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  mount("apiKeys");
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+  await act(async () => finish(Response.json({}, { status: 400 })));
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+});
+
+it("does not overwrite a newer recorder value while the Settings GET is pending", async () => {
+  let finish!: (response: Response) => void;
+  settingsFetch.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      finish = resolve;
+    }),
+  );
+  mount("apiKeys");
+  const key = ["/api/settings"];
+  client.setQueryData(key, { apiKeys: { soniox: "newer" } });
+  await act(async () => finish(Response.json({ ...cloudCleanup, apiKeys: { soniox: "" } })));
+  expect(client.getQueryData(key)).toMatchObject({ apiKeys: { soniox: "newer" } });
+});
+
 function desktopShortcutBridge(renderer: () => number | Promise<number> = () => 7) {
-  const invoke = vi.fn(async (command: string, input?: { active: boolean; owner: HotkeyCaptureOwner }) => {
-    if (command === "hotkey_capture_renderer") return renderer();
-    if (command === "set_global_hotkey_capture_active") return { captureSuspended: input?.active };
-    return {};
-  });
+  const invoke = vi.fn(
+    async (
+      command: string,
+      input?: { active: boolean; owner: HotkeyCaptureOwner },
+    ): Promise<number | Partial<DesktopHotkeyStatus>> => {
+      if (command === "hotkey_capture_renderer") return renderer();
+      if (command === "set_global_hotkey_capture_active") return { captureSuspended: input?.active };
+      return {};
+    },
+  );
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
   return Object.assign(
     () => invoke.mock.calls.filter(([name]) => name === "set_global_hotkey_capture_active").map(([, input]) => input!),
     { invoke },
   );
 }
+
+it.each([
+  ["transcription", "Ctrl + Alt + X", "Record hotkey", "hotkey"],
+  ["cleanup", "Ctrl + Shift + F", "Post-processing hotkey", "postProcessingHotkey"],
+  ["meetings", "Ctrl + Shift + M", "Meeting shortcut", "meetingHotkey"],
+] as const)("saves and cancels the %s shortcut using only the keyboard", async (section, label, title, field) => {
+  const user = userEvent.setup();
+  await mountLoaded({}, section);
+  const trigger = screen.getByRole("button", { name: label });
+  trigger.focus();
+  await user.keyboard("{Enter}");
+  const dialog = await screen.findByRole("dialog", { name: title });
+  const area = within(dialog).getByLabelText(/capture area/);
+  expect(area).toHaveFocus();
+  await user.keyboard("{Control>}{Alt>}j{/Alt}{/Control}");
+  expect(area).toHaveTextContent("Ctrl + Alt + J");
+  await user.tab();
+  const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+  expect(cancel).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(area).toHaveFocus();
+  await user.tab();
+  await user.tab();
+  expect(within(dialog).getByRole("button", { name: "Save" })).toHaveFocus();
+  expect(area).toHaveTextContent("Ctrl + Alt + J");
+  expect(trigger).toHaveTextContent(label);
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, [field]: "Ctrl + Alt + J" }));
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(trigger).toHaveTextContent("Ctrl + Alt + J");
+  await user.keyboard("{Enter}");
+  const reopened = await screen.findByRole("dialog", { name: title });
+  await user.keyboard("{Control>}k{/Control}");
+  await user.tab();
+  expect(within(reopened).getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await user.keyboard(" ");
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(trigger).toHaveTextContent("Ctrl + Alt + J");
+  expect(settingsPuts()).toEqual([{ [field]: "Ctrl + Alt + J" }]);
+});
+
+it("keeps modified navigation keys recordable and returns focus on Escape", async () => {
+  const user = userEvent.setup();
+  await mountLoaded();
+  const trigger = screen.getByRole("button", { name: "Ctrl + Alt + X" });
+  await user.click(trigger);
+  const dialog = await screen.findByRole("dialog");
+  const area = within(dialog).getByLabelText("Hotkey capture area");
+  for (const [key, expected] of [
+    ["Tab", "Tab"],
+    ["Enter", "Enter"],
+    ["Space", "Space"],
+    ["Escape", "Esc"],
+  ]) {
+    await user.keyboard(`{Control>}{${key}}{/Control}`);
+    expect(area).toHaveFocus();
+    expect(area).toHaveTextContent("Ctrl + " + expected);
+  }
+  await user.tab({ shift: true });
+  expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(trigger).toHaveTextContent("Ctrl + Alt + X");
+  expect(settingsPuts()).toEqual([]);
+});
+
+it.each([
+  ["transcription", "Ctrl + Alt + X", "f", "post-processing"],
+  ["transcription", "Ctrl + Alt + X", "m", "meetings"],
+  ["cleanup", "Ctrl + Shift + F", "x", "dictation"],
+  ["cleanup", "Ctrl + Shift + F", "m", "meetings"],
+  ["meetings", "Ctrl + Shift + M", "x", "dictation"],
+  ["meetings", "Ctrl + Shift + M", "f", "post-processing"],
+] as const)("blocks a conflicting %s shortcut (was %s, pressed %s)", async (section, label, key, action) => {
+  await mountLoaded({}, section);
+  const trigger = screen.getByRole("button", { name: label });
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog");
+  const area = within(dialog).getByLabelText(/capture area/);
+  const save = within(dialog).getByRole("button", { name: "Save" });
+  fireEvent.keyDown(area, { key, ctrlKey: true, altKey: key === "x", shiftKey: key !== "x" });
+  expect(within(dialog).getByRole("alert")).toHaveTextContent(new RegExp(action, "i"));
+  expect(save).toBeDisabled();
+  fireEvent.click(save);
+  expect(trigger).toHaveTextContent(label);
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.keyDown(area, { key: "j", ctrlKey: true });
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(save).toBeEnabled();
+});
+
+it("checks a draft against saved bindings without blocking an unrelated change or saving localized labels", async () => {
+  await mountLoaded(
+    {
+      hotkey: "Ctrl + Shift + F",
+      postProcessingHotkey: "Shift + Control + KeyF",
+      postProcessingPrompt: "Custom ${output}",
+    },
+    "language",
+  );
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  navigate("meetings");
+  const trigger = screen.getByRole("button", { name: "Strg + Shift + M" });
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog");
+  const area = within(dialog).getByLabelText(/Eingabebereich/);
+  const save = within(dialog).getByRole("button", { name: "Speichern" });
+  fireEvent.keyDown(area, { key: "f", ctrlKey: true, shiftKey: true });
+  expect(within(dialog).getByRole("alert")).toHaveTextContent(/Diktat/);
+  expect(save).toBeDisabled();
+  fireEvent.keyDown(area, { key: " ", code: "Space", ctrlKey: true });
+  expect(area).toHaveTextContent("Strg + Leertaste");
+  expect(trigger).toHaveTextContent("Strg + Shift + M");
+  expect(save).toBeEnabled();
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, meetingHotkey: "Ctrl + space" }));
+  fireEvent.click(save);
+  await waitFor(() => expect(trigger).toHaveTextContent("Strg + Leertaste"));
+  expect(settingsPuts()).toEqual([{ meetingHotkey: "Ctrl + Space" }]);
+});
+
+it("rechecks a different dialog's draft when a pending shortcut is confirmed", async () => {
+  await mountLoaded();
+  const pending = Promise.withResolvers<Response>();
+  const trigger = screen.getByRole("button", { name: "Ctrl + Alt + X" });
+  fireEvent.click(trigger);
+  const first = await screen.findByRole("dialog");
+  fireEvent.keyDown(within(first).getByLabelText("Hotkey capture area"), { key: "j", ctrlKey: true });
+  settingsFetch.mockReturnValueOnce(pending.promise);
+  fireEvent.click(within(first).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(settingsPuts()).toEqual([{ hotkey: "Ctrl + J" }]));
+  fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(first).not.toBeInTheDocument());
+  navigate("meetings");
+  fireEvent.click(screen.getByRole("button", { name: "Ctrl + Shift + M" }));
+  const second = await screen.findByRole("dialog");
+  const area = within(second).getByLabelText("Meeting shortcut capture area");
+  const save = within(second).getByRole("button", { name: "Save" });
+  fireEvent.keyDown(area, { key: "j", ctrlKey: true });
+  expect(save).toBeEnabled();
+  await act(async () => pending.resolve(Response.json({ ...cloudCleanup, hotkey: "Ctrl + J" })));
+  expect(area).toHaveTextContent("Ctrl + J");
+  expect(within(second).getByRole("alert")).toHaveTextContent("Dictation");
+  expect(save).toBeDisabled();
+  expect(settingsPuts()).toEqual([{ hotkey: "Ctrl + J" }]);
+});
+
+it.each([
+  ["meetings", "Ctrl + Shift + M", "meetingHotkey", true],
+  ["cleanup", "Ctrl + Shift + F", "postProcessingHotkey", true],
+  ["cleanup", "Ctrl + Shift + F", "postProcessingHotkey", false],
+  ["transcription", "Ctrl + Alt + X", "hotkey", true],
+] as const)(
+  "checks Windows registration for %s after the PUT (active %s, %s, %s)",
+  async (section, label, field, enabled) => {
+    await mountLoaded({ postProcessingEnabled: enabled }, section);
+    listen.mockResolvedValue(vi.fn());
+    const calls = desktopShortcutBridge();
+    fireEvent.click(screen.getByRole("button", { name: label }));
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() => expect(calls()).toHaveLength(1));
+    calls.invoke.mockResolvedValueOnce({ captureSuspended: false, registered: field !== "hotkey", [field]: "" });
+    fireEvent.keyDown(within(dialog).getByLabelText(/capture area/), { key: "j", ctrlKey: true });
+    settingsFetch.mockResolvedValueOnce(
+      Response.json({ ...cloudCleanup, postProcessingEnabled: enabled, [field]: "Ctrl + J" }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    expect(settingsPuts()).toEqual([{ [field]: "Ctrl + J" }]);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({ title: enabled ? "Saved, shortcut unavailable" : "Saved" }),
+    );
+    if (enabled) expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Saved" }));
+  },
+);
+
+it("keeps the configured meeting shortcut reserved when Windows registers a temporary fallback", async () => {
+  await mountLoaded({}, "meetings");
+  listen.mockResolvedValue(vi.fn());
+  const calls = desktopShortcutBridge();
+  const trigger = screen.getByRole("button", { name: "Ctrl + Shift + M" });
+  fireEvent.click(trigger);
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() => expect(calls()).toHaveLength(1));
+  calls.invoke.mockResolvedValueOnce({ captureSuspended: false, meetingHotkey: "ctrl+shift+f9" });
+  fireEvent.keyDown(within(dialog).getByLabelText("Meeting shortcut capture area"), { key: "j", ctrlKey: true });
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, meetingHotkey: "Ctrl + J" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(trigger).toHaveTextContent("Ctrl + J");
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: expect.stringContaining("Ctrl + Shift + F9") }),
+  );
+  navigate("transcription");
+  fireEvent.click(screen.getByRole("button", { name: "Ctrl + Alt + X" }));
+  const capture = await screen.findByLabelText("Hotkey capture area");
+  fireEvent.keyDown(capture, { key: "j", ctrlKey: true });
+  expect(screen.getByRole("alert")).toHaveTextContent("Meetings");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});
+
+it("allows repair of an old conflict before turning post-processing back on", async () => {
+  await mountLoaded({ postProcessingEnabled: false, postProcessingHotkey: "Ctrl + Alt + X" }, "cleanup");
+  const toggle = screen.getByRole("switch", { name: "Live post-processing" });
+  expect(screen.getByText(/It works once you turn on live post-processing/)).toBeVisible();
+  fireEvent.click(toggle);
+  expect(toggle).not.toBeChecked();
+  expect(toast).toHaveBeenCalledWith(expect.objectContaining({ description: expect.stringContaining("Dictation") }));
+  expect(settingsPuts()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Ctrl + Alt + X" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+  fireEvent.keyDown(within(dialog).getByLabelText("Post-processing hotkey capture area"), { key: "F24" });
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({ ...cloudCleanup, postProcessingEnabled: false, postProcessingHotkey: "F24" }),
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(toggle).not.toBeChecked();
+  settingsFetch.mockResolvedValueOnce(Response.json({ ...cloudCleanup, postProcessingHotkey: "F24" }));
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(screen.getByText("Starts Live Mic with cleanup enabled.")).toBeVisible();
+  expect(settingsPuts()).toEqual([{ postProcessingHotkey: "F24" }, { postProcessingEnabled: true }]);
+});
+
+it("names an unexpected server-side conflict in German without replacing the saved shortcut", async () => {
+  await mountLoaded({ postProcessingPrompt: "Custom ${output}" }, "language");
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  navigate("transcription");
+  restoreFavorite();
+  expect(screen.getByRole("button", { name: /Eingabegerät auswählen.*Insta360 Link/ })).toHaveTextContent(
+    "Insta360 Link",
+  );
+  const trigger = screen.getByRole("button", { name: "Strg + Alt + X" });
+  fireEvent.click(trigger);
+  const area = await screen.findByLabelText("Eingabebereich für den Hotkey");
+  fireEvent.keyDown(area, { key: "j", ctrlKey: true });
+  settingsFetch.mockResolvedValueOnce(
+    Response.json({ message: "Dictation and meetings must use different shortcuts." }, { status: 400 }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Speichern" }));
+  await waitFor(() => expect(area).not.toBeInTheDocument());
+  expect(trigger).toHaveTextContent("Strg + Alt + X");
+  expect(toast).toHaveBeenCalledWith(
+    expect.objectContaining({ description: "Diktat und Meetings brauchen unterschiedliche Tastenkürzel." }),
+  );
+  expect(settingsPuts()).toEqual([{ hotkey: "Ctrl + J" }]);
+});
 
 it("cancels desktop shortcut recording on tray hide without saving or reacting to ordinary blur", async () => {
   const unlisten = vi.fn();
@@ -603,7 +902,7 @@ it.each(["early", "late"])("uses only the current settings batch when obsolete d
     finishMicrophones(Response.json({ devices: [defaultDevice, cameraMic], resolvedMicDevice: cameraMic.deviceId }));
     finishAutostart({ enabled: true, available: true });
   });
-  const picker = await screen.findByLabelText("Select input device");
+  const picker = await screen.findByRole("button", { name: /^Select input device/ });
   if (timing === "late") await act(async () => previous());
   expect(picker).toHaveTextContent(cameraMic.label);
   expect(result.current.resolvedMicDevice).toBe(cameraMic.deviceId);
@@ -614,7 +913,7 @@ it.each(["early", "late"])("uses only the current settings batch when obsolete d
 it.each([200, 503])("keeps the focus refresh on revisit after a late device response (%i)", async (status) => {
   const { result } = renderHook(useSharedMicrophoneState);
   const view = mount();
-  await screen.findByLabelText("Select input device");
+  await screen.findByRole("button", { name: /^Select input device/ });
   settingsFetch.mockResolvedValueOnce(
     Response.json({ devices: [defaultDevice, cameraMic], resolvedMicDevice: cameraMic.deviceId }),
   );
@@ -629,7 +928,9 @@ it.each([200, 503])("keeps the focus refresh on revisit after a late device resp
   expect(result.current.resolvedMicDevice).toBe(cameraMic.deviceId);
   view.unmount();
   mount();
-  await waitFor(() => expect(screen.getByLabelText("Select input device")).toHaveTextContent(cameraMic.label));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: /^Select input device/ })).toHaveTextContent(cameraMic.label),
+  );
   expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/settings"))).toHaveLength(1);
   expect(settingsFetch.mock.calls.filter(([url]) => String(url).endsWith("/api/microphones"))).toHaveLength(2);
 });
@@ -685,7 +986,7 @@ function restoreFavorite() {
 
 it("keeps a restored favorite when startup device discovery returns an older list", async () => {
   mount();
-  const picker = await screen.findByLabelText("Select input device");
+  const picker = await screen.findByRole("button", { name: /^Select input device/ });
   restoreFavorite();
   await act(async () => {
     finishMicrophones(Response.json({ devices: [defaultDevice] }));
@@ -718,7 +1019,7 @@ it("reconciles resolvedMicDevice and resolvedFavoriteMic when delayed microphone
   const view = mount();
   const shell = view.container.querySelector('[data-page-shell="settings"]')!;
   await waitFor(() => expect(shell).toHaveClass("opacity-100"));
-  const picker = screen.getByLabelText("Select input device");
+  const picker = screen.getByRole("button", { name: /^Select input device/ });
   expect(picker).toHaveTextContent("Loading devices...");
 
   await act(async () => {
@@ -767,7 +1068,7 @@ it("preserves user microphone and favorite edits when delayed microphones resolv
   });
 
   mount();
-  const picker = await screen.findByLabelText("Select input device");
+  const picker = await screen.findByRole("button", { name: /^Select input device/ });
   // Simulate live WS device list arriving before startup /api/microphones resolves,
   // allowing the user to pick a microphone and favorite before the delayed response lands.
   const receive = vi.mocked(useSharedWebSocket).mock.calls.at(-1)![0];
@@ -823,7 +1124,7 @@ it("merges focus refreshes, discards stale results and rolls back a failed micro
   const reads = request.mock.calls.filter(([url]) => String(url).endsWith("/api/microphones"));
   expect(reads).toHaveLength(2); // Startup and one refresh.
   expect(reads[1][1]?.signal?.aborted).toBe(true);
-  const picker = screen.getByLabelText("Select input device");
+  const picker = screen.getByRole("button", { name: /^Select input device/ });
   expect(picker).toHaveTextContent(cameraMic.label);
   fireEvent.click(picker);
   const failSave = deferNextResponse();
@@ -970,6 +1271,56 @@ async function mountLoaded(settings: Record<string, unknown> = {}, initial: Sett
   return view;
 }
 
+it("links each missing credential to its use and offers speech recognition without a cloud key", async () => {
+  await mountLoaded({ apiKeys: {}, defaultSttService: "soniox", postProcessingPrompt: "Custom ${output}" }, "language");
+  fireEvent.click(screen.getByRole("radio", { name: "Switch interface to German" }));
+  await screen.findByRole("combobox", { name: "Einstellungen suchen" });
+  navigate("apiKeys");
+  const notice = screen.getByRole("note");
+  expect(notice).toHaveTextContent("Du brauchst nur Zugangsdaten für die Cloud-Funktionen, die du nutzt.");
+  for (const [provider, use] of [
+    ["Soniox", "Spracherkennung"],
+    ["Gemini", "Zusammenfassungen"],
+    ["Cerebras", "Live-Nachbearbeitung"],
+    ["OpenRouter", "Ersatzmodell für die Nachbearbeitung"],
+  ]) {
+    const action = within(notice).getByRole("button", { name: provider + "-API-Schlüssel" });
+    expect(action.closest("li")).toHaveTextContent(use);
+    fireEvent.click(action);
+    const dialog = await screen.findByRole("dialog", { name: provider });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  }
+  expect(notice).toHaveTextContent("Die lokale Spracherkennung funktioniert ohne API-Schlüssel.");
+  fireEvent.click(within(notice).getByRole("button", { name: "Lokales Modell einrichten" }));
+  expect(location.hash).toBe("#setting-onnx");
+  expect(document.getElementById("setting-onnx")).toHaveFocus();
+  expect(settingsPuts()).toEqual([]);
+});
+
+it("shows a shared key only once and omits disabled cloud cleanup", async () => {
+  await mountLoaded(
+    {
+      apiKeys: {},
+      defaultSttService: "openai",
+      summarizationModel: "gpt-4.1",
+      postProcessingEnabled: false,
+    },
+    "apiKeys",
+  );
+  const notice = screen.getByRole("note");
+  expect(within(notice).getByRole("button", { name: "OpenAI API key" }).closest("li")).toHaveTextContent(
+    /Speech recognition.*Summaries/,
+  );
+  expect(notice).not.toHaveTextContent(/Cerebras|OpenRouter/);
+});
+
+it("does not ask for provider keys when the selected speech and cleanup models are local and summaries are set up", async () => {
+  await mountLoaded({ ...localCleanup, defaultSttService: "onnx_local", apiKeys: { googleApiKey: "test" } }, "apiKeys");
+  expect(screen.queryByRole("note")).toBeNull();
+  expect(screen.queryByText(/No cloud STT credentials/)).toBeNull();
+});
+
 it("loads the Azure model field with its default when unset", async () => {
   const view = await mountLoaded({ apiKeys: { azureMaiModel: undefined } }, "apiKeys");
   fireEvent.click(view.container.querySelector('[data-credential-id="Azure"]')!);
@@ -1012,7 +1363,7 @@ it("opens missing credentials without saving or rebuilding unrelated provider ch
 it("keeps a disconnected favorite private and only clears it on a deliberate action", async () => {
   await mountLoaded({ favoriteMic: "private-device-id" });
   expect(screen.getByText(/favorite microphone is unavailable/)).toBeInTheDocument();
-  expect(screen.getByLabelText("Select input device")).toHaveTextContent("No microphones available.");
+  expect(screen.getByRole("button", { name: /^Select input device/ })).toHaveTextContent("No microphones available.");
   expect(document.body.innerHTML).not.toContain("private-device-id");
   expect(settingsPuts()).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Clear favorite" }));
@@ -1023,7 +1374,8 @@ it("keeps a disconnected favorite private and only clears it on a deliberate act
 it("allows arrow-key exploration without changing the saved microphone", async () => {
   await mountLoaded();
   restoreFavorite();
-  const picker = screen.getByLabelText("Select input device");
+  const picker = screen.getByRole("button", { name: /^Select input device/ });
+  expect(picker).toHaveAccessibleName(/Select input device.*Insta360 Link/);
   fireEvent.click(picker);
   const selected = screen.getByLabelText("Select microphone Insta360 Link");
   selected.focus();
@@ -1040,6 +1392,8 @@ it("allows arrow-key exploration without changing the saved microphone", async (
   await waitFor(() => expect(picker).toHaveAttribute("aria-expanded", "false"));
   expect(settingsPuts()).toEqual([{ micDevice: "default" }]);
   expect(picker).toHaveFocus();
+  expect(picker).toHaveAccessibleName(/Select input device.*Default microphone/);
+  expect(picker).not.toHaveAccessibleName(/Insta360 Link/);
 });
 
 it("lets people choose a spoken language directly without guessing English or changing the interface", async () => {
@@ -1805,6 +2159,78 @@ function controlDebounce() {
 
 const localCleanup = { postProcessingEngine: "local", postProcessingEnabled: true, localPolishingVariant: "qad_q4_0" };
 const cloudCleanup = { ...localCleanup, postProcessingEngine: "cloud" };
+
+it.each([true, false])("reconciles a lost diagnostic logging change to %s across Settings visits", async (enabled) => {
+  const view = await mountLoaded({ diagnosticLoggingEnabled: !enabled }, "updates");
+  const toggle = () => screen.getByRole("switch", { name: "Record diagnostic logs" });
+  const patch = { diagnosticLoggingEnabled: enabled };
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  const acknowledge = deferNextResponse();
+  fireEvent.click(toggle());
+  await waitFor(() => expect(settingsPuts()).toEqual([patch]));
+  expect(toggle()).toBeDisabled();
+  view.unmount();
+  await mountLoaded({ diagnosticLoggingEnabled: !enabled }, "updates");
+  expect(toggle()).toBeDisabled();
+  await act(async () => acknowledge(Response.json(patch)));
+  expect(toggle()).toBeEnabled();
+  expect(toggle()).toHaveAttribute("aria-checked", String(enabled));
+  expect(settingsPuts()).toEqual([patch]);
+  expect(toast).not.toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" }));
+});
+
+it("discards the older bootstrap cached during a failed diagnostic logging confirmation", async () => {
+  const old = { diagnosticLoggingEnabled: false };
+  const first = await mountLoaded(old, "updates");
+  const toggle = () => screen.getByRole("switch", { name: "Record diagnostic logs" });
+  settingsFetch.mockRejectedValueOnce(new TypeError("response lost"));
+  const confirmation = deferNextResponse();
+  fireEvent.click(toggle());
+  await waitFor(() => expect(settingsPuts()).toEqual([{ diagnosticLoggingEnabled: true }]));
+  first.unmount();
+  const second = await mountLoaded(old, "updates");
+  expect(toggle()).toBeDisabled();
+  await loadSettingsBootstrapResources().complete;
+  await act(async () => confirmation(new Response("", { status: 503 })));
+  expect(screen.getByText("Diagnostic logging status unknown")).toBeVisible();
+  second.unmount();
+  const reads = () =>
+    settingsFetch.mock.calls.filter(([url, init]) => String(url).endsWith("/api/settings") && !init?.method).length;
+  const before = reads();
+  await mountLoaded({ diagnosticLoggingEnabled: true }, "updates");
+  expect(toggle()).toBeChecked();
+  expect(reads()).toBe(before + 1);
+  expect(settingsPuts()).toHaveLength(1);
+});
+
+it("keeps diagnostic logging visibly unconfirmed after a failed read and retries only the read", async () => {
+  await mountLoaded({ diagnosticLoggingEnabled: false }, "updates");
+  const toggle = () => screen.queryByRole("switch", { name: "Record diagnostic logs" });
+  settingsFetch
+    .mockRejectedValueOnce(new TypeError("response lost"))
+    .mockResolvedValueOnce(new Response("", { status: 503 }));
+  fireEvent.click(toggle()!);
+  const retry = await screen.findByRole("button", { name: "Check again" });
+  expect(toggle()).toBeNull();
+  expect(screen.getByText("Diagnostic logging status unknown")).toBeVisible();
+  const patch = { diagnosticLoggingEnabled: true };
+  settingsFetch.mockResolvedValueOnce(Response.json(patch));
+  fireEvent.click(retry);
+  await waitFor(() => expect(toggle()).toBeChecked());
+  expect(settingsPuts()).toEqual([patch]);
+  expect(settingsFetch.mock.calls.at(-1)?.[1]?.cache).toBe("no-store");
+});
+
+it("retains the confirmed diagnostic logging setting on HTTP rejection", async () => {
+  await mountLoaded({ diagnosticLoggingEnabled: false }, "updates");
+  const toggle = screen.getByRole("switch", { name: "Record diagnostic logs" });
+  settingsFetch.mockClear().mockResolvedValueOnce(new Response("", { status: 503 }));
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Save failed" })));
+  expect(toggle).not.toBeChecked();
+  expect(toggle).toBeEnabled();
+  expect(settingsFetch).toHaveBeenCalledOnce();
+});
 
 it("verifies a lost cloud switch with a read and never replays the change", async () => {
   await mountLoaded(localCleanup, "cleanup");

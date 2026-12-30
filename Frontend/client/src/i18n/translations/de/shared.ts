@@ -15,6 +15,7 @@ export const sharedTranslations = {
   "Ask meeting": "Meeting fragen",
   "Audio devices": "Audiogeräte",
   Auto: "Automatisch",
+  "Body only": "Ohne Anhang",
   "Building meeting brief": "Meeting-Zusammenfassung wird erstellt",
   "Capture needs attention": "Aufnahme erfordert Aufmerksamkeit",
   "Capture paused": "Aufnahme pausiert",
@@ -34,6 +35,14 @@ export const sharedTranslations = {
   "Enter a person, team, room, or shared-microphone name. It stays only in this meeting and does not change the Voice Library or create an email recipient.":
     "Gib den Namen einer Person, eines Teams, eines Raums oder eines gemeinsam genutzten Mikrofons ein. Er gilt nur für dieses Meeting, ändert die Stimmbibliothek nicht und erstellt keinen E-Mail-Empfänger.",
   "Export failed": "Export fehlgeschlagen",
+  "The PDF cannot display all characters. Choose DOCX to keep the full text.":
+    "Im PDF lassen sich einige Zeichen nicht darstellen. Wähle „Als DOCX exportieren“, um den Text vollständig zu speichern.",
+  "The PDF cannot display all characters. Choose Word (DOCX) to keep the full text.":
+    "Im PDF lassen sich einige Zeichen nicht darstellen. Wähle Word (DOCX), um den Text vollständig zu speichern.",
+  "The PDF cannot display all characters. Copy the summary to keep the full text.":
+    "Im PDF lassen sich einige Zeichen nicht darstellen. Wähle „Zusammenfassung kopieren“, um den vollständigen Text zu übernehmen.",
+  "The PDF cannot display all characters. Copy the summary or choose DOCX to include the transcript.":
+    "Im PDF lassen sich einige Zeichen nicht darstellen. Kopiere die Zusammenfassung oder wähle DOCX für die Ausgabe mit Transkript.",
   "Scriber could not export the compressed meeting audio. Please try again.":
     "Scriber konnte das komprimierte Meeting-Audio nicht exportieren. Versuche es erneut.",
   "Scriber could not open the folder.": "Scriber konnte den Ordner nicht öffnen.",

@@ -26,7 +26,9 @@ export function CopyActionButton({
       type="button"
       className={cn("copy-pill ui-pressable ui-hit-target", copied && "is-copied")}
       onClick={onClick}
-      onKeyDown={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+      }}
       disabled={disabled}
       data-label={t(copied ? "Copied" : "Copy")}
       title={title}

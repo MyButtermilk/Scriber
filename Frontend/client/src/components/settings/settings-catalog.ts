@@ -1,4 +1,5 @@
 import { isTauriRuntime } from "@/lib/backend";
+import { speechCredential, type SpeechProvider } from "@/lib/transcription-credentials";
 import { USD_TO_EUR_FOR_ESTIMATES, formatCurrency, formatEstimatedEuroFromUsd } from "@/lib/settings-presentation";
 import {
   GEMINI_ASYNC_TRANSCRIPTION_OPTION,
@@ -7,8 +8,8 @@ import {
   GEMINI_REALTIME_TRANSCRIPTION_OPTION,
 } from "@/lib/gemini-transcription-settings";
 import {
-  META_CREDENTIAL_REQUIREMENT,
   META_MEETING_FINAL_STT_OPTION,
+  META_CREDENTIAL_REQUIREMENT,
   META_TRANSCRIPTION_OPTIONS,
 } from "@/lib/meta-transcription-settings";
 import { getCurrentLocale, translateNow, useI18n } from "@/i18n";
@@ -66,8 +67,9 @@ export function localizedSettingsError(error: unknown, fallback: string, locale:
   const raw = error instanceof Error ? error.message.trim() : String(error || "").trim();
   if (!raw) return t(fallback);
   if (locale === "en") return raw;
-  const translated = t(raw);
-  return translated === raw ? t(fallback) : translated;
+  const message = raw.replace(/^[45]\d{2}:\s*/, "");
+  const translated = t(message);
+  return translated === message ? t(fallback) : translated;
 }
 
 export function localizedSettingsErrorNow(error: unknown, fallback: string): string {
@@ -100,8 +102,6 @@ export const CANONICAL_OPENROUTER_MODEL_RE =
 
 export type HotkeyCaptureEvent = Pick<KeyboardEvent, "altKey" | "code" | "ctrlKey" | "key" | "metaKey" | "shiftKey"> & {
   keyCode?: number;
-  preventDefault?: () => void;
-  stopPropagation?: () => void;
 };
 
 export const HOTKEY_MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Meta", "OS", "Shift"]);
@@ -592,19 +592,15 @@ export function hasValue(value: string | undefined): boolean {
   return Boolean((value || "").trim());
 }
 
-export function uniqueCredentialRequirements(
-  requirements: Array<CredentialRequirement | null>,
-): CredentialRequirement[] {
-  const seen = new Set<string>();
-  const unique: CredentialRequirement[] = [];
-  for (const requirement of requirements) {
-    if (!requirement || seen.has(requirement.provider)) {
-      continue;
-    }
-    seen.add(requirement.provider);
-    unique.push(requirement);
+export function groupCredentialRequirements(requirements: Array<[string, CredentialRequirement | null]>) {
+  const grouped = new Map<string, { requirement: CredentialRequirement; uses: string[] }>();
+  for (const [use, requirement] of requirements) {
+    if (!requirement) continue;
+    const existing = grouped.get(requirement.provider);
+    if (existing) existing.uses.push(use);
+    else grouped.set(requirement.provider, { requirement, uses: [use] });
   }
-  return unique;
+  return Array.from(grouped.values());
 }
 
 export const PROVIDER_ICON_PATHS = {
@@ -1177,38 +1173,30 @@ export const API_CREDENTIAL_SPEC_BY_ID: Readonly<Record<string, ApiCredentialSpe
   API_CREDENTIAL_SPECS.map((spec) => [spec.credentialId, spec]),
 );
 
-const TRANSCRIPTION_CREDENTIAL_MAP: Readonly<Record<string, CredentialRequirement>> = {
-  "meta-realtime": META_CREDENTIAL_REQUIREMENT,
-  "meta-async": META_CREDENTIAL_REQUIREMENT,
-  "soniox-realtime": { provider: "Soniox", label: "Soniox API key", helpKey: "soniox" },
-  "soniox-async": { provider: "Soniox", label: "Soniox API key", helpKey: "soniox" },
-  "modulate-realtime": { provider: "Modulate.AI", label: "Modulate.AI API key", helpKey: "modulate" },
-  "modulate-async": { provider: "Modulate.AI", label: "Modulate.AI API key", helpKey: "modulate" },
-  "gemini-realtime": GEMINI_CREDENTIAL_REQUIREMENT,
-  "gemini-stt": GEMINI_CREDENTIAL_REQUIREMENT,
-  "mistral-realtime": { provider: "Mistral", label: "Mistral API key", helpKey: "mistral" },
-  "mistral-async": { provider: "Mistral", label: "Mistral API key", helpKey: "mistral" },
-  "smallest-realtime": { provider: "Smallest AI", label: "Smallest AI API key", helpKey: "smallest" },
-  "smallest-async": { provider: "Smallest AI", label: "Smallest AI API key", helpKey: "smallest" },
-  assemblyai: { provider: "AssemblyAI", label: "AssemblyAI API key", helpKey: "assemblyai" },
-  "assemblyai-realtime": { provider: "AssemblyAI", label: "AssemblyAI API key", helpKey: "assemblyai" },
-  deepgram: { provider: "Deepgram", label: "Deepgram API key", helpKey: "deepgram" },
-  "deepgram-async": { provider: "Deepgram", label: "Deepgram API key", helpKey: "deepgram" },
-  openai: { provider: "OpenAI", label: "OpenAI API key", helpKey: "openai" },
-  "openai-async": { provider: "OpenAI", label: "OpenAI API key", helpKey: "openai" },
-  openrouter_stt: { provider: "OpenRouter", label: "OpenRouter API key", helpKey: "openrouter" },
-  azure_mai: { provider: "Azure", label: "Azure MAI Speech key and region", helpKey: "azure" },
-  gladia: { provider: "Gladia", label: "Gladia API key", helpKey: "gladia" },
-  "gladia-async": { provider: "Gladia", label: "Gladia API key", helpKey: "gladia" },
-  groq: { provider: "Groq", label: "Groq API key", helpKey: "groq" },
-  speechmatics: { provider: "Speechmatics", label: "Speechmatics API key", helpKey: "speechmatics" },
-  "speechmatics-async": { provider: "Speechmatics", label: "Speechmatics API key", helpKey: "speechmatics" },
-  elevenlabs: { provider: "ElevenLabs", label: "ElevenLabs API key", helpKey: "elevenlabs" },
-  google: { provider: "Google Cloud", label: "Google Cloud credentials", helpKey: "googleCloud" },
+const speechCredentialLabels: Record<SpeechProvider, string> = {
+  "Meta Model API": META_CREDENTIAL_REQUIREMENT.label,
+  Soniox: "Soniox API key",
+  "Modulate.AI": "Modulate.AI API key",
+  Gemini: GEMINI_CREDENTIAL_REQUIREMENT.label,
+  Mistral: "Mistral API key",
+  "Smallest AI": "Smallest AI API key",
+  AssemblyAI: "AssemblyAI API key",
+  Deepgram: "Deepgram API key",
+  OpenAI: "OpenAI API key",
+  OpenRouter: "OpenRouter API key",
+  Azure: "Azure MAI Speech key and region",
+  Gladia: "Gladia API key",
+  Groq: "Groq API key",
+  Speechmatics: "Speechmatics API key",
+  ElevenLabs: "ElevenLabs API key",
+  "Google Cloud": "Google Cloud credentials",
 };
 
 export function requiredCredentialForTranscriptionModel(model: string): CredentialRequirement | null {
-  return TRANSCRIPTION_CREDENTIAL_MAP[model] ?? null;
+  const required = speechCredential(model);
+  if (!required) return null;
+  const { provider } = required;
+  return { provider, label: speechCredentialLabels[provider], helpKey: API_CREDENTIAL_SPEC_BY_ID[provider].helpKey };
 }
 
 export function requiredCredentialForLanguageModel(model: string): CredentialRequirement | null {

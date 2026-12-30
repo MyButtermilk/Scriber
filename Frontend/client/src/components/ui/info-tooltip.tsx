@@ -1,4 +1,4 @@
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Info } from "lucide-react";
 
@@ -37,9 +37,13 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
     }, 100);
   };
 
-  useLayoutEffect(() => {
-    if (!open || !triggerRef.current) return;
+  const placePanel = useCallback(() => {
+    if (!triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > window.innerHeight) {
+      setOpen(false);
+      return;
+    }
     const width = Math.min(340, Math.max(160, window.innerWidth - 24));
     const height = panelRef.current?.getBoundingClientRect().height || 160;
     const below = rect.top < height + 20;
@@ -49,7 +53,11 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
       width,
       below,
     });
-  }, [open, children]);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (open) placePanel();
+  }, [open, children, placePanel]);
 
   useEffect(() => {
     if (!open) return;
@@ -57,6 +65,11 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
     const onScroll = (event: Event) => {
       // Long guidance may scroll inside its own viewport-bounded panel.
       if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
+      // Focusing a keyboard target can scroll the workspace after focus.
+      if (document.activeElement === triggerRef.current) {
+        placePanel();
+        return;
+      }
       dismiss();
     };
     const onKey = (event: KeyboardEvent) => {
@@ -79,7 +92,7 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open]);
+  }, [open, placePanel]);
   useEffect(
     () => () => {
       if (closeTimer.current) clearTimeout(closeTimer.current);
