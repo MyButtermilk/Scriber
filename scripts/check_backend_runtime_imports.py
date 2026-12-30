@@ -413,10 +413,7 @@ def check_frozen_text_export_graph(
         ):
             filler = "verlässlicher deutscher Exporttext. " if language == "de" else "reliable English export text. "
             content = "\n\n".join(
-                f"[Speaker {index + 1}]: {marker} {index:03d}: "
-                + (filler * 5)
-                + (f" {unicode_marker}" if index == 0 else "")
-                for index in range(140)
+                f"[Speaker {index + 1}]: {marker} {index:03d}: " + (filler * 5) for index in range(140)
             )
             summary = (
                 f"# {labels['summary']}\n- **{marker}**\n*{'Kursiv' if language == 'de' else 'Italic'}* `export-code`"
@@ -429,9 +426,15 @@ def check_frozen_text_export_graph(
                 duration="9:20",
                 labels=labels,
             )
+            try:
+                export_to_pdf(title, unicode_marker)
+            except export_module.UnsupportedPdfText:
+                pass
+            else:
+                raise RuntimeError(f"{language} PDF accepted unsupported characters")
             docx = export_to_docx(
                 title,
-                content,
+                f"{content}\n\n{unicode_marker}",
                 summary=summary,
                 date="2026-07-19",
                 duration="9:20",

@@ -1,3 +1,4 @@
+import { getCurrentLocale, translateNow } from "@/i18n";
 import { apiUrl, isTauriRuntime } from "@/lib/backend";
 import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import {
@@ -21,11 +22,34 @@ const sources = {
     sizeError: meetingExportNativeLimitErrorMessage,
   },
   transcript: {
-    validate: transcriptExportApiPath,
+    validate: (path: string) => transcriptExportApiPath(path, getCurrentLocale()),
     downloadError: transcriptExportDownloadErrorMessage,
     sizeError: transcriptExportNativeLimitErrorMessage,
   },
 };
+
+async function pdfExportError(response: Response, path: string): Promise<string | undefined> {
+  if (response.status !== 422) return;
+  const summary = path.endsWith("/export/pdf?variant=summary");
+  if (!summary && !path.endsWith("/export/pdf") && !path.endsWith("/export-email?attachment=pdf")) return;
+  // Only accept the renderer's specific, bounded error. Never show server
+  // messages, document text or unrelated validation failures as a font issue.
+  const length = Number(response.headers.get("Content-Length"));
+  if (!Number.isSafeInteger(length) || length <= 0 || length > 1024) return;
+  const detail = await response.json().catch(() => null);
+  if (detail?.code !== "pdf_unsupported_characters") return;
+  if (summary) {
+    return detail.alternative === "copy_summary"
+      ? translateNow("The PDF cannot display all characters. Copy the summary to keep the full text.")
+      : translateNow(
+          "The PDF cannot display all characters. Copy the summary or choose DOCX to include the transcript.",
+        );
+  }
+  if (path.startsWith("/api/meetings/")) {
+    return translateNow("The PDF cannot display all characters. Choose Word (DOCX) to keep the full text.");
+  }
+  return translateNow("The PDF cannot display all characters. Choose DOCX to keep the full text.");
+}
 
 function downloadInBrowser(blob: Blob, filename: string) {
   const anchor = document.createElement("a");
@@ -52,7 +76,7 @@ export async function downloadDocument(kind: keyof typeof sources, path: string,
   const response = await fetchWithTimeout(apiUrl(safePath), { credentials: "include" }, 60_000).catch(() => {
     throw new Error(downloadError());
   });
-  if (!response.ok) throw new Error(downloadError(response.status));
+  if (!response.ok) throw new Error((await pdfExportError(response, path)) ?? downloadError(response.status));
 
   const filename = meetingExportFilename(response.headers.get("Content-Disposition"), fallbackName);
   if (!desktop) {

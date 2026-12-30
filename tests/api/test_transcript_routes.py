@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ntpath
 from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 from aiohttp import web
@@ -30,6 +32,7 @@ class _View:
     status: str = "completed"
     date: str = "2026-08-14"
     duration: str = "00:10"
+    created_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -116,10 +119,16 @@ class _StubController:
 
 
 class _StubRenderer:
+    def __init__(self) -> None:
+        self.commands: list[TranscriptDocumentRenderCommand] = []
+
     async def render(
         self,
         command: TranscriptDocumentRenderCommand,
     ) -> tuple[bytes, str, str]:
+        self.commands.append(command)
+        if command.export_format == "docx":
+            return b"BYTES", "application/octet-stream", "docx"
         return b"BYTES", "application/pdf", "pdf"
 
 
@@ -311,6 +320,144 @@ async def test_export_validates_format_content_missing_record_and_sanitises_file
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "suffix", "summary"),
+    [("", "Summary", None), ("&locale=de", "Zusammenfassung", "Zusammenfassung"), ("&locale=unknown", "Summary", None)],
+)
+async def test_summary_export_filename_is_readable_to_the_app_and_matches_document_locale(query, suffix, summary):
+    rendered = []
+
+    class CaptureRenderer:
+        async def render(self, command: TranscriptDocumentRenderCommand) -> tuple[bytes, str, str]:
+            rendered.append(command)
+            return b"BYTES", "application/pdf", "pdf"
+
+    controller = _StubController()
+    controller.view = replace(_View(), title="Weekly", summary="Kurzer Bericht")
+    client = await _client(controller, renderer=CaptureRenderer())
+    try:
+        response = await client.get(f"/api/transcripts/t-1/export/pdf?variant=summary{query}")
+        assert response.status == 200 and await response.read() == b"BYTES"
+        assert response.headers["Access-Control-Expose-Headers"] == "Content-Disposition"
+        assert f'filename="Weekly - {suffix}.pdf"' in response.headers["Content-Disposition"]
+        command = rendered[0]
+        assert command.content == "" and command.summary == "Kurzer Bericht"
+        assert (command.document_labels or {}).get("summary") == summary
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("created", "stored", "de", "en"),
+    [
+        ("2026-12-29T14:30:25.123", "Today, 14:30", "29.12.2026, 14:30", "2026-12-29, 14:30"),
+        ("2026-12-28T23:59:00Z", "Yesterday", "28.12.2026, 23:59+00:00", "2026-12-28, 23:59+00:00"),
+        ("2026-03-01", "Today", "01.03.2026", "2026-03-01"),
+        ("", "Today, 14:30", "Heute, 14:30", "Today, 14:30"),
+        ("malformed", "Yesterday", "Gestern", "Yesterday"),
+        ("", "Today", "Heute", "Today"),
+        ("", "Today, 25:61", "Today, 25:61", "Today, 25:61"),
+        ("", "Yesterday in Berlin", "Yesterday in Berlin", "Yesterday in Berlin"),
+        ("", "2026-12-20", "2026-12-20", "2026-12-20"),
+    ],
+)
+async def test_export_uses_creation_time_or_only_translates_known_legacy_labels(created, stored, de, en):
+    controller = _StubController()
+    controller.view = replace(_View(), created_at=created, date=stored, summary="Today, 14:30")
+    renderer = _StubRenderer()
+    client = await _client(controller, renderer=renderer)
+    try:
+        for locale, expected in (("de", de), ("en", en)):
+            for path in ("pdf?", "pdf?variant=summary&", "docx?"):
+                response = await client.get(f"/api/transcripts/t-1/export/{path}locale={locale}")
+                assert response.status == 200
+                assert renderer.commands[-1].date == expected
+                assert renderer.commands[-1].summary == "Today, 14:30"
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_export_filenames_keep_windows_safe_punctuation_and_protect_both_header_forms():
+    controller = _StubController()
+    client = await _client(controller)
+    try:
+        for title, stem in (
+            ("Budget 1.2", "Budget 1.2"),
+            ("Budget 12", "Budget 12"),
+            ("C++", "C++"),
+            ("C#", "C#"),
+            ("CON", "_CON"),
+            ("CON" + " " * 154 + "1", "_CON"),
+            ("Budget " + "x" * 50 + " 1", "Budget " + "x" * 50 + " 1"),
+            ("Budget " + "x" * 50 + " 2", "Budget " + "x" * 50 + " 2"),
+            ("lpt1.notes", "_lpt1.notes"),
+            ("CONOUT$", "_CONOUT$"),
+            ("LPT¹", "_LPT¹"),
+            ("  Plan.  ", "Plan"),
+            ("", "Transkript"),
+            ("   ", "Transkript"),
+            ("Prüfung – Küste / André", "Prüfung – Küste _ André"),
+            ('A:;"/\\<>|?*\r\nX-Test', "A_;__________X-Test"),
+            ("a\u202eb", "a_b"),
+            ("🏡" * 50, "🏡" * 39),
+        ):
+            controller.view = replace(_View(), title=title, summary="Kurz")
+            for ext, variant, suffix in (
+                ("pdf", "full", ".pdf"),
+                ("pdf", "summary", " - Zusammenfassung.pdf"),
+                ("docx", "full", ".docx"),
+                ("docx", "summary", " - Zusammenfassung.docx"),
+            ):
+                response = await client.get(f"/api/transcripts/t-1/export/{ext}?locale=de&variant={variant}")
+                assert response.status == 200
+                disposition = response.headers["Content-Disposition"]
+                assert disposition.isascii() and "\r" not in disposition and "\n" not in disposition
+                plain, encoded = disposition.split("; filename*=UTF-8''")
+                fallback = plain.removeprefix('attachment; filename="').removesuffix('"')
+                name = unquote(encoded)
+                assert name == stem + suffix
+                for candidate in (name, fallback):
+                    assert not ntpath.isreserved(candidate)
+                    assert ntpath.basename(candidate) == candidate
+                    assert len(candidate.encode("utf-8")) <= 180
+                if title in {"Budget 1.2", "Budget 12", "C++", "C#"}:
+                    assert fallback == name
+        controller.view = replace(_View(), title="")
+        response = await client.get("/api/transcripts/t-1/export/pdf")
+        assert 'filename="Transcript.pdf"' in response.headers["Content-Disposition"]
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_unrepresentable_pdf_is_rejected_without_leaking_text_and_only_for_rendered_sections():
+    from src.web_api import _TranscriptDocumentRenderer
+    from src.web_api_helpers import _DocumentExportGate
+
+    controller = _StubController()
+    controller.view = replace(_View(), content="[0:00] Łukasz: Hallo 李.", summary="Plain summary")
+    client = await _client(controller, renderer=_TranscriptDocumentRenderer(_DocumentExportGate()))
+    try:
+        base = "/api/transcripts/t-1/export/"
+        response = await client.get(base + "pdf?locale=de")
+        assert response.status == 422 and "Content-Disposition" not in response.headers
+        payload = await response.json()
+        assert payload["code"] == "pdf_unsupported_characters" and "DOCX" in payload["message"]
+        assert "Łukasz" not in await response.text() and "李" not in await response.text()
+        assert (await client.get(base + "pdf?variant=summary")).status == 200
+        assert (await client.get(base + "docx")).status == 200
+
+        controller.view = replace(_View(), content="", summary="<p>&#26446;</p>", summary_format="html")
+        summary = await client.get(base + "pdf?variant=summary")
+        assert summary.status == 422 and (await summary.json())["alternative"] == "copy_summary"
+        assert (await client.get(base + "docx?variant=summary")).status == 200
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_export_reports_a_missing_renderer_dependency_as_500():
     controller = _StubController()
 
@@ -362,7 +509,7 @@ async def test_document_export_returns_structured_input_and_handles_summary_only
             "content": "hello world",
             "summary": "<section><h2>Title</h2><p>Standfirst</p></section>",
             "summaryFormat": "html",
-            "filenameStem": "Q3 reviewnotes",
+            "filenameStem": "Q3 _review__notes",
         }
 
         controller.view = replace(_View(), content="", summary="## Heading")

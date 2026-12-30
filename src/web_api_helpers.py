@@ -831,6 +831,7 @@ class _TranscriptDocumentRenderer:
             summary_format=command.summary_format,
             date=command.date,
             duration=command.duration,
+            document_labels=command.document_labels,
         )
 
 
@@ -1145,6 +1146,72 @@ def _normalize_hotkey_for_backend(display_hotkey: str) -> str:
         raise ValueError("Invalid or unsupported shortcut key.")
     mapped.append(main_key)
     return "+".join(mapped)
+
+
+# Compare the Windows virtual keys registered by global-hotkey 0.8. Keep
+# the original key token for persistence and the client's strict readback.
+_WINDOWS_KEY_ALIASES = {
+    "backquote": "`",
+    "backslash": "\\",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "comma": ",",
+    "equal": "=",
+    "minus": "-",
+    "period": ".",
+    "quote": "'",
+    "semicolon": ";",
+    "slash": "/",
+    "esc": "escape",
+    "mediapause": "pause",
+    "pausebreak": "pause",
+    "mediatrackprev": "mediatrackprevious",
+    "numpadenter": "enter",
+    "numpadplus": "numpadadd",
+    "arrowup": "up",
+    "arrowdown": "down",
+    "arrowleft": "left",
+    "arrowright": "right",
+    "audiovolumeup": "volumeup",
+    "audiovolumedown": "volumedown",
+    "audiovolumemute": "volumemute",
+}
+
+
+def _windows_shortcut(value: str) -> tuple[frozenset[str], str] | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        normalized = _normalize_hotkey_for_backend(value)
+    except ValueError:
+        # A malformed legacy binding should not prevent repairing another one.
+        return None
+    if not normalized:
+        return None
+    *modifiers, key = normalized.split("+")
+    key = key[-1] if re.fullmatch(r"key[a-z]|digit\d", key) else re.sub(r"^num(?!pad|lock)", "numpad", key)
+    return frozenset(modifiers), _WINDOWS_KEY_ALIASES.get(key, key)
+
+
+def validate_shortcut_changes(
+    saved: Mapping[str, str], changes: Mapping[str, str], *, enabling_post_processing: bool
+) -> None:
+    """Check all proposed bindings together so a single PUT may swap shortcuts."""
+    if not changes and not enabling_post_processing:
+        return
+    before = {field: _windows_shortcut(value) for field, value in saved.items()}
+    after = {**before, **{field: _windows_shortcut(value) for field, value in changes.items() if value}}
+    for left, right, actions in (
+        ("hotkey", "postProcessingHotkey", "Dictation and live post-processing"),
+        ("hotkey", "meetingHotkey", "Dictation and meetings"),
+        ("postProcessingHotkey", "meetingHotkey", "Live post-processing and meetings"),
+    ):
+        if after[left] is None or after[left] != after[right]:
+            continue
+        # Permit unrelated edits on profiles that already contain a collision.
+        activating = enabling_post_processing and "postProcessingHotkey" in (left, right)
+        if activating or before[left] != after[left] or before[right] != after[right]:
+            raise ValueError(f"{actions} must use different shortcuts.")
 
 
 def _hotkey_to_display(hotkey: str) -> str:

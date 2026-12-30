@@ -314,6 +314,7 @@ def test_meeting_exports_follow_analysis_output_language_including_email_labels(
 
     assert meeting_export_language(detail, fallback_language="en") == "de"
     assert meeting_export_labels(detail)["transcript"] == "Transkript"
+    assert "0:01 bis 0:04" in build_meeting_transcript_text(detail)
     markdown = build_meeting_markdown(detail, fallback_language="en")
     assert "## Kurzfassung" in markdown
     assert "## Entscheidungen" in markdown

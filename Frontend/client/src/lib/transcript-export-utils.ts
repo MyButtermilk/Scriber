@@ -1,11 +1,14 @@
-import { translateNow } from "@/i18n";
+import { type AppLocale, translateNow } from "@/i18n";
 
 const TRANSCRIPT_EXPORT_API_PATH =
   /^\/api\/transcripts\/[A-Za-z0-9_-]{1,128}\/export\/(?:pdf|docx|document)(?:\?variant=summary)?$/;
 
-export function transcriptExportApiPath(path: string): string {
+export function transcriptExportApiPath(path: string, locale: AppLocale = "en"): string {
   if (!TRANSCRIPT_EXPORT_API_PATH.test(path)) {
     throw new Error(translateNow("That transcript export address is not allowed."));
+  }
+  if (locale === "de" && !path.includes("/export/document")) {
+    return path + (path.includes("?") ? "&" : "?") + "locale=de";
   }
   return path;
 }

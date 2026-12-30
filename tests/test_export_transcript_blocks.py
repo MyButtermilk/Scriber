@@ -9,6 +9,16 @@ from src.export import TranscriptBlock, export_to_docx, export_to_pdf, parse_tra
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
+def test_localized_speaker_labels_leave_names_and_spoken_words_unchanged() -> None:
+    content = "[0:00] Speaker 3: Speaker 2 ist ein Zitat.\n[0:08] Ada: Weiter geht es."
+    docx = export_to_docx("Review", content, labels={"numbered_speaker": "Sprecher"})
+    with ZipFile(io.BytesIO(docx)) as archive:
+        body = ElementTree.fromstring(archive.read("word/document.xml"))
+    text = "".join(body.itertext())
+    assert "Sprecher 3: Speaker 2 ist ein Zitat." in text
+    assert "Ada: Weiter geht es." in text
+
+
 def _transcript_paragraphs(docx: bytes) -> list[list[tuple[str, bool]]]:
     """Return (text, bold) runs for every paragraph after the Transcript heading."""
     with ZipFile(io.BytesIO(docx)) as archive:

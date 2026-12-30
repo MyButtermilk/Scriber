@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +11,7 @@ from typing import Any, Protocol
 
 from aiohttp import web
 
-from src.api.http_security import attachment_content_disposition
+from src.api.http_security import attachment_content_disposition, attachment_filename_stem
 from src.core.rest_contracts import REST_API_VERSION
 from src.data.meeting_store import MeetingNotFound
 from src.meeting_export import (
@@ -93,10 +92,6 @@ def _final_dir(deps: MeetingArtifactDeps, meeting_id: str) -> Path:
     return deps.storage_root / "meetings" / meeting_id / "final"
 
 
-def _safe_title(detail: dict[str, Any]) -> str:
-    return re.sub(r"[^A-Za-z0-9 _-]", "", str(detail["title"])).strip()[:60] or "meeting"
-
-
 async def _render_document(
     deps: MeetingArtifactDeps,
     detail: dict[str, Any],
@@ -172,7 +167,7 @@ async def export_meeting(request: web.Request) -> web.StreamResponse:
         detail = await asyncio.to_thread(deps.store.detail, meeting_id)
     except MeetingNotFound:
         return web.json_response({"message": "Meeting not found"}, status=404)
-    safe_title = _safe_title(detail)
+    filename_stem = attachment_filename_stem(str(detail["title"]), "meeting")
     if export_format == "audio":
         path = _final_dir(deps, meeting_id) / "playback.opus"
         if not path.is_file():
@@ -183,16 +178,15 @@ async def export_meeting(request: web.Request) -> web.StreamResponse:
                 "Accept-Ranges": "bytes",
                 "Cache-Control": "private, no-store",
                 "Content-Type": "audio/ogg",
-                "Content-Disposition": attachment_content_disposition(f"{safe_title} - audio.opus"),
+                "Content-Disposition": attachment_content_disposition(f"{filename_stem} - audio.opus"),
             },
         )
     if export_format == "document":
-        # The WebView typesets this structured model as a PDF; it is a render
-        # input, not a download, so it carries no attachment disposition.
+        # Structured data is separate from the backend-rendered downloads.
         return web.json_response(
             {
                 **build_meeting_document_model(detail, fallback_language=deps.fallback_language),
-                "filename": f"{safe_title}.pdf",
+                "filename": f"{filename_stem}.pdf",
             },
             headers={"Cache-Control": "private, no-store"},
         )
@@ -205,15 +199,16 @@ async def export_meeting(request: web.Request) -> web.StreamResponse:
             body = markdown.encode("utf-8")
             content_type, extension = "text/markdown", "md"
         else:
-            body, content_type, extension = await _render_document(
-                deps,
-                detail,
-                export_format,
-            )
+            from src.export import UnsupportedPdfText
+
+            try:
+                body, content_type, extension = await _render_document(deps, detail, export_format)
+            except UnsupportedPdfText as exc:
+                return web.json_response({"code": exc.code, "message": str(exc)}, status=422)
     return web.Response(
         body=body,
         content_type=content_type,
-        headers={"Content-Disposition": attachment_content_disposition(f"{safe_title}.{extension}")},
+        headers={"Content-Disposition": attachment_content_disposition(f"{filename_stem}.{extension}")},
     )
 
 
@@ -247,7 +242,7 @@ async def export_meeting_email(request: web.Request) -> web.Response:
         detail = await asyncio.to_thread(deps.store.detail, meeting_id)
     except MeetingNotFound:
         return web.json_response({"message": "Meeting not found"}, status=404)
-    safe_title = _safe_title(detail)
+    filename_stem = attachment_filename_stem(str(detail["title"]), "meeting")
     attachment = None
     attachment_name = ""
     attachment_type = "application/octet-stream"
@@ -255,15 +250,16 @@ async def export_meeting_email(request: web.Request) -> web.Response:
         markdown = build_meeting_markdown(detail, fallback_language=deps.fallback_language)
         if attachment_format == "md":
             attachment = markdown.encode("utf-8")
-            attachment_name = f"{safe_title}.md"
+            attachment_name = f"{filename_stem}.md"
             attachment_type = "text/markdown"
         else:
-            attachment, attachment_type, extension = await _render_document(
-                deps,
-                detail,
-                attachment_format,
-            )
-            attachment_name = f"{safe_title}.{extension}"
+            from src.export import UnsupportedPdfText
+
+            try:
+                attachment, attachment_type, extension = await _render_document(deps, detail, attachment_format)
+            except UnsupportedPdfText as exc:
+                return web.json_response({"code": exc.code, "message": str(exc)}, status=422)
+            attachment_name = f"{filename_stem}.{extension}"
     body = build_eml_draft(
         detail,
         attachment=attachment,
@@ -274,7 +270,7 @@ async def export_meeting_email(request: web.Request) -> web.Response:
     return web.Response(
         body=body,
         content_type="message/rfc822",
-        headers={"Content-Disposition": attachment_content_disposition(f"{safe_title} - email draft.eml")},
+        headers={"Content-Disposition": attachment_content_disposition(f"{filename_stem} - email draft.eml")},
     )
 
 
