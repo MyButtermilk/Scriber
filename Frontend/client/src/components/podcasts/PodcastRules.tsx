@@ -62,7 +62,9 @@ function terms(text: string) {
     .split("\n")
     .map((line) => line.trim().replace(/\s+/gu, " "))
     .filter(Boolean);
-  return lines.length <= 12 && lines.every((line) => [...line].length <= 64 && !/\p{C}/u.test(line)) ? lines : null;
+  if (lines.some((line) => /\p{C}/u.test(line))) return "nonprintable";
+  if (lines.length > 12 || lines.some((line) => [...line].length > 64)) return "limit";
+  return lines;
 }
 
 function parseDraft(draft: ReturnType<typeof draftOf>) {
@@ -72,8 +74,17 @@ function parseDraft(draft: ReturnType<typeof draftOf>) {
   const maxDurationMinutes = minutes === "" ? null : Number(minutes);
   const invalidMinutes =
     maxDurationMinutes !== null && (!/^\d+$/.test(minutes) || maxDurationMinutes < 1 || maxDurationMinutes > 1440);
-  const rules = include && exclude && !invalidMinutes ? { include, exclude, maxDurationMinutes } : null;
-  return { rules, invalidMinutes, invalidInclude: !include, invalidExclude: !exclude };
+  const rules =
+    Array.isArray(include) && Array.isArray(exclude) && !invalidMinutes
+      ? { include, exclude, maxDurationMinutes }
+      : null;
+  return {
+    rules,
+    invalidMinutes,
+    invalidInclude: !Array.isArray(include),
+    invalidExclude: !Array.isArray(exclude),
+    nonprintable: include === "nonprintable" || exclude === "nonprintable",
+  };
 }
 
 function validPreview(items: PreviewItem[]) {
@@ -175,7 +186,10 @@ function RuleEditor({ subscription, disabled, close }: Props & { close: () => vo
   const fields = useId();
   const path = `/api/podcasts/subscriptions/${subscription.id}`;
   const [draft, setDraft] = useState(() => draftOf(subscription.rules ?? empty));
-  const { rules, invalidMinutes, invalidInclude, invalidExclude } = useMemo(() => parseDraft(draft), [draft]);
+  const { rules, invalidMinutes, invalidInclude, invalidExclude, nonprintable } = useMemo(
+    () => parseDraft(draft),
+    [draft],
+  );
   const items = useRulePreview(path, rules);
   const save = useMutation({
     ...changes,
@@ -260,9 +274,13 @@ function RuleEditor({ subscription, disabled, close }: Props & { close: () => vo
           ))}
         </div>
         <p id={titleHelp} role={invalidInclude || invalidExclude ? "alert" : undefined}>
-          {invalidInclude || invalidExclude
-            ? t("Use up to 12 terms per field and up to 64 characters per term.")
-            : t("One term per line. Leave empty to allow all titles. Matching ignores case. Exclusions take priority.")}
+          {nonprintable
+            ? t("Remove non-printable characters or retype the affected term.")
+            : invalidInclude || invalidExclude
+              ? t("Use up to 12 terms per field and up to 64 characters per term.")
+              : t(
+                  "One term per line. Leave empty to allow all titles. Matching ignores case. Exclusions take priority.",
+                )}
         </p>
         <div className="podcast-rule-limit">
           <label>

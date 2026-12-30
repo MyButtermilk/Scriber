@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useSearch } from "wouter";
 import { ArrowLeft, ChevronLeft, ChevronRight, Loader2, Plus, RefreshCw, X } from "lucide-react";
@@ -62,6 +62,7 @@ type PodcastChange = {
   body?: unknown;
   action?: "refresh" | "subscribe" | "queue";
   episodeId?: string;
+  readSubscriptionId?: string;
   removedSubscriptionId?: string;
 };
 
@@ -132,7 +133,7 @@ export default function Podcasts() {
   const queryClient = useQueryClient();
   const offline = useOfflineHint();
   const requestedSubscription = new URLSearchParams(useSearch()).get("subscription") ?? "";
-  const { player, setPlayer, listen, mark, marking } = usePodcastPlayback();
+  const { player, setPlayer, listen, readAlongRef, mark, marking } = usePodcastPlayback();
   const [returnTo] = useState(() => (requestedSubscription ? null : readEpisodeLink(queryClient)));
   const [selectedId, setSelectedId] = useState(() =>
     isPodcastIdentifier(requestedSubscription)
@@ -141,6 +142,7 @@ export default function Podcasts() {
   );
   const [offset, setOffset] = useState(returnTo?.offset ?? 0);
   const [view, setView] = useState<PodcastEpisodeView>(returnTo?.view ?? "all");
+  const [seekNew, setSeekNew] = useState<string | null>(null);
   const [search, setSearch] = useState<PodcastLibrarySearch | undefined>(returnTo?.search);
   const [directoryOpen, setDirectoryOpen] = useState(false);
   const [directoryResults, setDirectoryResults] = useState<HTMLDivElement | null>(null);
@@ -172,6 +174,7 @@ export default function Podcasts() {
 
   const changeSearch = useCallback((value?: PodcastLibrarySearch) => {
     selectionRevision.current++;
+    setSeekNew(null);
     setSearch(value);
     setOffset(0);
     setView("all");
@@ -185,6 +188,7 @@ export default function Podcasts() {
   const selectedChange = useCallback(
     (id: string, next: PodcastEpisodeView = "all") => {
       selectionRevision.current++;
+      setSeekNew(null);
       setSelectedId(id);
       setOffset(0);
       setView(next);
@@ -221,6 +225,44 @@ export default function Podcasts() {
     seenRequestedRef.current = new Set();
   }, [selected?.id]);
 
+  // Publication order can put a newly discovered episode on a later page.
+  // Only an explicit overview jump may advance through the local pages.
+  const firstNew = seekNew && !episodes.isFetching && episodes.data?.items.find((item) => item.isNew);
+  useEffect(() => {
+    if (!seekNew || episodes.isFetching || episodes.isPending) return;
+    const next = offset + EPISODES_PER_PAGE;
+    if (seekNew === selected?.id && episodes.isSuccess) {
+      if (!firstNew && episodes.data.items.length && next < episodes.data.total && next <= 100_000) {
+        setOffset(next);
+        return;
+      }
+      if (firstNew) {
+        const play = episodeSectionRef.current?.querySelector<HTMLButtonElement>(
+          `.episode-play[aria-describedby="episode-title-${firstNew.id}"]`,
+        );
+        play?.focus({ preventScroll: true });
+        play?.closest("article")?.scrollIntoView?.({ block: "center" });
+      } else {
+        // The count was stale. Show the start of the list and correct the count.
+        setOffset(0);
+        void queryClient.invalidateQueries({ queryKey: PODCAST_LIBRARY_KEY });
+        episodeSectionRef.current?.focus({ preventScroll: true });
+        episodeSectionRef.current?.scrollIntoView?.({ block: "start" });
+      }
+    }
+    setSeekNew(null);
+  }, [
+    seekNew,
+    selected?.id,
+    offset,
+    episodes.isFetching,
+    episodes.isPending,
+    episodes.isSuccess,
+    episodes.data,
+    firstNew,
+    queryClient,
+  ]);
+
   useEffect(() => {
     // Reading or playing the last item can remove an entire unread page.
     // Keep an active stream mounted until the listener closes it.
@@ -231,8 +273,9 @@ export default function Podcasts() {
   }, [episodes.data?.total, offset, keepEpisode]);
 
   useEffect(() => {
-    // Looking for a title does not consume New markers from other subscriptions.
-    if (!pageVisible || requestedSubscription || search) return;
+    // Neither a title search nor a cached page being checked for a New jump
+    // should acknowledge an episode that the user hasn't actually seen.
+    if (!pageVisible || requestedSubscription || search || seekNew) return;
     const requested = seenRequestedRef.current;
     const unseen: string[] = [];
     for (const { id, isNew } of episodes.data?.items ?? []) {
@@ -259,7 +302,7 @@ export default function Podcasts() {
         // The episodes stay new on the server and are marked again next time.
         for (const id of unseen) requested.delete(id);
       });
-  }, [episodes.data, pageVisible, requestedSubscription, queryClient, selected?.id, search]);
+  }, [episodes.data, pageVisible, requestedSubscription, queryClient, selected?.id, search, seekNew]);
 
   const { requestErrorMessage } = usePodcastFeedback();
   const listedEpisodes = episodes.data?.items ?? noEpisodes;
@@ -270,6 +313,19 @@ export default function Podcasts() {
       ? [...listedEpisodes.slice(0, player.index), player.episode, ...listedEpisodes.slice(player.index)]
       : listedEpisodes;
   const pending = useIsMutating(podcastChanges) > 0;
+  // The request outlives this page, so its status must not depend on the visit that sent it.
+  const subscribing =
+    useIsMutating({
+      ...podcastChanges,
+      predicate: ({ state }) => (state.variables as PodcastChange | undefined)?.action === "subscribe",
+    }) > 0;
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const mutation = useMutation({
     ...podcastChanges,
     mutationFn: submitPodcastChange,
@@ -291,7 +347,18 @@ export default function Podcasts() {
             : undefined,
         );
       }
-      if (variables.path === `/api/podcasts/subscriptions/${selected?.id}/read`) setNewThisVisit(new Set());
+      if (variables.readSubscriptionId) {
+        if (variables.readSubscriptionId === selected?.id) setNewThisVisit(new Set());
+        // The refreshed unread list will no longer contain the row pinned by the player.
+        const stamp = new Date().toISOString();
+        setPlayer((current) => {
+          if (!current?.page || current.subscription !== variables.readSubscriptionId) return current;
+          const episode = current.episode;
+          if (!episode.isNew && !episode.isUnread) return current;
+          const readAt = episode.isUnread ? stamp : episode.readAt;
+          return { ...current, episode: { ...episode, isNew: false, isUnread: false, readAt } };
+        });
+      }
       if (variables.removedSubscriptionId) {
         forgetPodcastSubscription(variables.removedSubscriptionId);
         if (variables.removedSubscriptionId === selected?.id) selectedChange("");
@@ -302,10 +369,12 @@ export default function Podcasts() {
       // Only refresh local reads when a paid operation may have reached
       // the backend. Its next attempt always needs another user action.
       if (action === "queue" || action === "subscribe") invalidatePodcastLibrary(queryClient);
-      if (!action) {
+      // The form that shows a failed subscription is gone after navigation.
+      const lostForm = action === "subscribe" && !mounted.current;
+      if (!action || lostForm) {
         toast({
           title: t("Podcast action failed"),
-          description: requestErrorMessage(error, t(podcastProblem(error, "change"))),
+          description: requestErrorMessage(error, t(podcastProblem(error, lostForm ? "subscribe" : "change"))),
           variant: "destructive",
         });
       }
@@ -338,7 +407,7 @@ export default function Podcasts() {
   const handleEpisodeOpen = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>, episodeId: string, owner: string) => {
       const { offset: currentOffset, view: currentView, search: currentSearch } = rowContextRef.current;
-      rememberEpisodeLink(event, queryClient, {
+      rememberEpisodeLink(event, queryClient, episodeSectionRef.current, {
         subscription: owner,
         offset: currentOffset,
         view: currentView,
@@ -348,6 +417,15 @@ export default function Podcasts() {
     },
     [queryClient],
   );
+
+  // The dock outlives the page. Return to the list visible at click time,
+  // even when a new filter has hidden the row that started playback.
+  useLayoutEffect(() => {
+    readAlongRef.current = handleEpisodeOpen;
+    return () => {
+      readAlongRef.current = null;
+    };
+  }, [readAlongRef, handleEpisodeOpen]);
 
   const handleEpisodeQueue = useCallback((episodeId: string) => {
     rowContextRef.current.change({
@@ -407,14 +485,16 @@ export default function Podcasts() {
       if (kind === "unread") {
         setDirectoryOpen(false);
         changeSearch({ query: "", filter: "unread" });
+        focusEpisodes();
       } else {
         const target = subscriptions.find((item) => item.newCount > 0);
         if (!target) return;
+        void queryClient.invalidateQueries({ queryKey: [PODCAST_EPISODES_KEY, target.id] });
         selectedChange(target.id);
+        setSeekNew(target.id);
       }
-      focusEpisodes();
     },
-    [changeSearch, focusEpisodes, subscriptions, selectedChange],
+    [changeSearch, focusEpisodes, queryClient, subscriptions, selectedChange],
   );
   const currentId = search ? "" : (selected?.id ?? "");
   const selectSubscription = useCallback(
@@ -452,8 +532,10 @@ export default function Podcasts() {
                 aria-label={t(directoryOpen ? "Back to subscriptions" : "Add podcast")}
                 title={t(directoryOpen ? "Back to subscriptions" : "Add podcast")}
                 aria-expanded={directoryOpen}
+                disabled={directoryOpen && subscribing}
                 onClick={() => {
                   selectionRevision.current++;
+                  setSeekNew(null);
                   setDirectoryOpen(!directoryOpen);
                   if (!directoryOpen && search) changeSearch();
                 }}
@@ -488,6 +570,8 @@ export default function Podcasts() {
             libraryLoading={library.isLoading}
             results={directoryResults}
             pending={pending}
+            subscribing={subscribing}
+            onOpenSubscription={selectedChange}
             onSubscribe={subscribe}
             requestErrorMessage={requestErrorMessage}
           />
@@ -569,7 +653,13 @@ export default function Podcasts() {
                   })
                 }
                 onRemove={() => setRemoveId(selected.id)}
-                onMarkRead={() => change({ method: "POST", path: `/api/podcasts/subscriptions/${selected.id}/read` })}
+                onMarkRead={() =>
+                  change({
+                    method: "POST",
+                    path: `/api/podcasts/subscriptions/${selected.id}/read`,
+                    readSubscriptionId: selected.id,
+                  })
+                }
               />
             )}
             {episodes.error && (
@@ -590,7 +680,7 @@ export default function Podcasts() {
                 </Button>
               </p>
             )}
-            {typing || episodes.isLoading ? (
+            {typing || episodes.isLoading || (seekNew && !firstNew) ? (
               <div className="flex min-h-48 items-center justify-center">
                 <Loader2
                   className="h-5 w-5 text-muted-foreground motion-safe:animate-spin"
@@ -661,6 +751,7 @@ export default function Podcasts() {
                       className="h-8 w-8"
                       disabled={next < 0 || (next > offset && next >= (episodes.data?.total ?? 0))}
                       onClick={() => {
+                        setSeekNew(null);
                         setOffset(next);
                         focusEpisodes();
                       }}
@@ -693,7 +784,12 @@ export default function Podcasts() {
           <AlertDialogFooter>
             <AlertDialogCancel>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => {
+              disabled={pending}
+              onClick={(event) => {
+                if (queryClient.isMutating(podcastChanges)) {
+                  event.preventDefault();
+                  return;
+                }
                 if (removeId)
                   change({
                     method: "DELETE",

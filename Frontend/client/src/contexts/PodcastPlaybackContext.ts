@@ -1,4 +1,12 @@
-import { createContext, useContext, useLayoutEffect, type Dispatch, type SetStateAction } from "react";
+import {
+  createContext,
+  useContext,
+  useLayoutEffect,
+  type Dispatch,
+  type MouseEvent,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   isPodcastIdentifier,
@@ -26,11 +34,13 @@ export type PodcastSource = { subscription: string } & (
 );
 
 export type EpisodeProgress = { read?: boolean; played?: boolean };
+export type OpenEpisode = (event: MouseEvent<HTMLAnchorElement>, id: string, owner: string) => void;
 
 interface Playback {
   player: PodcastSource | null;
   setPlayer: Dispatch<SetStateAction<PodcastSource | null>>;
   listen: (source: PodcastSource) => void;
+  readAlongRef: RefObject<OpenEpisode | null>;
   mark: (change: { id: string; body: EpisodeProgress }) => void;
   marking: boolean;
 }

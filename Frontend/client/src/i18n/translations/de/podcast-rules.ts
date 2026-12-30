@@ -23,6 +23,8 @@ export const podcastRulesTranslations: TranslationCatalog = {
     "Die Dauer stammt aus dem Feed und ist kein Kostenlimit. Bei gesetztem Limit startest du Folgen ohne Zeitangabe manuell.",
   "Use up to 12 terms per field and up to 64 characters per term.":
     "Verwende pro Feld höchstens 12 Begriffe mit jeweils bis zu 64 Zeichen.",
+  "Remove non-printable characters or retype the affected term.":
+    "Entferne nicht druckbare Zeichen oder tippe den betroffenen Begriff neu ein.",
   "Enter a whole number from 1 to 1440 or leave the limit empty.":
     "Gib eine ganze Zahl von 1 bis 1440 ein oder lass das Limit leer.",
   "Preview of the latest 20 episodes": "Vorschau der letzten 20 Folgen",

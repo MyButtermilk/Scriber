@@ -18,11 +18,7 @@ export function PodcastOverview({ library, onOverview }: OverviewProps) {
       {waiting ? (
         <h2>
           {newCount > 0 && (
-            <button
-              type="button"
-              onClick={() => onOverview("new")}
-              aria-label={t("Show {{count}} new episodes", { count: formatNumber(newCount) })}
-            >
+            <button type="button" onClick={() => onOverview("new")}>
               {newCount === 1 ? t("1 new episode") : t("{{count}} new episodes", { count: formatNumber(newCount) })}
               <ChevronRight aria-hidden="true" />
             </button>
@@ -31,7 +27,7 @@ export function PodcastOverview({ library, onOverview }: OverviewProps) {
             <button
               type="button"
               onClick={() => onOverview("unread")}
-              aria-label={t("Show {{count}} open episodes", { count: formatNumber(unreadCount) })}
+              title={t("Show {{count}} open episodes", { count: formatNumber(unreadCount) })}
               aria-describedby="open-episodes-info"
             >
               {t("{{count}} still open", { count: formatNumber(unreadCount) })}

@@ -95,6 +95,11 @@ export const podcastTranslations: TranslationCatalog = {
   "Add RSS feed": "RSS-Feed hinzufügen",
   "Podcast RSS feed URL": "URL des Podcast-RSS-Feeds",
   Subscribe: "Abonnieren",
+  "Subscribing… This request has been sent and cannot be canceled.":
+    "Das Abo wird angelegt. Die Anfrage ist bereits gesendet und lässt sich nicht mehr abbrechen.",
+  "Open subscription": "Abo öffnen",
+  "You’re already subscribed to “{{title}}”. Your settings will stay the same.":
+    "Du hast „{{title}}“ bereits abonniert. Deine Einstellungen bleiben erhalten.",
   Subscribed: "Abonniert",
   "Podcast directory · {{count}} results": "Podcast-Verzeichnis · {{count}} Treffer",
   "Close search results": "Suchergebnisse schließen",

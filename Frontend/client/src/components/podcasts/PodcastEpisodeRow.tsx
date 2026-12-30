@@ -167,7 +167,7 @@ export const PodcastEpisodeRow = memo(function PodcastEpisodeRow({
           <Button variant="secondary" size="sm" asChild>
             <Link
               href={`/transcript/${encodeURIComponent(episode.transcriptId)}`}
-              state={{ fromTranscriptHistory: true }}
+              state={{ fromTranscriptHistory: true, fromPodcasts: true }}
               onClick={(event) => onOpen(event, episode.id, owner)}
               data-episode-link={episode.id}
             >

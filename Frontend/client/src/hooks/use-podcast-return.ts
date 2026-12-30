@@ -16,12 +16,15 @@ const lastSearch = new WeakMap<QueryClient, { key: string; search: NonNullable<E
 export function rememberEpisodeLink(
   event: MouseEvent<HTMLAnchorElement>,
   client: QueryClient,
+  section: HTMLElement | null,
   location: Omit<EpisodeLocation, "top">,
 ) {
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
-  const link = event.currentTarget;
-  const scroller = link.closest("[data-app-scroll-container]");
-  if (!scroller) return;
+  const scroller = section?.closest("[data-app-scroll-container]");
+  if (!section || !scroller) return;
+  const link = section.contains(event.currentTarget)
+    ? event.currentTarget
+    : (section.querySelector(".podcast-episode[data-active] [data-episode-link]") ?? section);
   const top = link.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
   const { search, ...position } = location;
   const searchKey = search ? crypto.randomUUID() : undefined;
