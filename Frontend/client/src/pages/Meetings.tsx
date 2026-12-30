@@ -5,6 +5,7 @@ import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { PageIntro } from "@/components/page-intro";
 import { useMeetingsController } from "@/components/meeting/useMeetingsController";
 import { useMeetingSession } from "@/components/meeting/useMeetingSession";
+import { MEETING_IMPORT_ACCEPT } from "@/components/meeting/useMeetingImportSelection";
 import { MeetingHistoryRail } from "@/components/meeting/MeetingHistoryRail";
 import { MeetingNewSetupPanel } from "@/components/meeting/MeetingNewSetupPanel";
 import { MeetingDetailWorkspace } from "@/components/meeting/MeetingDetailWorkspace";
@@ -23,10 +24,11 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   const {
     t,
     meetingWsConnected,
-    activeMeeting,
+    meetingImportBlocked: importBlocked,
     meetingImportRef,
     meetingImportBusy,
-    setMeetingImportCandidate,
+    selectMeetingRecording,
+    meetingImportSelectionError,
     setMeetingImportProgress,
     capabilitiesQuery,
     detailQuery,
@@ -34,7 +36,6 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   } = ctrl;
 
   const capturing = detail?.state === "recording" || detail?.state === "paused";
-  const importBlocked = meetingImportBusy || !!activeMeeting || ctrl.deviceTestPending || ctrl.startMutation.isPending;
   const openFile = () => meetingImportRef.current?.click();
   const importShortcut = useWorkspaceShortcut("O", openFile, !selectedId && !importBlocked);
   const openHistory = () => {
@@ -97,35 +98,21 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
               <input
                 ref={meetingImportRef}
                 type="file"
-                accept="audio/*,video/*,.m4a,.m4v,.mkv,.webm,.opus,.flac,.wav,.mp3,.mp4,.mov,.avi"
-                className="sr-only"
-                tabIndex={-1}
+                accept={MEETING_IMPORT_ACCEPT}
+                hidden
                 disabled={importBlocked}
                 aria-label={t("Import meeting recording")}
                 onChange={(event) => {
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (!file) return;
-                  const title = file.name.replace(/\.[^.]+$/, "");
-                  setMeetingImportCandidate({ file, title, durationSeconds: null });
+                  selectMeetingRecording(file);
                   setMeetingImportProgress({
                     importId: "",
                     phase: "created",
                     stage: "Ready",
                     percentage: 0,
                   });
-                  const objectUrl = URL.createObjectURL(file);
-                  const probe = document.createElement("audio");
-                  probe.preload = "metadata";
-                  probe.onloadedmetadata = () => {
-                    const durationSeconds = Number.isFinite(probe.duration) ? probe.duration : null;
-                    setMeetingImportCandidate((current) =>
-                      current?.file === file ? { ...current, durationSeconds } : current,
-                    );
-                    URL.revokeObjectURL(objectUrl);
-                  };
-                  probe.onerror = () => URL.revokeObjectURL(objectUrl);
-                  probe.src = objectUrl;
                 }}
               />
               <Button
@@ -143,6 +130,15 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
             </>
           }
         />
+      )}
+
+      {!selectedId && meetingImportSelectionError && (
+        <p
+          role="alert"
+          className="mb-4 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+        >
+          {t(meetingImportSelectionError)}
+        </p>
       )}
 
       {!selectedId && !capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (

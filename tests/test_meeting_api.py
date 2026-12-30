@@ -4496,12 +4496,21 @@ async def test_meeting_import_keeps_local_model_across_restart_and_workspace_com
         app = web_api.create_app(controller)
         create = _route_handler(app, "POST", "/api/meeting-imports")
         response = await create(
-            _DirectRequest(app, payload={"filename": "sample.wav", "byteSize": 4, "initialOnnxModel": "untrusted"})
+            _DirectRequest(
+                app,
+                payload={
+                    "filename": "sample.wav",
+                    "byteSize": 4,
+                    "expectedFinalProvider": "onnx_local",
+                    "initialOnnxModel": "untrusted",
+                },
+            )
         )
         assert response.status == 201
         import_id = json.loads(response.body)["id"]
         record = imports.require(import_id)
         assert record.profile_snapshot["initialOnnxModel"] == cohere.MODEL_ID
+        monkeypatch.setattr(web_api.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
         monkeypatch.setattr(web_api.Config, "ONNX_MODEL", "nemo-parakeet-tdt-0.6b-v3")
         assert not controller.is_onnx_model_in_use(cohere.MODEL_ID)
         controller._meeting_import_upload_tasks[import_id] = asyncio.current_task()
@@ -4519,6 +4528,11 @@ async def test_meeting_import_keeps_local_model_across_restart_and_workspace_com
         assert worker.scheduled == [persisted.meeting_id]
         meeting = store.get(persisted.meeting_id)
         assert meeting["finalProvider"] == "onnx_local"
+        finalizer = web_api.MeetingFinalizer(
+            store, tmp_path, AsyncMock(), AsyncMock(), artifact_store=SimpleNamespace()
+        )
+        route = finalizer._frozen_meeting_route(meeting)
+        assert (route.provider, route.model) == ("onnx_local", cohere.MODEL_ID)
         assert meeting["captureMetadata"]["initialOnnxModel"] == cohere.MODEL_ID
         assert meeting["captureMetadata"]["importId"] == import_id
         assert worker.is_onnx_model_in_use(cohere.MODEL_ID)

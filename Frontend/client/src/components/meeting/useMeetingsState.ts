@@ -1,4 +1,6 @@
 import type { MeetingLevelSink } from "./meeting-audio";
+import { useMeetingImportSelection } from "./useMeetingImportSelection";
+import { useMeetingProfileSaving } from "./meeting-profile-writes";
 import { useMeetingVisibility } from "./useMeetingVisibility";
 import { discardMeetingNotes } from "./meeting-note-sessions";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -36,6 +38,7 @@ import {
   applyMeetingImportProgressEvent,
   MEETING_IMPORTS_QUERY_KEY,
   mergeMeetingImportProgress,
+  readMeetingImports,
   type MeetingImportProgressView,
 } from "@/lib/meeting-import-cache";
 import type { MeetingSpeakerAssignmentFocusRequest } from "@/components/meeting/SpeakerAttendeeAssignments";
@@ -90,7 +93,7 @@ function selectWorkspace(detail: MeetingDetail | null) {
 export function useMeetingsState(selectedId: string) {
   const { t, formatDate, formatRelativeDate, formatFullDateTime, formatNumber, localeTag } = useI18n();
   const newMeetingSetupEnabled = isNewMeetingSetupEnabled(selectedId);
-  const [, setLocation] = useLocation();
+  const [route, setLocation] = useLocation();
   const queryClient = useQueryClient();
   const session = getBackendSession();
   const meetingWsConnected = useSocketConnected();
@@ -105,7 +108,6 @@ export function useMeetingsState(selectedId: string) {
   const levelSink = useRef<MeetingLevelSink | null>(null);
   const meetingImportRef = useRef<HTMLInputElement>(null);
   const meetingImportIdRef = useRef("");
-  const meetingImportExplicitCancelRef = useRef(false);
   const speakerAssignmentRequestIdRef = useRef(0);
   const [speakerAssignmentRequest, setSpeakerAssignmentRequest] = useState<MeetingSpeakerAssignmentFocusRequest | null>(
     null,
@@ -126,11 +128,8 @@ export function useMeetingsState(selectedId: string) {
     (Extract<MeetingExportResult, { status: "saved" }> & { meetingId: string }) | null
   >(null);
   const lastExport = savedExport?.meetingId === selectedId ? savedExport : null;
-  const [meetingImportCandidate, setMeetingImportCandidate] = useState<{
-    file: File;
-    title: string;
-    durationSeconds: number | null;
-  } | null>(null);
+  const importSelection = useMeetingImportSelection(route, selectedId);
+  const { setMeetingImportCandidate } = importSelection;
   const [meetingImportId, setMeetingImportId] = useState("");
   const [meetingImportProgress, setMeetingImportProgress] = useState<MeetingImportProgressView>({
     importId: "",
@@ -206,7 +205,9 @@ export function useMeetingsState(selectedId: string) {
   });
   const meetingImportsQuery = useQuery<MeetingImportsResponse>({
     queryKey: MEETING_IMPORTS_QUERY_KEY,
-    queryFn: ({ signal }) => fetchJson("/api/meeting-imports?limit=24", signal),
+    // Consuming the observer signal would restore the pre-fetch snapshot
+    // on navigation, undoing newer POST, DELETE and socket writes.
+    queryFn: () => readMeetingImports(queryClient, (signal) => fetchJson("/api/meeting-imports?limit=24", signal)),
     ...(deferHistory && !meetingImportId ? { enabled: false } : {}),
     staleTime: 5_000,
     refetchInterval: meetingImportId && !meetingWsConnected ? 2_000 : false,
@@ -216,9 +217,14 @@ export function useMeetingsState(selectedId: string) {
     queryFn: ({ signal }) => fetchJson("/api/meetings/capabilities", signal),
     staleTime: 5_000,
   });
+  const profileSaving = useMeetingProfileSaving(queryClient);
   const profilesQuery = useQuery<MeetingProfilesResponse>({
     queryKey: ["/api/meeting-profiles"],
     queryFn: ({ signal }) => fetchJson("/api/meeting-profiles", signal),
+    ...(profileSaving && newMeetingSetupEnabled ? { enabled: false } : {}),
+    // A quick key or model change in Settings can leave a fresh but obsolete
+    // profile in cache. Review pages still use the ordinary freshness window.
+    refetchOnMount: newMeetingSetupEnabled ? "always" : true,
     staleTime: 30_000,
   });
   const audioDevicesQuery = useQuery<MeetingAudioDevicesResponse>({
@@ -471,6 +477,42 @@ export function useMeetingsState(selectedId: string) {
     void queryClient.invalidateQueries({ queryKey: MEETING_IMPORTS_QUERY_KEY, exact: true });
   }, [queryClient]);
 
+  const releaseMeetingImport = useCallback(
+    (importId: string) => {
+      if (meetingImportIdRef.current !== importId) return;
+      meetingImportIdRef.current = "";
+      setMeetingImportId("");
+      setMeetingImportCandidate(null);
+    },
+    [setMeetingImportCandidate],
+  );
+
+  // The socket, inbox and HTTP responses may arrive in any order. Clearing
+  // the owning id synchronously keeps a terminal result from firing twice.
+  const receiveImportProgress = useCallback(
+    (progress: MeetingImportProgressView, meetingId?: string | null) => {
+      if (!progress.importId || progress.importId !== meetingImportIdRef.current) return;
+      setMeetingImportProgress((current) => mergeMeetingImportProgress(current, progress));
+      if (!meetingId && progress.phase !== "failed" && progress.phase !== "canceled") return;
+      releaseMeetingImport(progress.importId);
+      if (meetingId) {
+        refreshMeetingData(meetingId);
+        setLocation(`/meetings/${meetingId}`);
+        toast({
+          title: t("Meeting created"),
+          description: t("Scriber is preparing the transcript and speaker names."),
+        });
+      } else if (progress.phase === "failed") {
+        toast({
+          variant: "destructive",
+          title: t("Meeting import needs attention"),
+          description: t("Check Imports for the current status."),
+        });
+      }
+    },
+    [refreshMeetingData, releaseMeetingImport, setLocation, t],
+  );
+
   const handleWsMessage = useCallback(
     (message: ScriberWebSocketMessage) => {
       if (session.blocked || session !== getBackendSession()) return;
@@ -586,37 +628,18 @@ export function useMeetingsState(selectedId: string) {
       }
       if (message.type === "meeting_import_progress") {
         applyMeetingImportProgressEvent(queryClient, message);
-        if (message.importId === meetingImportId) {
-          setMeetingImportProgress((current) =>
-            mergeMeetingImportProgress(current, {
-              importId: message.importId,
-              phase: message.phase,
-              stage: message.status,
-              percentage: Math.round(Math.max(0, Math.min(1, message.progress)) * 100),
-            }),
-          );
-          if (message.meetingId) {
-            meetingImportIdRef.current = "";
-            setMeetingImportId("");
-            setMeetingImportCandidate(null);
-            refreshMeetingData(message.meetingId);
-            setLocation(`/meetings/${message.meetingId}`);
-            toast({
-              title: t("Meeting created"),
-              description: t("Scriber is preparing the transcript and speaker names."),
-            });
-          } else if (message.phase === "failed" || message.phase === "canceled") {
-            meetingImportIdRef.current = "";
-            setMeetingImportId("");
-            if (message.phase === "canceled") {
-              meetingImportExplicitCancelRef.current = false;
-              setMeetingImportCandidate(null);
-            }
-          }
-        }
+        receiveImportProgress(
+          {
+            importId: message.importId,
+            phase: message.phase,
+            stage: message.status,
+            percentage: Math.round(Math.max(0, Math.min(1, message.progress)) * 100),
+          },
+          message.meetingId,
+        );
       }
     },
-    [batch, deferSegments, meetingImportId, queryClient, refreshMeetingData, selectedId, session, setLocation, t],
+    [batch, deferSegments, queryClient, receiveImportProgress, selectedId, session, setLocation, t],
   );
   useSharedWebSocket(handleWsMessage, visible && detail?.state === "recording" ? "meeting_audio_level" : "events");
 
@@ -642,28 +665,16 @@ export function useMeetingsState(selectedId: string) {
   useEffect(() => {
     const job = meetingImportsQuery.data?.items.find((item) => item.id === meetingImportId);
     if (!job) return;
-    setMeetingImportProgress((current) =>
-      mergeMeetingImportProgress(current, {
+    receiveImportProgress(
+      {
         importId: job.id,
         phase: job.state,
         stage: job.status || job.state,
         percentage: Math.round(Math.max(0, Math.min(1, job.progress)) * 100),
-      }),
+      },
+      job.meetingId,
     );
-    if (job.meetingId) {
-      meetingImportIdRef.current = "";
-      setMeetingImportId("");
-      setMeetingImportCandidate(null);
-      refreshMeetingData(job.meetingId);
-      setLocation(`/meetings/${job.meetingId}`);
-      toast({ title: t("Meeting created"), description: t("Scriber is preparing the transcript and speaker names.") });
-    } else if (["failed", "canceled"].includes(job.state)) {
-      meetingImportIdRef.current = "";
-      meetingImportExplicitCancelRef.current = false;
-      setMeetingImportId("");
-      if (job.state === "canceled") setMeetingImportCandidate(null);
-    }
-  }, [meetingImportId, meetingImportsQuery.data?.items, refreshMeetingData, setLocation, t]);
+  }, [meetingImportId, meetingImportsQuery.data?.items, receiveImportProgress]);
 
   return {
     selectedId,
@@ -693,7 +704,6 @@ export function useMeetingsState(selectedId: string) {
     levelSink,
     meetingImportRef,
     meetingImportIdRef,
-    meetingImportExplicitCancelRef,
     speakerAssignmentRequestIdRef,
     speakerAssignmentRequest,
     setSpeakerAssignmentRequest,
@@ -717,8 +727,7 @@ export function useMeetingsState(selectedId: string) {
     setReprocessMode,
     lastExport,
     setLastExport,
-    meetingImportCandidate,
-    setMeetingImportCandidate,
+    ...importSelection,
     meetingImportId,
     setMeetingImportId,
     meetingImportProgress,
@@ -744,6 +753,7 @@ export function useMeetingsState(selectedId: string) {
     meetingsQuery,
     meetingImportsQuery,
     capabilitiesQuery,
+    profileSaving,
     profilesQuery,
     audioDevicesQuery,
     detectionQuery,
@@ -762,5 +772,6 @@ export function useMeetingsState(selectedId: string) {
     speakerProfilesById,
     emailPreviewQuery,
     invalidateMeetingImports,
+    releaseMeetingImport,
   };
 }

@@ -21,7 +21,7 @@ export function MeetingImportInbox({
   items,
   loading,
   error,
-  cancelingId,
+  cancelingIds,
   retryingMeetingId,
   onCancel,
   onRetry,
@@ -31,7 +31,7 @@ export function MeetingImportInbox({
   items: MeetingImportJob[];
   loading: boolean;
   error: boolean;
-  cancelingId?: string;
+  cancelingIds: string[];
   retryingMeetingId?: string;
   onCancel: (importId: string) => void;
   onRetry: (meetingId: string) => void;
@@ -69,7 +69,7 @@ export function MeetingImportInbox({
           {items.map((job) => {
             const active = !TERMINAL_IMPORT_STATES.has(job.state);
             const canCancel = active && job.canCancel && !job.cancelRequested;
-            const canceling = cancelingId === job.id;
+            const canceling = cancelingIds.includes(job.id);
             const retrying = Boolean(job.meetingId && retryingMeetingId === job.meetingId);
             return (
               <article
