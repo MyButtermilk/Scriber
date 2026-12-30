@@ -236,11 +236,6 @@
   border-radius: 3px;
 }
 
-.recorder[data-phase="setup"] .recorder-text:has(.recorder-placeholder) {
-  contain: none;
-  max-height: none;
-}
-
 .recorder-text[data-expanded="true"] {
   min-height: clamp(16rem, 56dvh, 40rem);
   max-height: clamp(16rem, 56dvh, 40rem);

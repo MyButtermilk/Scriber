@@ -4,12 +4,10 @@ import test from "node:test";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 
 import { REST_API_VERSION, type MeetingImportJob, type MeetingImportsResponse } from "./api-types";
-import { advanceBackendSession } from "./backend-session";
 import {
   applyMeetingImportProgressEvent,
   MEETING_IMPORTS_QUERY_KEY,
   mergeMeetingImportProgress,
-  readMeetingImports,
   upsertMeetingImportJob,
 } from "./meeting-import-cache";
 
@@ -175,59 +173,6 @@ test("created and returned import jobs upsert without an inbox refetch", () => {
   assert.equal(cached?.items.length, 1);
   assert.equal(cached?.total, 1);
   assert.equal(cached?.items[0].state, "received");
-});
-
-test("a delayed inbox keeps concurrent progress and new jobs but drops untouched missing rows", async () => {
-  const client = new QueryClient();
-  upsertMeetingImportJob(client, job());
-  upsertMeetingImportJob(client, job({ id: "obsolete" }));
-  const response = Promise.withResolvers<MeetingImportsResponse>();
-  const read = readMeetingImports(client, () => response.promise);
-  applyMeetingImportProgressEvent(client, {
-    importId: "import-1",
-    phase: "receiving",
-    progress: 0.7,
-    status: "Uploading recording",
-    receivedBytes: 85,
-  });
-  upsertMeetingImportJob(client, job({ id: "new" }));
-  response.resolve({ apiVersion: REST_API_VERSION, items: [job(), job({ id: "older" })], limit: 2, total: 2 });
-  const result = await read;
-  assert.deepEqual(
-    result.items.map((row) => row.id),
-    ["new", "import-1"],
-  );
-  assert.equal(result.items[1].progress, 0.7);
-  assert.equal(result.items[1].receivedBytes, 85);
-  assert.equal(result.total, 2);
-});
-
-test("an inbox read cannot publish a previous backend session after navigation", async () => {
-  const client = new QueryClient();
-  const response = Promise.withResolvers<MeetingImportsResponse>();
-  let signal: AbortSignal | undefined;
-  const read = readMeetingImports(client, (requestSignal) => {
-    signal = requestSignal;
-    return response.promise;
-  });
-  advanceBackendSession(false);
-  response.resolve({ apiVersion: REST_API_VERSION, items: [job()], limit: 24, total: 1 });
-  await assert.rejects(read, { name: "AbortError" });
-  assert.equal(signal?.aborted, true);
-});
-
-test("a fresh inbox can retire canceled rows and show a failed meeting retry", async () => {
-  const client = new QueryClient();
-  upsertMeetingImportJob(client, job({ state: "failed", meetingId: "meeting-1", canRetry: true }));
-  upsertMeetingImportJob(client, job({ id: "canceled", state: "canceled", canCancel: false }));
-  const retry = job({ state: "finalizing", meetingId: "meeting-1", canCancel: false });
-  const result = await readMeetingImports(client, async () => ({
-    apiVersion: REST_API_VERSION,
-    items: [retry],
-    total: 1,
-    limit: 24,
-  }));
-  assert.deepEqual(result.items, [retry]);
 });
 
 test("late cache upserts and websocket events cannot rewrite a terminal import", () => {

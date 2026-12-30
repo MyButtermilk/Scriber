@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -113,148 +113,29 @@ def test_shortcuts_keep_their_key_when_normalized(display, stored):
     assert web_api._normalize_hotkey_for_backend(web_api._hotkey_to_display(stored)) == stored
 
 
-@pytest.fixture
-def shortcut_settings(monkeypatch):
-    """Run the real locked settings update with isolated values and no device or disk access."""
-    monkeypatch.setattr(config_module, "_json_settings", {})
-    monkeypatch.setattr(Config, "REMOTE_DESKTOP_HOTKEYS", False)
-    monkeypatch.setattr(Config, "POST_PROCESSING_ENABLED", True)
-    monkeypatch.setenv("SCRIBER_POST_PROCESSING_ENABLED", "1")
-    for key, value in (
-        ("HOTKEY", "ctrl+shift+d"),
-        ("POST_PROCESSING_HOTKEY", "ctrl+shift+f"),
-        ("MEETING_HOTKEY", "ctrl+shift+m"),
-    ):
-        monkeypatch.setattr(Config, key, value)
-        monkeypatch.setenv(f"SCRIBER_{key}", value)
-    controller = ScriberWebController.__new__(ScriberWebController)
-    controller._settings_update_lock = asyncio.Lock()
-    controller.get_settings = Mock(return_value={})
-    controller.broadcast = AsyncMock()
-    controller.register_hotkeys = Mock()
-    controller._schedule_settings_persist = Mock()
-    return controller
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("patch", "message"),
-    [
-        ({"hotkey": "Shift + Control + KeyF"}, "Dictation and live post-processing"),
-        ({"postProcessingHotkey": "CmdOrCtrl+Shift+D"}, "Dictation and live post-processing"),
-        ({"meetingHotkey": "Ctrl + Shift + D"}, "Dictation and meetings"),
-        ({"hotkey": "ctrl+shift+m"}, "Dictation and meetings"),
-        ({"meetingHotkey": "shift+Ctrl+F"}, "Live post-processing and meetings"),
-        ({"postProcessingHotkey": "ctrl+shift+m"}, "Live post-processing and meetings"),
-        ({"hotkey": "Ctrl + J", "meetingHotkey": "Control + KeyJ"}, "Dictation and meetings"),
-    ],
-)
-async def test_conflicting_shortcuts_rejected_atomically(shortcut_settings, patch, message):
-    with pytest.raises(ValueError, match=message):
-        await shortcut_settings.update_settings({"remoteDesktopHotkeys": True, **patch})
-    assert (Config.HOTKEY, Config.POST_PROCESSING_HOTKEY, Config.MEETING_HOTKEY) == (
-        "ctrl+shift+d",
-        "ctrl+shift+f",
-        "ctrl+shift+m",
-    )
-    assert Config.REMOTE_DESKTOP_HOTKEYS is False
-    shortcut_settings.register_hotkeys.assert_not_called()
-    shortcut_settings._schedule_settings_persist.assert_not_called()
-    shortcut_settings.broadcast.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        ("Option+Win+Digit1", "Super+Alt+1"),
-        ("Ctrl+NumpadEnter", "Control+Enter"),
-        ("Ctrl+NumPlus", "Ctrl+NumpadAdd"),
-        ("Ctrl+Num2", "Ctrl+Numpad2"),
-        ("Ctrl+ArrowRight", "Ctrl+Right"),
-        ("Ctrl+BracketLeft", "Ctrl+["),
-        ("Ctrl+Equal", "Ctrl+="),
-        ("Ctrl+Esc", "Ctrl+Escape"),
-        ("Ctrl+MediaPause", "Ctrl+PauseBreak"),
-        ("Ctrl+VolumeMute", "Ctrl+AudioVolumeMute"),
-        ("Ctrl+MediaTrackPrev", "Ctrl+MediaTrackPrevious"),
-        ("Ctrl+Control+J", "Ctrl+J"),
-    ],
-)
-async def test_windows_shortcut_aliases_cannot_be_assigned_twice(shortcut_settings, first, second):
-    with pytest.raises(ValueError, match="different shortcuts"):
-        await shortcut_settings.update_settings({"hotkey": first, "meetingHotkey": second})
-
-
-@pytest.mark.asyncio
-async def test_existing_collision_allows_other_changes_and_atomic_swaps(shortcut_settings):
-    Config.POST_PROCESSING_HOTKEY = "shift+ctrl+keyd"
-    await shortcut_settings.update_settings({"remoteDesktopHotkeys": True})
-    await shortcut_settings.update_settings({"hotkey": "Ctrl+Shift+D", "meetingHotkey": "Ctrl+Numpad1"})
-    assert Config.REMOTE_DESKTOP_HOTKEYS is True
-    assert Config.MEETING_HOTKEY == "ctrl+numpad1"
-    await shortcut_settings.update_settings({"postProcessingHotkey": "ctrl+1"})
-    await shortcut_settings.update_settings({"hotkey": "Ctrl+1", "postProcessingHotkey": "Ctrl+Shift+D"})
-    assert (Config.HOTKEY, Config.POST_PROCESSING_HOTKEY) == ("ctrl+1", "ctrl+shift+d")
-
-
-@pytest.mark.asyncio
-async def test_legacy_conflict_must_be_resolved_before_enabling_post_processing(shortcut_settings):
-    Config.POST_PROCESSING_HOTKEY = Config.HOTKEY
-    Config.POST_PROCESSING_ENABLED = False
-    with pytest.raises(ValueError, match="different shortcuts"):
-        await shortcut_settings.update_settings({"postProcessingEnabled": True})
-    assert Config.POST_PROCESSING_ENABLED is False
-    await shortcut_settings.update_settings({"postProcessingEnabled": True, "postProcessingHotkey": "Ctrl+F24"})
-    assert Config.POST_PROCESSING_ENABLED is True
-    assert Config.POST_PROCESSING_HOTKEY == "ctrl+f24"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["hotkey", "postProcessingHotkey", "meetingHotkey"])
-@pytest.mark.parametrize("invalid", [None, 42, False, [], {"key": "Ctrl+J"}, "", "   "])
-async def test_malformed_shortcut_prevents_the_entire_write(shortcut_settings, field, invalid):
-    with pytest.raises(ValueError, match=field):
-        await shortcut_settings.update_settings(
-            {"hotkey": "Ctrl+J", "meetingHotkey": "Ctrl+U", "remoteDesktopHotkeys": True, field: invalid}
-        )
-    assert (Config.HOTKEY, Config.POST_PROCESSING_HOTKEY, Config.MEETING_HOTKEY) == (
-        "ctrl+shift+d",
-        "ctrl+shift+f",
-        "ctrl+shift+m",
-    )
-    assert Config.REMOTE_DESKTOP_HOTKEYS is False
-    shortcut_settings.register_hotkeys.assert_not_called()
-    shortcut_settings._schedule_settings_persist.assert_not_called()
-    shortcut_settings.broadcast.assert_not_called()
-
-
-@pytest.mark.parametrize("invalid", [{"key": "legacy"}, [1], True, 42, "  "])
-def test_invalid_persisted_shortcut_can_be_displayed_without_overwriting_the_profile(monkeypatch, invalid):
-    legacy = {"meetingHotkey": invalid, "postProcessingHotkey": "ctrl+f20"}
-    monkeypatch.setattr(config_module, "_json_settings", legacy)
-    restored = config_module._stored_shortcut("meetingHotkey", "ctrl+shift+m")
-    assert web_api._hotkey_to_display(restored) == "Ctrl + Shift + M"
-    assert config_module._stored_shortcut("postProcessingHotkey", "ctrl+shift+f") == "ctrl+f20"
-    assert legacy["meetingHotkey"] is invalid
-
-
-@pytest.mark.asyncio
-async def test_malformed_legacy_shortcut_can_be_replaced(shortcut_settings, monkeypatch):
-    monkeypatch.setattr(Config, "POST_PROCESSING_HOTKEY", {"key": "legacy"})
-    await shortcut_settings.update_settings({"postProcessingHotkey": "Ctrl+F22"})
-    assert Config.POST_PROCESSING_HOTKEY == "ctrl+f22"
-    shortcut_settings._schedule_settings_persist.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_concurrent_shortcut_changes_only_commit_the_first_claim(shortcut_settings):
-    results = await asyncio.gather(
-        shortcut_settings.update_settings({"hotkey": "Ctrl+J"}),
-        shortcut_settings.update_settings({"meetingHotkey": "Control+KeyJ"}),
-        return_exceptions=True,
-    )
-    assert results[0] == {}
-    assert isinstance(results[1], ValueError)
-    assert (Config.HOTKEY, Config.MEETING_HOTKEY) == ("ctrl+j", "ctrl+shift+m")
-    shortcut_settings._schedule_settings_persist.assert_called_once()
+async def test_shortcuts_are_unique_among_active_actions(monkeypatch, tmp_path):
+    monkeypatch.setenv("SCRIBER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SCRIBER_DISABLE_DEVICE_MONITOR", "1")
+    monkeypatch.setattr(web_api.db, "_DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(Config, "HOTKEY", "ctrl+shift+d")
+    monkeypatch.setattr(Config, "POST_PROCESSING_HOTKEY", "ctrl+shift+f")
+    monkeypatch.setattr(Config, "MEETING_HOTKEY", "ctrl+shift+m")
+    monkeypatch.setattr(Config, "POST_PROCESSING_ENABLED", False)
+    monkeypatch.setattr(Config, "persist_settings_files", Mock())
+    monkeypatch.setattr(Config, "persist_json_settings", Mock())
+    monkeypatch.setattr(config_module, "_json_settings", dict(config_module._json_settings))
+    controller = ScriberWebController(asyncio.get_running_loop())
+    try:
+        for payload in ({"hotkey": "Shift + Ctrl + M"}, {"hotkey": 7}):
+            with pytest.raises(ValueError):
+                await controller.update_settings(payload)
+            assert Config.HOTKEY == "ctrl+shift+d"
+        # A shortcut of a disabled action is free until that action is enabled.
+        await controller.update_settings({"hotkey": "Ctrl + Shift + F"})
+        with pytest.raises(ValueError):
+            await controller.update_settings({"postProcessingEnabled": True})
+        await controller.update_settings({"hotkey": "Ctrl + Shift + M", "meetingHotkey": "Ctrl + Shift + F"})
+        assert (Config.HOTKEY, Config.MEETING_HOTKEY) == ("ctrl+shift+m", "ctrl+shift+f")
+    finally:
+        controller.shutdown()

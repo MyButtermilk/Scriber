@@ -175,7 +175,9 @@ export function MeetingHistoryRail({ ctrl }: { ctrl: MeetingsController }) {
         items={meetingImportsQuery.data?.items ?? []}
         loading={meetingImportsQuery.isLoading}
         error={meetingImportsQuery.isError}
-        cancelingIds={ctrl.cancelingImportIds}
+        cancelingId={
+          ctrl.meetingImportCancelMutation.isPending ? ctrl.meetingImportCancelMutation.variables : undefined
+        }
         retryingMeetingId={ctrl.recoveryMutation.isPending ? ctrl.recoveryMutation.variables?.id : undefined}
         onCancel={(importId) => ctrl.meetingImportCancelMutation.mutate(importId)}
         onRetry={(meetingId) => ctrl.recoveryMutation.mutate({ id: meetingId, action: "retry" })}

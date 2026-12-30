@@ -1,5 +1,4 @@
 import DOMPurify from "dompurify";
-import type { Element as HastElement, Root } from "hast";
 
 export type SummaryHeadingLevel = 2 | 3 | 4;
 
@@ -13,43 +12,6 @@ export interface PreparedSummaryHtml {
   html: string;
   outline: SummaryOutlineItem[];
   plainText: string;
-}
-
-// The Summary panel is level 2. Count actual ancestors, so a first h3 or
-// a missing intermediate level never creates a gap or indents later peers.
-function summaryHeadingLevels() {
-  const ancestors: number[] = [];
-  return (source: number) => {
-    while (ancestors.length && ancestors[ancestors.length - 1] >= source) ancestors.pop();
-    ancestors.push(source);
-    return Math.min(6, 2 + ancestors.length);
-  };
-}
-
-// Work on the parsed Markdown tree, never on raw text (including code fences)
-// and never on mutable state shared across React renders.
-export function nestSummaryHeadings() {
-  return (tree: Root) => {
-    const level = summaryHeadingLevels();
-    function visit(parent: Root | HastElement) {
-      for (let index = 0; index < parent.children.length; index++) {
-        const child = parent.children[index];
-        if (child.type !== "element") continue;
-        if (/^h[1-6]$/.test(child.tagName)) {
-          if (!child.children.length) {
-            parent.children.splice(index, 1);
-            index--;
-            continue;
-          }
-          if (child.tagName === "h1") child.tagName = "h2";
-          child.properties.ariaLevel = level(Number(child.tagName[1]));
-        } else {
-          visit(child);
-        }
-      }
-    }
-    visit(tree);
-  };
 }
 
 const SUMMARY_TAGS = [
@@ -137,7 +99,7 @@ const SUMMARY_FORBIDDEN_ATTRIBUTES = [
 ] as const;
 
 const SUMMARY_SAFE_ATTRIBUTES = ["colspan", "rowspan", "scope"] as const;
-const SUMMARY_GENERATED_ATTRIBUTES = ["class", "id", "aria-level"] as const;
+const SUMMARY_GENERATED_ATTRIBUTES = ["class", "id"] as const;
 const SUMMARY_GENERATED_CLASS_NAMES = new Set([
   "is-compact",
   "summary-overview",
@@ -246,8 +208,7 @@ function sanitizeSummaryFragment(value: string, allowGeneratedAttributes: boolea
     ALLOWED_ATTR: allowGeneratedAttributes
       ? [...SUMMARY_SAFE_ATTRIBUTES, ...SUMMARY_GENERATED_ATTRIBUTES]
       : [...SUMMARY_SAFE_ATTRIBUTES],
-    // Legacy deep headings are folded into h4 before the final allowlist pass.
-    ALLOWED_TAGS: allowGeneratedAttributes ? [...SUMMARY_TAGS] : [...SUMMARY_TAGS, "h5", "h6"],
+    ALLOWED_TAGS: [...SUMMARY_TAGS],
     FORBID_ATTR: forbiddenAttributes,
     FORBID_TAGS: [...SUMMARY_FORBIDDEN_TAGS],
     KEEP_CONTENT: true,
@@ -313,28 +274,19 @@ export function prepareSummaryHtml(value: string): PreparedSummaryHtml {
 
   const document = new DOMParser().parseFromString(sanitized, "text/html");
   const counts = new Map<string, number>();
-  const level = summaryHeadingLevels();
-  const outline = Array.from(document.body.querySelectorAll<HTMLHeadingElement>("h2, h3, h4, h5, h6"))
+  const outline = Array.from(document.body.querySelectorAll<HTMLHeadingElement>("h2, h3, h4"))
     .map((heading): SummaryOutlineItem | null => {
       const label = (heading.textContent || "").replace(/\s+/g, " ").trim();
       if (!label) {
         heading.remove();
         return null;
       }
-      const source = Number(heading.tagName[1]);
-      if (source > 4) {
-        const replacement = document.createElement("h4");
-        while (heading.firstChild) replacement.appendChild(heading.firstChild);
-        heading.replaceWith(replacement);
-        heading = replacement;
-      }
       const id = uniqueSummaryHeadingId(label, counts);
       heading.id = id;
-      heading.setAttribute("aria-level", String(level(source)));
       return {
         id,
         label,
-        level: Math.min(4, source) as SummaryHeadingLevel,
+        level: Number(heading.tagName.slice(1)) as SummaryHeadingLevel,
       };
     })
     .filter((item): item is SummaryOutlineItem => item !== null);

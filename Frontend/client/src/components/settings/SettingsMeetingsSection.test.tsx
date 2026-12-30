@@ -60,7 +60,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function openMeetings(settings: Record<string, unknown> = {}, profiles: Record<string, unknown>[] = []) {
+function openMeetings(settings: Record<string, unknown> = {}) {
   const option = {
     id: "onnx_local",
     model: String(modelId),
@@ -82,7 +82,7 @@ function openMeetings(settings: Record<string, unknown> = {}, profiles: Record<s
         ...(init?.method === "PUT" ? JSON.parse(String(init.body)) : {}),
       });
     }
-    if (url === "/api/meeting-profiles") return Response.json({ profiles, finalProviderOptions: [option] });
+    if (url === "/api/meeting-profiles") return Response.json({ profiles: [], finalProviderOptions: [option] });
     if (url === "/api/microphones") return Response.json({ devices: [] });
     if (url === "/api/onnx/models") {
       return Response.json({
@@ -198,60 +198,6 @@ it("keeps the saved local choice after restart, with a direct route to the missi
   expect(location.hash).toBe("#setting-onnx");
   expect(modelReads()).toHaveLength(1);
   expect(requests.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
-});
-
-it("does not advertise five-hour readiness for a cloud provider with no key", async () => {
-  openMeetings({ meetingFinalProvider: "soniox_async", apiKeys: { soniox: "" } }, [
-    { finalProvider: "soniox_async", available: false, livePreviewAvailable: false, fiveHourSupported: true },
-  ]);
-  const setup = await screen.findByRole("button", { name: "Open API keys" });
-  expect(trigger()).toHaveTextContent(/Soniox.*Unavailable/);
-  expect(screen.queryByText("Ready for 5 hours")).toBeNull();
-  expect(screen.queryByText(/Works with meetings up to 5 hours/)).toBeNull();
-  expect(screen.getByText("Estimated total")).toHaveTextContent("Unavailable");
-  fireEvent.click(setup);
-  await waitFor(() => expect(location.hash).toBe("#settings-api-keys"));
-  expect(settingsWrites()).toEqual([]);
-});
-
-it.each([
-  [false, false],
-  [true, true],
-  [false, true],
-])("quotes stages for key=%s and live profile=%s", async (live, profile) => {
-  const local = openMeetings({ apiKeys: { soniox: live ? "saved" : "" } }, [
-    {
-      finalProvider: "onnx_local",
-      available: true,
-      livePreviewAvailable: profile,
-      costEstimate: { finalPerMeetingHour: 0, livePreviewPerMeetingHour: 0.24, totalPerMeetingHour: 0.24, sources: [] },
-    },
-  ]);
-  local.available = true;
-  await screen.findByText("Ready for 5 hours");
-  expect(screen.getByText("During meeting")).toHaveTextContent(live ? "$0.24" : "$0.00");
-  expect(screen.getByText("Estimated total")).toHaveTextContent(live ? "$0.24" : "$0.00");
-  expect(Boolean(screen.queryByText("Live text requires a Soniox API key."))).toBe(!live);
-  expect(settingsWrites()).toEqual([]);
-});
-
-it("does not use a previous profile's price while changing final providers", async () => {
-  const local = openMeetings({}, [
-    {
-      finalProvider: "soniox_async",
-      available: true,
-      livePreviewAvailable: true,
-      costEstimate: {
-        finalPerMeetingHour: 0.2,
-        livePreviewPerMeetingHour: 0.24,
-        totalPerMeetingHour: 0.44,
-        sources: [],
-      },
-    },
-  ]);
-  local.available = true;
-  await screen.findByText("Ready for 5 hours");
-  expect(screen.getByText("Estimated total")).not.toHaveTextContent("$0.44");
 });
 
 it("disables an unavailable ONNX option without changing the configured cloud meeting service", async () => {

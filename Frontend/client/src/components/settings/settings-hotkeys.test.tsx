@@ -1,46 +1,5 @@
 import { expect, it } from "vitest";
-import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
-import { shortcutConflicts } from "./shortcut-conflicts";
 import { hotkeyDisplayFromKeyboardEvent } from "./settings-catalog";
-
-it("labels saved Windows aliases like a newly captured key", () => {
-  const german = (key: string) => (key === "Ctrl" ? "Strg" : key === "Space" ? "Leertaste" : key);
-  expect(hotkeyKeyLabels("CmdOrCtrl+Option+KeyZ", german)).toEqual(["Strg", "Alt", "Z"]);
-  expect(hotkeyKeyLabels("Command+Digit1", german)).toEqual(["Win", "1"]);
-  expect(hotkeyKeyLabels("CommandOrControl + Space", german)).toEqual(["Strg", "Leertaste"]);
-});
-
-it.each([
-  ["Shift + Control + KeyF", "ctrl+shift+f"],
-  ["Option+Win+Digit1", "Super+Alt+1"],
-  ["Ctrl+NumpadEnter", "Control+Enter"],
-  ["Ctrl+NumPlus", "Ctrl+NumpadAdd"],
-  ["Ctrl+Num2", "Ctrl+Numpad2"],
-  ["Ctrl+ArrowRight", "Ctrl+Right"],
-  ["Ctrl+BracketLeft", "Ctrl+["],
-  ["Ctrl+Equal", "Ctrl+="],
-  ["Ctrl+Esc", "Ctrl+Escape"],
-  ["Ctrl+MediaPause", "Ctrl+PauseBreak"],
-  ["Ctrl+VolumeMute", "Ctrl+AudioVolumeMute"],
-  ["Ctrl+MediaTrackPrev", "Ctrl+MediaTrackPrevious"],
-  ["Ctrl+Control+J", "Ctrl+J"],
-])("treats %s and %s as the same Windows shortcut", (saved, draft) => {
-  expect(
-    shortcutConflicts("hotkey", draft, { hotkey: draft, meetingHotkey: saved, postProcessingHotkey: "F24" }),
-  ).toEqual(["meetingHotkey"]);
-});
-
-it.each([
-  ["Ctrl+1", "Ctrl+Num1"],
-  ["Cmd+K", "CmdOrCtrl+K"],
-  ["Ctrl+Shift+F", "Ctrl+F"],
-  ["Ctrl+NumpadAdd", "Ctrl+Equal"],
-  ["Ctrl+Delete", "Ctrl+NumpadDecimal"],
-])("does not confuse %s with %s or reject the field's own shortcut", (saved, draft) => {
-  expect(
-    shortcutConflicts("hotkey", draft, { hotkey: draft, meetingHotkey: saved, postProcessingHotkey: saved }),
-  ).toEqual([]);
-});
 
 it.each([
   ["z", "KeyY", {}, "Ctrl + Z"],

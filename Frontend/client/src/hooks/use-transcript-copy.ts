@@ -6,34 +6,11 @@ import type { TranscriptDetailResponse, TranscriptType } from "@/lib/api-types";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { isFailureOnlyContent } from "@/lib/request-errors";
-import { isMissingTranscript, markTranscriptMissing, onTranscriptDeleted } from "@/lib/transcript-cache";
+import { onTranscriptDeleted } from "@/lib/transcript-cache";
 
 // A later clipboard choice takes precedence over an outstanding detail read
 // in another part of the window (for example History vs the dictation bar).
 const pendingCopies = new WeakMap<QueryClient, () => void>();
-
-// Copy reads the detail independently. A pointer press on the card can already
-// have started a prefetch, whose older snapshot must not undo a copy 404.
-function missingCopyHandler(client: QueryClient, id: string) {
-  const queryKey = ["/api/transcripts", id];
-  const findDetail = () => client.getQueryCache().find({ queryKey, exact: true });
-  const detail = findDetail();
-  const revision = detail?.state.dataUpdateCount ?? 0;
-  const earlierRead = detail?.state.fetchStatus === "fetching" ? detail.promise : undefined;
-
-  return () => {
-    // Only the pending read can contribute one older result. Keep any later save.
-    if (findDetail() !== detail) return;
-    const olderResult =
-      earlierRead &&
-      detail?.promise === earlierRead &&
-      detail.state.fetchStatus === "idle" &&
-      detail.state.status === "success";
-    if (detail && detail.state.dataUpdateCount > revision + (olderResult ? 1 : 0)) return;
-    void client.cancelQueries({ queryKey });
-    markTranscriptMissing(client, id);
-  };
-}
 
 /** A copy always belongs to the requested recording, even after a new session starts. */
 export function useTranscriptCopy(type: TranscriptType) {
@@ -75,19 +52,12 @@ export function useTranscriptCopy(type: TranscriptType) {
       const options = { signal: request.signal };
       window.addEventListener("blur", cancel, options);
       document.addEventListener("copy", cancel, options);
-      const onMissing = missingCopyHandler(client, id);
-      let failure: string | undefined;
+      let unavailable = false;
       try {
         const data = await fetchJsonWithTimeout<TranscriptDetailResponse>(
           apiUrl(`/api/transcripts/${encodeURIComponent(id)}`),
           { credentials: "include", cache: "no-store", signal: request.signal },
-        ).catch((error: unknown) => {
-          if (!request.signal.aborted && isMissingTranscript(error)) {
-            onMissing();
-            failure = t("Transcript not found");
-          }
-          throw error;
-        });
+        );
         if (request.signal.aborted) return false;
         const content = data?.content;
         if (
@@ -98,7 +68,7 @@ export function useTranscriptCopy(type: TranscriptType) {
           !content.trim() ||
           isFailureOnlyContent(data.status, content, data.mediaError)
         ) {
-          failure = t("No transcript content available");
+          unavailable = true;
           throw new Error("Missing transcript");
         }
         await navigator.clipboard.writeText(content);
@@ -110,7 +80,9 @@ export function useTranscriptCopy(type: TranscriptType) {
         if (!request.signal.aborted)
           toast({
             title: t("Copy failed"),
-            description: failure ?? t("Open the transcript and select the text to copy it manually."),
+            description: unavailable
+              ? t("No transcript content available")
+              : t("Open the transcript and select the text to copy it manually."),
             duration: 4500,
           });
         return false;

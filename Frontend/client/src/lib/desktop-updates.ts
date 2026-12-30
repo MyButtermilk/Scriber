@@ -134,19 +134,6 @@ export async function checkDesktopUpdate(): Promise<DesktopUpdateStatus> {
   return status;
 }
 
-// Capture can end between background checks. Refresh the open settings
-// panel and tray without initiating a network check on every recording.
-export function consumeDesktopUpdateReminder(cached = getCachedDesktopUpdateStatus()): DesktopUpdateStatus {
-  if (cached.deferredUntil && !cached.deferred && Date.parse(cached.deferredUntil) <= Date.now()) {
-    const cache = readCache();
-    if (cache && cached.available && cache.deferredVersion === cached.version) {
-      writeCache({ ...cache, deferredVersion: undefined, deferredUntil: undefined });
-      emitStatus(cached);
-    }
-  }
-  return cached;
-}
-
 export async function checkDesktopUpdateIfDue(
   options: DesktopUpdateCheckOptions = {},
 ): Promise<DesktopUpdateCheckResult> {
@@ -157,14 +144,12 @@ export async function checkDesktopUpdateIfDue(
     return { checked: false, reason: "not-tauri", status: cached };
   }
 
-  if (options.isBusy) {
-    return { checked: false, reason: "busy", status: cached };
-  }
-
-  consumeDesktopUpdateReminder(cached);
-
   if (!settings.autoCheckEnabled) {
     return { checked: false, reason: "auto-disabled", status: cached };
+  }
+
+  if (options.isBusy) {
+    return { checked: false, reason: "busy", status: cached };
   }
 
   const retry = cached.phase === "error" && cached.enabled;
@@ -178,10 +163,8 @@ export async function checkDesktopUpdateIfDue(
 }
 
 export function shouldNotifyDesktopUpdate(status: DesktopUpdateStatus): boolean {
-  // An explicit reminder only uses the release already stored locally.
-  const reminderDue = status.deferredUntil && Date.parse(status.deferredUntil) <= Date.now();
   return Boolean(
-    (status.autoCheckEnabled || reminderDue) &&
+    status.autoCheckEnabled &&
     status.enabled &&
     status.available &&
     status.version &&
@@ -610,7 +593,7 @@ function statusFromCache(cache: DesktopUpdateCache | null, settings: DesktopUpda
     releaseNotesUrl: DESKTOP_UPDATE_RELEASE_NOTES_URL,
     dismissed,
     deferred,
-    deferredUntil: cache.deferredVersion === cache.version ? cache.deferredUntil : undefined,
+    deferredUntil: cache.deferredUntil,
     message: staleAvailable ? "Scriber is up to date." : cache.message || NOT_CHECKED_STATUS.message,
     messageValues: staleAvailable ? undefined : cache.messageValues,
   };

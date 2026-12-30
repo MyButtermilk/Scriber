@@ -1,4 +1,3 @@
-import { useId } from "react";
 import { FileUp, Mail, Paperclip, RefreshCw, ShieldCheck, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,9 +22,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { meetingEmailDraftPath } from "@/lib/meeting-export-utils";
 import { mergeMeetingImportProgress } from "@/lib/meeting-import-cache";
-import { formatImportBytes, formatImportDuration } from "./meeting-helpers";
-import { MeetingFinalSetupIssue } from "./MeetingFinalSetupIssue";
-import { IMPORT_SETTINGS_MINUTES } from "./useMeetingImportSelection";
+import { formatImportBytes, formatImportDuration, setupProblem } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
 
 export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
@@ -44,22 +41,11 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
     deleteMeetingMutation,
     exportMutation,
     reprocessMutation,
+    meetingImportProfile,
+    meetingImportCapability,
     meetingImportBusy,
   } = ctrl;
-  // Defaults may refresh during either the upload or the preparation step.
-  // Keep the entire offer the user confirmed, including its limits and cost.
-  const confirmed = meetingImportCandidate?.confirmed;
-  const meetingImportProfile = confirmed?.profile ?? ctrl.selectedProfile;
-  const finalProviderCapability = confirmed ? confirmed.capability : ctrl.finalProviderCapability;
-  const importCost = meetingImportProfile?.costEstimate?.singleTrackFinalPerAudioHour;
-  const exceedsDuration = Boolean(
-    meetingImportCandidate?.durationSeconds != null &&
-    finalProviderCapability?.maxDurationSeconds != null &&
-    meetingImportCandidate.durationSeconds > finalProviderCapability.maxDurationSeconds,
-  );
   const finalStage = meetingImportCandidate ? meetingImportProfile?.stages.find((stage) => stage.id === "final") : null;
-  const progressLabel = useId();
-  const rejection = meetingImportCandidate?.rejection;
   return (
     <>
       <Dialog
@@ -97,7 +83,6 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 </label>
                 <Input
                   id="meeting-import-title"
-                  autoComplete="off"
                   value={meetingImportCandidate.title}
                   disabled={meetingImportBusy}
                   onChange={(event) =>
@@ -109,7 +94,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                 />
               </div>
               <div>
-                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <div className="flex items-center justify-between gap-3">
                   <p className="text-xs font-medium text-muted-foreground">{t("Final transcript setting")}</p>
                   <Button
                     type="button"
@@ -117,18 +102,11 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     variant="ghost"
                     className="h-7 px-2 text-[11px]"
                     disabled={meetingImportBusy}
-                    onClick={() => ctrl.visitImportSettings(ctrl.openMeetingSettings)}
+                    onClick={ctrl.openMeetingSettings}
                   >
                     {t("Change in Settings")}
                   </Button>
                 </div>
-                {!meetingImportBusy && (
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {t("Return directly from Settings within {{minutes}} minutes to keep your file and title.", {
-                      minutes: IMPORT_SETTINGS_MINUTES,
-                    })}
-                  </p>
-                )}
                 {meetingImportProfile && (
                   <div className="mt-1.5 rounded-lg border border-border/55 px-3 py-2.5 text-xs leading-5">
                     <div className="flex items-center justify-between gap-3">
@@ -141,15 +119,15 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Maximum duration")}</span>
                       <span className="font-medium">
-                        {finalProviderCapability?.maxDurationSeconds != null
-                          ? formatImportDuration(finalProviderCapability.maxDurationSeconds, t)
+                        {meetingImportCapability?.maxDurationSeconds != null
+                          ? formatImportDuration(meetingImportCapability.maxDurationSeconds, t)
                           : t("No published duration limit")}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Speaker names")}</span>
                       <span className="text-right font-medium">
-                        {finalProviderCapability?.batchDiarization
+                        {meetingImportCapability?.batchDiarization
                           ? t("Included")
                           : t("Added on this device · up to 60 min")}
                       </span>
@@ -165,9 +143,9 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     <div className="flex items-center justify-between gap-3">
                       <span className="text-muted-foreground">{t("Estimated STT cost")}</span>
                       <span className="font-mono font-medium">
-                        {importCost != null
+                        {ctrl.meetingImportFinalCostPerAudioHour != null
                           ? t("~${{cost}} / audio hour", {
-                              cost: formatNumber(importCost, {
+                              cost: formatNumber(ctrl.meetingImportFinalCostPerAudioHour, {
                                 minimumFractionDigits: 2,
                                 maximumFractionDigits: 2,
                               }),
@@ -177,24 +155,10 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                     </div>
                   </div>
                 )}
-                {!meetingImportBusy && <MeetingFinalSetupIssue ctrl={ctrl} importing />}
-                {!meetingImportBusy && rejection && (rejection !== "invalid" || meetingImportProfile?.available) && (
-                  <p role="alert" className="mt-2 text-xs leading-5 text-warning">
-                    {rejection === "providerChanged"
-                      ? t("The transcription provider changed. Review the settings and confirm the import again.")
-                      : rejection === "tooLarge"
-                        ? t("This recording is too large to import. Choose a smaller file.")
-                        : t(
-                            "The import was rejected. Check the recording and transcription settings before trying again.",
-                          )}
-                  </p>
+                {meetingImportProfile && !meetingImportProfile.available && (
+                  <p className="mt-2 text-xs text-warning">{setupProblem(meetingImportProfile.unavailableReason, t)}</p>
                 )}
-                {!meetingImportBusy && ctrl.activeMeeting && (
-                  <p className="mt-2 text-xs text-warning" role="status">
-                    {t("Finish “{{title}}” first.", { title: ctrl.activeMeeting.title })}
-                  </p>
-                )}
-                {exceedsDuration && (
+                {ctrl.meetingImportExceedsProviderDuration && (
                   <div
                     className="mt-2 rounded-lg border border-warning/35 bg-warning/10 px-3 py-2.5 text-xs leading-5 text-warning"
                     role="alert"
@@ -208,9 +172,7 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
               {meetingImportBusy && (
                 <div className="rounded-xl border border-border/65 bg-muted/25 px-4 py-3" role="status">
                   <div className="flex items-center justify-between gap-3 text-xs">
-                    <span className="font-medium" id={progressLabel}>
-                      {t(meetingImportProgress.stage)}
-                    </span>
+                    <span className="font-medium">{t(meetingImportProgress.stage)}</span>
                     <span className="tabular-nums text-muted-foreground">
                       {formatNumber(meetingImportProgress.percentage)}%
                     </span>
@@ -218,10 +180,10 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
                   <div
                     className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted"
                     role="progressbar"
-                    aria-labelledby={progressLabel}
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={meetingImportProgress.percentage}
+                    aria-label={t("{{title}} import progress", { title: meetingImportCandidate.title })}
                   >
                     <div
                       className="h-full origin-left rounded-full bg-primary transition-transform duration-200 motion-reduce:transition-none"
@@ -241,7 +203,12 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
             <Button
               type="button"
               variant="outline"
-              disabled={meetingImportBusy && (!meetingImportId || ctrl.cancelingImportIds.includes(meetingImportId))}
+              disabled={
+                meetingImportBusy &&
+                (!meetingImportId ||
+                  (ctrl.meetingImportCancelMutation.isPending &&
+                    ctrl.meetingImportCancelMutation.variables === meetingImportId))
+              }
               onClick={() => {
                 if (meetingImportBusy && meetingImportId) {
                   ctrl.meetingImportCancelMutation.mutate(meetingImportId);
@@ -261,19 +228,13 @@ export function MeetingDialogs({ ctrl }: { ctrl: MeetingsController }) {
             <Button
               type="button"
               disabled={
-                ctrl.meetingImportBlocked ||
-                ctrl.profileLoading ||
+                meetingImportBusy ||
                 !meetingImportCandidate?.title.trim() ||
                 !meetingImportProfile?.available ||
-                !meetingImportProfile.finalProvider?.trim() ||
-                exceedsDuration
+                ctrl.meetingImportExceedsProviderDuration
               }
               onClick={() => {
                 if (!meetingImportCandidate || !meetingImportProfile) return;
-                setMeetingImportCandidate({
-                  ...meetingImportCandidate,
-                  confirmed: { profile: meetingImportProfile, capability: finalProviderCapability },
-                });
                 ctrl.meetingImportMutation.mutate({
                   file: meetingImportCandidate.file,
                   title: meetingImportCandidate.title,

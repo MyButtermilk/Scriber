@@ -8,7 +8,6 @@ import { ApiRequestError } from "@/lib/request-errors";
 import { clearResolvedMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
 import { serviceToTranscriptionModel } from "@/lib/transcription-options";
-import { shortcutBinding, shortcutFields, type ShortcutField } from "./shortcut-binding";
 
 type Phase = "initial" | "ready" | "saving" | "checking" | "unconfirmed";
 type CleanupState = {
@@ -17,7 +16,6 @@ type CleanupState = {
   enabled: boolean;
 };
 type SpeechState = { phase: Phase; model: string };
-type LoggingState = { enabled: boolean | null; saving: boolean };
 // The speech snapshot doubles as an ownership token. Unlike cleanup switches,
 // provider changes can be queued while the previous choice is still saving.
 type RouteChange = { cleanup: boolean; speech?: SpeechState };
@@ -44,6 +42,45 @@ function credentialsConfirmed(values: SettingsUpdatePayload, response: SettingsR
   );
 }
 
+const shortcutFields = ["hotkey", "postProcessingHotkey", "meetingHotkey"] as const;
+type ShortcutField = (typeof shortcutFields)[number];
+
+// Mirror the Windows aliases accepted by _normalize_hotkey_for_backend.
+// In particular, Cmd is the Windows key while CmdOrCtrl means Control.
+const shortcutModifiers = new Map([
+  ["ctrl", "ctrl"],
+  ["control", "ctrl"],
+  ["cmdorctrl", "ctrl"],
+  ["cmdorcontrol", "ctrl"],
+  ["commandorctrl", "ctrl"],
+  ["commandorcontrol", "ctrl"],
+  ["shift", "shift"],
+  ["alt", "alt"],
+  ["option", "alt"],
+  ["meta", "windows"],
+  ["cmd", "windows"],
+  ["command", "windows"],
+  ["win", "windows"],
+  ["windows", "windows"],
+  ["super", "windows"],
+]);
+
+function shortcutBinding(value: unknown) {
+  if (typeof value !== "string") return "";
+  const parts = value.split("+").map((part) => part.trim().toLowerCase());
+  const key = parts.pop();
+  if (!key || shortcutModifiers.has(key)) return "";
+  const modifiers: string[] = [];
+  for (const part of parts) {
+    const modifier = shortcutModifiers.get(part);
+    if (!modifier) return "";
+    modifiers.push(modifier);
+  }
+  // Modifier order can differ in older settings. Keep the final key and
+  // modifier count intact so a missing or extra token cannot confirm a PUT.
+  return [...modifiers.sort(), key].join("+");
+}
+
 function requireShortcut(field: ShortcutField, requested: string | undefined, settings: SettingsResponse) {
   // The recorder displays "Meta + F8" and the shell uses "windows+f8".
   // If both representations were sent, they must agree on the binding.
@@ -60,10 +97,9 @@ function requireShortcut(field: ShortcutField, requested: string | undefined, se
 
 export class CleanupConfirmationMissing extends Error {}
 export class SpeechConfirmationMissing extends Error {}
-export class LoggingConfirmationMissing extends Error {}
 
-// A write may outlive its Settings page. Keep only the route, logging state
-// and pending promise here, never a credential or prompt.
+// A write may outlive its Settings page. Serialize across navigation, retaining
+// only the route and the pending promise here, never a credential or prompt.
 function createWriter(client: QueryClient) {
   const session = getBackendSession();
   const isCurrent = () => session === getBackendSession();
@@ -73,7 +109,6 @@ function createWriter(client: QueryClient) {
   let tail = Promise.resolve();
   let cleanup: CleanupState = { phase: "initial", engine: null, enabled: false };
   let speech: SpeechState = { phase: "initial", model: "" };
-  let logging: LoggingState = { enabled: null, saving: false };
   const listeners = new Set<() => void>();
 
   function publish(state: CleanupState) {
@@ -89,11 +124,6 @@ function createWriter(client: QueryClient) {
     speech = { phase, model };
     for (const listener of listeners) listener();
     return speech;
-  }
-
-  function setLogging(enabled: boolean | null, saving = false) {
-    logging = { enabled, saving };
-    for (const listener of listeners) listener();
   }
 
   function enqueue<T>(perform: () => Promise<T>): Promise<T> {
@@ -161,9 +191,9 @@ function createWriter(client: QueryClient) {
     }
   }
 
-  async function readForConfirmation() {
+  async function checkShortcut(field: ShortcutField, requested: string | undefined) {
     // Keep this read in the same writer slot. A newer PUT must wait for it,
-    // even if Settings has closed. A transport ignoring abort must not
+    // even if the recorder has closed. A transport ignoring abort must not
     // strand the queue or publish a late response.
     requireCurrentSession();
     const timeout = 10_000;
@@ -174,66 +204,17 @@ function createWriter(client: QueryClient) {
     );
     const current = await withPromiseTimeout(read, timeout, "Settings");
     requireCurrentSession();
-    return current;
-  }
-
-  function rememberConfirmed(current: SettingsResponse, confirmed: SettingsResponse) {
-    requireCurrentSession();
+    requireShortcut(field, requested, current);
+    const raw = `${field}Raw` as const;
+    const confirmed: SettingsResponse = { [field]: current[field], [raw]: current[raw] };
     const previous = client.getQueryData<SettingsResponse>(["/api/settings"]);
     remember(previous ? { ...previous, ...confirmed } : current);
     return confirmed;
   }
 
-  async function checkShortcut(field: ShortcutField, requested: string | undefined) {
-    const current = await readForConfirmation();
-    requireShortcut(field, requested, current);
-    const raw = `${field}Raw` as const;
-    return rememberConfirmed(current, { [field]: current[field], [raw]: current[raw] });
-  }
-
-  function resolveLogging(requested?: boolean) {
-    if (logging.saving) return Promise.reject<SettingsResponse>(new LoggingConfirmationMissing());
-    const previous = logging.enabled;
-    setLogging(previous, true);
-    return enqueue(async () => {
-      if (requested !== undefined) {
-        try {
-          const saved = await send({ diagnosticLoggingEnabled: requested }, { cleanup: false });
-          setLogging(requested);
-          return saved;
-        } catch (error) {
-          requireCurrentSession();
-          if (error instanceof ApiRequestError) {
-            setLogging(previous);
-            throw error;
-          }
-        }
-      }
-
-      // A lost PUT may still be in transit. An older value cannot confirm it.
-      // Keep the switch unavailable across navigation until this read settles.
-      try {
-        const current = await readForConfirmation();
-        const enabled = current?.diagnosticLoggingEnabled;
-        if (typeof enabled !== "boolean" || (requested !== undefined && enabled !== requested))
-          throw new LoggingConfirmationMissing();
-        const confirmed = rememberConfirmed(current, { diagnosticLoggingEnabled: enabled });
-        setLogging(enabled);
-        return confirmed;
-      } catch {
-        requireCurrentSession();
-        // A visit during verification may have cached a pre-write snapshot.
-        // A later visit must read the setting again before enabling the switch.
-        invalidateSettingsBootstrap();
-        setLogging(null);
-        throw new LoggingConfirmationMissing();
-      }
-    });
-  }
-
   async function send(patch: SettingsUpdatePayload, changesRoute: RouteChange) {
-    const singleField = Object.keys(patch).length === 1;
-    const shortcut = singleField ? shortcutFields.find((key) => patch[key] !== undefined) : undefined;
+    const shortcut =
+      Object.keys(patch).length === 1 ? shortcutFields.find((key) => patch[key] !== undefined) : undefined;
     let responseReceived = false;
     let saved: SettingsResponse;
     try {
@@ -246,12 +227,6 @@ function createWriter(client: QueryClient) {
       responseReceived = true;
       requireCurrentSession();
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid settings response");
-      if (
-        singleField &&
-        patch.diagnosticLoggingEnabled !== undefined &&
-        saved.diagnosticLoggingEnabled !== patch.diagnosticLoggingEnabled
-      )
-        throw new LoggingConfirmationMissing();
       if (shortcut) requireShortcut(shortcut, patch[shortcut], saved);
       if (patch.apiKeys && !credentialsConfirmed(patch, saved)) throw new Error("Credential not confirmed");
       if (patch.micDevice !== undefined || patch.favoriteMic !== undefined) {
@@ -295,18 +270,13 @@ function createWriter(client: QueryClient) {
     isCurrent,
     snapshot: () => cleanup,
     speechSnapshot: () => speech,
-    loggingSnapshot: () => logging,
-    verifyDiagnosticLogging: () => resolveLogging(),
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
       };
     },
-    bootstrap(previous: CleanupState, settings: SettingsResponse, previousSpeech = speech, previousLogging = logging) {
-      if (previousLogging === logging && !logging.saving) {
-        setLogging(typeof settings.diagnosticLoggingEnabled === "boolean" ? settings.diagnosticLoggingEnabled : null);
-      }
+    bootstrap(previous: CleanupState, settings: SettingsResponse, previousSpeech = speech) {
       if (previousSpeech === speech && (speech.phase === "initial" || speech.phase === "ready")) {
         setSpeech("ready", speechModel(settings) || "soniox-realtime");
       }
@@ -316,8 +286,6 @@ function createWriter(client: QueryClient) {
       else pending("unconfirmed");
     },
     update(patch: SettingsUpdatePayload) {
-      if (typeof patch.diagnosticLoggingEnabled === "boolean" && Object.keys(patch).length === 1)
-        return resolveLogging(patch.diagnosticLoggingEnabled);
       const changesRoute: RouteChange = {
         cleanup: patch.postProcessingEngine !== undefined || patch.postProcessingEnabled !== undefined,
       };

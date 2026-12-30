@@ -280,13 +280,6 @@ if _json_settings_rewrite_safe:
 _local_polishing_variant_env = _migrated_local_polishing_variant_env()
 
 
-def _stored_shortcut(name: str, default: str) -> str:
-    # Older, hand-edited settings may contain a JSON value other than text.
-    # Leave it on disk until the user explicitly saves a replacement.
-    value = _json_settings.get(name)
-    return value if isinstance(value, str) and value.strip() else default
-
-
 class Config:
     DEFAULT_LOCAL_POLISHING_VARIANT = DEFAULT_LOCAL_POLISHING_VARIANT
     DEFAULT_SONIOX_ASYNC_MODEL = "stt-async-v6"
@@ -634,10 +627,14 @@ ${output}"""
     )
     if LOCAL_POLISHING_VARIANT != DEFAULT_LOCAL_POLISHING_VARIANT:
         LOCAL_POLISHING_VARIANT = DEFAULT_LOCAL_POLISHING_VARIANT
-    POST_PROCESSING_HOTKEY = os.getenv("SCRIBER_POST_PROCESSING_HOTKEY") or _stored_shortcut(
-        "postProcessingHotkey", DEFAULT_POST_PROCESSING_HOTKEY
+    POST_PROCESSING_HOTKEY = (
+        os.getenv("SCRIBER_POST_PROCESSING_HOTKEY")
+        or _json_settings.get("postProcessingHotkey")
+        or DEFAULT_POST_PROCESSING_HOTKEY
     )
-    MEETING_HOTKEY = os.getenv("SCRIBER_MEETING_HOTKEY") or _stored_shortcut("meetingHotkey", DEFAULT_MEETING_HOTKEY)
+    MEETING_HOTKEY = (
+        os.getenv("SCRIBER_MEETING_HOTKEY") or _json_settings.get("meetingHotkey") or DEFAULT_MEETING_HOTKEY
+    )
     REMOTE_DESKTOP_HOTKEYS = _json_settings.get("remoteDesktopHotkeys") is True
     MEETING_FINAL_PROVIDER = (
         _json_settings.get("meetingFinalProvider") or os.getenv("SCRIBER_MEETING_FINAL_PROVIDER") or "soniox_async"

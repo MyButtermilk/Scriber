@@ -3,12 +3,7 @@ import { act, renderHook } from "@testing-library/react";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { afterEach, expect, it, vi } from "vitest";
 import { setBackendSessionToken } from "./backend";
-import {
-  settingsWriterFor,
-  CleanupConfirmationMissing,
-  LoggingConfirmationMissing,
-  SpeechConfirmationMissing,
-} from "./settings-writer";
+import { settingsWriterFor, CleanupConfirmationMissing, SpeechConfirmationMissing } from "./settings-writer";
 
 const local = { postProcessingEngine: "local", postProcessingEnabled: true } as const;
 const cloud = { ...local, postProcessingEngine: "cloud" } as const;
@@ -62,101 +57,6 @@ function stalledBody(signal: AbortSignal) {
       new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
   } as Response;
 }
-
-it.each([true, false])(
-  "verifies a lost diagnostic logging PUT (%s) once without replacing other fields",
-  async (enabled) => {
-    vi.useFakeTimers();
-    const client = new QueryClient();
-    const writer = settingsWriterFor(client);
-    const key = ["/api/settings"];
-    client.setQueryData(key, { diagnosticLoggingEnabled: !enabled, language: "de" });
-    const transport = vi
-      .fn<typeof fetch>()
-      .mockImplementationOnce(async (_url, init) => stalledBody(init!.signal!))
-      .mockResolvedValueOnce(Response.json({ diagnosticLoggingEnabled: enabled, language: "en" }));
-    vi.stubGlobal("fetch", transport);
-    const patch = { diagnosticLoggingEnabled: enabled };
-    const result = Promise.allSettled([writer.update(patch)]);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(transport.mock.calls.map(([, options]) => options?.method ?? "GET")).toEqual(["PUT", "GET"]);
-    expect(transport.mock.calls[1][1]).toMatchObject({ credentials: "include", cache: "no-store" });
-    expect(await result).toEqual([{ status: "fulfilled", value: patch }]);
-    expect(client.getQueryData(key)).toEqual({ ...patch, language: "de" });
-    client.clear();
-  },
-);
-
-it.each([{}, { diagnosticLoggingEnabled: "true" }, { diagnosticLoggingEnabled: false }])(
-  "does not confirm diagnostic logging from an incomplete or stale reply (%j)",
-  async (response) => {
-    const client = new QueryClient();
-    const writer = settingsWriterFor(client);
-    const previous = { diagnosticLoggingEnabled: false };
-    writer.bootstrap(writer.snapshot(), previous);
-    const before = writer.loggingSnapshot();
-    const transport = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({}))
-      .mockResolvedValueOnce(Response.json(response));
-    vi.stubGlobal("fetch", transport);
-    await expect(writer.update({ diagnosticLoggingEnabled: true })).rejects.toBeInstanceOf(LoggingConfirmationMissing);
-    writer.bootstrap(writer.snapshot(), previous, writer.speechSnapshot(), before);
-    expect(writer.loggingSnapshot()).toEqual({ enabled: null, saving: false });
-    expect(transport.mock.calls.map(([, options]) => options?.method ?? "GET")).toEqual(["PUT", "GET"]);
-    client.clear();
-  },
-);
-
-it("bounds a stalled diagnostic logging read without blocking the next save or applying a late result", async () => {
-  vi.useFakeTimers();
-  const client = new QueryClient();
-  const writer = settingsWriterFor(client);
-  const delayed = Promise.withResolvers<Response>();
-  const transport = vi
-    .fn<typeof fetch>()
-    .mockRejectedValueOnce(new TypeError("response lost"))
-    .mockReturnValueOnce(delayed.promise)
-    .mockResolvedValueOnce(Response.json({ language: "de" }));
-  vi.stubGlobal("fetch", transport);
-  const failed = expect(writer.update({ diagnosticLoggingEnabled: true })).rejects.toBeInstanceOf(
-    LoggingConfirmationMissing,
-  );
-  const next = writer.update({ language: "de" });
-  await vi.advanceTimersByTimeAsync(9_999);
-  expect(transport).toHaveBeenCalledTimes(2);
-  await vi.advanceTimersByTimeAsync(1);
-  await failed;
-  await next;
-  delayed.resolve(Response.json({ diagnosticLoggingEnabled: true }));
-  await vi.advanceTimersByTimeAsync(0);
-  expect(writer.loggingSnapshot()).toEqual({ enabled: null, saving: false });
-  expect(client.getQueryData(["/api/settings"])).toEqual({ language: "de" });
-  expect(transport.mock.calls.map(([, options]) => options?.method ?? "GET")).toEqual(["PUT", "GET", "PUT"]);
-  client.clear();
-});
-
-it("discards a diagnostic logging read from a retired backend session", async () => {
-  const client = new QueryClient();
-  const writer = settingsWriterFor(client);
-  const delayed = Promise.withResolvers<Response>();
-  const transport = vi
-    .fn<typeof fetch>()
-    .mockRejectedValueOnce(new TypeError("response lost"))
-    .mockReturnValueOnce(delayed.promise);
-  vi.stubGlobal("fetch", transport);
-  const retired = expect(writer.update({ diagnosticLoggingEnabled: true })).rejects.toMatchObject({
-    name: "AbortError",
-  });
-  await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(2));
-  setBackendSessionToken("next");
-  client.setQueryData(["/api/settings"], { diagnosticLoggingEnabled: false });
-  delayed.resolve(Response.json({ diagnosticLoggingEnabled: true }));
-  await retired;
-  expect(client.getQueryData(["/api/settings"])).toEqual({ diagnosticLoggingEnabled: false });
-  expect(transport).toHaveBeenCalledTimes(2);
-  client.clear();
-});
 
 it("releases the queue after stalled key acknowledgement headers and excludes the unconfirmed response", async () => {
   vi.useFakeTimers();

@@ -5,18 +5,12 @@ import { getBackendSession } from "@/lib/backend-session";
 import { useMeetingMutation } from "./useMeetingSession";
 import { useMeetingPlayback, type SampleSource } from "./useMeetingPlayback";
 import { meetingDefault, testSignal } from "./meeting-audio";
+import { apiUrl } from "@/lib/backend";
 import { apiRequest } from "@/lib/queryClient";
 import { apiJson } from "@/lib/api-json";
 import { ApiRequestError } from "@/lib/request-errors";
 import { toast } from "@/hooks/use-toast";
-import {
-  createMeetingImport,
-  MeetingImportRejected,
-  MeetingUploadFailure,
-  uploadMeetingRecording,
-  type MeetingImportRequest,
-} from "./meeting-import";
-import { refreshMeetingProfiles } from "./meeting-profile-writes";
+import { fetchWithTimeout } from "@/lib/fetch-with-timeout";
 import { openMeetingExport, revealMeetingExport, saveMeetingExport } from "@/lib/meeting-export";
 import {
   meetingPlaybackOriginMs,
@@ -51,24 +45,25 @@ import type {
   MeetingDetail,
   MeetingDeviceTestResponse,
   MeetingImportJob,
-  MeetingImportsResponse,
   MeetingNote,
+  MeetingProviderProfile,
   MeetingSegment,
   MeetingSummary,
 } from "@/lib/api-types";
-import {
-  formatImportDuration,
-  TERMINAL_IMPORT_STATES,
-  waitForRouteCommit,
-  type MeetingReprocessMode,
-} from "./meeting-helpers";
-import { useMeetingsState } from "./useMeetingsState";
+import { formatImportDuration, setupProblem, waitForRouteCommit, type MeetingReprocessMode } from "./meeting-helpers";
+import { parkMeetingImport, useMeetingsState } from "./useMeetingsState";
 import {
   canCorrectTranscript,
   sameCorrectionTarget,
   useMeetingCorrection,
   type MeetingCorrection,
 } from "./useMeetingCorrection";
+
+// An upload outlives the page that started it, so any page can cancel it.
+const uploads = new Map<string, XMLHttpRequest>();
+const canceledImports = new Set<string>();
+
+class ImportRejected extends Error {}
 
 export function useMeetingsController(selectedId: string) {
   const session = getBackendSession();
@@ -122,15 +117,10 @@ export function useMeetingsController(selectedId: string) {
     detail,
     emailPreviewQuery,
     invalidateMeetingImports,
-    releaseMeetingImport,
   } = state;
-  const profileLoading = profilesQuery.isFetching || state.profileSaving;
   const selectedProfile =
-    profilesQuery.isError || (profileLoading && !selectedId && !meetingImportId)
-      ? undefined
-      : (profilesQuery.data?.profiles.find((item) => item.id === profilesQuery.data?.defaultProfileId) ??
-        profilesQuery.data?.profiles[0]);
-  const profileLoadFailed = !profileLoading && (profilesQuery.isError || (profilesQuery.isSuccess && !selectedProfile));
+    profilesQuery.data?.profiles.find((item) => item.id === profilesQuery.data?.defaultProfileId) ??
+    profilesQuery.data?.profiles[0];
   function actionError(title: string, error: Error) {
     toast({ variant: "destructive", title, description: t(error.message) });
   }
@@ -263,137 +253,143 @@ export function useMeetingsController(selectedId: string) {
       }
     },
   });
-  const cancelImportKey = ["meeting-import-cancel", session.revision];
-  const cancelingImportIds = useMutationState({
-    filters: { mutationKey: cancelImportKey, status: "pending" },
-    select: ({ state }) => state.variables as string,
-  });
-  function cachedImport(id: string) {
-    return queryClient
-      .getQueryData<MeetingImportsResponse>(MEETING_IMPORTS_QUERY_KEY)
-      ?.items.find((job) => job.id === id);
-  }
-  // A PUT outlives its page. The next visit can cancel it in the inbox,
-  // including while this mutation is still waiting for its binary reply.
-  function canPublishUpload(id: string) {
-    const job = cachedImport(id);
-    if (
-      job &&
-      (job.cancelRequested ||
-        job.state === "cancel_requested" ||
-        TERMINAL_IMPORT_STATES.has(job.state) ||
-        job.meetingId)
-    )
-      return false;
-    if (!job && (!activeVisit.current || meetingImportIdRef.current !== id)) return false;
-    return !queryClient.isMutating({ mutationKey: cancelImportKey, predicate: (op) => op.state.variables === id });
-  }
-  // The detail route reuses this controller and discards the dialog. A POST
-  // can still finish after a new confirmation, even for the very same File.
-  const importOwner = useRef<MeetingImportRequest | null>(null);
-  useLayoutEffect(() => {
-    if (!meetingImportCandidate) importOwner.current = null;
-  }, [meetingImportCandidate]);
-  const meetingImportMutation = useMeetingMutation({
-    gcTime: 0,
-    retry: false,
-    onMutate: (request) => {
-      importOwner.current = request;
-    },
-    mutationFn: async (request: MeetingImportRequest) => {
-      const created = await createMeetingImport(request);
-      requireMeetingSession(session);
+  // A slow answer for an earlier import must not take over the current one.
+  const currentImport = useRef<object | null>(null);
+  const meetingImportMutation = useMutation({
+    mutationFn: async (upload: { file: File; title: string; profile: MeetingProviderProfile }) => {
+      const { file, title, profile } = upload;
+      currentImport.current = upload;
+      const createResponse = await fetchWithTimeout(
+        apiUrl("/api/meeting-imports"),
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: file.name,
+            byteSize: file.size,
+            title: title.trim() || file.name.replace(/\.[^.]+$/, ""),
+            language: profile.language || "auto",
+            profileId: profile.id,
+            expectedFinalProvider: profile.finalProvider,
+          }),
+        },
+        30_000,
+      );
+      const created = (await createResponse.json()) as MeetingImportJob & { message?: string };
+      if (!createResponse.ok)
+        throw new ImportRejected(created.message || `Meeting import could not be created (${createResponse.status})`);
       upsertMeetingImportJob(queryClient, created);
-      if (importOwner.current === request) {
+      const showProgress = (phase: string, stage: string, percentage: number) => {
+        if (currentImport.current !== upload) return;
+        setMeetingImportProgress((current) =>
+          mergeMeetingImportProgress(current, { importId: created.id, phase, stage, percentage }),
+        );
+      };
+      if (currentImport.current === upload) {
         setMeetingImportId(created.id);
         meetingImportIdRef.current = created.id;
-        setMeetingImportProgress({
-          importId: created.id,
-          phase: "receiving",
-          stage: "Uploading recording",
-          percentage: 2,
-        });
       }
-      return uploadMeetingRecording(created, request.file, (progress) => {
-        if (importOwner.current !== request || !canPublishUpload(created.id)) return;
-        setMeetingImportProgress((current) => mergeMeetingImportProgress(current, progress));
+      showProgress("receiving", "Uploading recording", 2);
+      return new Promise<MeetingImportJob>((resolve, fail) => {
+        const request = new XMLHttpRequest();
+        const canceled = () => new DOMException("Meeting import cancelled", "AbortError");
+        const reject = (error: Error) => fail(canceledImports.has(created.id) ? canceled() : error);
+        uploads.set(created.id, request);
+        request.onloadend = () => uploads.delete(created.id);
+        request.open("PUT", apiUrl(created.uploadUrl || `/api/meeting-imports/${created.id}/content`));
+        request.withCredentials = true;
+        request.timeout = 10 * 60 * 1000;
+        request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+        request.upload.onprogress = (event) => {
+          if (!event.lengthComputable) return;
+          const uploadProgress = Math.max(2, Math.min(85, Math.round((event.loaded / event.total) * 85)));
+          showProgress("receiving", "Uploading recording", uploadProgress);
+        };
+        request.upload.onload = () => showProgress("receiving", "Safely committing upload", 85);
+        request.onerror = () => reject(new Error("The meeting recording upload was interrupted."));
+        request.ontimeout = () => reject(new Error("The meeting recording import timed out."));
+        request.onabort = () => fail(canceled());
+        request.onload = () => {
+          let payload: MeetingImportJob & { message?: string };
+          try {
+            payload = JSON.parse(request.responseText) as MeetingImportJob & { message?: string };
+          } catch {
+            reject(new Error(`Meeting import failed (${request.status || "network"})`));
+            return;
+          }
+          if (request.status < 200 || request.status >= 300) {
+            reject(new Error(payload.message || `Meeting import failed (${request.status})`));
+            return;
+          }
+          if (canceledImports.has(created.id)) return fail(canceled());
+          showProgress("received", "Upload safely stored", 86);
+          resolve(payload);
+        };
+        request.send(file);
       });
     },
-    onSuccess: (job, request) => {
-      if (!canPublishUpload(job.id)) return;
+    onSuccess: (job) => {
       upsertMeetingImportJob(queryClient, job);
-      if (importOwner.current !== request) return;
       toast({
         title: t("Recording safely uploaded"),
         description: t("Scriber is preparing the transcript, speaker names, playback, and summary."),
       });
     },
-    onError: (error, request) => {
-      // DELETE, a terminal WebSocket event or the inbox may already have
-      // retired this upload. Its late response cannot own another selection.
-      if (error instanceof MeetingUploadFailure && !canPublishUpload(error.importId)) return;
-      if (importOwner.current !== request) {
-        if (!(error instanceof MeetingImportRejected)) invalidateMeetingImports();
-        return;
-      }
-      if (error instanceof MeetingImportRejected) {
-        setMeetingImportCandidate((current) =>
-          current?.file === request.file ? { ...current, confirmed: undefined, rejection: error.reason } : current,
-        );
-        void refreshMeetingProfiles(queryClient);
-        return;
-      }
-      releaseMeetingImport(error instanceof MeetingUploadFailure ? error.importId : "");
+    onError: (error, upload) => {
       invalidateMeetingImports();
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (error instanceof ImportRejected) {
+        // Nothing was uploaded. Keep the recording and its title for another try.
+        void queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+        toast({
+          variant: "destructive",
+          title: t("Meeting import needs attention"),
+          description: setupProblem(error.message, t),
+        });
+        return;
+      }
+      const importId = meetingImportIdRef.current;
+      if (currentImport.current === upload) {
+        meetingImportIdRef.current = "";
+        setMeetingImportId("");
+        setMeetingImportCandidate(null);
+      }
       toast({
         variant: "destructive",
         title: t("Meeting import needs attention"),
-        description:
-          error instanceof MeetingUploadFailure
-            ? t(
-                "The upload may still have finished. Check Imports in a moment; Scriber will continue from the saved copy when possible.",
-              )
-            : t("Scriber could not confirm the import. Check Imports before trying again."),
+        description: importId
+          ? t(
+              "The upload may still have finished. Check Imports in a moment; Scriber will continue from the saved copy when possible.",
+            )
+          : t(error.message),
       });
     },
   });
 
-  // Release the observer's File and allow another selection as soon as the
-  // backend confirms cancellation, even when the previous XHR is still open.
-  const { status: importStatus, reset: releaseImport } = meetingImportMutation;
-  useEffect(() => {
-    if (importStatus !== "idle" && (importStatus !== "pending" || !meetingImportCandidate)) releaseImport();
-  }, [importStatus, meetingImportCandidate, releaseImport]);
-
-  const meetingImportCancelMutation = useMeetingMutation({
-    mutationKey: cancelImportKey,
-    retry: false,
-    mutationFn: async (importId: string) => {
-      const job = await apiJson<MeetingImportJob>("DELETE", `/api/meeting-imports/${importId}`);
-      if (job?.id !== importId || (job.state !== "canceled" && job.state !== "cancel_requested")) {
-        throw new Error("Missing meeting cancellation confirmation.");
-      }
-      return job;
-    },
-    onSuccess: (job) => {
+  const meetingImportCancelMutation = useMutation({
+    onMutate: (importId: string) => void canceledImports.add(importId),
+    mutationFn: (importId: string) => apiJson<MeetingImportJob>("DELETE", `/api/meeting-imports/${importId}`),
+    onSuccess: async (job) => {
+      uploads.get(job.id)?.abort();
+      // A list requested before the cancellation must not revive the import.
+      await queryClient.cancelQueries({ queryKey: MEETING_IMPORTS_QUERY_KEY, exact: true });
       upsertMeetingImportJob(queryClient, job);
-      releaseMeetingImport(job.id);
-      toast({
-        title: cachedImport(job.id)?.state === "canceled" ? t("Meeting import canceled") : t("Cancellation requested"),
-      });
-    },
-    onError: (_error, importId) => {
-      releaseMeetingImport(importId);
-      // The server publishes the durable cancellation before replying to DELETE.
-      if (cachedImport(importId)?.state === "canceled") {
-        toast({ title: t("Meeting import canceled") });
-        return;
+      invalidateMeetingImports();
+      if (meetingImportIdRef.current === job.id) {
+        meetingImportIdRef.current = "";
+        setMeetingImportId("");
+        setMeetingImportCandidate(null);
       }
+      toast({ title: job.state === "canceled" ? t("Meeting import canceled") : t("Cancellation requested") });
+    },
+    onError: (error, importId) => {
+      canceledImports.delete(importId);
       invalidateMeetingImports();
       toast({
         variant: "destructive",
-        title: t("Cancellation not confirmed"),
-        description: t("Check Imports for the current status."),
+        title: t("Meeting import could not be canceled"),
+        description: t(error.message),
       });
     },
   });
@@ -712,10 +708,9 @@ export function useMeetingsController(selectedId: string) {
     capabilitiesQuery.data?.activeMeeting ??
     meetingsQuery.data?.pages.find((page) => page.activeMeeting)?.activeMeeting ??
     null;
-  const selectedProfileCostPerHour =
-    selectedProfile?.livePreviewAvailable === false
-      ? selectedProfile.costEstimate?.finalPerMeetingHour
-      : selectedProfile?.costEstimate?.totalPerMeetingHour;
+  const selectedProfileCostPerHour = selectedProfile?.livePreviewWarning
+    ? selectedProfile.costEstimate?.finalPerMeetingHour
+    : selectedProfile?.costEstimate?.totalPerMeetingHour;
   const audioDeviceInventory = audioDevicesQuery.data;
   const audioDeviceInitialLoading = audioDevicesQuery.isPending;
   const audioDeviceInventoryUnavailable =
@@ -790,7 +785,6 @@ export function useMeetingsController(selectedId: string) {
     : undefined;
   const longSessionReady = Boolean(
     capabilitiesQuery.data?.nativeMeetingCapture &&
-    selectedProfile?.available &&
     longSession?.storageReady &&
     finalProviderCapability?.fiveHourSupported,
   );
@@ -800,6 +794,18 @@ export function useMeetingsController(selectedId: string) {
       : finalProviderCapability?.fiveHourSupported
         ? t("Ready for 5 hours")
         : t("Not for 5-hour meetings");
+  const meetingImportBusy = meetingImportMutation.isPending || Boolean(meetingImportId);
+  // A confirmed import keeps its provider even if the settings change meanwhile.
+  const meetingImportProfile = (meetingImportBusy && meetingImportMutation.variables?.profile) || selectedProfile;
+  const meetingImportCapability = meetingImportProfile
+    ? profilesQuery.data?.providerCapabilities[meetingImportProfile.finalProvider]
+    : undefined;
+  const meetingImportFinalCostPerAudioHour = meetingImportProfile?.costEstimate?.singleTrackFinalPerAudioHour;
+  const meetingImportExceedsProviderDuration = Boolean(
+    meetingImportCandidate?.durationSeconds != null &&
+    meetingImportCapability?.maxDurationSeconds != null &&
+    meetingImportCandidate.durationSeconds > meetingImportCapability.maxDurationSeconds,
+  );
   const detailLivePreview = detail?.captureMetadata.livePreview;
   const detailLiveModel =
     detailLivePreview && typeof detailLivePreview === "object" && "model" in detailLivePreview
@@ -808,7 +814,7 @@ export function useMeetingsController(selectedId: string) {
   const detailFinalProviderCapability = detail
     ? profilesQuery.data?.providerCapabilities[detail.finalProvider]
     : undefined;
-  const checkingSetup = deviceTestPending || capabilitiesQuery.isLoading || profileLoading;
+  const checkingSetup = deviceTestPending || capabilitiesQuery.isLoading || profilesQuery.isLoading;
   const startBlockReason = () => {
     if (deviceTestPending) return t("Checking audio for three seconds…");
     if (checkingSetup) return t("Checking recording settings…");
@@ -817,7 +823,6 @@ export function useMeetingsController(selectedId: string) {
     if (calendarSelectionNeedsReview) return t("Choose the Outlook meeting again or continue without Outlook.");
     if (!capabilitiesQuery.data?.nativeMeetingCapture) return t("Meeting recording is unavailable on this PC.");
     if (capabilitiesQuery.data.liveMicBusy) return t("Finish the Live Mic recording first.");
-    if (profileLoadFailed) return t("Could not load settings");
     if (!selectedProfile?.available) return t("Choose an available transcription option in Settings.");
     return null;
   };
@@ -838,8 +843,6 @@ export function useMeetingsController(selectedId: string) {
               seconds: formatNumber(longSession?.checkpointIntervalSeconds ?? 30),
             })
           : t("Ready for a shorter meeting · review the details before a long recording.")));
-  const meetingImportBusy = meetingImportMutation.isPending || Boolean(meetingImportId);
-  const meetingImportBlocked = meetingImportBusy || !!activeMeeting || deviceTestPending || startMutation.isPending;
   const reviewSegments = useMemo(() => detail?.segments ?? [], [detail?.segments]);
   const playbackMix = detail?.audioAssets.find((asset) => asset.kind === "playback_mix") ?? null;
   const hasPlayableAudio = Boolean(playbackMix);
@@ -1033,7 +1036,10 @@ export function useMeetingsController(selectedId: string) {
       setWorkspaceView,
     ],
   );
-  const openMeetingSettings = useCallback(() => openSettingsSection("meetings", setLocation), [setLocation]);
+  const openMeetingSettings = useCallback(() => {
+    parkMeetingImport(meetingImportCandidate);
+    openSettingsSection("meetings", setLocation);
+  }, [meetingImportCandidate, setLocation]);
   const openReprocessDialog = useCallback(() => {
     const availability = detail?.reprocessing;
     reprocessMutation.reset();
@@ -1054,7 +1060,6 @@ export function useMeetingsController(selectedId: string) {
     webhookDeliveryMutation,
     meetingImportMutation,
     meetingImportCancelMutation,
-    cancelingImportIds,
     controlMutation,
     deleteMeetingMutation,
     exportMutation,
@@ -1080,8 +1085,6 @@ export function useMeetingsController(selectedId: string) {
     meetingsTotal,
     activeMeeting,
     selectedProfile,
-    profileLoading,
-    profileLoadFailed,
     selectedProfileCostPerHour,
     audioDeviceInitialLoading,
     audioDeviceInventoryUnavailable,
@@ -1101,6 +1104,10 @@ export function useMeetingsController(selectedId: string) {
     finalProviderCapability,
     longSessionReady,
     finalProviderDurationLabel,
+    meetingImportProfile,
+    meetingImportCapability,
+    meetingImportFinalCostPerAudioHour,
+    meetingImportExceedsProviderDuration,
     detailLiveModel,
     detailFinalProviderCapability,
     startBlocked,
@@ -1108,7 +1115,6 @@ export function useMeetingsController(selectedId: string) {
     testWarning,
     meetingStartStatus,
     meetingImportBusy,
-    meetingImportBlocked,
     segmentStarts,
     genericSpeakerNames,
     technicalAnalysisModel,

@@ -1,7 +1,6 @@
-import { replaceEqualDeep, type QueryClient } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
 
 import type { MeetingImportJob, MeetingImportState, MeetingImportsResponse } from "@/lib/api-types";
-import { subscribeBackendSession } from "./backend-session";
 
 export const MEETING_IMPORTS_QUERY_KEY = ["/api/meeting-imports"] as const;
 
@@ -72,47 +71,6 @@ function mergeMeetingImportJob(current: MeetingImportJob, incoming: MeetingImpor
     receivedBytes: Math.max(current.receivedBytes, incoming.receivedBytes),
     meetingId: incoming.meetingId ?? current.meetingId,
   };
-}
-
-// A GET is a bounded server snapshot. Reconcile only the rows written while
-// it was in flight so a later, fresh read can remove old jobs or show a retry.
-export async function readMeetingImports(
-  client: QueryClient,
-  read: (signal: AbortSignal) => Promise<MeetingImportsResponse>,
-) {
-  const before = client.getQueryData<MeetingImportsResponse>(MEETING_IMPORTS_QUERY_KEY);
-  // An inbox read belongs to the backend session and can span page visits.
-  const controller = new AbortController();
-  const unsubscribe = subscribeBackendSession(() => controller.abort());
-  let snapshot: MeetingImportsResponse;
-  try {
-    snapshot = await read(controller.signal);
-    controller.signal.throwIfAborted();
-  } finally {
-    unsubscribe();
-  }
-  const current = client.getQueryData<MeetingImportsResponse>(MEETING_IMPORTS_QUERY_KEY);
-  if (!current || current === before) return snapshot;
-
-  // Query structural sharing compares arrays by position. Prepending a new
-  // import can give unchanged rows new references, so compare them by ID.
-  const previous = new Map(before?.items.map((job) => [job.id, job]));
-  const changed = new Map<string, MeetingImportJob>();
-  for (const job of current.items) {
-    const prior = previous.get(job.id);
-    if (!prior || replaceEqualDeep(prior, job) !== prior) changed.set(job.id, job);
-  }
-  const rows = snapshot.items.map((row) => {
-    const update = changed.get(row.id);
-    if (!update) return row;
-    changed.delete(row.id);
-    return mergeMeetingImportJob(update, row);
-  });
-  // A POST can finish after the list was read. Completed jobs live in the
-  // Meeting library, so do not restore them when the inbox omits them.
-  const missing = [...changed.values()].filter((job) => job.state !== "completed");
-  const items = [...missing, ...rows].slice(0, snapshot.limit);
-  return { ...snapshot, items, total: Math.max(snapshot.total, items.length) };
 }
 
 /**

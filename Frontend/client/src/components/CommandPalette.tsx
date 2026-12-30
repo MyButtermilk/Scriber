@@ -25,11 +25,10 @@ import {
 import { micActivity, useLiveMicCommand, useMicActivity, type MicActivity } from "@/contexts/LiveMicContext";
 import type { BackendStateResponse, TranscriptHistoryItem } from "@/lib/api-types";
 import { pageAccent, transcriptHome } from "@/lib/route-titles";
-import { foldSearchText } from "@/lib/transcript-content";
 import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
-import { useRecordingSettings } from "@/hooks/use-recording-settings";
+import { foldSearchText } from "@/lib/transcript-content";
 import { openSettingsSection } from "@/lib/open-settings-section";
-import { missingSpeechProvider } from "@/lib/transcription-credentials";
+import { useRecordingSettings } from "@/hooks/use-recording-settings";
 import { useI18n } from "@/i18n";
 import {
   ConsoleIcon,
@@ -43,7 +42,7 @@ import {
 
 interface CommandPaletteProps {
   open: boolean;
-  onOpenChange: (open: boolean, reason?: "navigate") => void;
+  onOpenChange: (open: boolean) => void;
 }
 
 interface TranscriptPage {
@@ -93,7 +92,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   }, [activity, open]);
 
   const settings = useRecordingSettings();
-  const recordingHotkey = hotkeyKeyLabels(settings?.hotkey || settings?.hotkeyRaw, t).join(" + ");
+  const recordingHotkey = settings?.hotkey || settings?.hotkeyRaw || "";
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [search, setSearch] = useState("");
@@ -129,7 +128,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   // Navigation helper
   const navigate = (path: string) => {
     setLocation(path);
-    onOpenChange(false, "navigate");
+    onOpenChange(false);
   };
 
   // cmdk filtering is disabled so server-ranked transcript matches (often in
@@ -167,7 +166,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     { path: "/debug", label: t("Debug Console"), icon: ConsoleIcon, keywords: ["debug", "logs", "diagnose"] },
   ];
   const visibleNavigation = navigationItems.filter((item) => matchesSearch(item.label, item.keywords));
-  const setupProvider = phase === "idle" ? missingSpeechProvider(settings) : undefined;
+  const setupProvider = phase === "idle" && settings?.defaultSttService ? settings.missingSpeechProvider : "";
   const recordingLabel = setupProvider
     ? t("Set up {{provider}}", { provider: setupProvider })
     : phase === "queued"
@@ -178,18 +177,12 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const showRecordingAction =
     phase !== null &&
     (isRecording || !meeting?.usesMicrophone) &&
-    matchesSearch(recordingLabel, [
-      "record",
-      "recording",
-      "microphone",
-      "dictation",
-      ...(setupProvider ? [t("Start recording")] : []),
-    ]);
+    matchesSearch(recordingLabel, ["record", "recording", "microphone", "dictation"]);
 
   const handleToggleRecording = async () => {
     if (setupProvider) {
       openSettingsSection("apiKeys", setLocation);
-      onOpenChange(false, "navigate");
+      onOpenChange(false);
       return;
     }
     if (phase !== null && (await run(isRecording ? "stop" : "start"))) onOpenChange(false);
@@ -244,9 +237,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             type="button"
             className="absolute right-12 top-2 grid size-10 place-items-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground"
             aria-label={t("Clear search")}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") event.stopPropagation();
-            }}
+            onKeyDown={(event) => event.stopPropagation()}
             onClick={() => {
               setSearch("");
               inputRef.current?.focus();
@@ -313,7 +304,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                 <Mic className="size-[18px]" />
               )}
               <span>{recordingLabel}</span>
-              {!setupProvider && recordingHotkey && <CommandShortcut>{recordingHotkey}</CommandShortcut>}
+              {!setupProvider && recordingHotkey && (
+                <CommandShortcut>{hotkeyKeyLabels(recordingHotkey, t).join(" + ")}</CommandShortcut>
+              )}
             </CommandItem>
           </CommandGroup>
         )}

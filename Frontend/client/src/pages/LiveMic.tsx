@@ -44,9 +44,8 @@ import { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query"
 import { createTranscriptHistoryGrouper } from "@/lib/transcript-history-period";
 import { useLiveMicCommand, useMicActivity, useMicCaptureId } from "@/contexts/LiveMicContext";
 import { createLiveMicSnapshotFence, isLiveMicCaptureStatus, liveMicSessionId } from "@/lib/runtime-message-state";
+import { SETTINGS_SECTION_IDS } from "@/lib/settings-presentation";
 import { useRecordingSettings } from "@/hooks/use-recording-settings";
-import { recordingSettingPath, SETTINGS_SECTION_IDS } from "@/lib/settings-presentation";
-import { missingSpeechProvider } from "@/lib/transcription-credentials";
 import { liveSign } from "@/signs/catalog";
 import { createSoundSource } from "@/signs/level";
 import type { SoundSignHandle } from "@/signs/SoundSign";
@@ -177,19 +176,6 @@ const INPUT_WARNING_ACTIONS_BY_CODE: Record<string, InputWarningAction[]> = {
 
 interface LiveMicStageProps {
   onSessionFinished: () => void;
-}
-
-function RecordingAnnouncement({ message }: { message?: string }) {
-  const { t } = useI18n();
-  const [wasActive, setWasActive] = useState(false);
-  useEffect(() => {
-    if (message) setWasActive(true);
-  }, [message]);
-  return (
-    <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
-      {message ?? (wasActive ? t("Recording stopped.") : "")}
-    </p>
-  );
 }
 
 // Recording controls, live text, elapsed time and warnings update at stream
@@ -677,7 +663,12 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
   const controlDisabled = toggleAction !== null || (!isConnected && !canStop);
   const controlBusy = toggleAction !== null || micStartPending || isPreparing;
   const setupProvider =
-    isConnected && !canStop && !meetingInUse && !toggleAction ? missingSpeechProvider(settings) : undefined;
+    isConnected && !canStop && !meetingInUse && !toggleAction && settings?.defaultSttService
+      ? settings.missingSpeechProvider
+      : "";
+  // An empty profile has no recording that could have stopped.
+  const [hadSession, setHadSession] = useState(false);
+  if (hasActiveSession && !hadSession) setHadSession(true);
 
   function recordingPrompt() {
     if (toggleAction === "start")
@@ -739,11 +730,6 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
       return {
         status: isTranscribing ? t("Transcribing") : t("Setup required"),
         action: t("Set up {{provider}}", { provider: setupProvider }),
-        hint: (
-          <Link className="underline underline-offset-4" href={recordingSettingPath("setting-onnx")}>
-            {t("Choose a local model instead")}
-          </Link>
-        ),
       };
     if (isTranscribing)
       return {
@@ -775,19 +761,17 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
     ? "recording"
     : controlBusy || isTranscribing
       ? "pending"
-      : setupProvider
-        ? "setup"
-        : isConnected
-          ? "ready"
-          : "offline";
+      : !isConnected
+        ? "offline"
+        : setupProvider
+          ? "setup"
+          : "ready";
   const placeholder = hasActiveSession
     ? t(
         liveStatus(status) ||
           (isTranscribing ? "Transcribing..." : isPreparing ? "Preparing microphone..." : "Listening"),
       )
-    : setupProvider
-      ? t("Add your {{provider}} credentials to start dictating.", { provider: setupProvider })
-      : t("Your transcript will appear here.");
+    : t("Your transcript will appear here.");
 
   function currentNotice(): DictationHelp | null {
     if (nativeCleanupPending) return dictationNotice("stopping");
@@ -815,7 +799,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
           <div className="recorder-console">
             <div className="recorder-readout">
               <span className="recorder-status">{prompt.status}</span>
-              {!meetingInUse && (!setupProvider || isTranscribing) && (
+              {!meetingInUse && (
                 <span role="timer" className="recorder-clock">
                   {clock}
                 </span>
@@ -863,21 +847,19 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
         }
       >
         <div className="recorder-document">
-          <RecordingAnnouncement
-            message={
-              nativeCleanupPending
-                ? t("Microphone stop not confirmed")
-                : micStartPending
-                  ? t("Next recording queued. Starts as soon as the microphone is ready.")
-                  : isRecording
-                    ? t("Recording started.")
-                    : isPreparing
-                      ? t("Preparing microphone.")
-                      : isTranscribing
-                        ? t("Transcribing recording.")
-                        : undefined
-            }
-          />
+          <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {nativeCleanupPending
+              ? t("Microphone stop not confirmed")
+              : micStartPending
+                ? t("Next recording queued. Starts as soon as the microphone is ready.")
+                : isRecording
+                  ? t("Recording started.")
+                  : isPreparing
+                    ? t("Preparing microphone.")
+                    : isTranscribing
+                      ? t("Transcribing recording.")
+                      : hadSession && t("Recording stopped.")}
+          </p>
           <LiveTranscript
             recording={isRecording}
             active={hasActiveSession}

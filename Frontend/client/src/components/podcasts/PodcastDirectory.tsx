@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRight, Check, Loader2, Plus, Rss, Search, X } from "lucide-react";
+import { Check, Loader2, Plus, Rss, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -20,8 +20,6 @@ interface PodcastDirectoryProps {
   results: HTMLElement | null;
   autoFocus?: boolean;
   pending: boolean;
-  subscribing: boolean;
-  onOpenSubscription: (id: string) => void;
   onSubscribe: (
     feedUrl: string,
     autoProcess: boolean,
@@ -31,13 +29,11 @@ interface PodcastDirectoryProps {
   requestErrorMessage: (error: Error, fallback: string) => string;
 }
 
-// Match the stored public_url from src/podcasts/feeds.py. URL.href would
-// also drop explicit default ports and collapse path segments.
-function subscriptionUrl(address: string) {
-  const parts = /^(https?:\/\/[^/?#]+)(\/[^?#]*)?(?:\?([^#]*))?/i.exec(address);
-  if (!parts) return null;
-  const [, origin, path, query] = parts;
-  return origin.toLowerCase() + (path || "/") + (query ? `?${query}` : "");
+/** The address without the spelling differences that lead to the same feed. */
+function feedKey(address: string) {
+  const url = URL.parse(address);
+  if (url) url.hash = "";
+  return url?.href;
 }
 
 // Keep typing and directory responses independent of the episode list and stream.
@@ -48,8 +44,6 @@ export function PodcastDirectory({
   results: slot,
   autoFocus,
   pending,
-  subscribing,
-  onOpenSubscription,
   onSubscribe,
   requestErrorMessage,
 }: PodcastDirectoryProps) {
@@ -91,24 +85,21 @@ export function PodcastDirectory({
   const empty = libraryReady && !subscriptions.length;
   const welcome = empty && !submitted && !rss;
   const feeds = results?.length ? new Set(subscriptions.map((item) => item.feedUrl)) : undefined;
-  const address = feedUrl.trim();
-  const lookup = rss && address ? subscriptionUrl(address) : null;
-  const existing = lookup ? subscriptions.find((item) => item.feedUrl === lookup) : undefined;
-  const submitLabel = t(existing ? "Open subscription" : rss ? "Subscribe" : "Search");
+  const knownFeed = rss && !!feedUrl && subscriptions.some((item) => feedKey(item.feedUrl) === feedKey(feedUrl.trim()));
   function edit() {
     draft.current++;
+    // Automatic processing can cost money. It belongs to one choice only.
+    setAutomatic(false);
     setProblem(null);
   }
   function switchMode() {
     edit();
-    setAutomatic(false);
     setRss(!rss);
     setSubmitted("");
     inputRef.current?.focus();
   }
   function clearSearch() {
     edit();
-    setAutomatic(false);
     setQuery("");
     setSubmitted("");
     inputRef.current?.focus();
@@ -133,18 +124,14 @@ export function PodcastDirectory({
         return true;
       },
       (error) => {
-        // The switch belongs to the attempted result, not the next one.
+        if (revision !== draft.current) return;
+        setProblem(error);
         if (!rss) setAutomatic(false);
-        if (revision === draft.current) setProblem(error);
       },
     );
   }
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (existing) {
-      if (!pending) onOpenSubscription(existing.id);
-      return;
-    }
     if (rss) return subscribe(feedUrl);
     const term = query.trim();
     if (term.length < 2 || search.isFetching) return;
@@ -173,21 +160,17 @@ export function PodcastDirectory({
             value={rss ? feedUrl : query}
             onChange={({ target }) => {
               edit();
-              if (rss) {
-                if (feedUrl.trim() && feedUrl.trim() !== target.value.trim()) setAutomatic(false);
-                setFeedUrl(target.value);
-              } else {
+              if (rss) setFeedUrl(target.value);
+              else {
                 setQuery(target.value);
-                if (submitted && target.value.trim() !== submitted) {
-                  setAutomatic(false);
-                  setSubmitted("");
-                }
+                if (submitted && target.value.trim() !== submitted) setSubmitted("");
               }
             }}
             onKeyDown={(event) => {
               if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
               event.preventDefault();
-              if (subscribing) return;
+              // A subscription that was already sent cannot be canceled here.
+              if (pending) return;
               if (rss) switchMode();
               else clearSearch();
             }}
@@ -202,8 +185,8 @@ export function PodcastDirectory({
             <button
               type="button"
               className="podcast-clear"
-              disabled={subscribing}
               aria-label={t("Close search results")}
+              disabled={pending}
               onClick={clearSearch}
             >
               <X aria-hidden="true" />
@@ -213,27 +196,25 @@ export function PodcastDirectory({
         <Button
           type="submit"
           className="podcast-submit"
-          disabled={rss ? pending || !address : query.trim().length < 2 || search.isFetching}
-          aria-label={submitLabel}
-          aria-busy={rss ? subscribing : search.isFetching}
+          disabled={rss ? pending || knownFeed || !feedUrl.trim() : query.trim().length < 2 || search.isFetching}
+          aria-label={t(rss ? "Subscribe" : "Search")}
+          aria-busy={rss ? pending : search.isFetching}
           aria-describedby={rss ? "podcast-subscription-note" : undefined}
         >
-          {(!rss && search.isFetching) || (rss && subscribing) ? (
+          {(!rss && search.isFetching) || (rss && pending) ? (
             <Loader2 className="motion-safe:animate-spin" aria-hidden="true" />
-          ) : existing ? (
-            <ArrowRight aria-hidden="true" />
           ) : rss ? (
             <Plus aria-hidden="true" />
           ) : (
             <Search aria-hidden="true" />
           )}
-          <span>{submitLabel}</span>
+          <span>{t(rss ? "Subscribe" : "Search")}</span>
         </Button>
         <Button
           type="button"
           variant="ghost"
           className="podcast-rss"
-          disabled={subscribing}
+          disabled={pending}
           onClick={switchMode}
           aria-label={t(rss ? "Cancel" : "Add RSS feed")}
           title={t(rss ? "Cancel" : "Add RSS feed")}
@@ -242,11 +223,6 @@ export function PodcastDirectory({
           <span>{t(rss ? "Cancel" : "Add RSS feed")}</span>
         </Button>
       </form>
-      {subscribing && (
-        <p className="podcast-find-note" role="status">
-          {t("Subscribing… This request has been sent and cannot be canceled.")}
-        </p>
-      )}
       {problem && (
         <p id="podcast-subscription-error" role="alert" className="text-sm text-destructive">
           {problem === "invalid"
@@ -278,30 +254,25 @@ export function PodcastDirectory({
       {slot &&
         createPortal(
           <>
-            {existing && (
+            {(rss || !!results?.length) && (
               <div className="podcast-subscribe-options">
-                <p id="podcast-subscription-note" role="status" className="min-w-0 wrap-anywhere">
-                  {t("You’re already subscribed to “{{title}}”. Your settings will stay the same.", {
-                    title: existing.title,
-                  })}
-                </p>
-              </div>
-            )}
-            {!existing && (rss || !!results?.length) && (
-              <div className="podcast-subscribe-options">
-                <label>
-                  <Switch
-                    aria-describedby="podcast-subscription-note"
-                    checked={automatic}
-                    onCheckedChange={setAutomatic}
-                    disabled={pending}
-                  />
-                  {t("Transcribe new episodes automatically")}
-                </label>
+                {!knownFeed && (
+                  <label>
+                    <Switch
+                      aria-describedby="podcast-subscription-note"
+                      checked={automatic}
+                      onCheckedChange={setAutomatic}
+                      disabled={pending}
+                    />
+                    {t("Transcribe new episodes automatically")}
+                  </label>
+                )}
                 <p id="podcast-subscription-note" role="status">
-                  {automatic
-                    ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
-                    : t("Choose episodes yourself or preview rules after subscribing.")}
+                  {knownFeed
+                    ? t("You already subscribe to this podcast. Open it to change its options.")
+                    : automatic
+                      ? t("Starts with the latest episode if it can be identified. Provider charges may apply.")
+                      : t("Choose episodes yourself or preview rules after subscribing.")}
                 </p>
               </div>
             )}

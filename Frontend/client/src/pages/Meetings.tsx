@@ -1,11 +1,11 @@
 import { AlertTriangle, ArrowLeft, FileUp, Library } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { toast } from "@/hooks/use-toast";
 import { useWorkspaceShortcut } from "@/hooks/use-workspace-shortcut";
 import { WavePhysicsLoader } from "@/components/ui/wave-physics-loader";
 import { PageIntro } from "@/components/page-intro";
 import { useMeetingsController } from "@/components/meeting/useMeetingsController";
 import { useMeetingSession } from "@/components/meeting/useMeetingSession";
-import { MEETING_IMPORT_ACCEPT } from "@/components/meeting/useMeetingImportSelection";
 import { MeetingHistoryRail } from "@/components/meeting/MeetingHistoryRail";
 import { MeetingNewSetupPanel } from "@/components/meeting/MeetingNewSetupPanel";
 import { MeetingDetailWorkspace } from "@/components/meeting/MeetingDetailWorkspace";
@@ -19,16 +19,18 @@ export default function Meetings({ params }: { params?: { id?: string } }) {
   return <MeetingWorkspace key={session.revision} selectedId={params?.id || ""} />;
 }
 
+// Match src/api/upload_policy.py.
+const MEDIA_FILE = /\.(mp3|m4a|wav|ogg|flac|aac|mp4|mov|webm|avi|mkv|m4v|flv|wmv)$/i;
+
 function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   const ctrl = useMeetingsController(selectedId);
   const {
     t,
     meetingWsConnected,
-    meetingImportBlocked: importBlocked,
+    activeMeeting,
     meetingImportRef,
     meetingImportBusy,
-    selectMeetingRecording,
-    meetingImportSelectionError,
+    setMeetingImportCandidate,
     setMeetingImportProgress,
     capabilitiesQuery,
     detailQuery,
@@ -36,6 +38,7 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
   } = ctrl;
 
   const capturing = detail?.state === "recording" || detail?.state === "paused";
+  const importBlocked = meetingImportBusy || !!activeMeeting || ctrl.deviceTestPending || ctrl.startMutation.isPending;
   const openFile = () => meetingImportRef.current?.click();
   const importShortcut = useWorkspaceShortcut("O", openFile, !selectedId && !importBlocked);
   const openHistory = () => {
@@ -98,7 +101,7 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
               <input
                 ref={meetingImportRef}
                 type="file"
-                accept={MEETING_IMPORT_ACCEPT}
+                accept="audio/*,video/*,.m4a,.m4v,.mkv,.webm,.opus,.flac,.wav,.mp3,.mp4,.mov,.avi"
                 hidden
                 disabled={importBlocked}
                 aria-label={t("Import meeting recording")}
@@ -106,13 +109,34 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
                   const file = event.target.files?.[0];
                   event.target.value = "";
                   if (!file) return;
-                  selectMeetingRecording(file);
+                  if (!file.size || !MEDIA_FILE.test(file.name)) {
+                    toast({
+                      variant: "destructive",
+                      title: file.name,
+                      description: file.size ? t("Choose a supported audio or video file.") : t("The file is empty."),
+                    });
+                    return;
+                  }
+                  const title = file.name.replace(/\.[^.]+$/, "");
+                  setMeetingImportCandidate({ file, title, durationSeconds: null });
                   setMeetingImportProgress({
                     importId: "",
                     phase: "created",
                     stage: "Ready",
                     percentage: 0,
                   });
+                  const objectUrl = URL.createObjectURL(file);
+                  const probe = document.createElement("audio");
+                  probe.preload = "metadata";
+                  probe.onloadedmetadata = () => {
+                    const durationSeconds = Number.isFinite(probe.duration) ? probe.duration : null;
+                    setMeetingImportCandidate((current) =>
+                      current?.file === file ? { ...current, durationSeconds } : current,
+                    );
+                    URL.revokeObjectURL(objectUrl);
+                  };
+                  probe.onerror = () => URL.revokeObjectURL(objectUrl);
+                  probe.src = objectUrl;
                 }}
               />
               <Button
@@ -130,15 +154,6 @@ function MeetingWorkspace({ selectedId }: { selectedId: string }) {
             </>
           }
         />
-      )}
-
-      {!selectedId && meetingImportSelectionError && (
-        <p
-          role="alert"
-          className="mb-4 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-        >
-          {t(meetingImportSelectionError)}
-        </p>
       )}
 
       {!selectedId && !capabilitiesQuery.isLoading && !capabilitiesQuery.data?.nativeMeetingCapture && (

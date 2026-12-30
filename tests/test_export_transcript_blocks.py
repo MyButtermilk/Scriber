@@ -4,7 +4,7 @@ import io
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from src.export import TranscriptBlock, export_to_docx, export_to_pdf, parse_transcript_blocks
+from src.export import TranscriptBlock, _pdf_literal, export_to_docx, export_to_pdf, parse_transcript_blocks
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -138,3 +138,7 @@ def test_plain_text_preserves_line_breaks_and_paragraphs() -> None:
         [("Dritter Absatz", False)],
     ]
     assert parse_transcript_blocks("") == parse_transcript_blocks(" \n ") == []
+
+
+def test_pdf_text_keeps_readable_letters_where_the_fonts_lack_a_character() -> None:
+    assert _pdf_literal("\u0141ukasz \u2192 e\u0301 \u011b\u200b \u674e") == b"(Lukasz -> \\351 e ?)"

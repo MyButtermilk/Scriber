@@ -118,29 +118,13 @@ it("links to the correct settings sections without displaying device IDs or maki
   expect(container.innerHTML).not.toContain("endpoint");
   expect(screen.queryByText("Favorite input")).toBeNull();
   for (const [label, target] of [
-    ["Microphone Selected input", "setting-mic"],
-    [/^Provider Soniox Async\b/, "setting-provider-filter"],
-    ["Language German", "setting-language"],
-  ] as const) {
+    ["Microphone · Selected input", "setting-mic"],
+    ["Provider · Soniox Async", "setting-provider-filter"],
+    ["Language · German", "setting-language"],
+  ]) {
     expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", "/settings#" + target);
   }
   expect(fetch).not.toHaveBeenCalled();
-});
-
-it("keeps the Windows default selected when discovery resolves it to a hardware endpoint", () => {
-  resetSharedMicrophoneState();
-  try {
-    const { container } = render(
-      <LocaleProvider>
-        <RecordingPreferences settings={{ micDevice: "default" }} />
-      </LocaleProvider>,
-    );
-    act(() => publishMicrophoneState({ resolvedMicDevice: "private-endpoint" }));
-    expect(screen.getByRole("link", { name: "Microphone Default" })).toBeVisible();
-    expect(container.innerHTML).not.toContain("private-endpoint");
-  } finally {
-    resetSharedMicrophoneState();
-  }
 });
 
 it("updates favorite microphone status from shared microphone state without fetching", () => {
@@ -161,7 +145,7 @@ it("updates favorite microphone status from shared microphone state without fetc
         />
       </LocaleProvider>,
     );
-    expect(screen.getByRole("link", { name: "Microphone Selected input" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Microphone · Selected input" })).toBeVisible();
 
     act(() => {
       publishMicrophoneState({
@@ -171,7 +155,7 @@ it("updates favorite microphone status from shared microphone state without fetc
         favoriteMicAvailable: true,
       });
     });
-    expect(screen.getByRole("link", { name: "Microphone Favorite input" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Microphone · Favorite input" })).toBeVisible();
 
     act(() => {
       publishMicrophoneState({
@@ -181,7 +165,7 @@ it("updates favorite microphone status from shared microphone state without fetc
         favoriteMicAvailable: false,
       });
     });
-    expect(screen.getByRole("link", { name: "Microphone Default" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "Microphone · Default" })).toBeVisible();
     expect(fetch).not.toHaveBeenCalled();
   } finally {
     resetSharedMicrophoneState();
@@ -197,17 +181,17 @@ it("shows the configured Cohere model only for local speech recognition without 
     </LocaleProvider>
   );
   const view = render(preferences("onnx_local", "pt-BR"));
-  expect(screen.getByRole("link", { name: /^Provider Cohere Transcribe 2 · Local ONNX\b/ })).toHaveAttribute(
+  expect(screen.getByRole("link", { name: "Provider · Cohere Transcribe 2 · Local ONNX" })).toHaveAttribute(
     "href",
     "/settings#setting-onnx",
   );
-  expect(screen.getByRole("link", { name: "Language Portuguese" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Language · Portuguese" })).toBeVisible();
   view.rerender(preferences("nemo_local", "ru"));
-  expect(screen.getByRole("link", { name: "Language Auto" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Language · Auto" })).toBeVisible();
   view.rerender(preferences("soniox", "ja"));
-  expect(screen.getByRole("link", { name: /^Provider Soniox STT Streaming\b/ })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Provider · Soniox STT Streaming" })).toBeVisible();
   expect(screen.queryByText(/Cohere/)).toBeNull();
-  expect(screen.getByRole("link", { name: "Language Japanese" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Language · Japanese" })).toBeVisible();
   expect(fetch).not.toHaveBeenCalled();
 });
 

@@ -102,18 +102,7 @@ export const SubscriptionShelf = memo(function SubscriptionShelf({
       if (!compact || focused.current) setExpanded(compact);
     });
     observer.observe(button);
-    // The shelf can shrink or its rows can wrap without changing modes.
-    // Keep the keyboard target visible within both scroll containers.
-    const visibility = new ResizeObserver(() => {
-      if (focused.current) entry.current?.scrollIntoView?.({ block: "nearest" });
-    });
-    const shelf = button.closest(".podcast-shelf");
-    if (shelf) visibility.observe(shelf);
-    if (toolbar.current) visibility.observe(toolbar.current);
-    return () => {
-      observer.disconnect();
-      visibility.disconnect();
-    };
+    return () => observer.disconnect();
   }, [setExpanded]);
 
   useLayoutEffect(() => {

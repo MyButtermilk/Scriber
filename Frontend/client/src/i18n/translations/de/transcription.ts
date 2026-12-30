@@ -148,7 +148,6 @@ export const transcriptionTranslations = {
   "Recording settings": "Aufnahmeeinstellungen",
   "Favorite input": "Favorit",
   "Choose input": "Auswählen",
-  "Selected input": "Ausgewählt",
   "Choose model": "Auswählen",
   "Choose language": "Auswählen",
   "Expand transcript": "Transkript vergrößern",
@@ -177,11 +176,6 @@ export const transcriptionTranslations = {
   "Recording audio level": "Aufnahmepegel",
   "Recording started.": "Aufnahme gestartet.",
   "Recording stopped.": "Aufnahme beendet.",
-  "Setup required": "Einrichtung nötig",
-  "Set up {{provider}}": "{{provider}} einrichten",
-  "Choose a local model instead": "Alternativ ein lokales Modell wählen",
-  "Add your {{provider}} credentials to start dictating.":
-    "Zum Diktieren fehlen noch die Zugangsdaten für {{provider}}.",
   recording: "Aufnahme",
   recordings: "Aufnahmen",
   "Saved to Recent recordings.": "Unter „Letzte Aufnahmen“ gespeichert.",
@@ -392,10 +386,6 @@ export const transcriptionTranslations = {
   "Copied to Clipboard": "In die Zwischenablage kopiert",
   "Copy summary": "Zusammenfassung kopieren",
   "Could not load transcript": "Transkript konnte nicht geladen werden",
-  "This transcript may have been deleted or the link is no longer valid.":
-    "Das Transkript wurde möglicherweise gelöscht oder der Link ist nicht mehr gültig.",
-  "Back to history": "Zurück zum Verlauf",
-  "Back to {{section}}": "Zurück zu „{{section}}“",
   "Could not restart transcription.": "Die Transkription konnte nicht neu gestartet werden.",
   Elapsed: "Vergangen",
   Error: "Fehler",
@@ -477,6 +467,11 @@ export const transcriptionTranslations = {
   "Failed to resume transcription.": "Die Transkription konnte nicht fortgesetzt werden.",
   "This transcription cannot be safely resumed from its saved progress.":
     "Diese Transkription kann nicht sicher vom gespeicherten Fortschritt aus fortgesetzt werden.",
+  "Add your API key for {{provider}} to create the final transcript.":
+    "Füge deinen API-Schlüssel für {{provider}} hinzu, um das endgültige Transkript zu erstellen.",
+  "Selected input": "Ausgewählter Eingang",
+  "Setup required": "Einrichtung erforderlich",
+  "Set up {{provider}}": "{{provider}} einrichten",
   "Some joins between audio parts need review.": "Einige Übergänge zwischen Audioteilen müssen geprüft werden.",
   "Check these times in the original recording:": "Prüfe diese Zeitstellen in der Originalaufnahme:",
 } satisfies TranslationCatalog;

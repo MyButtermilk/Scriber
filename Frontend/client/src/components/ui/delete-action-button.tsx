@@ -29,7 +29,6 @@ export function DeleteActionButton({
 }: DeleteActionButtonProps) {
   const { t } = useI18n();
   const [confirming, setConfirming] = useState(false);
-  const enterHeld = useRef(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const clearResetTimer = useCallback(() => {
@@ -46,10 +45,7 @@ export function DeleteActionButton({
 
   // A busy or disabled button must never stay armed.
   useEffect(() => {
-    if (disabled || loading) {
-      enterHeld.current = false;
-      disarm();
-    }
+    if (disabled || loading) disarm();
   }, [disabled, loading, disarm]);
 
   useEffect(() => clearResetTimer, [clearResetTimer]);
@@ -77,13 +73,10 @@ export function DeleteActionButton({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLButtonElement>) => {
-      if (event.key === "Enter") {
+      if (event.key === "Enter" || event.key === " ") {
         event.stopPropagation();
-        // Native buttons click on each Enter keydown, including auto-repeat.
-        if (event.repeat || enterHeld.current) event.preventDefault();
-        enterHeld.current = true;
-      } else if (event.key === " ") {
-        event.stopPropagation();
+        // Holding Enter clicks repeatedly and would confirm its own first click.
+        if (event.repeat) event.preventDefault();
       } else if (event.key === "Escape" && confirming) {
         event.stopPropagation();
         event.preventDefault();
@@ -101,13 +94,7 @@ export function DeleteActionButton({
       className={cn("delete-pill ui-pressable ui-hit-target", isConfirming && "is-confirming")}
       onClick={handleClick}
       onKeyDown={handleKeyDown}
-      onKeyUp={(event) => {
-        if (event.key === "Enter") enterHeld.current = false;
-      }}
-      onBlur={() => {
-        enterHeld.current = false;
-        if (confirming) disarm();
-      }}
+      onBlur={confirming ? disarm : undefined}
       disabled={disabled}
       data-label={isConfirming ? t("Confirm?") : t("Delete")}
       data-confirming={isConfirming ? "true" : undefined}

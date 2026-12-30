@@ -15,9 +15,9 @@ import { SuccessCheckIcon, TransitionIcon, TransitionText } from "@/components/u
 import { TransitionTooltip } from "@/components/ui/transition-tooltip";
 import { InfoTooltip } from "@/components/ui/info-tooltip";
 import { cn } from "@/lib/utils";
-import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import { type TextDraftStore, useTextDraft } from "@/lib/text-draft-store";
 import { useI18n } from "@/i18n";
+import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
 import { SETTINGS_SECTION_IDS, type SettingsSectionKey } from "@/lib/settings-presentation";
 import { settingsSigns } from "@/signs/catalog";
 import { Stage } from "@/signs/Stage";
@@ -681,20 +681,18 @@ export function HotkeyCaptureDialog({
   onOpenChange,
   value,
   draft,
-  conflict,
   captureRef,
   title,
   description,
   captureAriaLabel,
   disabled = false,
-  triggerClassName = "min-h-9 w-[220px] max-w-full justify-start whitespace-normal text-left font-mono text-ui-caption",
+  triggerClassName = "min-h-9 w-[220px] max-w-full justify-start font-mono text-ui-caption",
   onSave,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   value: string;
   draft: string;
-  conflict: string;
   captureRef: RefObject<HTMLDivElement | null>;
   title: string;
   description: string;
@@ -712,13 +710,7 @@ export function HotkeyCaptureDialog({
           {hotkeyKeyLabels(value, t).join(" + ")}
         </Button>
       </DialogTrigger>
-      <DialogContent
-        className="sm:max-w-[425px]"
-        onOpenAutoFocus={(event) => {
-          event.preventDefault();
-          captureRef.current?.focus();
-        }}
-      >
+      <DialogContent className="sm:max-w-[425px]">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
@@ -727,29 +719,21 @@ export function HotkeyCaptureDialog({
           ref={captureRef}
           className="flex h-32 items-center justify-center rounded-lg border-2 border-dashed bg-secondary/20 outline-none transition-colors focus:border-primary focus:bg-primary/5"
           tabIndex={0}
-          role="group"
           aria-label={captureAriaLabel}
         >
           {draft ? (
-            <p className="text-center text-lg font-medium text-primary" aria-live="polite">
-              {hotkeyKeyLabels(draft, t).join(" + ")}
-            </p>
+            <p className="text-lg font-medium text-primary">{hotkeyKeyLabels(draft, t).join(" + ")}</p>
           ) : (
             <p role="alert" className="px-4 text-center text-ui-caption text-destructive">
               {t("This key cannot be used as a shortcut. Press another key.")}
             </p>
           )}
         </div>
-        {conflict && (
-          <p role="alert" className="text-ui-caption text-destructive">
-            {conflict}
-          </p>
-        )}
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t("Cancel")}
           </Button>
-          <Button disabled={!draft || Boolean(conflict)} onClick={onSave}>
+          <Button disabled={!draft} onClick={onSave}>
             {t("Save")}
           </Button>
         </div>

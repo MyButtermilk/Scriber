@@ -1,19 +1,9 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { InfoTooltip } from "./info-tooltip";
 
 describe("InfoTooltip", () => {
-  it("keeps the description available when focus scrolls its trigger into view", () => {
-    render(<InfoTooltip label="Upload limits">Audio size</InfoTooltip>);
-    const trigger = screen.getByRole("button", { name: "Upload limits" });
-    act(() => trigger.focus());
-    fireEvent.scroll(document);
-    expect(trigger).toHaveAccessibleDescription("Upload limits Audio size");
-    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(new DOMRect(0, -50, 20, 20));
-    fireEvent.scroll(document);
-    expect(screen.queryByRole("tooltip")).toBeNull();
-  });
 
   it("exposes the complete side note on focus and dismisses with Escape without activating the setting", () => {
     render(

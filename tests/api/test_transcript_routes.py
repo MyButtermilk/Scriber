@@ -432,32 +432,6 @@ async def test_export_filenames_keep_windows_safe_punctuation_and_protect_both_h
 
 
 @pytest.mark.asyncio
-async def test_unrepresentable_pdf_is_rejected_without_leaking_text_and_only_for_rendered_sections():
-    from src.web_api import _TranscriptDocumentRenderer
-    from src.web_api_helpers import _DocumentExportGate
-
-    controller = _StubController()
-    controller.view = replace(_View(), content="[0:00] Łukasz: Hallo 李.", summary="Plain summary")
-    client = await _client(controller, renderer=_TranscriptDocumentRenderer(_DocumentExportGate()))
-    try:
-        base = "/api/transcripts/t-1/export/"
-        response = await client.get(base + "pdf?locale=de")
-        assert response.status == 422 and "Content-Disposition" not in response.headers
-        payload = await response.json()
-        assert payload["code"] == "pdf_unsupported_characters" and "DOCX" in payload["message"]
-        assert "Łukasz" not in await response.text() and "李" not in await response.text()
-        assert (await client.get(base + "pdf?variant=summary")).status == 200
-        assert (await client.get(base + "docx")).status == 200
-
-        controller.view = replace(_View(), content="", summary="<p>&#26446;</p>", summary_format="html")
-        summary = await client.get(base + "pdf?variant=summary")
-        assert summary.status == 422 and (await summary.json())["alternative"] == "copy_summary"
-        assert (await client.get(base + "docx?variant=summary")).status == 200
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_export_reports_a_missing_renderer_dependency_as_500():
     controller = _StubController()
 

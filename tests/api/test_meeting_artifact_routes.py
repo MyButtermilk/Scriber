@@ -4,12 +4,9 @@ from __future__ import annotations
 
 from email import policy
 from email.parser import BytesParser
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 import pytest
 from aiohttp import web
@@ -179,46 +176,6 @@ async def test_exports_and_email_share_one_request_resolved_artifact_boundary(tm
 
     assert rendered == ["pdf"]
     assert provider_calls == 5
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("as_attachment", [False, True])
-async def test_meeting_pdf_and_email_refuse_lossy_output_but_docx_keeps_names(tmp_path: Path, as_attachment: bool):
-    from src.web_api import _MeetingArtifactDocumentRenderer
-    from src.web_api_helpers import _DocumentExportGate
-
-    detail = {
-        "id": "test",
-        "title": "Weekly",
-        "language": "en",
-        "segments": [{"id": "s1", "speakerLabel": "Łukasz", "text": "Hallo 李.", "startMs": 0, "endMs": 1000}],
-    }
-    deps = MeetingArtifactDeps(
-        store=_InMemoryMeetingArtifactStore(detail),
-        storage_root=tmp_path,
-        renderer=_MeetingArtifactDocumentRenderer(_DocumentExportGate()),
-        fallback_language="en",
-    )
-    app = web.Application()
-    register_meeting_artifact_routes(app, deps=lambda: deps)
-    path = "/api/meetings/test/" + ("export-email?attachment=" if as_attachment else "export/")
-    async with TestClient(TestServer(app)) as client:
-        pdf = await client.get(path + "pdf")
-        assert pdf.status == 422 and "Content-Disposition" not in pdf.headers
-        error = await pdf.json()
-        assert error["code"] == "pdf_unsupported_characters" and "DOCX" in error["message"]
-        assert "Łukasz" not in await pdf.text() and "李" not in await pdf.text()
-        docx = await client.get(path + "docx")
-        assert docx.status == 200
-        data = await docx.read()
-        if as_attachment:
-            message = BytesParser(policy=policy.default).parsebytes(data)
-            (part,) = message.iter_attachments()
-            assert part.get_filename() == "Weekly.docx"
-            data = part.get_payload(decode=True)
-        with ZipFile(BytesIO(data)) as archive:
-            text = "".join(ElementTree.fromstring(archive.read("word/document.xml")).itertext())
-        assert "Łukasz" in text and "Hallo 李." in text
 
 
 @pytest.mark.asyncio

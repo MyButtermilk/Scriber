@@ -14,7 +14,6 @@ import { getBackendSession } from "@/lib/backend-session";
 import { trackBootstrapAutostart } from "@/lib/settings-bootstrap";
 import { ApiRequestError } from "@/lib/request-errors";
 import { modelDownloadHelp } from "@/lib/local-polishing-help";
-import { saveMeetingProfileSetting } from "@/components/meeting/meeting-profile-writes";
 import type {
   DiarizationComponentStatus,
   LocalModelActionResponse,
@@ -22,6 +21,7 @@ import type {
   LocalPolishingVariant,
   MeetingTranscriptionMode,
   PostProcessingEngine,
+  SettingsResponse,
   SettingsUpdatePayload,
 } from "@/lib/api-types";
 import {
@@ -35,14 +35,7 @@ import {
 } from "@/lib/desktop-updates";
 import { normalizeOverlayVisualizerStyle } from "@/lib/visualizer-settings";
 import { canUseLocalPolishing, mergeLocalPolishingProgress } from "@/lib/local-polishing";
-import {
-  CleanupConfirmationMissing,
-  LoggingConfirmationMissing,
-  SpeechConfirmationMissing,
-} from "@/lib/settings-writer";
-import type { ShortcutField } from "@/lib/shortcut-binding";
-import { shortcutConflicts, windowsShortcut } from "./shortcut-conflicts";
-import { hotkeyKeyLabels } from "@/lib/hotkey-labels";
+import { CleanupConfirmationMissing, SpeechConfirmationMissing } from "@/lib/settings-writer";
 import { defaultPostProcessingPrompt } from "@/lib/settings-presentation";
 import type { TextDraftStore } from "@/lib/text-draft-store";
 import {
@@ -56,6 +49,7 @@ import {
   requiredCredentialForLanguageModel,
   requiredCredentialForTranscriptionModel,
   transcriptionSettingsPatch,
+  type HotkeyCaptureEvent,
 } from "./settings-catalog";
 import { useSettingsState } from "./useSettingsState";
 import { toast } from "@/hooks/use-toast";
@@ -143,20 +137,18 @@ function useHotkeyCapture(
     if (open) setDraft(savedValue);
     setActive(open);
   };
-  const handleWindowKeyDown = useCallback(
-    (event: KeyboardEvent) => {
-      // Keep native button activation, focus traversal and Radix's focus trap.
-      // Modified keys (including Ctrl+Tab and Ctrl+Escape) remain recordable.
+  const onKeyDown = useCallback(
+    (event: HotkeyCaptureEvent) => {
+      // Tab leaves the capture area, and the dialog's buttons keep their keys.
       if (document.activeElement !== captureRef.current) return;
-      const modified = event.ctrlKey || event.altKey || event.metaKey;
-      if (event.key === "Tab" && !modified) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === "Escape" && !modified && !event.shiftKey) {
+      if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      if (event.key === "Escape") {
         setActive(false);
         return;
       }
-      if (event.repeat || current.current?.saving || HOTKEY_MODIFIER_KEYS.has(event.key)) return;
+      if (HOTKEY_MODIFIER_KEYS.has(event.key)) return;
       setDraft(hotkeyDisplayFromKeyboardEvent(event));
     },
     [captureRef, setActive],
@@ -173,16 +165,19 @@ function useHotkeyCapture(
     const recording: ShortcutRecording = { signal: controller.signal };
     current.current = recording;
     if (desktop) beginDesktopCapture(setActive, recording);
+    const focusFrame = window.requestAnimationFrame(() => captureRef.current?.focus());
+    const handleWindowKeyDown = (event: KeyboardEvent) => onKeyDown(event);
     window.addEventListener("keydown", handleWindowKeyDown, true);
     return () => {
       current.current = null;
       controller.abort();
+      window.cancelAnimationFrame(focusFrame);
       window.removeEventListener("keydown", handleWindowKeyDown, true);
       void releaseShortcuts(recording).catch(() => {
         console.debug("Could not resume global hotkey after recording shortcut.");
       });
     };
-  }, [active, handleWindowKeyDown, setActive]);
+  }, [active, captureRef, onKeyDown, setActive]);
   return [current, active ? draft : savedValue, changeOpen] as const;
 }
 
@@ -314,8 +309,10 @@ export function useSettingsController() {
     localPolishingVariant,
     setAutostartEnabled,
     setAutostartAvailable,
-    diagnosticLogging,
-    verifyDiagnosticLogging,
+    diagnosticLoggingEnabled,
+    setDiagnosticLoggingEnabled,
+    setDiagnosticLoggingSaving,
+    diagnosticLoggingSavingRef,
     desktopUpdate,
     setDesktopUpdate,
     setDesktopUpdateProgress,
@@ -386,27 +383,25 @@ export function useSettingsController() {
     toast({ title: t("Saved"), description, duration });
   }
 
-  function shortcutUnavailable(status: DesktopHotkeyStatus | null, field: ShortcutField) {
-    // The browser has no native registration. A suspended renderer has not
-    // attempted registration yet. Windows reports an unbound key as "".
-    if (!status || status.captureSuspended) return false;
-    if (status[field] !== "" && !(field === "hotkey" && status.registered === false)) return false;
+  function warnIfUnavailable(
+    status: DesktopHotkeyStatus | null | undefined,
+    field: "hotkey" | "postProcessingHotkey" | "meetingHotkey",
+  ) {
+    // The shell reports a shortcut that Windows refused as an empty string.
+    if (!status || status.captureSuspended || status[field] !== "") return;
     toast({
       title: t("Saved, shortcut unavailable"),
       description: t("Windows could not register this shortcut. Choose another key combination."),
       variant: "destructive",
       duration: 6000,
     });
-    return true;
   }
 
-  async function refreshHotkeys(field?: ShortcutField) {
+  async function refreshHotkeys() {
     try {
-      const status = await refreshGlobalHotkey();
-      return !field || !shortcutUnavailable(status, field);
+      return await refreshGlobalHotkey();
     } catch (error) {
       settingsError(error, t("Saved, hotkey refresh failed"), 5000);
-      return false;
     }
   }
 
@@ -421,12 +416,11 @@ export function useSettingsController() {
         apiKeys.azureMaiRegion = azureMaiRegion || "northeurope";
         apiKeys.azureMaiModel = azureMaiModel || DEFAULT_AZURE_MAI_MODEL;
       }
-      await saveMeetingProfileSetting(queryClient, () =>
-        updateSettings({
-          apiKeys,
-          ...(provider === "Soniox" ? { sonioxRegion } : {}),
-        }),
-      );
+      await updateSettings({
+        apiKeys,
+        ...(provider === "Soniox" ? { sonioxRegion } : {}),
+      });
+      refreshMeetingProfiles();
       if (finish(true)) saved(t("{{provider}} settings updated.", { provider }));
     } catch {
       if (finish(false))
@@ -456,19 +450,6 @@ export function useSettingsController() {
     savedMeetingHotkey,
     meetingHotkeyCaptureRef,
   );
-
-  function shortcutConflict(field: ShortcutField, draft: string) {
-    const conflicts = shortcutConflicts(field, draft, state);
-    if (!conflicts.length) return "";
-    const actions = {
-      hotkey: t("Dictation"),
-      postProcessingHotkey: t("Live post-processing"),
-      meetingHotkey: t("Meetings"),
-    };
-    return t("This shortcut is already assigned to {{actions}}. Choose another shortcut.", {
-      actions: conflicts.map((key) => actions[key]).join(", "),
-    });
-  }
 
   const saveMicrophone = useOptimisticSetting(state, state.selectedDeviceId, state.setSelectedDeviceId);
   const handleMicDeviceSelectFromDropdown = (deviceId: string) => saveMicrophone(deviceId, { micDevice: deviceId });
@@ -880,16 +861,11 @@ export function useSettingsController() {
   };
 
   const handlePostProcessingEnabledChange = async (enabled: boolean) => {
-    const conflict = enabled && shortcutConflict("postProcessingHotkey", savedPostProcessingHotkey);
-    if (conflict) {
-      toast({ title: t("Cleanup setting unchanged"), description: conflict, variant: "destructive" });
-      return;
-    }
     try {
       await updateSettings({ postProcessingEnabled: enabled });
-      if (await refreshHotkeys(enabled ? "postProcessingHotkey" : undefined)) {
-        saved(enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."));
-      }
+      saved(enabled ? t("Live post-processing enabled.") : t("Live post-processing disabled."));
+      const status = await refreshHotkeys();
+      if (enabled) warnIfUnavailable(status, "postProcessingHotkey");
     } catch (error) {
       if (!(error instanceof CleanupConfirmationMissing)) settingsError(error, t("Cleanup setting unchanged"));
     }
@@ -925,7 +901,7 @@ export function useSettingsController() {
   };
 
   const saveHotkeySetting = async (
-    field: ShortcutField,
+    field: "hotkey" | "postProcessingHotkey" | "meetingHotkey",
     value: string,
     setValue: (v: string) => void,
     current: RefObject<ShortcutRecording | null>,
@@ -933,7 +909,7 @@ export function useSettingsController() {
     successDescription: string,
   ) => {
     const recording = current.current;
-    if (!recording || recording.saving || !value || shortcutConflict(field, value)) return;
+    if (!recording || recording.saving || !value) return;
     recording.saving = true;
     const session = getBackendSession();
     const ownsDialog = () => !recording.signal.aborted && current.current === recording;
@@ -952,6 +928,7 @@ export function useSettingsController() {
         await refreshGlobalHotkey();
         return;
       }
+      if (field !== "meetingHotkey") saved(successDescription);
       const wasSuspended = recording.suspended;
       const released = await releaseShortcuts(recording);
       if (session !== getBackendSession()) return;
@@ -959,27 +936,15 @@ export function useSettingsController() {
       // save without a confirmed suspend/resume needs its own refresh, even
       // if the user closed the dialog while release was pending.
       const status = wasSuspended && released?.captureSuspended === false ? released : await refreshGlobalHotkey();
-      if (!ownsDialog() || session !== getBackendSession()) return;
-      const active = field !== "postProcessingHotkey" || (updated.postProcessingEnabled ?? state.postProcessingEnabled);
-      if (active && shortcutUnavailable(status, field)) return;
-      // Check future assignments against the saved key even when Windows
-      // temporarily falls back to another Meeting binding.
-      if (
-        field === "meetingHotkey" &&
-        status?.meetingHotkey &&
-        windowsShortcut(status.meetingHotkey) !== windowsShortcut(value)
-      ) {
-        saved(
-          t("The meeting shortcut is unavailable. Windows is using {{shortcut}} instead.", {
-            shortcut: hotkeyKeyLabels(status.meetingHotkey, t).join(" + "),
-          }),
-          5000,
-        );
-      } else saved(successDescription);
+      if (field === "meetingHotkey" && ownsDialog() && session === getBackendSession()) {
+        if (status?.meetingHotkey) setValue(status.meetingHotkey);
+        saved(successDescription);
+      }
+      if (field !== "postProcessingHotkey" || updated.postProcessingEnabled) warnIfUnavailable(status, field);
     } catch (e) {
       if (!ownsDialog() || session !== getBackendSession()) return;
-      if (persisted) settingsError(e, t("Saved, hotkey refresh failed"), 5000);
-      else if (field === "meetingHotkey") settingsError(e, t("Meeting hotkey save failed"), 5000);
+      if (field === "meetingHotkey") settingsError(e, t("Meeting hotkey save failed"), 5000);
+      else if (persisted) settingsError(e, t("Saved, hotkey refresh failed"), 5000);
       else settingsError(e);
     } finally {
       if (ownsDialog()) setRecording(false);
@@ -1024,13 +989,7 @@ export function useSettingsController() {
   };
   const updateMeetingPreferences = async (patch: SettingsUpdatePayload) => {
     try {
-      const changesProvider = patch.meetingFinalProvider !== undefined;
-      const updated = changesProvider
-        ? await saveMeetingProfileSetting(queryClient, () => updateSettings(patch))
-        : await updateSettings(patch);
-      if (changesProvider && updated.meetingFinalProvider !== patch.meetingFinalProvider) {
-        throw new Error(t("The requested settings action failed."));
-      }
+      const updated = await updateSettings(patch);
       if (patch.meetingAnalysisModel !== undefined && updated.meetingAnalysisModel !== patch.meetingAnalysisModel) {
         throw new Error(t("The requested settings action failed."));
       }
@@ -1041,7 +1000,7 @@ export function useSettingsController() {
       setMeetingAecEnabled(updated.meetingAecEnabled !== false);
       setMeetingAudioRetentionDays(updated.meetingAudioRetentionDays ?? meetingAudioRetentionDays);
       setSpeakerDiarizationFallbackEnabled(updated.speakerDiarizationFallbackEnabled !== false);
-      if (!changesProvider) await queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/meeting-profiles"] });
       toast({
         title: t("Meeting settings saved"),
         description: t("New meetings will use these choices."),
@@ -1155,15 +1114,25 @@ export function useSettingsController() {
     if (count !== state.visualizerBarCount) void saveBarCount(count, { visualizerBarCount: count });
   };
 
-  const handleDiagnosticLoggingChange = async (enabled?: boolean) => {
-    if (diagnosticLogging.saving || enabled === diagnosticLogging.enabled) return;
-    const session = getBackendSession();
-    if (session.blocked) return;
+  const handleDiagnosticLoggingChange = async (enabled: boolean) => {
+    if (diagnosticLoggingSavingRef.current || enabled === diagnosticLoggingEnabled) return;
+    diagnosticLoggingSavingRef.current = true;
+    setDiagnosticLoggingSaving(true);
     try {
-      if (enabled === undefined) await verifyDiagnosticLogging();
-      else await updateSettings({ diagnosticLoggingEnabled: enabled });
+      const settings = await updateSettings({ diagnosticLoggingEnabled: enabled });
+      setDiagnosticLoggingEnabled(settings.diagnosticLoggingEnabled !== false);
     } catch (error) {
-      if (session === getBackendSession() && !(error instanceof LoggingConfirmationMissing)) settingsError(error);
+      settingsError(error);
+      // The change may have been saved although its response was lost.
+      const current = await fetchJsonWithTimeout<SettingsResponse>(
+        apiUrl("/api/settings"),
+        { credentials: "include", cache: "no-store" },
+        10_000,
+      ).catch(() => null);
+      if (current) setDiagnosticLoggingEnabled(current.diagnosticLoggingEnabled !== false);
+    } finally {
+      diagnosticLoggingSavingRef.current = false;
+      setDiagnosticLoggingSaving(false);
     }
   };
 
@@ -1333,13 +1302,8 @@ export function useSettingsController() {
   return {
     ...state,
     hotkeyDraft,
-    hotkeyConflict: isRecordingHotkey ? shortcutConflict("hotkey", hotkeyDraft) : "",
     postProcessingHotkeyDraft,
-    postProcessingHotkeyConflict: isRecordingPostProcessingHotkey
-      ? shortcutConflict("postProcessingHotkey", postProcessingHotkeyDraft)
-      : "",
     meetingHotkeyDraft,
-    meetingHotkeyConflict: isRecordingMeetingHotkey ? shortcutConflict("meetingHotkey", meetingHotkeyDraft) : "",
     setIsRecordingHotkey: changeDictationCapture,
     setIsRecordingPostProcessingHotkey: changePostProcessingCapture,
     setIsRecordingMeetingHotkey: changeMeetingCapture,

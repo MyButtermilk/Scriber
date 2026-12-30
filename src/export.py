@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import html
 import io
 import re
@@ -26,15 +27,6 @@ _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _MD_BULLET_RE = re.compile(r"^[-*+]\s+(.+)$")
 _MD_NUMBERED_RE = re.compile(r"^\d+\.\s+(.+)$")
 _XML_INVALID_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-
-
-class UnsupportedPdfText(ValueError):
-    """The standard PDF fonts cannot represent part of the rendered document."""
-
-    code = "pdf_unsupported_characters"
-
-    def __init__(self) -> None:
-        super().__init__("The PDF cannot display all characters. Choose DOCX to keep the full text.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,7 +161,7 @@ def _build_export_blocks(
                 spans.append(_InlineSpan(f"[{transcript_block.start_label}] "))
             if transcript_block.speaker is not None and not transcript_block.continued:
                 speaker = transcript_block.speaker
-                if "numbered_speaker" in labels and (numbered := re.fullmatch(r"Speaker ([0-9]+)", speaker)):
+                if "numbered_speaker" in labels and (numbered := _GENERIC_SPEAKER_RE.fullmatch(speaker)):
                     speaker = f"{labels['numbered_speaker']} {numbered[1]}"
                 label = f"[{speaker}]: " if transcript_block.legacy_speaker else f"{speaker}: "
                 spans.append(_InlineSpan(label, bold=True))
@@ -583,11 +575,6 @@ def _pdf_font(span: _InlineSpan, style: _PdfStyle) -> str:
 
 
 _PDF_TOKEN_SPLIT_RE = re.compile(r"(\n|[ ]+)")
-_PDF_LAYOUT_SPACES = re.compile(r"[\u1680\u2000-\u200a\u205f\u3000]")
-# Format characters that leave no mark in WinAnsi text. Direction overrides are
-# not listed, because dropping one would change the visible order.
-_PDF_INVISIBLE = re.compile(r"[\u200b-\u200f\u202a\u202c\u2060-\u2064\u2066\u2068\u2069\ufe0e\ufe0f\ufeff]")
-_PDF_UNPRINTABLE = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
 _PDF_NEEDS_ESCAPE_BYTES_RE = re.compile(rb"[()\\\x00-\x1f\x7f-\xff]")
 _PDF_ESCAPE_BYTES: tuple[bytes, ...] = tuple(
     b"\\" + bytes((b,))
@@ -601,24 +588,37 @@ def _pdf_escape_match(match: re.Match[bytes]) -> bytes:
     return _PDF_ESCAPE_BYTES[match.group(0)[0]]
 
 
+_PDF_SUBSTITUTES = str.maketrans({"ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ı": "i", "→": "->", "≤": "<=", "≥": ">="})
+
+
+def _pdf_substitute(error: UnicodeError) -> tuple[str, int]:
+    """Show a readable equivalent where the standard PDF fonts lack a character."""
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    replacement = ""
+    for character in error.object[error.start : error.end]:
+        plain = unicodedata.normalize("NFKD", character.translate(_PDF_SUBSTITUTES))
+        # Combining accents and zero-width characters have no glyph of their own.
+        plain = "".join(part for part in plain if unicodedata.category(part) not in ("Mn", "Cf"))
+        if plain or unicodedata.category(character) not in ("Mn", "Cf"):
+            replacement += plain.encode("cp1252", "replace").decode("cp1252") or "?"
+    return replacement, error.end
+
+
+codecs.register_error("scriber-pdf", _pdf_substitute)
+
+
 def _pdf_clean_text(value: str) -> str:
     text = value if type(value) is str else str(value)
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     if "\t" in text:
         text = text.replace("\t", "    ")
-    # Word processors use these for manual line and page breaks.
-    text = text.replace("\x0b", "\n").replace("\x0c", "\n")
-    if not text.isascii():
-        # Compose accents and map only layout variants to their WinAnsi
-        # equivalents. Never transliterate names or drop combining marks.
-        text = unicodedata.normalize("NFC", _PDF_INVISIBLE.sub("", text))
-        text = text.replace("\u0085", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
-        text = _PDF_LAYOUT_SPACES.sub(" ", text).replace("\u202f", "\xa0")
-        text = text.replace("\u2010", "-").replace("\u2011", "-")
-    if _PDF_UNPRINTABLE.search(text):
-        raise UnsupportedPdfText
-    return text
+    if "\u2028" in text:
+        text = text.replace("\u2028", "\n")
+    if "\u2029" in text:
+        text = text.replace("\u2029", "\n")
+    return text if text.isascii() else unicodedata.normalize("NFC", text)
 
 
 def _pdf_standard_width_table(specification: str) -> tuple[int, ...]:
@@ -672,7 +672,7 @@ _PDF_HELVETICA_BOLD_WIDTHS_256 = (0,) * 32 + _PDF_HELVETICA_BOLD_WIDTHS
 
 
 def _pdf_width(text: str, font: str, size: float) -> float:
-    encoded = text.encode("cp1252")
+    encoded = text.encode("cp1252", errors="scriber-pdf")
     if font == "F5":
         return len(encoded) * size * 0.60
     widths = _PDF_HELVETICA_BOLD_WIDTHS_256 if font in ("F2", "F4") else _PDF_HELVETICA_WIDTHS_256
@@ -745,7 +745,7 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
                 continue
 
             space_width = space_widths[pending_space[1]] if pending_space and line else 0.0
-            encoded_token = token.encode("cp1252")
+            encoded_token = token.encode("cp1252", errors="scriber-pdf")
             token_width = len(encoded_token) * size * 0.60 if is_mono else sum(map(width_lookup, encoded_token)) * scale
             if line and line_width + space_width + token_width > width:
                 finish_line()
@@ -776,7 +776,7 @@ def _wrap_pdf_spans(spans: tuple[_InlineSpan, ...], style: _PdfStyle, width: flo
 
 
 def _pdf_literal(value: str) -> bytes:
-    encoded = _pdf_clean_text(value).encode("cp1252")
+    encoded = _pdf_clean_text(value).encode("cp1252", errors="scriber-pdf")
     if _PDF_NEEDS_ESCAPE_BYTES_RE.search(encoded) is None:
         return b"(" + encoded + b")"
     return b"(" + _PDF_NEEDS_ESCAPE_BYTES_RE.sub(_pdf_escape_match, encoded) + b")"
@@ -942,11 +942,9 @@ def _build_pdf(blocks: list[_ExportBlock], *, title: str) -> bytes:
     info_id = next_id
     creation = datetime.now(UTC).strftime("D:%Y%m%d%H%M%SZ")
     objects[info_id] = (
-        # PDF info strings use PDFDocEncoding or BOM-prefixed UTF-16BE,
-        # independent of the page fonts' WinAnsi encoding.
-        b"<< /Title <FEFF"
-        + title.encode("utf-16-be").hex().encode("ascii")
-        + b"> /Author (Scriber) /Creator (Scriber) /Producer (Scriber stdlib PDF) "
+        b"<< /Title "
+        + _pdf_literal(title)
+        + b" /Author (Scriber) /Creator (Scriber) /Producer (Scriber stdlib PDF) "
         + b"/CreationDate "
         + _pdf_literal(creation)
         + b" >>"
@@ -1016,17 +1014,14 @@ def export_to_pdf(
 ) -> bytes:
     """Export a transcript as a paginated A4 PDF using standard PDF fonts."""
 
-    try:
-        blocks = _build_export_blocks(
-            title=title,
-            content=content,
-            summary=_summary_for_export(summary, summary_format),
-            date=date,
-            duration=duration,
-            labels=_document_labels(labels),
-        )
-        return _build_pdf(blocks, title=title)
-    except UnicodeEncodeError:
-        # Do not let a codec exception expose private text in API responses
-        # or logs, and never deliver a PDF containing replacement characters.
-        raise UnsupportedPdfText from None
+    document_labels = _document_labels(labels)
+    normalized_summary = _summary_for_export(summary, summary_format)
+    blocks = _build_export_blocks(
+        title=title,
+        content=content,
+        summary=normalized_summary,
+        date=date,
+        duration=duration,
+        labels=document_labels,
+    )
+    return _build_pdf(blocks, title=title)

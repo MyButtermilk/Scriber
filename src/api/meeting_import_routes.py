@@ -233,24 +233,16 @@ async def create_import(request: web.Request) -> web.Response:
         expected_bytes = int(raw.get("byteSize") or 0)
         if expected_bytes <= 0:
             raise ValueError("Meeting recording size must be greater than zero.")
-        # A profile ID covers multiple providers. Compare the user's confirmation
-        # with the very same provider that will be frozen for the import worker.
-        # Older clients omit the precondition. Never take the route from the body.
-        provider = str(Config.MEETING_FINAL_PROVIDER or "").strip().lower()
-        if not provider:
-            raise ValueError("A final transcription provider is required.")
-        if "expectedFinalProvider" in raw:
-            expected = raw["expectedFinalProvider"]
-            if not isinstance(expected, str) or not expected.strip():
-                raise ValueError("expectedFinalProvider must be a non-empty string.")
-            if expected.strip().lower() != provider:
-                return web.json_response(
-                    {
-                        "code": "meeting_import_provider_changed",
-                        "message": "The transcription provider changed. Review the settings and confirm the import again.",
-                    },
-                    status=409,
-                )
+        provider = Config.MEETING_FINAL_PROVIDER
+        # Optional for older clients: the provider the user confirmed.
+        if raw.get("expectedFinalProvider") not in (None, provider):
+            return web.json_response(
+                {
+                    "code": "meeting_import_provider_changed",
+                    "message": "The transcription provider changed. Review the settings and confirm the import again.",
+                },
+                status=409,
+            )
         deps.validate_provider_ready(provider)
         limits = deps.upload_limits(provider, source_is_video=extension in VIDEO_EXTENSIONS)
         # Meeting's resumable protocol still admits the original recording.

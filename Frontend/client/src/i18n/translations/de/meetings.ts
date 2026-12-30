@@ -1,13 +1,6 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const meetingsTranslations = {
-  "Final transcript unavailable": "Endgültiges Transkript nicht verfügbar",
-  "Return directly from Settings within {{minutes}} minutes to keep your file and title.":
-    "Kehre innerhalb von {{minutes}} Minuten direkt aus den Einstellungen zurück, damit Datei und Titel ausgewählt bleiben.",
-  "Add your API key for {{provider}} to create the final transcript.":
-    "Für das endgültige Transkript fehlt der API-Schlüssel für {{provider}}.",
-  "The selected service cannot create the final transcript. Choose another option in Meeting settings.":
-    "Der gewählte Dienst kann das endgültige Transkript nicht erstellen. Wähle in den Meeting-Einstellungen einen anderen Dienst.",
   "Manage ONNX model": "ONNX-Modell verwalten",
   "Scriber could not check the local meeting model.": "Scriber konnte das lokale Meeting-Modell nicht prüfen.",
   "Scriber creates the final transcript on this device.":
@@ -235,17 +228,8 @@ export const meetingsTranslations = {
   "Load older meetings to include them in the filter.": "Lade ältere Meetings, um auch diese zu durchsuchen.",
   "Saved meetings": "Gespeicherte Meetings",
   "Meeting import canceled": "Meeting-Import abgebrochen",
-  "Cancellation not confirmed": "Abbruch nicht bestätigt",
-  "Check Imports for the current status.": "Prüfe den aktuellen Status in der Liste der Importe.",
+  "Meeting import could not be canceled": "Der Meeting-Import konnte nicht abgebrochen werden",
   "Meeting import needs attention": "Der Meeting-Import erfordert Aufmerksamkeit",
-  "Scriber could not confirm the import. Check Imports before trying again.":
-    "Scriber konnte den Import nicht bestätigen. Prüfe zuerst die Liste der Importe, bevor du es erneut versuchst.",
-  "The transcription provider changed. Review the settings and confirm the import again.":
-    "Der Transkriptionsanbieter hat sich geändert. Prüfe die Einstellungen und bestätige den Import erneut.",
-  "This recording is too large to import. Choose a smaller file.":
-    "Die Aufnahme ist für den Import zu groß. Wähle eine kleinere Datei.",
-  "The import was rejected. Check the recording and transcription settings before trying again.":
-    "Der Import wurde abgelehnt. Prüfe die Aufnahme und die Transkriptionseinstellungen, bevor du es erneut versuchst.",
   "Meeting name": "Meeting-Name",
   "Meeting notes": "Meeting-Notizen",
   "Meeting recording is unavailable on this PC.": "Die Meeting-Aufnahme ist auf diesem PC nicht verfügbar.",
@@ -620,6 +604,8 @@ export const meetingsTranslations = {
   "Meeting import cancelled": "Meeting-Import abgebrochen",
   "This note is too large for a shutdown save. Wait for Saved before closing Scriber.":
     "Diese Notiz ist zu groß, um sie beim Beenden zuverlässig zu speichern. Warte auf „Gespeichert“, bevor du Scriber schließt.",
+  "The transcription provider changed. Review the settings and confirm the import again.":
+    "Der Transkriptionsdienst hat sich geändert. Prüfe die Einstellungen und bestätige den Import erneut.",
   "{{count}} matching sample": "{{count}} passende Aufnahme",
   "{{count}} matching samples": "{{count}} passende Aufnahmen",
 } satisfies TranslationCatalog;

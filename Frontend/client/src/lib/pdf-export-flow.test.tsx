@@ -1,7 +1,5 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { LocaleProvider, useI18n } from "@/i18n";
 import { isTauriRuntime } from "@/lib/backend";
 
 const invoke = vi.fn();
@@ -33,14 +31,6 @@ function backendPdfResponse(filename: string, bytes: Uint8Array = PDF_BYTES): Re
 
 function requestedPaths(): string[] {
   return fetchWithTimeout.mock.calls.map(([url]) => String(url).replace("http://backend", ""));
-}
-
-function pdfRejection(fields = {}, status = 422): Response {
-  const body = JSON.stringify({ code: "pdf_unsupported_characters", message: "private technical details", ...fields });
-  return new Response(body, {
-    status,
-    headers: { "Content-Type": "application/json", "Content-Length": String(new TextEncoder().encode(body).length) },
-  });
 }
 
 beforeEach(() => {
@@ -145,117 +135,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("unsupported PDF characters", () => {
-  it.each([
-    ["/api/transcripts/t-1/export/pdf", "Choose DOCX"],
-    ["/api/transcripts/t-1/export/pdf?variant=summary", "Copy the summary or choose DOCX to include the transcript"],
-    ["/api/meetings/m-1/export/pdf", "Choose Word (DOCX)"],
-    ["/api/meetings/m-1/export-email?attachment=pdf", "Choose Word (DOCX)"],
-  ])("offers the matching alternative for %s without saving a different format", async (path, message) => {
-    fetchWithTimeout.mockResolvedValueOnce(pdfRejection());
-    const save = path.startsWith("/api/transcripts/") ? saveTranscriptExport : saveMeetingExport;
-    await expect(save(path, "unused.pdf")).rejects.toThrow(message);
-    expect(requestedPaths()).toEqual([path]);
-    expect(invoke).not.toHaveBeenCalled();
-  });
-
-  it("only suggests copying when a standalone summary has no full document", async () => {
-    vi.mocked(isTauriRuntime).mockReturnValueOnce(false);
-    fetchWithTimeout.mockResolvedValueOnce(pdfRejection({ alternative: "copy_summary" }));
-    await expect(
-      saveTranscriptPdfExport({ transcriptId: "t-1", variant: "summary", fallbackName: "unused.pdf" }),
-    ).rejects.toThrow(/^The PDF cannot display all characters\. Copy the summary to keep the full text\.$/);
-    expect(invoke).not.toHaveBeenCalled();
-    expect(document.querySelector("a[download]")).toBeNull();
-  });
-
-  it("keeps other statuses, non-PDF paths, malformed and oversized errors generic", async () => {
-    const large = pdfRejection({ message: "private".repeat(200) });
-    const read = vi.spyOn(large, "json");
-    const path = "/api/transcripts/t-1/export/";
-    for (const [format, response] of [
-      ["pdf", pdfRejection({ code: "other_problem" })],
-      ["pdf", pdfRejection({}, 503)],
-      ["docx", pdfRejection()],
-      ["pdf", new Response("bad json", { status: 422, headers: { "Content-Length": "8" } })],
-      ["pdf", large],
-    ] as const) {
-      fetchWithTimeout.mockResolvedValueOnce(response);
-      await expect(saveTranscriptExport(path + format, "unused.pdf")).rejects.toThrow(
-        `The transcript export could not be downloaded (HTTP ${response.status}). Please try again.`,
-      );
-    }
-    expect(read).not.toHaveBeenCalled();
-    expect(invoke).not.toHaveBeenCalled();
-  });
-
-  it.each(["en", "de"] as const)("keeps unrelated meeting validation errors generic in %s", async (locale) => {
-    const { result } = renderHook(useI18n, { wrapper: LocaleProvider });
-    act(() => result.current.setLocale(locale));
-    await waitFor(() => expect(result.current.locale).toBe(locale));
-    try {
-      for (const endpoint of ["export/pdf", "export-email?attachment=pdf"]) {
-        fetchWithTimeout.mockResolvedValueOnce(pdfRejection({ code: "other_problem" }));
-        await expect(saveMeetingExport("/api/meetings/m-1/" + endpoint, "unused.pdf")).rejects.toThrow(
-          locale === "de"
-            ? "Der Meeting-Export konnte nicht heruntergeladen werden (HTTP 422). Versuche es erneut."
-            : "The meeting export could not be downloaded (HTTP 422). Please try again.",
-        );
-      }
-      expect(invoke).not.toHaveBeenCalled();
-    } finally {
-      act(() => result.current.setLocale("en"));
-    }
-  });
-
-  it("shows German actions for downloads, standalone summaries and email attachments", async () => {
-    const { result } = renderHook(useI18n, { wrapper: LocaleProvider });
-    act(() => result.current.setLocale("de"));
-    await waitFor(() => expect(result.current.locale).toBe("de"));
-    try {
-      fetchWithTimeout
-        .mockResolvedValueOnce(pdfRejection())
-        .mockResolvedValueOnce(pdfRejection({ alternative: "copy_summary" }))
-        .mockResolvedValueOnce(pdfRejection());
-      await expect(saveTranscriptExport("/api/transcripts/t-1/export/pdf", "x.pdf")).rejects.toThrow(
-        "Als DOCX exportieren",
-      );
-      await expect(
-        saveTranscriptPdfExport({ transcriptId: "t-1", variant: "summary", fallbackName: "x.pdf" }),
-      ).rejects.toThrow("Zusammenfassung kopieren");
-      await expect(saveMeetingExport("/api/meetings/m-1/export-email?attachment=pdf", "x.eml")).rejects.toThrow(
-        "Wähle Word (DOCX)",
-      );
-      expect(requestedPaths()).toEqual([
-        "/api/transcripts/t-1/export/pdf?locale=de",
-        "/api/transcripts/t-1/export/pdf?variant=summary&locale=de",
-        "/api/meetings/m-1/export-email?attachment=pdf",
-      ]);
-      expect(invoke).not.toHaveBeenCalled();
-    } finally {
-      act(() => result.current.setLocale("en"));
-    }
-  });
-});
-
 describe("export transport", () => {
-  it.each(["Budget 1.2", "Budget 12", "C++", "C#"])("passes the exact UTF-8 filename %s to Save As", async (stem) => {
-    const response = backendPdfResponse("fallback.pdf");
-    const filename = `${stem} - Zusammenfassung.pdf`;
-    response.headers.set(
-      "Content-Disposition",
-      `attachment; filename="fallback.pdf"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-    );
-    fetchWithTimeout.mockResolvedValueOnce(response);
-    await expect(
-      saveTranscriptPdfExport({ transcriptId: "t-1", variant: "summary", fallbackName: "x.pdf" }),
-    ).resolves.toMatchObject({ filename });
-    expect(invoke).toHaveBeenCalledWith(
-      "save_transcript_export",
-      expect.objectContaining({ filename, extension: "pdf" }),
-    );
-  });
-
   it("reads export bytes directly on desktop and honors cancellation", async () => {
     const response = backendPdfResponse("Report.docx");
     const blob = vi.spyOn(response, "blob");

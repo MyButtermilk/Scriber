@@ -117,23 +117,6 @@ describe("TranscriptHistoryPanel", () => {
     expect(screen.getByRole("searchbox")).toHaveFocus();
   });
 
-  it("keeps the active search and layout controls until focus leaves an unexpectedly empty history", () => {
-    const empty = { items: [], total: 0 };
-    const { rerender } = render(panel({ ...empty, isLoading: true }));
-    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
-    const search = screen.getByRole("searchbox");
-    expect(search).toHaveFocus();
-    rerender(panel(empty));
-    expect(screen.getByText("No recordings yet")).toBeVisible();
-    expect(search).toHaveFocus();
-    const list = screen.getByRole("radio", { name: "List view" });
-    act(() => list.focus());
-    expect(list).toHaveFocus();
-    act(() => list.blur());
-    expect(screen.queryByRole("searchbox")).toBeNull();
-    expect(screen.queryByRole("radio")).toBeNull();
-  });
-
   it("keeps loaded rows available on refresh failure and retries the failed page only", () => {
     const refetch = vi.fn();
     const fetchNextPage = vi.fn();

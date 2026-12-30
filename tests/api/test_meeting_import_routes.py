@@ -228,67 +228,6 @@ async def test_create_validates_payload_provider_and_media_limits(harness):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("confirmed", "configured"),
-    [("onnx_local", "soniox_async"), ("soniox_async", "onnx_local"), ("assemblyai", "soniox_async")],
-)
-async def test_import_rejects_provider_drift_before_readiness_or_job_creation(
-    harness, monkeypatch, confirmed, configured
-):
-    monkeypatch.setattr(meeting_import_routes.Config, "MEETING_FINAL_PROVIDER", configured)
-    harness.provider_error = RuntimeError("The new provider is not ready.")
-    client = await _client(harness)
-    try:
-        body = {
-            "filename": "meeting.wav",
-            "byteSize": 4,
-            "profileId": "soniox-balanced",
-            "expectedFinalProvider": confirmed,
-        }
-        rejected = await client.post("/api/meeting-imports", json=body)
-        assert rejected.status == 409
-        problem = await rejected.json()
-        assert problem["code"] == "meeting_import_provider_changed"
-        assert "uploadUrl" not in problem and "id" not in problem
-        assert harness.store.list_inbox() == []
-        assert not (harness.storage_root / "meeting-imports").exists()
-        assert harness.scheduled == []
-
-        # A new explicit confirmation is checked, never treated as a route override.
-        body["expectedFinalProvider"] = configured
-        not_ready = await client.post("/api/meeting-imports", json=body)
-        assert not_ready.status == 400
-        assert harness.store.list_inbox() == []
-        harness.provider_error = None
-        admitted = await client.post("/api/meeting-imports", json=body)
-        assert admitted.status == 201
-        job = await admitted.json()
-        monkeypatch.setattr(meeting_import_routes.Config, "MEETING_FINAL_PROVIDER", confirmed)
-        assert (await client.put(job["uploadUrl"], data=b"wave")).status == 202
-        assert harness.store.require(job["id"]).profile_snapshot["finalProvider"] == configured
-        assert harness.scheduled == [job["id"]]
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
-async def test_provider_confirmation_is_optional_but_malformed_values_do_not_opt_out(harness, monkeypatch):
-    monkeypatch.setattr(meeting_import_routes.Config, "MEETING_FINAL_PROVIDER", "onnx_local")
-    client = await _client(harness)
-    try:
-        body = {"filename": "meeting.wav", "byteSize": 4, "profileId": "soniox-balanced"}
-        for invalid in (None, False, 0, "", "   ", [], {}):
-            rejected = await client.post("/api/meeting-imports", json={**body, "expectedFinalProvider": invalid})
-            assert rejected.status == 400, f"{invalid=}"
-        assert harness.store.list_inbox() == []
-        legacy = await client.post("/api/meeting-imports", json=body)
-        assert legacy.status == 201
-        assert harness.store.require((await legacy.json())["id"]).profile_snapshot["finalProvider"] == "onnx_local"
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_upload_commits_source_once_and_ignores_replayed_body(harness):
     record = harness.create_record(expected_bytes=4)
     client = await _client(harness)
@@ -752,3 +691,19 @@ async def test_create_app_serves_an_import_through_the_real_controller_adapter(t
     finally:
         await client.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_import_stops_before_a_job_when_the_confirmed_provider_changed(harness, monkeypatch) -> None:
+    monkeypatch.setattr(meeting_import_routes.Config, "MEETING_FINAL_PROVIDER", "soniox_async")
+    client = await _client(harness)
+    try:
+        body = {"filename": "meeting.wav", "byteSize": 4, "expectedFinalProvider": "onnx_local"}
+        rejected = await client.post("/api/meeting-imports", json=body)
+        assert rejected.status == 409
+        assert (await rejected.json())["code"] == "meeting_import_provider_changed"
+        assert harness.store.list_inbox() == []
+        accepted = await client.post("/api/meeting-imports", json={**body, "expectedFinalProvider": "soniox_async"})
+        assert accepted.status == 201
+    finally:
+        await client.close()

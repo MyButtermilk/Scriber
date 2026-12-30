@@ -510,7 +510,7 @@
     flex: 1 1 0%;
   }
 
-  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > h2,
+  .has-summary-reader .transcript-detail-accordion > .neu-recording-row > h3,
   .has-summary-reader .transcript-detail-accordion > .neu-recording-row > [data-transcript-section-header] {
     flex-shrink: 0;
   }

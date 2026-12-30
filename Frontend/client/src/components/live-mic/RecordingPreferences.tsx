@@ -26,8 +26,6 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
 
   const favoriteMicAvailable =
     typeof settings?.favoriteMicAvailable === "boolean" ? settings.favoriteMicAvailable : micState.favoriteMicAvailable;
-  // Windows may resolve the default to a concrete endpoint. Show the choice
-  // made by the user, never the (potentially identifying) endpoint value.
   const effectiveMicDevice = micState.resolvedMicDevice || settings?.micDevice;
   const mic =
     settings?.favoriteMic && favoriteMicAvailable
@@ -56,13 +54,18 @@ export const RecordingPreferences = memo(function RecordingPreferences({ setting
 
   function shortcut(target: RecordingField, Icon: LucideIcon, label: string, value: string, brief?: string) {
     return (
-      <Link href={recordingSettingPath(target)} title={`${label} · ${value}`} className="recorder-preference">
+      <Link
+        href={recordingSettingPath(target)}
+        title={`${label} · ${value}`}
+        aria-label={`${label} · ${value}`}
+        className="recorder-preference"
+      >
         <span className="recorder-pref-label">
           <Icon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
           {label}
           <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-        </span>{" "}
-        <span className={brief ? "recorder-pref-full" : undefined}>{value}</span>{" "}
+        </span>
+        <span className={brief ? "recorder-pref-full" : undefined}>{value}</span>
         {brief && <span className="recorder-pref-brief">{brief}</span>}
       </Link>
     );

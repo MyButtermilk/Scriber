@@ -90,60 +90,11 @@ afterEach(() => {
 });
 
 describe("update checks and recovery", () => {
-  it("delivers an explicit reminder once without re-enabling network checks", async () => {
-    vi.useFakeTimers();
-    const updates = await import("./desktop-updates");
-    updates.updateDesktopUpdateSettings({ autoCheckEnabled: false });
-    const { version } = await updates.checkDesktopUpdate();
-    expect(updates.shouldNotifyDesktopUpdate(updates.remindDesktopUpdateLater(version))).toBe(false);
-    vi.advanceTimersByTime(25 * 60 * 60 * 1000);
-    const first = await updates.checkDesktopUpdateIfDue();
-    expect(first.reason).toBe("auto-disabled");
-    expect(updates.shouldNotifyDesktopUpdate(first.status)).toBe(true);
-    expect(updates.shouldNotifyDesktopUpdate((await updates.checkDesktopUpdateIfDue()).status)).toBe(false);
-    expect(mocks.check).toHaveBeenCalledOnce();
-  });
-
-  it("clears Later for subscribers when capture ends before the next poll", async () => {
-    vi.useFakeTimers();
-    const updates = await import("./desktop-updates");
-    updates.updateDesktopUpdateSettings({ autoCheckEnabled: false });
-    const { version } = await updates.checkDesktopUpdate();
-    updates.remindDesktopUpdateLater(version);
-    const observed = vi.fn();
-    const unsubscribe = updates.subscribeDesktopUpdateStatus(observed);
-    try {
-      vi.advanceTimersByTime(25 * 60 * 60 * 1000);
-      expect(updates.shouldNotifyDesktopUpdate(updates.consumeDesktopUpdateReminder())).toBe(true);
-      expect(updates.shouldNotifyDesktopUpdate(updates.consumeDesktopUpdateReminder())).toBe(false);
-      expect(observed).toHaveBeenCalledOnce();
-      expect(observed).toHaveBeenCalledWith(expect.objectContaining({ version, deferred: false }));
-      expect(mocks.check).toHaveBeenCalledOnce();
-    } finally {
-      unsubscribe();
-    }
-  });
-
-  it("replaces a skip with a one-day reminder for the same version", async () => {
-    vi.useFakeTimers();
+  it("replaces a skip with a reminder for the same version", async () => {
     const updates = await import("./desktop-updates");
     const { version } = await updates.checkDesktopUpdate();
-    updates.updateDesktopUpdateSettings({ autoCheckEnabled: true });
     expect(updates.skipDesktopUpdateVersion(version).dismissed).toBe(true);
     expect(updates.remindDesktopUpdateLater(version)).toMatchObject({ dismissed: false, deferred: true });
-    vi.advanceTimersByTime(24 * 60 * 60 * 1000);
-    expect(updates.getCachedDesktopUpdateStatus()).toMatchObject({ dismissed: false, deferred: false });
-    const observed = vi.fn();
-    const unsubscribe = updates.subscribeDesktopUpdateStatus(observed);
-    try {
-      await updates.checkDesktopUpdateIfDue();
-      await updates.checkDesktopUpdateIfDue();
-      expect(observed).toHaveBeenCalledOnce();
-      expect(observed).toHaveBeenCalledWith(expect.objectContaining({ version, deferred: false, dismissed: false }));
-      expect(mocks.check).toHaveBeenCalledOnce();
-    } finally {
-      unsubscribe();
-    }
   });
 
   it("preserves skipped versions across an outage and permits a retry even inside the weekly interval", async () => {

@@ -7,10 +7,9 @@ import { activeMeetingPath } from "@/lib/active-meeting-query";
 import { queryClient } from "./lib/queryClient";
 import { createTranscriptInvalidator, forgetTranscript, onTranscriptDeleted } from "@/lib/transcript-cache";
 import { mediaProgressFor } from "@/lib/media-progress";
-import { updateFileMatch } from "@/lib/file-match-events";
+import { updateFileMatch } from "@/lib/file-upload-store";
 import { publishMicrophoneState } from "@/lib/microphone-state";
 import { invalidateSettingsBootstrap } from "@/lib/settings-bootstrap";
-import { refreshMeetingProfiles } from "@/components/meeting/meeting-profile-writes";
 import { Toaster } from "@/components/ui/toaster";
 import { LiveMicProvider } from "@/contexts/LiveMicContext";
 import { RouteActiveContext } from "@/contexts/RouteActiveContext";
@@ -295,7 +294,6 @@ function PostProcessingFallbackToastBridge() {
 function refreshSettings(client: QueryClient) {
   invalidateSettingsBootstrap();
   void client.invalidateQueries({ queryKey: ["/api/settings"], exact: true });
-  void refreshMeetingProfiles(client);
 }
 
 function QueryInvalidationBridge() {

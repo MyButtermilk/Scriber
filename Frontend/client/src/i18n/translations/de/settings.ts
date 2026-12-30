@@ -1,6 +1,11 @@
 import type { TranslationCatalog } from "@/i18n/types";
 
 export const settingsTranslations = {
+  "Each shortcut can only be used once. Choose another key combination.":
+    "Jedes Kürzel kann nur einmal verwendet werden. Wähle eine andere Tastenkombination.",
+  "Saved, shortcut unavailable": "Gespeichert, Kürzel nicht verfügbar",
+  "Windows could not register this shortcut. Choose another key combination.":
+    "Windows konnte dieses Kürzel nicht registrieren. Wähle eine andere Tastenkombination.",
   "Local dictation in Remote Desktop (experimental)": "Lokal diktieren in Remote Desktop (experimentell)",
   "Windows: keep dictation hotkeys local in the classic Remote Desktop client, including full screen. Enable clipboard sharing to paste into the remote text field. Requires a modifier with a letter, digit, function key, Space, Enter, Tab or Escape.":
     "Windows: Diktierkürzel im klassischen Remote-Desktop-Client lokal verwenden, auch im Vollbild. Aktiviere die Freigabe der Zwischenablage zum Einfügen ins entfernte Textfeld. Erfordert eine Zusatztaste mit Buchstabe, Ziffer, Funktionstaste, Leertaste, Enter, Tab oder Escape.",
@@ -225,14 +230,9 @@ export const settingsTranslations = {
     "Alle gespeicherten Sprecher und der lokale Download wurden entfernt.",
   "Live post-processing enabled.": "Live-Nachbearbeitung aktiviert.",
   "Saved, hotkey refresh failed": "Gespeichert, Hotkey-Aktualisierung fehlgeschlagen",
-  "Saved, shortcut unavailable": "Gespeichert, Tastenkürzel nicht verfügbar",
-  "Windows could not register this shortcut. Choose another key combination.":
-    "Windows konnte dieses Tastenkürzel nicht registrieren. Wähle eine andere Tastenkombination.",
   "Hotkey updated.": "Hotkey aktualisiert.",
   "Post-processing hotkey updated.": "Hotkey für die Nachbearbeitung aktualisiert.",
   "Meeting hotkey updated.": "Meeting-Hotkey aktualisiert.",
-  "The meeting shortcut is unavailable. Windows is using {{shortcut}} instead.":
-    "Das Meeting-Tastenkürzel ist nicht verfügbar. Windows verwendet stattdessen {{shortcut}}.",
   "Meeting hotkey save failed": "Meeting-Hotkey konnte nicht gespeichert werden",
   "Meeting settings saved": "Meeting-Einstellungen gespeichert",
   "New meetings will use these choices.": "Neue Meetings verwenden diese Auswahl.",
@@ -294,8 +294,6 @@ export const settingsTranslations = {
     "Ein eigener Live-Mikrofon-Hotkey bereinigt Diktate vor dem Einfügen. Dateien und YouTube bleiben unverändert.",
   "Post-processing hotkey": "Hotkey für die Nachbearbeitung",
   "Starts Live Mic with cleanup enabled.": "Startet das Live-Mikrofon mit aktivierter Bereinigung.",
-  "You can change this shortcut now. It works once you turn on live post-processing.":
-    "Du kannst das Tastenkürzel schon ändern. Es funktioniert, sobald du die Live-Nachbearbeitung einschaltest.",
   "Processing engine": "Verarbeitungsart",
   "Cleanup runs only on this device. A failure returns the original transcript.":
     "Die Bereinigung läuft nur auf diesem Gerät. Bei einem Fehler wird das ursprüngliche Transkript verwendet.",
@@ -436,13 +434,6 @@ export const settingsTranslations = {
   "Press the key combination you want to use as a shortcut.":
     "Drücke die Tastenkombination, die du als Hotkey verwenden möchtest.",
   "Hotkey capture area": "Eingabebereich für den Hotkey",
-  "This shortcut is already assigned to {{actions}}. Choose another shortcut.":
-    "Dieses Tastenkürzel ist bereits für „{{actions}}“ vergeben. Wähle eine andere Tastenkombination.",
-  "Dictation and live post-processing must use different shortcuts.":
-    "Diktat und Live-Nachbearbeitung brauchen unterschiedliche Tastenkürzel.",
-  "Dictation and meetings must use different shortcuts.": "Diktat und Meetings brauchen unterschiedliche Tastenkürzel.",
-  "Live post-processing and meetings must use different shortcuts.":
-    "Live-Nachbearbeitung und Meetings brauchen unterschiedliche Tastenkürzel.",
   "This key cannot be used as a shortcut. Press another key.":
     "Diese Taste eignet sich nicht als Tastenkürzel. Drücke eine andere Taste.",
   "Overlay visualization": "Aufnahmeanzeige",
@@ -474,9 +465,6 @@ export const settingsTranslations = {
     "Zeigt während des Gesprächs Wörter aus Mikrofon und Lautsprechern an.",
   Off: "Aus",
   "No live provider cost": "Keine Kosten für einen Live-Anbieter",
-  "The prices above assume the providers are available.": "Die Preise oben gelten bei verfügbaren Anbietern.",
-  "Live text requires a Soniox API key.": "Für Live-Text fehlt der Soniox-API-Schlüssel.",
-  "{{provider}} pricing": "Preise für {{provider}}",
   "Soniox Realtime": "Soniox Realtime",
   "Choose the service that creates the accurate transcript and speaker names after the meeting.":
     "Wähle den Dienst, der nach dem Meeting das genaue Transkript und die Sprechernamen erstellt.",
@@ -675,12 +663,10 @@ export const settingsTranslations = {
   // API keys and summarization.
   "You only need credentials for the cloud features you use.":
     "Du brauchst nur Zugangsdaten für die Cloud-Funktionen, die du nutzt.",
-  "Speech recognition": "Spracherkennung",
-  Summaries: "Zusammenfassungen",
-  "Post-processing fallback": "Ersatzmodell für die Nachbearbeitung",
-  "Local speech recognition needs no API key.": "Die lokale Spracherkennung funktioniert ohne API-Schlüssel.",
-  "Set up a local model": "Lokales Modell einrichten",
+  "Your current selection needs:": "Deine aktuelle Auswahl benötigt:",
+  "Local models work without an API key.": "Lokale Modelle kommen ohne API-Schlüssel aus.",
   "Key missing": "Schlüssel fehlt",
+  "No cloud STT credentials are saved yet.": "Noch keine Cloud-STT-Anmeldedaten gespeichert.",
   "Used for OpenAI STT and summarization.": "Wird für OpenAI-STT und Zusammenfassungen verwendet.",
   "One key unlocks Gemini STT, summaries, and cleanup.":
     "Ein Schlüssel aktiviert Gemini-STT, Zusammenfassungen und Bereinigung.",

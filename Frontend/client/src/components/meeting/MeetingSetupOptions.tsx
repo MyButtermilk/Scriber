@@ -1,30 +1,7 @@
 import { ChevronDown, FileText, ShieldCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { formatCapacity, formatImportBytes } from "./meeting-helpers";
-import { MeetingFinalSetupIssue } from "./MeetingFinalSetupIssue";
+import { formatCapacity, formatImportBytes, setupProblem } from "./meeting-helpers";
 import type { MeetingsController } from "./useMeetingsController";
-
-function longMeetingStatus(ctrl: MeetingsController) {
-  const { t, selectedProfile, longSession } = ctrl;
-  if (ctrl.profileLoadFailed) return t("Could not load settings");
-  if (!selectedProfile) return t("Loading transcription settings…");
-  if (!selectedProfile.available) return t("Choose an available transcription option in Settings.");
-  if (ctrl.longSessionReady) {
-    return t(
-      "Your recording is saved every 30 seconds and can continue for up to 5 hours. The final transcript starts after you stop.",
-    );
-  }
-  if (!ctrl.capabilitiesQuery.data?.nativeMeetingCapture)
-    return t("Meeting audio recording is not available on this PC right now.");
-  if (longSession?.availableFreeBytes == null) {
-    return t("Scriber could not check free space. Keep at least 6 GB free before a five-hour meeting.");
-  }
-  if (!longSession.storageReady) return t("There is not enough free space for a five-hour meeting.");
-  if (!ctrl.finalProviderCapability?.fiveHourSupported) {
-    return t("The selected transcription option cannot process a five-hour meeting. Choose another in Settings.");
-  }
-  return t("Scriber could not confirm that this setup is ready for five hours.");
-}
 
 export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
   const {
@@ -45,13 +22,11 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
         <FileText aria-hidden="true" />
         <div className="min-w-0">
           <p className="text-sm font-medium">
-            {!selectedProfile && !ctrl.profileLoadFailed
-              ? t("Loading transcription settings…")
-              : !selectedProfile?.available
-                ? t("Final transcript unavailable")
-                : selectedProfile.transcriptionMode === "final_only"
-                  ? t("Transcript after meeting")
-                  : t("Live text + accurate transcript")}
+            {selectedProfile
+              ? selectedProfile.transcriptionMode === "final_only"
+                ? t("Transcript after meeting")
+                : t("Live text + accurate transcript")
+              : t("Loading transcription settings…")}
           </p>
           {selectedProfile?.available && (
             <>
@@ -71,7 +46,9 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
               </p>
             </>
           )}
-          <MeetingFinalSetupIssue ctrl={ctrl} />
+          {selectedProfile && !selectedProfile.available && (
+            <p className="mb-3 text-xs text-warning">{setupProblem(selectedProfile.unavailableReason, t)}</p>
+          )}
           <Button
             type="button"
             size="sm"
@@ -89,11 +66,27 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
           <span className="text-sm font-medium">
             {longSessionReady ? t("Ready for a long meeting") : t("Check before a long meeting")}
           </span>
-          {selectedProfile?.available && <span className="meeting-limit">{ctrl.finalProviderDurationLabel}</span>}
+          <span className="meeting-limit">{ctrl.finalProviderDurationLabel}</span>
           <ChevronDown className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" />
         </summary>
         <div className="pb-4">
-          <p className="text-xs leading-5 text-muted-foreground">{longMeetingStatus(ctrl)}</p>
+          <p className=" text-xs leading-5 text-muted-foreground">
+            {longSessionReady
+              ? t(
+                  "Your recording is saved every 30 seconds and can continue for up to 5 hours. The final transcript starts after you stop.",
+                )
+              : !capabilitiesQuery.data?.nativeMeetingCapture
+                ? t("Meeting audio recording is not available on this PC right now.")
+                : longSession?.availableFreeBytes == null
+                  ? t("Scriber could not check free space. Keep at least 6 GB free before a five-hour meeting.")
+                  : !longSession.storageReady
+                    ? t("There is not enough free space for a five-hour meeting.")
+                    : !finalProviderCapability?.fiveHourSupported
+                      ? t(
+                          "The selected transcription option cannot process a five-hour meeting. Choose another in Settings.",
+                        )
+                      : t("Scriber could not confirm that this setup is ready for five hours.")}
+          </p>
           <div className="mt-3 divide-y divide-border/60">
             <div className="flex items-center justify-between gap-3 py-2.5 text-xs">
               <span className="text-muted-foreground">{t("Audio recording")}</span>
@@ -133,7 +126,7 @@ export function MeetingSetupOptions({ ctrl }: { ctrl: MeetingsController }) {
               {t("For meetings over 60 minutes, choose a transcription option that includes speaker names.")}
             </p>
           )}
-          {selectedProfile?.available && (
+          {selectedProfile && (
             <>
               <h4 className="mt-4 text-sm font-medium">{t("What happens")}</h4>
               <div className="divide-y divide-border/60">

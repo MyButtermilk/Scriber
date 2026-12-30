@@ -10,7 +10,7 @@ import { fetchAndReadWithTimeout } from "@/lib/fetch-with-timeout";
 import { dropDeletedTranscript, hideTranscript } from "@/lib/hidden-transcripts";
 import { loadRoute } from "@/lib/route-preload";
 import { rememberHistoryCard } from "@/lib/transcript-history-navigation";
-import { forgetTranscript, invalidateTranscripts, prefetchTranscriptDetail } from "@/lib/transcript-cache";
+import { forgetTranscript, invalidateTranscripts } from "@/lib/transcript-cache";
 import { friendlyError } from "@/lib/request-errors";
 import { useTranscriptCopy } from "./use-transcript-copy";
 
@@ -125,7 +125,7 @@ export function useTranscriptHistoryActions(type: TranscriptType, viewMode: Tran
       if (!id) return;
       const load = () => {
         void loadRoute("/transcript").catch(() => undefined);
-        void prefetchTranscriptDetail(client, id);
+        void client.prefetchQuery({ queryKey: ["/api/transcripts", id] });
       };
       if (now) load();
       else intent.current = window.setTimeout(load, INTENT_DWELL_MS);

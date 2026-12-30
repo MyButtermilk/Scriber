@@ -152,7 +152,8 @@ class TranscriptRoutesService:
     """Dependencies the transcript domain needs from the surrounding app."""
 
     controller: TranscriptsControllerPort
-    # Transcript and Meeting documents share one backend rendering gate.
+    # Export rendering stays in web_api: it is shared with the Meeting exports
+    # and pulls in reportlab/python-docx, which this module has no other use for.
     renderer: TranscriptDocumentRendererPort
 
 
@@ -368,7 +369,11 @@ def _export_date(view: TranscriptView, *, german: bool) -> str:
 
 
 async def export_transcript_document(request: web.Request) -> web.StreamResponse:
-    """Return the versioned document model for clients requesting structured data."""
+    """Return the structured document the WebView typesets as a PDF.
+
+    The summary keeps its stored format so the renderer can set its sections,
+    lists, and tables; it is sanitized again in the WebView before rendering.
+    """
     service = _service(request)
     transcript_id = _transcript_id(request)
     if not transcript_id:
@@ -423,8 +428,6 @@ async def export_transcript(request: web.Request) -> web.StreamResponse:
     elif not view.content:
         return web.json_response({"message": "Transcript has no content to export"}, status=400)
 
-    from src.export import UnsupportedPdfText
-
     # Only localize the document's own labels. The saved transcript, summary
     # and user-supplied names are independent of the current UI language.
     labels = _GERMAN_EXPORT_LABELS.copy() if request.query.get("locale") == "de" else None
@@ -453,17 +456,6 @@ async def export_transcript(request: web.Request) -> web.StreamResponse:
                 "Access-Control-Expose-Headers": "Content-Disposition",
             },
         )
-    except UnsupportedPdfText as exc:
-        if variant == "summary" and not view.content.strip():
-            return web.json_response(
-                {
-                    "code": exc.code,
-                    "message": "The PDF cannot display all characters. Copy the summary to keep the full text.",
-                    "alternative": "copy_summary",
-                },
-                status=422,
-            )
-        return web.json_response({"code": exc.code, "message": str(exc)}, status=422)
     except ImportError as e:
         return web.json_response({"message": str(e)}, status=500)
     except Exception as e:

@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from "react";
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "@/hooks/use-toast";
 import { apiUrl } from "@/lib/backend";
@@ -63,7 +63,6 @@ import {
   createProviderModelOptions,
   createSummarizationModelOptions,
   formatSettingsTimestamp,
-  groupCredentialRequirements,
   hasValue,
   isRemoteCredentialDialogProvider,
   localizedSettingsErrorNow,
@@ -71,6 +70,7 @@ import {
   requiredCredentialForTranscriptionModel,
   selectedCustomOpenRouterModelCode,
   sortProviderOptionsByErrorRate,
+  uniqueCredentialRequirements,
   type CredentialRequirement,
   type CredentialStatus,
   type SettingsTimestamp,
@@ -198,7 +198,9 @@ export function useSettingsState() {
   );
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartAvailable, setAutostartAvailable] = useState(false);
-  const diagnosticLogging = useSyncExternalStore(writer.subscribe, writer.loggingSnapshot);
+  const [diagnosticLoggingEnabled, setDiagnosticLoggingEnabled] = useState(true);
+  const [diagnosticLoggingSaving, setDiagnosticLoggingSaving] = useState(false);
+  const diagnosticLoggingSavingRef = useRef(false);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const { activeSettingsSection, requestSettingsSection } = useSettingsNavigation(settingsLoaded);
   const [settingsError, setSettingsError] = useState("");
@@ -399,21 +401,23 @@ export function useSettingsState() {
   ];
   const selectedMeetingFinalOption =
     MEETING_FINAL_STT_OPTIONS.find((option) => option.value === meetingFinalProvider) ?? MEETING_FINAL_STT_OPTIONS[0];
-  // A provider change may finish before the refreshed profile arrives.
-  // Never quote the previous provider's rate for a new selection.
-  const selectedMeetingProfile = meetingProfilesQuery.data?.profiles.find(
-    (profile) => profile.finalProvider === meetingFinalProvider,
-  );
+  const selectedMeetingProfile =
+    meetingProfilesQuery.data?.profiles.find((profile) => profile.finalProvider === meetingFinalProvider) ??
+    meetingProfilesQuery.data?.profiles[0];
   const meetingCostEstimate = selectedMeetingProfile?.costEstimate;
   const finalOnlyHourlyCost = meetingCostEstimate?.finalPerMeetingHour;
-  const liveAndFinalHourlyCost =
-    finalOnlyHourlyCost == null ? null : finalOnlyHourlyCost + (meetingCostEstimate?.livePreviewPerMeetingHour ?? 0.24);
-  const cloudCleanup = postProcessingEnabled && postProcessingEngine === "cloud";
-  const missingActiveCredentialRequirements = groupCredentialRequirements([
-    [t("Speech recognition"), missingSelectedCredentialRequirement],
-    [t("Summaries"), missingSummarizationCredentialRequirement],
-    [t("Live post-processing"), cloudCleanup ? missingPostProcessingCredentialRequirement : null],
-    [t("Post-processing fallback"), cloudCleanup ? missingPostProcessingFallbackCredentialRequirement : null],
+  // Live text that cannot run without its access key costs nothing.
+  const liveHourlyCost = selectedMeetingProfile?.livePreviewWarning
+    ? 0
+    : (meetingCostEstimate?.livePreviewPerMeetingHour ?? 0.24);
+  const liveAndFinalHourlyCost = finalOnlyHourlyCost == null ? null : finalOnlyHourlyCost + liveHourlyCost;
+  const missingActiveCredentialRequirements = uniqueCredentialRequirements([
+    missingSelectedCredentialRequirement,
+    missingSummarizationCredentialRequirement,
+    postProcessingEnabled && postProcessingEngine === "cloud" ? missingPostProcessingCredentialRequirement : null,
+    postProcessingEnabled && postProcessingEngine === "cloud"
+      ? missingPostProcessingFallbackCredentialRequirement
+      : null,
   ]);
 
   const hasAnyManagedCloudSttCredential = API_CREDENTIAL_SPECS.some(
@@ -525,7 +529,6 @@ export function useSettingsState() {
 
     const cleanupAtStart = writer.snapshot();
     const speechAtStart = writer.speechSnapshot();
-    const loggingAtStart = writer.loggingSnapshot();
     const loadMicrophones = async (batch: ReturnType<typeof loadSettingsBootstrapResources>) => {
       try {
         let microphonePayload = await batch.microphones;
@@ -567,15 +570,7 @@ export function useSettingsState() {
         // A warm visit initializes every field before paint, using exactly the
         // same mapping as a cold load. Never seed editable drafts from the
         // recorder query, which can outlive an invalidated settings snapshot.
-        const queryKey = ["/api/settings"];
         let batch = loadSettingsBootstrapResources();
-        const cached = queryClient.getQueryState(queryKey);
-        // Active recorder observers join this bootstrap request. Inactive
-        // observers must recheck the key if the request fails or we leave.
-        if (!batch.snapshot && cached?.fetchStatus === "idle" && cached.dataUpdatedAt <= batch.startedAt) {
-          void queryClient.invalidateQueries({ queryKey, exact: true });
-        }
-        const initialRead = queryClient.getQueryState(queryKey);
         let settings: SettingsResponse;
         for (;;) {
           try {
@@ -598,16 +593,7 @@ export function useSettingsState() {
           setAutostartAvailable(autostart.available || false);
         });
 
-        // The palette and microphone share a longer-lived query. Publish a
-        // fresh read only if a save or a newer request has not overtaken it.
-        if (
-          queryClient.getQueryState(queryKey) === initialRead &&
-          (initialRead?.dataUpdatedAt ?? 0) <= batch.startedAt &&
-          initialRead?.fetchStatus !== "fetching"
-        ) {
-          queryClient.setQueryData(queryKey, settings);
-        }
-        writer.bootstrap(cleanupAtStart, settings, speechAtStart, loggingAtStart);
+        writer.bootstrap(cleanupAtStart, settings, speechAtStart);
         const keys = settings.apiKeys || {};
         setHotkey(settings.hotkey || settings.hotkeyRaw || "Ctrl + Shift + D");
         setPostProcessingHotkey(
@@ -663,6 +649,7 @@ export function useSettingsState() {
         postProcessingPromptStore.set(settings.postProcessingPrompt || defaultPostProcessingPrompt(getCurrentLocale()));
         setVisualizerBarCount(normalizeVisualizerBarCount(settings.visualizerBarCount));
         setOverlayVisualizerStyle(normalizeOverlayVisualizerStyle(settings.overlayVisualizerStyle));
+        setDiagnosticLoggingEnabled(settings.diagnosticLoggingEnabled !== false);
         setMicAlwaysOn(settings.micAlwaysOn === true);
         setMicAutoStopEnabled(settings.micAutoStopEnabled === true);
         setMicAutoStopSilenceSeconds(settings.micAutoStopSilenceSeconds ?? 5);
@@ -704,7 +691,6 @@ export function useSettingsState() {
     };
   }, [
     writer,
-    queryClient,
     customPostProcessingModelStore,
     customSummarizationModelStore,
     customVocabularyStore,
@@ -1207,8 +1193,11 @@ export function useSettingsState() {
     setAutostartEnabled,
     autostartAvailable,
     setAutostartAvailable,
-    diagnosticLogging,
-    verifyDiagnosticLogging: writer.verifyDiagnosticLogging,
+    diagnosticLoggingEnabled,
+    setDiagnosticLoggingEnabled,
+    diagnosticLoggingSaving,
+    setDiagnosticLoggingSaving,
+    diagnosticLoggingSavingRef,
     settingsLoaded,
     settingsError,
     desktopUpdate,
@@ -1269,14 +1258,12 @@ export function useSettingsState() {
     selectedPostProcessingFallbackModelOption,
     meetingAnalysisModelOptions,
     selectedMeetingFinalOption,
-    selectedMeetingProfile,
     meetingCostEstimate,
     finalOnlyHourlyCost,
+    liveHourlyCost,
     liveAndFinalHourlyCost,
     missingActiveCredentialRequirements,
-    offerLocalSpeechModel:
-      transcriptionModel !== "onnx_local" &&
-      (Boolean(missingSelectedCredentialRequirement) || !hasAnyManagedCloudSttCredential),
+    hasAnyManagedCloudSttCredential,
     markCredentialChanged,
     loadModels,
     updateSettings,

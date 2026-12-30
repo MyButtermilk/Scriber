@@ -31,10 +31,7 @@ export function SidebarSearch({ compact = false, onOpenCommandPalette }: Sidebar
       {!compact && (
         <>
           <span className="flex-1 text-sm">{t("Search")}</span>
-          <kbd
-            aria-hidden="true"
-            className="rounded border border-border bg-background px-1.5 py-0.5 font-sans text-[11px] font-medium"
-          >
+          <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-sans text-[11px] font-medium">
             {shortcut}
           </kbd>
         </>

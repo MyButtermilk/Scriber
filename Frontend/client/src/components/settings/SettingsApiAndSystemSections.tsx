@@ -64,46 +64,36 @@ function CredentialSettings({ ctrl, hidden }: PanelProps & { hidden: boolean }) 
       description={t("Add or update access to your transcription and summary providers.")}
     >
       <div className="flex flex-1 flex-col gap-3.5">
-        {(ctrl.missingActiveCredentialRequirements.length > 0 || ctrl.offerLocalSpeechModel) && (
-          <div
-            role="note"
-            className="flex gap-2 rounded-xl border border-border bg-muted/65 p-3 text-xs leading-5 text-muted-foreground"
-          >
-            <Key className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <div className="min-w-0 flex-1">
-              <p className="font-semibold text-foreground">
-                {t("You only need credentials for the cloud features you use.")}
-              </p>
-              {ctrl.missingActiveCredentialRequirements.length > 0 && (
-                <ul className="mt-1">
-                  {ctrl.missingActiveCredentialRequirements.map(({ requirement, uses }) => (
-                    <li key={requirement.provider} className="flex flex-wrap items-baseline justify-between gap-x-3">
-                      <span>{uses.join(", ")}</span>
+        {ctrl.missingActiveCredentialRequirements.length > 0 && (
+          <div className="rounded-xl border border-border bg-muted/65 p-2.5 text-ui-micro leading-[15px] text-muted-foreground">
+            <div className="flex gap-2">
+              <Key className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">{t("You only need credentials for the cloud features you use.")}</p>
+                <p className="mt-1">
+                  {t("Your current selection needs:")}{" "}
+                  {ctrl.missingActiveCredentialRequirements.map((requirement, index) => (
+                    <span key={requirement.provider}>
+                      {index > 0 ? ", " : ""}
                       <button
                         type="button"
-                        aria-haspopup="dialog"
                         onClick={() => ctrl.openCredentialDialog(requirement)}
-                        className="rounded-md py-0.5 text-left font-semibold text-foreground underline decoration-input underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="rounded-md px-1.5 py-0.5 font-semibold text-foreground underline decoration-input underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         {t(requirement.label)}
                       </button>
-                    </li>
+                    </span>
                   ))}
-                </ul>
-              )}
-              {ctrl.offerLocalSpeechModel && (
-                <p className="mt-2 border-t border-border pt-2">
-                  {t("Local speech recognition needs no API key.")}{" "}
-                  <button
-                    type="button"
-                    onClick={() => ctrl.requestSettingsSection("providers", "setting-onnx")}
-                    className="rounded-md text-left font-semibold text-foreground underline decoration-input underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  >
-                    {t("Set up a local model")}
-                  </button>
+                  . {t("Local models work without an API key.")}
                 </p>
-              )}
+              </div>
             </div>
+          </div>
+        )}
+
+        {!ctrl.hasAnyManagedCloudSttCredential && (
+          <div className="rounded-xl bg-muted/65 p-2.5 text-ui-micro leading-[15px] text-muted-foreground ring-1 ring-inset ring-border/80">
+            {t("No cloud STT credentials are saved yet.")}
           </div>
         )}
 
@@ -447,13 +437,7 @@ function SystemSettings({ ctrl }: PanelProps) {
         <SettingLine
           id="setting-logs"
           label={t("Diagnostic logging")}
-          description={
-            ctrl.diagnosticLogging.enabled === null
-              ? t("Diagnostic logging status unknown")
-              : ctrl.diagnosticLogging.saving
-                ? t("Verifying")
-                : t("Record local logs for troubleshooting.")
-          }
+          description={t("Record local logs for troubleshooting.")}
         >
           <div className="flex items-center gap-2">
             <InfoTooltip label={t("Diagnostic logging")} compact>
@@ -461,25 +445,13 @@ function SystemSettings({ ctrl }: PanelProps) {
                 "When disabled, Scriber stops recording diagnostic logs in the app and backend. Existing logs are kept. You can turn logging back on whenever you need to investigate a problem.",
               )}
             </InfoTooltip>
-            {ctrl.diagnosticLogging.enabled === null ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={ctrl.diagnosticLogging.saving}
-                onClick={() => void ctrl.handleDiagnosticLoggingChange()}
-              >
-                {ctrl.diagnosticLogging.saving ? t("Verifying") : t("Check again")}
-              </Button>
-            ) : (
-              <Switch
-                checked={ctrl.diagnosticLogging.enabled}
-                onCheckedChange={(enabled) => void ctrl.handleDiagnosticLoggingChange(enabled)}
-                disabled={ctrl.diagnosticLogging.saving}
-                aria-busy={ctrl.diagnosticLogging.saving}
-                aria-label={t("Record diagnostic logs")}
-              />
-            )}
+            <Switch
+              checked={ctrl.diagnosticLoggingEnabled}
+              onCheckedChange={(enabled) => void ctrl.handleDiagnosticLoggingChange(enabled)}
+              disabled={ctrl.diagnosticLoggingSaving}
+              aria-busy={ctrl.diagnosticLoggingSaving}
+              aria-label={t("Record diagnostic logs")}
+            />
           </div>
         </SettingLine>
       </SettingsSubsection>

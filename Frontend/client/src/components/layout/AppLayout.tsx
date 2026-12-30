@@ -274,32 +274,6 @@ export function StartingWorkspace() {
   );
 }
 
-function focusMainContent() {
-  document.getElementById("main-content")?.focus({ preventScroll: true });
-}
-
-// The palette has several launchers and no single Radix DialogTrigger.
-function rememberCommandFocus(target: Element | null, page: string) {
-  const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target : null;
-  const start = field?.selectionStart;
-  const end = field?.selectionEnd;
-  const direction = field?.selectionDirection;
-  return (currentPage: string) => {
-    if (
-      page === currentPage &&
-      target instanceof HTMLElement &&
-      target.isConnected &&
-      !target.closest("[hidden], [inert]")
-    ) {
-      target.focus({ preventScroll: true });
-      if (field && start != null && end != null && field.selectionStart != null) {
-        field.setSelectionRange(start, end, direction ?? undefined);
-      }
-    }
-    if (document.activeElement === document.body) focusMainContent();
-  };
-}
-
 function Workspace({ children, currentKey }: { children: React.ReactNode; currentKey: string }) {
   useHistoryNavigation();
   const { t } = useI18n();
@@ -311,8 +285,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
   const currentPath = reader ? readerOrigin : currentKey;
   const [commandOpen, setCommandOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const menuButton = useRef<HTMLButtonElement>(null);
-  const focusAfterCommand = useRef<((page: string) => void) | null>(null);
   const { collapsed, toggle } = useSidebar();
   const queryClient = useQueryClient();
   const preload = useCallback(
@@ -323,44 +295,32 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
     [queryClient],
   );
 
+  const beforeCommand = useRef<Element | null>(null);
   const handleOpenCommandPalette = useCallback(() => {
-    focusAfterCommand.current = rememberCommandFocus(
-      mobileNavOpen ? menuButton.current : document.activeElement,
-      currentKey,
-    );
+    beforeCommand.current = document.activeElement;
     setMobileNavOpen(false);
     setCommandOpen(true);
-  }, [currentKey, mobileNavOpen]);
-
+  }, []);
   useEffect(() => {
-    if (commandOpen || !focusAfterCommand.current) return;
-    const focus = focusAfterCommand.current;
-    focusAfterCommand.current = null;
-    // Let a destination that already moved focus keep it.
-    if (document.activeElement === document.body) focus(currentKey);
-  }, [commandOpen, currentKey]);
+    // Radix returns the focus only to a DialogTrigger, which the palette lacks.
+    if (commandOpen || !(beforeCommand.current instanceof HTMLElement)) return;
+    if (document.activeElement === document.body) beforeCommand.current.focus({ preventScroll: true });
+    beforeCommand.current = null;
+  }, [commandOpen]);
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() !== "k" || !(e.metaKey || e.ctrlKey)) return;
-      if (
-        !commandOpen &&
-        !mobileNavOpen &&
-        (document.body.dataset.modalOpen || document.querySelector('[aria-modal="true"], dialog[open]'))
-      ) {
-        return;
+      if (e.defaultPrevented || e.repeat || e.isComposing || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        if (commandOpen) setCommandOpen(false);
+        // Never cover another open dialog.
+        else if (mobileNavOpen || !document.body.dataset.modalOpen) handleOpenCommandPalette();
       }
-      e.preventDefault();
-      if (e.repeat) return;
-      if (commandOpen) setCommandOpen(false);
-      else handleOpenCommandPalette();
     };
-    // Only intercept before cmdk's Ctrl+K (previous option) inside the palette.
-    // Elsewhere let the focused control or shortcut recorder handle the key first.
-    document.addEventListener("keydown", down, commandOpen);
-    return () => document.removeEventListener("keydown", down, commandOpen);
-  }, [commandOpen, handleOpenCommandPalette, mobileNavOpen]);
+    document.addEventListener("keydown", down);
+    return () => document.removeEventListener("keydown", down);
+  }, [commandOpen, mobileNavOpen, handleOpenCommandPalette]);
 
   useLayoutEffect(() => {
     // The narrow reader scrolls the document. Its sticky toolbar must clear
@@ -393,7 +353,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
         href="#main-content"
         onClick={(event) => {
           event.preventDefault();
-          focusMainContent();
+          document.getElementById("main-content")?.focus({ preventScroll: true });
         }}
         className={cn(
           "sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-[60]",
@@ -415,7 +375,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
             <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
               <SheetTrigger asChild>
                 <Button
-                  ref={menuButton}
                   type="button"
                   variant="ghost"
                   size="icon"
@@ -427,10 +386,6 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
               </SheetTrigger>
               <SheetContent
                 side="left"
-                aria-describedby={undefined}
-                onCloseAutoFocus={(event) => {
-                  if (document.activeElement !== document.body) event.preventDefault();
-                }}
                 className="flex h-full w-[280px] flex-col gap-0 overflow-y-auto border-r border-border bg-sidebar px-4 pb-5 pt-1"
               >
                 <SheetTitle className="sr-only">{t("Main navigation")}</SheetTitle>
@@ -507,15 +462,7 @@ function Workspace({ children, currentKey }: { children: React.ReactNode; curren
       </div>
 
       <Suspense fallback={null}>
-        {commandOpen && (
-          <CommandPalette
-            open={commandOpen}
-            onOpenChange={(open, reason) => {
-              if (reason === "navigate") focusAfterCommand.current = focusMainContent;
-              setCommandOpen(open);
-            }}
-          />
-        )}
+        {commandOpen && <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} />}
       </Suspense>
     </>
   );

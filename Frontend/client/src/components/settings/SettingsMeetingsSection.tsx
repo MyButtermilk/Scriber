@@ -61,7 +61,6 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
     outlookCredentialStatusUnavailable,
     meetingProfilesQuery,
     selectedMeetingFinalOption,
-    selectedMeetingProfile,
     meetingCostEstimate,
     finalOnlyHourlyCost,
     formatTimestamp,
@@ -86,29 +85,11 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
   const localReady = !checkingLocal && localStatusKnown && localOption?.available === true;
   const localStatus = checkingLocal ? t("Checking…") : t("Unavailable");
   const showLocalHelp = !checkingLocal && !localReady && (localFinal || cohere);
-  const selectedOption = meetingProfilesQuery.data?.finalProviderOptions?.find(
-    (option) => option.id === ctrl.meetingFinalProvider,
-  );
-  const cloudKeyMissing =
-    !localFinal &&
-    ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(selectedMeetingFinalOption.credentialModel));
   const finalAvailable = localFinal
-    ? localReady && selectedMeetingProfile?.available !== false
-    : !cloudKeyMissing &&
-      !meetingProfilesQuery.isError &&
-      !meetingProfilesQuery.isFetching &&
-      (selectedMeetingProfile?.available ?? selectedOption?.available) === true;
-  const fiveHourSupported =
-    selectedOption?.fiveHourSupported ??
-    selectedMeetingProfile?.fiveHourSupported ??
-    selectedMeetingFinalOption.fiveHourSupported;
-  const wantsLive = meetingTranscriptionMode === "live_final";
-  const liveUnavailable =
-    wantsLive &&
-    (selectedMeetingProfile?.livePreviewAvailable === false ||
-      Boolean(ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel("soniox-realtime"))));
-  const liveCost = wantsLive && !liveUnavailable ? meetingCostEstimate?.livePreviewPerMeetingHour : 0;
-  const totalCost = wantsLive && !liveUnavailable ? meetingCostEstimate?.totalPerMeetingHour : finalOnlyHourlyCost;
+    ? localReady
+    : meetingProfilesQuery.data?.finalProviderOptions?.find((option) => option.id === selectedMeetingFinalOption.value)
+        ?.available !== false;
+  const fiveHourSupported = localFinal ? localOption?.fiveHourSupported : selectedMeetingFinalOption.fiveHourSupported;
 
   return (
     <SectionPanel
@@ -194,9 +175,6 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 })}
               </div>
               <p className="mt-2 text-ui-micro leading-4 text-muted-foreground">
-                {(!finalAvailable || liveUnavailable) && (
-                  <>{t("The prices above assume the providers are available.")} </>
-                )}
                 {t(
                   meetingCostEstimate?.assumption ||
                     "Estimate for a typical meeting hour with separate microphone and system-audio tracks. Provider prices can change.",
@@ -209,14 +187,10 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
             >
               <div className="text-right">
                 <p className="text-xs font-semibold text-foreground">
-                  {liveUnavailable ? t("Unavailable") : wantsLive ? "Soniox Realtime" : t("Off")}
+                  {meetingTranscriptionMode === "live_final" ? "Soniox Realtime" : t("Off")}
                 </p>
                 <p className="text-ui-micro text-muted-foreground">
-                  {liveUnavailable
-                    ? t("Live text requires a Soniox API key.")
-                    : wantsLive
-                      ? ctrl.sonioxRealtimeModel
-                      : t("No live provider cost")}
+                  {meetingTranscriptionMode === "live_final" ? ctrl.sonioxRealtimeModel : t("No live provider cost")}
                 </p>
               </div>
             </SettingLine>
@@ -243,17 +217,14 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                     const local = option.value === "onnx_local";
                     const unavailable = local
                       ? !localReady
-                      : meetingProfilesQuery.data?.finalProviderOptions?.find(
-                          (candidate) => candidate.id === option.value,
-                        )?.available === false ||
-                        Boolean(
+                      : Boolean(
                           ctrl.missingCredentialReason(requiredCredentialForTranscriptionModel(option.credentialModel)),
                         );
                     return (
                       <SelectItem key={option.value} value={option.value} disabled={unavailable}>
                         {option.recommended ? t("Recommended: ") : ""}
                         {t(option.label)} ({local ? localName : option.model})
-                        {unavailable ? ` · ${local ? localStatus : t("Unavailable")}` : ""}
+                        {local && unavailable ? ` · ${localStatus}` : ""}
                       </SelectItem>
                     );
                   })}
@@ -307,27 +278,15 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                       }
                     >
                       {!finalAvailable
-                        ? localFinal || meetingProfilesQuery.isFetching
-                          ? localStatus
-                          : t("Unavailable")
+                        ? localStatus
                         : fiveHourSupported
                           ? t("Ready for 5 hours")
                           : t("Not for 5-hour meetings")}
                     </Badge>
                   </div>
                 </div>
-                {(cloudKeyMissing || liveUnavailable) && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="mt-2"
-                    onClick={() => ctrl.requestSettingsSection("apiKeys")}
-                  >
-                    {t("Open API keys")}
-                  </Button>
-                )}
                 <p className="mt-1 text-ui-micro leading-4 text-muted-foreground">
-                  {(finalAvailable || localFinal) && t(selectedMeetingFinalOption.detail)}
+                  {t(selectedMeetingFinalOption.detail)}
                   {localFinal && meetingTranscriptionMode === "live_final" && (
                     <>
                       {" "}
@@ -360,19 +319,27 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                   <span className="text-muted-foreground">
                     {t("During meeting")}{" "}
                     <strong className="block text-ui-caption font-semibold tabular-nums text-foreground">
-                      {formatMeetingHourlyCost(liveCost, localeTag, t)}
+                      {formatMeetingHourlyCost(
+                        meetingTranscriptionMode === "live_final" ? ctrl.liveHourlyCost : 0,
+                        localeTag,
+                        t,
+                      )}
                     </strong>
                   </span>
                   <span className="text-muted-foreground">
                     {t("After meeting")}{" "}
                     <strong className="block text-ui-caption font-semibold tabular-nums text-foreground">
-                      {finalAvailable ? formatMeetingHourlyCost(finalOnlyHourlyCost, localeTag, t) : t("Unavailable")}
+                      {formatMeetingHourlyCost(finalOnlyHourlyCost, localeTag, t)}
                     </strong>
                   </span>
                   <span className="text-muted-foreground">
                     {t("Estimated total")}{" "}
                     <strong className="block text-ui-caption font-semibold tabular-nums text-primary">
-                      {finalAvailable ? formatMeetingHourlyCost(totalCost, localeTag, t) : t("Unavailable")}
+                      {formatMeetingHourlyCost(
+                        meetingTranscriptionMode === "live_final" ? ctrl.liveAndFinalHourlyCost : finalOnlyHourlyCost,
+                        localeTag,
+                        t,
+                      )}
                     </strong>
                   </span>
                 </div>
@@ -386,9 +353,7 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                         rel="noreferrer"
                         className="inline-flex items-center gap-1 text-ui-micro text-primary hover:underline"
                       >
-                        {source.label.endsWith(" pricing")
-                          ? t("{{provider}} pricing", { provider: source.label.slice(0, -" pricing".length) })
-                          : source.label}
+                        {source.label}
                         <ExternalLink className="h-3 w-3" />
                       </a>
                     ))}
@@ -533,7 +498,6 @@ export function SettingsMeetingsSection({ ctrl }: { ctrl: SettingsController }) 
                 onOpenChange={ctrl.setIsRecordingMeetingHotkey}
                 value={ctrl.meetingHotkey}
                 draft={ctrl.meetingHotkeyDraft}
-                conflict={ctrl.meetingHotkeyConflict}
                 captureRef={ctrl.meetingHotkeyCaptureRef}
                 title={t("Meeting shortcut")}
                 description={t("Press the key combination that should open the meeting workspace.")}

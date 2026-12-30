@@ -162,11 +162,6 @@
   across capture, save, readback and native registration. A numeric keypad
   navigation event follows its logical key. Reject unsupported and ambiguous
   keys, including `NumpadEqual` while the Windows plugin maps it to E.
-  Compare the proposed Windows bindings for dictation, post-processing
-  and Meetings together under the settings lock. Reject new collisions
-  before any writes. Allow swaps and unrelated edits on older profiles
-  with conflicts. A disabled post-processing shortcut stays editable so
-  a conflict can be resolved before re-enabling it.
 - Rust registers both live-mic shortcuts and the Meeting shortcut after the
   token-protected backend identity is ready. Fresh installs default to
   `Ctrl+Shift+D` for Live Mic, `Ctrl+Shift+F` for post-processing, and
@@ -191,12 +186,11 @@
   `scriber-hotkey-capture-cancelled` with the retired ID. Release shortcuts
   off the UI thread. A late release or cancellation must leave a newer
   dialog alone. Keep each draft separate from the confirmed shortcut.
-  Only record keys while the capture area has focus. Tab and Shift+Tab
-  move focus, buttons keep native keyboard activation and Escape cancels.
-  Localize key labels only for display. A temporary native Meeting fallback
-  must not replace the configured shortcut in Settings.
   Use the keyboard layout for letters and physical codes for the number
   row and keypad. Block unsupported keys before saving.
+- Dictation, post-processing and Meetings need distinct shortcuts. The
+  settings route checks a changed set as a whole before it writes, so swaps
+  work and older profiles with a conflict stay editable elsewhere.
 - For a lost single-shortcut PUT reply, serialize one uncached
   `GET /api/settings` with the writes and bound it to ten seconds. Require
   the requested binding to match the display value and any raw value in

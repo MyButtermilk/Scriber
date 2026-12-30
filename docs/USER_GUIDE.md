@@ -15,12 +15,6 @@ Details, limits and settings behind the features in the [README](../README.md).
 
 ## Live dictation
 
-On first use, choose a transcription service. If the selected cloud service
-has no saved key, use **Set up** on Live Mic or in the command palette to open
-API keys. You only need the credential for the service you intend to use.
-You can also follow the local model link to install and select an ONNX model.
-The default microphone follows your Windows input selection.
-
 Use the normal hotkey for fast, faithful speech-to-text. Use the separate post-processing hotkey when the result should be cleaned, structured, and ready to send.
 
 - Ready-to-use defaults on a fresh install: **Ctrl+Shift+D** for Live Mic and
@@ -75,11 +69,7 @@ summary, decisions, action items, cited chat answers, and reusable exports.
 - A finished meeting opens with its whole brief beside the transcript: summary,
   decisions, action items, risks and open questions. A click on a time shows the
   cited passage next to it
-- Import an existing audio or video recording directly into the Meeting workspace.
-  Check the final transcription service and its estimated cost before confirming.
-  If you follow the link to Settings, return directly to Meetings within five
-  minutes to keep the file and title. A reload or another workspace clears them.
-  If the service changes, review the new choice before submitting again.
+- Import an existing audio or video recording directly into the Meeting workspace
 - **Ctrl+Shift+M** opens, restores, and focuses the Meeting workspace on a fresh
   install; an existing custom shortcut remains unchanged
 - Optional local speaker library with explicit biometric opt-in and deletion
@@ -227,10 +217,7 @@ an explicit retry before Scriber creates another provider attempt.
 - Follow structured File and YouTube summaries with a scroll-synchronized table of contents whose label follows the summary language
 - Separate models and prompts for summaries and live post-processing
 - Copy transcript or summary independently
-- Export the full text to PDF or DOCX. A summary can also be saved as its
-  own PDF. If PDF cannot represent a character, select Word to preserve the
-  complete transcript or copy the summary. Review the saved file name before
-  replacing an existing document.
+- Export polished results to PDF or DOCX
 - Preserve speaker labels for supported diarized batch providers
 - Reopen processing, failed, stopped, summary-failed, and completed jobs with clear state
 
@@ -385,12 +372,6 @@ Gladia, Groq, Speechmatics, Smallest AI, ElevenLabs, Gemini 3.5 Transcribe
 
 ## Settings and AI models
 
-Use distinct shortcuts for dictation, post-processing and Meetings. In the
-shortcut dialog, press your combination, then use Tab to reach Save and Enter
-to confirm. If Windows cannot register the saved shortcut, choose a different
-combination. Open the command palette with Ctrl+K and return to your previous
-field with Escape.
-
 - Credential status and direct provider links
 - Separate STT, summarization, primary post-processing, and post-processing
   fallback model choices
@@ -427,10 +408,6 @@ field with Escape.
   timing diagnostics; turning it back on appends to the existing logs
 
 ## Updates
-
-**Remind tomorrow** replaces a previous skip for the same version. Scriber
-uses the saved update information for this reminder even when automatic
-checks are off. It waits until the app is running and idle.
 
 - **Quiet updates** from Settings → App & updates or directly from the Windows
   tray. Choose **Install and restart** for an available version, even when the

@@ -173,23 +173,12 @@ it("ignores stale requests, clears only the draft and discards changes on cancel
   expect(request).toHaveBeenCalledTimes(2);
 });
 
-it("identifies non-printable title characters in either field and resumes preview after correction", async () => {
-  const request = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ items: [sample] }));
+it("drops invisible characters that came with a pasted title", async () => {
+  const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ items: [sample] }));
   mount(request);
-  const save = screen.getByRole("button", { name: "Save rules" });
-  for (const label of ["Title includes any of", "Skip titles containing"]) {
-    const field = screen.getByLabelText(label);
-    fireEvent.change(field, { target: { value: "Ha\u200bfen" } });
-    expect(field).toHaveAttribute("aria-invalid", "true");
-    expect(field).toHaveAccessibleDescription(/non-printable characters/);
-    expect(screen.getByRole("alert")).not.toHaveTextContent("64 characters");
-    expect(save).toBeDisabled();
-    expect(request).not.toHaveBeenCalled();
-    fireEvent.change(field, { target: { value: "Hafen" } });
-  }
-  expect(await screen.findByText(sample.title)).toBeVisible();
-  expect(save).toBeEnabled();
-  expect(request).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByLabelText("Title includes any of"), { target: { value: "Ha\u200bfen" } });
+  await screen.findByText(sample.title);
+  expect(JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body)).rules.include).toEqual(["Hafen"]);
 });
 
 it("keeps invalid limits and oversized terms local, validates the preview, and retains an unconfirmed draft", async () => {

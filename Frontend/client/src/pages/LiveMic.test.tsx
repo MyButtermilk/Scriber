@@ -152,65 +152,7 @@ describe("Live Mic consecutive recordings", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
   });
 
-  it("offers setup for an explicitly empty key, keeping stop and queued controls available", () => {
-    recordingSettings.value = { defaultSttService: "soniox", apiKeys: { soniox: " ", openai: "configured" } };
-    mount();
-    expect(screen.getByText("Setup required")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Set up Soniox" })).toHaveAttribute("href", "/settings#settings-api-keys");
-    expect(screen.getByRole("link", { name: "Choose a local model instead" })).toHaveAttribute(
-      "href",
-      "/settings#setting-onnx",
-    );
-    expect(screen.queryByRole("button", { name: "Start recording" })).toBeNull();
-    expect(screen.queryByText("Ready")).toBeNull();
-    expect(screen.queryByText("Recording stopped.")).toBeNull();
-    state({ recordingState: "recording", listening: true, transcribing: false });
-    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
-    expect(screen.queryByText("Setup required")).toBeNull();
-    state({ micStartPending: true });
-    expect(screen.getByRole("button", { name: "Cancel next recording" })).toBeEnabled();
-    expect(start).not.toHaveBeenCalled();
-  });
-
-  it("keeps the previous transcription visible but requires setup before the next start", () => {
-    recordingSettings.value = { defaultSttService: "soniox", apiKeys: { soniox: "" } };
-    mount();
-    state({ recordingState: "recording", listening: true, transcribing: false });
-    expect(screen.getByRole("button", { name: "Stop recording" })).toBeEnabled();
-    state();
-    expect(screen.getByText("Transcribing")).toBeVisible();
-    expect(screen.getByRole("link", { name: "Set up Soniox" })).toHaveAttribute("href", "/settings#settings-api-keys");
-    expect(screen.queryByRole("button", { name: "Start next recording" })).toBeNull();
-    expect(screen.queryByText("You can start your next recording now")).toBeNull();
-    expect(start).not.toHaveBeenCalled();
-  });
-
-  it("announces a stop only after an active session", () => {
-    mount();
-    state({ recordingState: "idle", transcribing: false });
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
-    send({ type: "session_started", sessionId: "new-recording", session: {} });
-    state({ sessionId: "new-recording", recordingState: "recording", listening: true, transcribing: false });
-    expect(screen.getByRole("status")).toHaveTextContent("Recording started.");
-    send({ type: "session_finished", sessionId: "new-recording", session: { content: "Done" } });
-    expect(screen.getByRole("status")).toHaveTextContent("Recording stopped.");
-  });
-
-  it.each([
-    { defaultSttService: "soniox", apiKeys: {} },
-    { defaultSttService: "soniox", apiKeys: { soniox: "test-key" } },
-    { defaultSttService: "onnx_local", apiKeys: { soniox: "" } },
-    { defaultSttService: "future-provider", apiKeys: { soniox: "" } },
-    { defaultSttService: undefined, apiKeys: { soniox: "" } },
-  ])("does not assume credentials are missing for $defaultSttService", (settings) => {
-    recordingSettings.value = settings;
-    mount();
-    expect(screen.getByRole("button", { name: "Start recording" })).toBeEnabled();
-    expect(screen.queryByText("Setup required")).toBeNull();
-  });
-
   it("takes the user to the meeting that owns the input without masking a pending mic stop", () => {
-    recordingSettings.value = { defaultSttService: "soniox", apiKeys: { soniox: "" } };
     mount(true);
     state({ recordingState: "idle", transcribing: false });
     expect(screen.getByRole("link", { name: "Open meeting" })).toHaveAttribute("href", "/meetings/current");
@@ -1294,7 +1236,7 @@ function setHistoryViewport() {
 function copyHistory(...titles: string[]) {
   setHistoryViewport();
   const writeText = vi.fn();
-  vi.stubGlobal("navigator", { language: window.navigator.language, clipboard: { writeText } });
+  vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
   const requests: { signal?: AbortSignal | null; resolve: (response: Response) => void }[] = [];
   const remove = vi.fn(async () => Response.json({ success: true }));
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
@@ -1430,7 +1372,7 @@ it("updates cached history group labels when the language changes", async () => 
 it("marks failed recordings and never copies a legacy failure message as transcript", async () => {
   setHistoryViewport();
   const writeText = vi.fn().mockResolvedValue(undefined);
-  vi.stubGlobal("navigator", { language: window.navigator.language, clipboard: { writeText } });
+  vi.stubGlobal("navigator", { ...window.navigator, clipboard: { writeText } });
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string) => {

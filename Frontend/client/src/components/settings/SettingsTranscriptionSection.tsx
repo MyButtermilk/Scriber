@@ -155,25 +155,17 @@ function TextSettings({ ctrl }: PanelProps) {
         }
       >
         <div className="grid gap-3">
-          <SettingLine
-            label={t("Post-processing hotkey")}
-            description={
-              postProcessingEnabled
-                ? t("Starts Live Mic with cleanup enabled.")
-                : t("You can change this shortcut now. It works once you turn on live post-processing.")
-            }
-          >
+          <SettingLine label={t("Post-processing hotkey")} description={t("Starts Live Mic with cleanup enabled.")}>
             <HotkeyCaptureDialog
               open={ctrl.isRecordingPostProcessingHotkey}
               onOpenChange={ctrl.setIsRecordingPostProcessingHotkey}
               value={ctrl.postProcessingHotkey}
               draft={ctrl.postProcessingHotkeyDraft}
-              conflict={ctrl.postProcessingHotkeyConflict}
               captureRef={ctrl.postProcessingHotkeyCaptureRef}
               title={t("Post-processing hotkey")}
               description={t("Press the key combination for cleaned live dictation.")}
               captureAriaLabel={t("Post-processing hotkey capture area")}
-              disabled={ctrl.cleanupPhase !== "ready"}
+              disabled={!postProcessingEnabled || ctrl.cleanupPhase !== "ready"}
               onSave={() => void ctrl.handleSavePostProcessingHotkey()}
             />
           </SettingLine>
@@ -733,7 +725,6 @@ function RecordingSettings({ ctrl }: PanelProps) {
                 onOpenChange={ctrl.setIsRecordingHotkey}
                 value={hotkey}
                 draft={ctrl.hotkeyDraft}
-                conflict={ctrl.hotkeyConflict}
                 captureRef={ctrl.hotkeyCaptureRef}
                 title={t("Record hotkey")}
                 description={t("Press the key combination you want to use as a shortcut.")}

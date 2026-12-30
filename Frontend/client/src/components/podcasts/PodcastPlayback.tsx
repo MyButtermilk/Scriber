@@ -8,7 +8,6 @@ import {
   PodcastPlaybackContext,
   usePlayingEpisodeUpdates,
   type EpisodeProgress,
-  type OpenEpisode,
   type PodcastSource,
 } from "@/contexts/PodcastPlaybackContext";
 import { useI18n } from "@/i18n";
@@ -45,7 +44,6 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
   const [compact, setCompact] = useState(false);
   const [start, setStart] = useState<ReturnType<typeof podcastStart>>(null);
   const panel = useRef<HTMLElement>(null);
-  const readAlongRef = useRef<OpenEpisode | null>(null);
   const settings = useRef<PlaybackSettings | null>(null);
   const pendingPlayed = useRef(new Set<string>());
   usePlayingEpisodeUpdates(player, setPlayer);
@@ -149,7 +147,7 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
 
   const resizeLabel = t(compact ? "Expand player" : "Minimize player");
   const playback = useMemo(
-    () => ({ player, setPlayer, listen, readAlongRef, mark: progress.mutate, marking: progress.isPending }),
+    () => ({ player, setPlayer, listen, mark: progress.mutate, marking: progress.isPending }),
     [player, listen, progress.mutate, progress.isPending],
   );
   return (
@@ -177,8 +175,7 @@ export function PodcastPlayback({ path, children }: { path: string; children: Re
                 <Button asChild size="sm" variant="ghost" className="podcast-reader-link">
                   <Link
                     href={`/transcript/${reader}`}
-                    state={{ fromTranscriptHistory: true, fromPodcasts: true }}
-                    onClick={(event) => readAlongRef.current?.(event, player.episode.id, player.subscription)}
+                    state={{ fromTranscriptHistory: true }}
                     aria-label={t("Read along")}
                     title={t("Read along")}
                   >

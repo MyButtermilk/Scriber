@@ -323,6 +323,7 @@ const FileIntake = memo(function FileIntake({
             type="button"
             id="file-open"
             className="file-open ui-cta"
+            aria-label={t("Upload file for transcription")}
             aria-describedby="file-upload-formats file-upload-limits"
             aria-keyshortcuts="Control+O Meta+O"
             title={`${t("Browse files")} (${shortcut})`}

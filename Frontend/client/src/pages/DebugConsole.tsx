@@ -142,9 +142,7 @@ export default function DebugConsole() {
   const dateFilter = chosenDate ?? defaultDateFilter;
   const logScrollRef = useRef<HTMLElement | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
-  const copyRequest = useRef(0);
   const supportRequest = useRef(false);
-  const supportNotice = useRef<ReturnType<typeof toast> | null>(null);
   const clearingFiles = useRef(false);
   useEffect(
     () => () => {
@@ -157,7 +155,7 @@ export default function DebugConsole() {
   const formatter = useMemo(
     () =>
       new Intl.DateTimeFormat(localeTag, {
-        ...(allDates ? { year: "numeric", month: "2-digit", day: "2-digit" } : {}),
+        ...(allDates && { year: "numeric", month: "2-digit", day: "2-digit" }),
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
@@ -268,14 +266,14 @@ export default function DebugConsole() {
     setError(null);
     setActionStatus(null);
     try {
-      const { res, bodyText } = await fetchAndReadWithTimeout(
+      const [res, bodyText] = await fetchAndReadWithTimeout(
         apiUrl("/api/runtime/logs"),
         {
           method: "DELETE",
           credentials: "include",
         },
         30_000,
-        async (res) => ({ res, bodyText: await res.text() }),
+        async (response) => [response, await response.text()] as const,
       );
       let payload: RuntimeLogsClearResponse | null = null;
       try {
@@ -283,14 +281,12 @@ export default function DebugConsole() {
       } catch {
         payload = null;
       }
-      if (!res.ok || payload?.ok === false) {
+      if (!res.ok || !payload?.ok) {
         const failureText = payload?.failures?.length
           ? payload.failures.map((failure) => `${failure.source}: ${failure.error}`).join("; ")
           : bodyText || res.statusText;
-        setError({ source: "Clear logs failed: {{error}}", values: { error: failureText || res.statusText } });
-        return;
+        throw new Error(failureText || res.statusText);
       }
-      if (payload?.ok !== true) throw new Error("Missing deletion acknowledgement");
 
       resetSnapshot();
       setSelectedSource("all");
@@ -303,10 +299,11 @@ export default function DebugConsole() {
               values: { count: payload.cleared },
             },
       );
-    } catch {
-      // The service may already have cleared the files. Never repeat the DELETE.
-      setError({ source: "Log deletion was not confirmed. Check the current logs before trying again." });
-      await loadLogs("after-delete");
+    } catch (err: any) {
+      setError({
+        source: "Clear logs failed: {{error}}",
+        values: { error: String(err?.message || err) },
+      });
     } finally {
       clearingFiles.current = false;
       setLogFileClearLoading(false);
@@ -319,55 +316,45 @@ export default function DebugConsole() {
     scroller.scrollTop = newestFirst ? 0 : scroller.scrollHeight;
   };
 
-  const copyLogText = useCallback(async (text: string, onCopied: () => void) => {
-    if (!text) return;
-    const request = ++copyRequest.current;
-    if (copyResetTimerRef.current !== null) {
-      window.clearTimeout(copyResetTimerRef.current);
-      copyResetTimerRef.current = null;
-    }
-    setError(null);
-    setActionStatus(null);
-    setCopiedLogDetailKey("");
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (err: any) {
-      if (request === copyRequest.current) {
-        setError({ source: "Copy failed: {{error}}", values: { error: String(err?.message || err) } });
-      }
-      return;
-    }
-    if (request === copyRequest.current) onCopied();
-  }, []);
-
-  const copyVisibleLogs = () => {
+  const copyVisibleLogs = async () => {
     if (waitingForSearch) return;
     const text = displayedLogs.map((item) => formatLogLine(item, formatter)).join("\n");
-    return copyLogText(text, () => {
+    if (!text) return;
+    setError(null);
+    setActionStatus(null);
+    try {
+      await navigator.clipboard.writeText(text);
       setActionStatus({
         source: "Copied {{count}} visible log entries.",
         values: { count: displayedLogs.length },
       });
-    });
+    } catch (err: any) {
+      setError({ source: "Copy failed: {{error}}", values: { error: String(err?.message || err) } });
+    }
   };
 
-  const copyLogDetail = useCallback(
-    (text: string, key: string) =>
-      copyLogText(text, () => {
-        setCopiedLogDetailKey(key);
-        copyResetTimerRef.current = window.setTimeout(() => {
-          setCopiedLogDetailKey("");
-          copyResetTimerRef.current = null;
-        }, 1_600);
-      }),
-    [copyLogText],
-  );
+  const copyLogDetail = useCallback(async (text: string, key: string) => {
+    if (!text) return;
+    setError(null);
+    setActionStatus(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLogDetailKey(key);
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopiedLogDetailKey((current) => (current === key ? "" : current));
+        copyResetTimerRef.current = null;
+      }, 1_600);
+    } catch (err: any) {
+      setError({ source: "Copy failed: {{error}}", values: { error: String(err?.message || err) } });
+    }
+  }, []);
 
   const downloadSupportBundle = async () => {
     if (supportRequest.current) return;
     supportRequest.current = true;
-    supportNotice.current?.dismiss();
-    supportNotice.current = null;
     setSupportBundleLoading(true);
     setLastSupportBundle(null);
     setActionStatus(null);
@@ -383,7 +370,7 @@ export default function DebugConsole() {
           : "Support bundle downloaded as {{filename}}. Check your Downloads folder.",
         values: result.desktop ? { path: result.path } : { filename },
       });
-      supportNotice.current = toast({
+      toast({
         title: t(result.desktop ? "Support bundle saved" : "Support bundle downloaded"),
         description: result.desktop
           ? result.path
@@ -394,7 +381,7 @@ export default function DebugConsole() {
         source: "Support bundle failed: {{error}}",
         values: { error: String(err?.message || err) },
       });
-      supportNotice.current = toast({
+      toast({
         title: t("Support bundle failed"),
         description: t(String(err?.message || err)),
         variant: "destructive",

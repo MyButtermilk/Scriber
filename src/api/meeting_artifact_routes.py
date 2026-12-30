@@ -182,7 +182,8 @@ async def export_meeting(request: web.Request) -> web.StreamResponse:
             },
         )
     if export_format == "document":
-        # Structured data is separate from the backend-rendered downloads.
+        # The WebView typesets this structured model as a PDF; it is a render
+        # input, not a download, so it carries no attachment disposition.
         return web.json_response(
             {
                 **build_meeting_document_model(detail, fallback_language=deps.fallback_language),
@@ -199,12 +200,11 @@ async def export_meeting(request: web.Request) -> web.StreamResponse:
             body = markdown.encode("utf-8")
             content_type, extension = "text/markdown", "md"
         else:
-            from src.export import UnsupportedPdfText
-
-            try:
-                body, content_type, extension = await _render_document(deps, detail, export_format)
-            except UnsupportedPdfText as exc:
-                return web.json_response({"code": exc.code, "message": str(exc)}, status=422)
+            body, content_type, extension = await _render_document(
+                deps,
+                detail,
+                export_format,
+            )
     return web.Response(
         body=body,
         content_type=content_type,
@@ -253,12 +253,11 @@ async def export_meeting_email(request: web.Request) -> web.Response:
             attachment_name = f"{filename_stem}.md"
             attachment_type = "text/markdown"
         else:
-            from src.export import UnsupportedPdfText
-
-            try:
-                attachment, attachment_type, extension = await _render_document(deps, detail, attachment_format)
-            except UnsupportedPdfText as exc:
-                return web.json_response({"code": exc.code, "message": str(exc)}, status=422)
+            attachment, attachment_type, extension = await _render_document(
+                deps,
+                detail,
+                attachment_format,
+            )
             attachment_name = f"{filename_stem}.{extension}"
     body = build_eml_draft(
         detail,

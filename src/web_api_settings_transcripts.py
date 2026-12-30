@@ -23,7 +23,7 @@ from src.data.job_store import JobRecord, JobStatus
 from src.device_monitor import get_device_guard_lock
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.summary_html import preview_summary_html
-from src.web_api_helpers import release_idle_cohere, validate_shortcut_changes
+from src.web_api_helpers import _missing_key_provider, release_idle_cohere
 from src.web_api_models import (
     TranscriptPersistenceError,
     TranscriptProjectionConflict,
@@ -58,6 +58,7 @@ class _WebApiSettingsTranscriptsMixin:
             "hotkeyRaw": _wa().Config.HOTKEY,
             "mode": _wa().Config.MODE,
             "defaultSttService": _wa().Config.DEFAULT_STT_SERVICE,
+            "missingSpeechProvider": _missing_key_provider(_wa().Config.DEFAULT_STT_SERVICE).split(" (")[0],
             "sonioxMode": _wa().Config.SONIOX_MODE,
             "sonioxRegion": _wa().Config.SONIOX_REGION,
             "sonioxRealtimeModel": _wa().Config.SONIOX_RT_MODEL,
@@ -136,6 +137,28 @@ class _WebApiSettingsTranscriptsMixin:
         async with self._settings_update_lock:
             return await self._update_settings_unlocked(payload)
 
+    @staticmethod
+    def _reject_duplicate_shortcuts(shortcuts: dict[str, str], payload: dict[str, Any]) -> None:
+        config = _wa().Config
+        saved = {
+            "hotkey": config.HOTKEY,
+            "postProcessingHotkey": config.POST_PROCESSING_HOTKEY,
+            "meetingHotkey": config.MEETING_HOTKEY,
+        }
+        active = {**saved, **shortcuts}
+        changed = {field for field, value in shortcuts.items() if value != saved[field]}
+        enabling = _wa()._payload_bool(payload, "postProcessingEnabled")
+        if not (config.POST_PROCESSING_ENABLED if enabling is None else enabling):
+            del active["postProcessingHotkey"]
+        elif enabling and not config.POST_PROCESSING_ENABLED:
+            changed.add("postProcessingHotkey")
+        for field in changed & active.keys():
+            keys = set(active[field].split("+"))
+            if active[field] and any(
+                keys == set(value.split("+")) for other, value in active.items() if other != field
+            ):
+                raise ValueError("Each shortcut can only be used once. Choose another key combination.")
+
     async def _update_settings_unlocked(self, payload: dict[str, Any]) -> dict[str, Any]:
         _wa()._validate_settings_text_lengths(payload)
         diagnostic_logging_enabled = payload.get("diagnosticLoggingEnabled")
@@ -153,22 +176,12 @@ class _WebApiSettingsTranscriptsMixin:
         # Validate a multi-field request in full before changing any binding.
         shortcuts: dict[str, str] = {}
         for field in ("hotkey", "postProcessingHotkey", "meetingHotkey"):
-            if field not in payload:
+            if (value := payload.get(field)) is None:
                 continue
-            value = payload[field]
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{field} must be a non-empty shortcut.")
+            if not isinstance(value, str):
+                raise ValueError("Shortcuts must be text.")
             shortcuts[field] = _wa()._normalize_hotkey_for_backend(value)
-        post_processing_enabled = _wa()._payload_bool(payload, "postProcessingEnabled")
-        validate_shortcut_changes(
-            {
-                "hotkey": old_hotkey,
-                "postProcessingHotkey": old_post_processing_hotkey,
-                "meetingHotkey": old_meeting_hotkey,
-            },
-            shortcuts,
-            enabling_post_processing=post_processing_enabled is True and not _wa().Config.POST_PROCESSING_ENABLED,
-        )
+        self._reject_duplicate_shortcuts(shortcuts, payload)
         validated_mode: str | None = None
         validated_service: str | None = None
         validated_soniox_mode: str | None = None
@@ -451,6 +464,7 @@ class _WebApiSettingsTranscriptsMixin:
             )
             _wa().Config.set_voiceprint_library_opt_in(voiceprint_opt_in)
 
+        post_processing_enabled = _wa()._payload_bool(payload, "postProcessingEnabled")
         if post_processing_enabled is not None:
             _wa().Config.set_post_processing_enabled(post_processing_enabled)
 

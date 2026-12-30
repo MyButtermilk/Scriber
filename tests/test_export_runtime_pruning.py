@@ -186,7 +186,6 @@ def test_frozen_export_graph_requires_stdlib_renderer() -> None:
             return SimpleNamespace(
                 export_to_pdf=export_to_pdf,
                 export_to_docx=export_to_docx,
-                UnsupportedPdfText=export_module.UnsupportedPdfText,
             )
         if module_name in compat:
             return SimpleNamespace(SCRIBER_STDLIB_EXPORT_COMPAT=True)
@@ -340,60 +339,13 @@ def test_stdlib_exports_escape_markup_and_preserve_formatting_and_unicode() -> N
     assert "<w:i/>" in document_xml
     assert 'w:ascii="Consolas"' in document_xml
 
-    with pytest.raises(export_module.UnsupportedPdfText, match="DOCX"):
-        export_to_pdf(title, content, summary=summary)
-    pdf = export_to_pdf(title, content.removesuffix(" 漢字 🙂"), summary=summary)
+    pdf = export_to_pdf(title, content, summary=summary)
     pdf_text, page_count = _pdf_text_and_page_count(pdf)
     assert page_count >= 1
     assert title in pdf_text
     assert "Straße" in pdf_text
     assert "Jörg & Zoë (ok) \\ <tag>" in pdf_text
     assert "€" in pdf_text
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"title": "Łukasz"},
-        {"content": "[0:00] Łukasz: Hallo 李."},
-        {"content": "[0:00] Ada: Hallo\n[0:01] Ada: \ud800"},
-        {"content": "🙂"},
-        {"content": "A\x7fB"},
-        {"content": "A\u030a\u0301"},
-        {"summary": "## **李**"},
-        {"summary": "<h2>Hallo &#26446;.</h2>", "summary_format": "html"},
-        {"date": "東京"},
-        {"labels": {"transcript": "🙂"}},
-    ],
-)
-def test_pdf_fails_safely_for_unsupported_visible_text(fields):
-    with pytest.raises(export_module.UnsupportedPdfText) as error:
-        export_to_pdf(**{"title": "Test", "content": "Plain text", **fields})
-    assert str(error.value) == "The PDF cannot display all characters. Choose DOCX to keep the full text."
-
-
-def test_pdf_keeps_question_marks_and_supports_common_typographic_variants():
-    title = "Café – 25 €"
-    text = "Echt? „Ja!“\r\nCafe\u0301, 25\u202f€ – E\u2011Mail.\u2028Dritte\tZeile.\u2029A\u2009B."
-    pdf = export_to_pdf(title, text)
-    rendered, _ = _pdf_text_and_page_count(pdf)
-    assert "Echt? „Ja!“" in rendered
-    assert "Café, 25\xa0€ – E-Mail." in rendered
-    assert "Dritte Zeile. A B." in rendered
-    assert b"/Title <FEFF" + title.encode("utf-16-be").hex().encode("ascii") + b">" in pdf
-
-
-@pytest.mark.parametrize("mark", ["\u200b", "\u200c", "\u200e", "\u2060", "\ufe0f", "\ufeff", "\u2068"])
-def test_pdf_omits_invisible_characters(mark):
-    pdf = export_to_pdf(f"{mark}Plan", f"Hallo{mark}Welt", summary=f"**Kurz{mark}fassung**")
-    rendered, _ = _pdf_text_and_page_count(pdf)
-    assert "HalloWelt" in rendered and "Kurzfassung" in rendered
-
-
-def test_pdf_turns_manual_breaks_into_lines_and_refuses_reordered_text():
-    assert export_to_pdf("Plan", "Eins\x0bZwei\x0cDrei") == export_to_pdf("Plan", "Eins\nZwei\nDrei")
-    with pytest.raises(export_module.UnsupportedPdfText):
-        export_to_pdf("Plan", "\u202eabc\u202c")
 
 
 def test_stdlib_exports_accept_html_summary_without_legacy_renderers() -> None:

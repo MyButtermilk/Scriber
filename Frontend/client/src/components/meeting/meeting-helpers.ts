@@ -191,6 +191,12 @@ export function formatCapacity(seconds: number | null | undefined, t: Translate,
 
 export const TERMINAL_IMPORT_STATES = new Set(["failed", "canceled", "completed"]);
 
+/** Backend readiness messages name the provider in English. */
+export function setupProblem(reason: string, t: Translate): string {
+  const provider = /^(.+?)(?: \(.+\))? API Key is missing\.$/.exec(reason)?.[1];
+  return provider ? t("Add your API key for {{provider}} to create the final transcript.", { provider }) : t(reason);
+}
+
 export function importStateTone(state: MeetingImportJob["state"]): string {
   if (state === "failed") return "text-warning";
   if (state === "canceled") return "text-muted-foreground";

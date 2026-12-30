@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Info } from "lucide-react";
 
@@ -20,6 +20,7 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
   const panelRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [open, setOpen] = useState(false);
+  const [scrolled, followTrigger] = useReducer((count: number) => count + 1, 0);
   const [position, setPosition] = useState({ left: 0, top: 0, width: 340, below: false });
 
   const cancelClose = () => {
@@ -37,13 +38,9 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
     }, 100);
   };
 
-  const placePanel = useCallback(() => {
-    if (!triggerRef.current) return;
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
-    if (rect.bottom < 0 || rect.top > window.innerHeight) {
-      setOpen(false);
-      return;
-    }
     const width = Math.min(340, Math.max(160, window.innerWidth - 24));
     const height = panelRef.current?.getBoundingClientRect().height || 160;
     const below = rect.top < height + 20;
@@ -53,11 +50,7 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
       width,
       below,
     });
-  }, []);
-
-  useLayoutEffect(() => {
-    if (open) placePanel();
-  }, [open, children, placePanel]);
+  }, [open, children, scrolled]);
 
   useEffect(() => {
     if (!open) return;
@@ -65,12 +58,9 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
     const onScroll = (event: Event) => {
       // Long guidance may scroll inside its own viewport-bounded panel.
       if (event.target instanceof Node && panelRef.current?.contains(event.target)) return;
-      // Focusing a keyboard target can scroll the workspace after focus.
-      if (document.activeElement === triggerRef.current) {
-        placePanel();
-        return;
-      }
-      dismiss();
+      // Moving the focus here can itself scroll the page.
+      if (document.activeElement === triggerRef.current) followTrigger();
+      else dismiss();
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -92,7 +82,7 @@ export function InfoTooltip({ label, children, className, compact = false }: Inf
       window.removeEventListener("resize", dismiss);
       window.removeEventListener("scroll", onScroll, true);
     };
-  }, [open, placePanel]);
+  }, [open]);
   useEffect(
     () => () => {
       if (closeTimer.current) clearTimeout(closeTimer.current);
