@@ -1565,6 +1565,10 @@ class FrontendSmokeBackend:
         )
 
     async def meeting_profiles(self, request: web.Request) -> web.Response:
+        # A confirmed settings write changes the profile that the UI reads
+        # back before it can advertise availability and speaker support.
+        provider = self.settings.get("meetingFinalProvider", "soniox_async")
+        assembly = provider == "assemblyai"
         return web.json_response(
             {
                 "apiVersion": "1",
@@ -1572,11 +1576,11 @@ class FrontendSmokeBackend:
                 "profiles": [
                     {
                         "id": "soniox-balanced",
-                        "name": "Soniox live + final",
+                        "name": "Soniox live + AssemblyAI final" if assembly else "Soniox live + final",
                         "description": "Live captions during the meeting, followed by a second transcription of the complete saved audio.",
                         "transcriptionMode": "live_final",
                         "liveProvider": "soniox",
-                        "finalProvider": "soniox_async",
+                        "finalProvider": provider,
                         "livePreviewAvailable": True,
                         "livePreviewWarning": "",
                         "analysisModel": "gemini-flash-latest",
@@ -1592,8 +1596,8 @@ class FrontendSmokeBackend:
                             {
                                 "id": "final",
                                 "label": "After stopping",
-                                "provider": "Soniox Async",
-                                "model": "stt-async-v5",
+                                "provider": "AssemblyAI" if assembly else "Soniox Async",
+                                "model": "AssemblyAI-STT-3.7" if assembly else "stt-async-v5",
                                 "purpose": "Retranscribes the complete durable audio with speaker diarization.",
                             },
                             {
@@ -5688,7 +5692,7 @@ async def exercise_settings_favorite_mic(
     timeout_sec: float,
 ) -> dict[str, Any]:
     await click_visible_target(
-        cdp, label="Choose microphone", selector='button[aria-label="Select input device"]', timeout_sec=timeout_sec
+        cdp, label="Choose microphone", selector='button[aria-label^="Select input device"]', timeout_sec=timeout_sec
     )
     await click_visible_target(
         cdp,
@@ -6726,44 +6730,11 @@ async def exercise_settings_desktop_controls(
         timeout_sec=timeout_sec,
     )
 
-    hotkey_trigger = await wait_for_interaction_state(
+    await click_visible_target(
         cdp,
         label="settings-desktop-controls-hotkey-trigger",
+        selector="#setting-hotkey button",
         timeout_sec=timeout_sec,
-        expression=r"""
-(() => {
-  const text = document.body ? document.body.innerText : '';
-  const normalize = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-  const isVisible = (node) => !!(node && (node.offsetWidth || node.offsetHeight || node.getClientRects().length));
-  const hotkeyRow = document.querySelector('#setting-hotkey');
-  const hotkeyButton = hotkeyRow?.querySelector('button');
-  hotkeyButton?.scrollIntoView({ block: 'center', inline: 'center' });
-  const rect = hotkeyButton?.getBoundingClientRect();
-  if (!hotkeyButton || !rect || rect.width <= 0 || rect.height <= 0) {
-    return { ok: false, reason: 'missing visible hotkey button', hasHotkeyRow: !!hotkeyRow, text: text.slice(0, 1000) };
-  }
-  if (rect.top < 0 || rect.left < 0 || rect.bottom > window.innerHeight || rect.right > window.innerWidth) {
-    return {
-      ok: false,
-      reason: 'hotkey button outside viewport after scroll',
-      rect: { top: rect.top, right: rect.right, bottom: rect.bottom, left: rect.left },
-      viewport: { width: window.innerWidth, height: window.innerHeight },
-      label: normalize(hotkeyButton.textContent),
-    };
-  }
-  return {
-    ok: true,
-    x: rect.left + rect.width / 2,
-    y: rect.top + rect.height / 2,
-    label: normalize(hotkeyButton.textContent),
-  };
-})()
-""",
-    )
-    await click_page_coordinates(
-        cdp,
-        x=float(hotkey_trigger["x"]),
-        y=float(hotkey_trigger["y"]),
     )
 
     state = await wait_for_interaction_state(
@@ -6827,8 +6798,10 @@ async def exercise_settings_desktop_controls(
       };
     }
     if (!window.__scriberSmokeHotkeyDispatched) {
+      const capture = dialog.querySelector('[aria-label="Hotkey capture area"]');
+      if (!capture || document.activeElement !== capture) return { ok: false, step: 'waiting-for-hotkey-focus' };
       window.__scriberSmokeHotkeyDispatched = true;
-      window.dispatchEvent(new KeyboardEvent('keydown', {
+      capture.dispatchEvent(new KeyboardEvent('keydown', {
         key: 'H',
         code: 'KeyH',
         ctrlKey: true,
@@ -6953,7 +6926,7 @@ async def exercise_history_delete(cdp: CdpClient, *, timeout_sec: float) -> dict
     return { ok: false, waitingForConfirmation: true };
   }
   if (steps[kind] === 'armed') {
-    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm deletion: ${label}"]`);
+    const confirm = document.querySelector(`button[data-confirming="true"][aria-label="Confirm? Confirm deletion: ${label}"]`);
     if (!confirm) return { ok: false, reason: 'missing confirmation', title };
     confirm.click();
     steps[kind] = 'confirmed';
@@ -7729,7 +7702,7 @@ async def exercise_parallel_file_imports(
       Object.defineProperty(file, 'size', {value: 4 * 1024 ** 3});
       transfer.items.add(file);
     });
-    const target = document.querySelector('[aria-label="Upload file for transcription"]');
+    const target = document.querySelector('#file-open');
     for (const type of ['dragenter', 'dragover', 'drop']) {
       target.dispatchEvent(new DragEvent(type, {bubbles: true, dataTransfer: transfer}));
     }
@@ -7895,7 +7868,7 @@ async def exercise_file_upload_error_interaction(cdp: CdpClient, *, timeout_sec:
     drop_started = await cdp.evaluate(
         r"""
 (() => {
-  const dropzone = document.querySelector('[aria-label="Upload file for transcription"]');
+  const dropzone = document.querySelector('#file-open');
   if (!dropzone) return { ok: false, reason: 'missing dropzone' };
   const file = new File([new Uint8Array([82, 73, 70, 70])], 'too-large-smoke.wav', { type: 'audio/wav' });
   const dataTransfer = new DataTransfer();
@@ -7989,7 +7962,7 @@ async def exercise_file_drop_interaction(cdp: CdpClient, *, timeout_sec: float) 
     drop_started = await cdp.evaluate(
         r"""
 (() => {
-  const dropzone = document.querySelector('[aria-label="Upload file for transcription"]');
+  const dropzone = document.querySelector('#file-open');
   if (!dropzone) return { ok: false, reason: 'missing dropzone' };
   const file = new File([new Uint8Array([82, 73, 70, 70])], 'smoke.wav', { type: 'audio/wav' });
   const dataTransfer = new DataTransfer();
@@ -9200,7 +9173,7 @@ async def exercise_history_return(cdp: CdpClient, *, timeout_sec: float, filtere
         timeout_sec=timeout_sec,
         expression=r"""
 (() => {
-  const back = document.querySelector('a[aria-label="Go back"]');
+  const back = document.querySelector('.reader-origin a[aria-label$="Go back"]');
   if (!back || location.pathname !== "/transcript/" + window.__scriberReturnTarget.id) return { ok: false };
   back.click();
   return { ok: true };
@@ -9461,7 +9434,9 @@ async def exercise_history_interactions(
         timeout_sec=timeout_sec,
         expression="""(() => {
           const text = document.body?.innerText || '';
-          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Could not load transcript')
+          return {ok: location.pathname === '/transcript/mic-00001' && text.includes('Transcript not found')
+            && text.includes('Back to Live Mic') && !document.querySelector('.query-error')?.innerText.includes('Retry')
+            && !document.querySelector('.reader-actions [aria-label="Export"]')
             && !text.includes('Synthetic summary for browser smoke.') && !text.includes('Synthetic Recording 00002')};
         })()""",
     )
@@ -10391,6 +10366,9 @@ LAYOUT_EXAMPLES = {
 }
 LAYOUT_PAGES = {
     **dict.fromkeys(ROUTE_EXPECTATIONS, "main h1"),
+    # The heading is already visible while the history still shows loading
+    # placeholders and a temporary search field. Measure the settled panel.
+    **dict.fromkeys(("/", "/file", "/youtube"), 'main .transcript-history-reveal[aria-busy="false"]'),
     "/#held": "main #live-mic-toggle-button:enabled",
     "/#unverified": "main #live-mic-toggle-button:enabled",
     "/settings": "main #settings-transcription",

@@ -574,21 +574,28 @@ bytes.
    exports use the same native Save As dialog and atomic replacement;
    the resulting Open file/Open folder actions accept only a bounded,
    process-local opaque registry token, never a path supplied by the WebView.
-   Browser builds retain the ordinary download behavior. Transcript-detail
-   PDF/DOCX exports use the same authenticated fetch plus native Save As
-   boundary in Tauri; they never depend on a WebView popup or browser
-   navigation. Browser-only runs still download the returned blob.
-   Interactive PDF exports (transcript, summary-only, and Meeting) are typeset
-   in the WebView with pdfcn's Forme components (`components/pdf`, installed
-   from the `@pdfcn` shadcn registry) and the `@formepdf` WASM layout engine
-   (`lib/pdf-export`). The token-protected `export/document` routes return a
-   versioned JSON render input; File/YouTube summaries keep their stored HTML
-   and are sanitized again with the in-app summary rules before typesetting.
-   The engine and the app's bundled Inter faces load lazily on the first PDF
-   export; the CSP adds only `'wasm-unsafe-eval'`, so JavaScript `eval` stays
-   blocked. If typesetting fails, the full transcript and Meeting PDFs fall
-   back to the backend renderer; summary-only PDFs report the failure. Meeting
-   `.eml` PDF attachments keep the backend renderer.
+   Transcript and Meeting downloads use authenticated requests in
+   `lib/document-export.ts`. Browser builds download a blob. Tauri passes
+   document bytes to native Save As after checking the 64 MiB limit.
+   Transcript and Meeting filenames come from the exposed UTF-8
+   `Content-Disposition` header. `attachment_filename_stem` keeps the title and
+   replaces only characters that Windows rejects. Summary-only downloads have a localized suffix. Document labels
+   follow the requested locale, and transcript dates use the recorded creation
+   timestamp when available. Legacy rows retain their stored date, with known
+   relative labels localized for German.
+   The standard-library renderer in `src/export.py` builds PDF and DOCX
+   documents offline, including summary-only PDFs and Meeting email attachments.
+   Both route families share one `_DocumentExportGate` in `src/web_api_helpers.py`
+   that runs one render at a time off the event loop. The `export/document`
+   endpoints remain separate versioned JSON reads. Stored HTML summaries are
+   converted to the renderer's Markdown subset before layout.
+   PDF uses standard Helvetica and Courier faces with WinAnsi encoding. It
+   composes accents, normalizes typographic spacing and hyphens and omits
+   invisible format characters such as zero-width spaces. When a
+   visible character remains unsupported, the route returns HTTP 422 with
+   `pdf_unsupported_characters` before any download or email draft is created.
+   The app suggests DOCX or, for a standalone summary, copying its text.
+   DOCX preserves Unicode in its XML. No export silently switches formats.
 6. Optional speaker recognition is local and opt-in. The pinned WeSpeaker ONNX
    model is downloaded after installation, hash-verified before first use, and
    never included in transcript/export payloads. Settings can enroll a named
@@ -717,8 +724,16 @@ creates a replacement Meeting for the same claimed import.
 
 The REST contract is deliberately small:
 
-- `POST /api/meeting-imports` accepts filename, byte size, title, language, and
-  profile id and returns `201` with the import id and upload URL.
+- `POST /api/meeting-imports` accepts filename, byte size, title, language,
+  profile id and an optional `expectedFinalProvider` for compatibility with
+  older clients. The desktop client waits for pending provider and credential
+  saves and a fresh profile before confirmation. It sends the displayed final
+  provider as a precondition. The server compares it with the provider frozen
+  for the job before creating any record. A mismatch returns `409` with
+  `code: meeting_import_provider_changed` and no upload URL. After a definite
+  rejection, retain the file and title locally, refresh the profile and require
+  a new explicit confirmation. Success returns `201` with the import id and
+  upload URL. Never replay a POST or PUT automatically after a lost response.
 - `PUT /api/meeting-imports/{id}/content` streams only the binary body. This
   removes multipart field-order ambiguity. Exactly one PUT may claim a
   `created` job; neither an interrupted nor a committed upload can be
@@ -733,7 +748,9 @@ The REST contract is deliberately small:
 - `DELETE /api/meeting-imports/{id}` durably requests cancellation only before
   the workspace claim and returns after upload/ffmpeg work has exited. From
   `committing` onward it returns `409` plus `meetingId`; the Meeting workspace
-  owns the artifacts and its explicit retry/discard lifecycle applies.
+  owns the artifacts and its explicit retry/discard lifecycle applies. Ignore a
+  late upload success or failure for a canceled id, including after a new file
+  has been selected.
 
 WebSocket `meeting_import_progress` carries `apiVersion`, import id, phase,
 progress in `[0,1]`, received/expected bytes, optional Meeting id, and a bounded
@@ -1623,6 +1640,9 @@ the contents navigation and rounded document cards stay in place while each
 open accordion region scrolls internally. Contents links and active-heading
 tracking target the summary region. Below 768 px, details retain document
 scrolling, including direct summary-heading links.
+An HTTP 404 from transcript details or the status endpoint hides the old text
+and actions for that ID and stops status polling. A later transient error does
+not restore a missing document. A successful fresh detail response can do so.
 Installed frontend assets are owned by Tauri through `frontendDist` and are
 loaded from the WebView origin (`http://tauri.localhost`), not from the Python
 backend loopback server.
@@ -1634,6 +1654,11 @@ prompts open the matching API-key dialog directly instead of forcing users to
 scroll.
 Local transcription models and the QAD local-polishing model remain selectable
 without provider credentials or a Hugging Face account.
+Live Mic and the command palette share the recorder settings query. A fresh
+Settings read invalidates an older recorder snapshot and shares the pending
+request with active observers. A newer save takes precedence. Only a confirmed
+empty credential for a known cloud model offers setup in place of a new start.
+The stop action and progress for existing sessions remain available.
 Desktop update checks are frontend/Tauri-owned rather than Python-backend
 work. Installed builds check the configured Tauri updater endpoint in the
 background after startup and then about once per week, cache the result in

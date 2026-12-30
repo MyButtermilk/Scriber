@@ -298,6 +298,10 @@ Already implemented and should not be regressed:
   graph walk, counts shared code once and reports a cycle with its import path.
   Dynamic imports stay outside the initial graph. The 1,110 kB German Live Mic
   budget includes the workspace dictionary and the page's unique CSS assets.
+  The shell forwards file match events through `lib/file-match-events.ts`.
+  The upload store registers its handler synchronously when first imported.
+  Before that point there are no pending matches to update. Keep this event
+  path synchronous so a completion or deletion can overtake a duplicate check.
   Check other entry routes separately when deferring strings to a later page.
   Backend readiness follows successful health and session checks. The diagnostic
   acknowledgement runs independently and can retry after failure or reconnect.
