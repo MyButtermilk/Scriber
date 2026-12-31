@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -97,6 +98,18 @@ class InvalidMeetingTransition(MeetingStoreError):
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _touch_processing_meeting(conn: sqlite3.Connection, meeting_id: str, now: str) -> None:
+    """Report a partial result with its own commit.
+
+    An open workspace polls only the Meeting summary while saved audio is
+    processed. It reads the complete detail once ``updated_at`` has changed.
+    """
+    conn.execute(
+        "UPDATE meetings SET updated_at=? WHERE id=? AND state IN ('finalizing','analyzing')",
+        (now, meeting_id),
+    )
 
 
 _COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))

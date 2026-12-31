@@ -30,6 +30,7 @@ from src.data.meeting_store_models import (
     MeetingStoreError,
     _json,
     _loads,
+    _touch_processing_meeting,
     _utc_now,
     valid_mix_inputs,
 )
@@ -872,6 +873,7 @@ class _MeetingStoreAudioMixin:
                    WHERE meeting_id=? AND kind=? AND relative_path=?""",
                 (meeting_id, kind, relative_path),
             ).fetchone()
+            _touch_processing_meeting(conn, meeting_id, now)
             conn.commit()
         return self._audio_asset_from_row(row)
 
@@ -1229,6 +1231,7 @@ class _MeetingStoreAudioMixin:
             ).fetchone()
             if row is None:
                 return
+            now = _utc_now()
             conn.execute(
                 "UPDATE meeting_audio_chunks SET state='quarantined' WHERE meeting_id=? AND id=?",
                 (meeting_id, chunk_id),
@@ -1244,7 +1247,8 @@ class _MeetingStoreAudioMixin:
                     row["started_at_ms"],
                     row["ended_at_ms"],
                     str(reason)[:120],
-                    _utc_now(),
+                    now,
                 ),
             )
+            _touch_processing_meeting(conn, meeting_id, now)
             conn.commit()

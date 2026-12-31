@@ -23,6 +23,7 @@ from src.data.meeting_store_models import (
     _json,
     _loads,
     _stable_meeting_speaker_id,
+    _touch_processing_meeting,
     _utc_now,
 )
 
@@ -397,6 +398,8 @@ class _MeetingStoreSegmentsMixin:
                             item["id"] = stored[0]
                 finally:
                     cur.close()
+            if replace_revision is not None:
+                _touch_processing_meeting(conn, meeting_id, now)
             if advance_transcript_version_on_change and _canonical_snapshot(conn, meeting_id) != prior_snapshot:
                 if reset_speaker_identity_on_change:
                     affected_profile_ids = {

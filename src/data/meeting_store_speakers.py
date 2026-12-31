@@ -24,6 +24,7 @@ from src.data.meeting_store_models import (
     VoiceLibraryDisabled,
     _generated_speaker_profile_name,
     _is_generated_speaker_profile_name,
+    _touch_processing_meeting,
     _utc_now,
 )
 
@@ -806,6 +807,7 @@ class _MeetingStoreSpeakersMixin:
                                   AND s.display_name_source='profile')""",
                     (profile["display_name"], meeting_id, speaker_id, speaker_id),
                 )
+            _touch_processing_meeting(conn, meeting_id, now)
             conn.commit()
         return {
             "profileId": profile_id,

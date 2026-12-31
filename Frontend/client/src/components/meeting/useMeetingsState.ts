@@ -15,6 +15,7 @@ import { useSharedWebSocket, useSocketConnected, type ScriberWebSocketMessage } 
 import { toast } from "@/hooks/use-toast";
 import { useI18n } from "@/i18n";
 import {
+  ACTIVE_MEETING_QUERY_PATH,
   applyMeetingCheckpointEvent,
   applyMeetingNoteEvent,
   applyMeetingProgressEvent,
@@ -32,6 +33,7 @@ import {
   refreshMeetingCollections,
   refreshMeetingDetail,
 } from "@/lib/meeting-cache";
+import { pollMeetingDetail } from "@/lib/meeting-detail-poll";
 import {
   applyMeetingImportProgressEvent,
   MEETING_IMPORTS_QUERY_KEY,
@@ -192,7 +194,15 @@ export function useMeetingsState(selectedId: string) {
     queryFn: ({ signal }) => {
       // Older drafts must never be replayed over a refreshed snapshot.
       batch.flush();
-      return readMeetingDetail(queryClient, selectedId, () => fetchDetail(selectedId, signal), signal);
+      const read = () =>
+        pollMeetingDetail(
+          queryClient,
+          selectedId,
+          meetingWsConnected,
+          () => fetchJson(ACTIVE_MEETING_QUERY_PATH, signal),
+          () => fetchDetail(selectedId, signal),
+        );
+      return readMeetingDetail(queryClient, selectedId, read, signal);
     },
     enabled: Boolean(selectedId && !deletingSelectedMeeting),
     select: selectWorkspace,

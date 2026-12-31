@@ -330,6 +330,9 @@ Meetings:
    capability, detail, or import keys; child caches and paid ephemeral speaker
    suggestions are not discarded by a broad prefix invalidation. The complete
    Meeting is not polled during steady live capture.
+   While a Meeting is finalized or analyzed, its open page polls only the compact
+   active Meeting. It reads the complete Meeting once `updatedAt` has changed, so
+   every partial result of processing must advance that date in its own commit.
    Native Capture and the durable recorder start before optional live STT on initial
    start, resume, interrupted recovery, and default-device reconnect. Each
    Soniox live source in `live_final` then runs as a best-effort preview with an independent
