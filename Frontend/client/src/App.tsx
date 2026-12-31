@@ -317,7 +317,7 @@ function QueryInvalidationBridge() {
           if (msg.transcriptType === "file" && status === "completed") updateFileMatch(transcriptId, "completed");
         }
       }
-      transcripts.queue(transcriptId, msg.transcriptType);
+      transcripts.queue(transcriptId, msg.transcriptType, msg);
     }
     if (msg.type === "microphones_updated") {
       publishMicrophoneState({

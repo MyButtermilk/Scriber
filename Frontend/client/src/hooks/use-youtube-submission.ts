@@ -3,11 +3,7 @@ import { useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { translateNow } from "@/i18n";
 import { toast } from "@/hooks/use-toast";
-import {
-  prependTranscriptHistoryItem,
-  transcriptHistoryQueryKey,
-  type TranscriptHistoryPage,
-} from "@/hooks/use-transcript-history-query";
+import { transcriptHistoryQueryKey, type TranscriptHistoryPage } from "@/hooks/use-transcript-history-query";
 import {
   isScriberId,
   type MediaSubmissionResponse,
@@ -28,6 +24,7 @@ import { ApiRequestError } from "@/lib/request-errors";
 import { mayHaveStarted, mediaRecovery, transcriptRecovery, type MediaRecovery } from "@/lib/media-recovery";
 import { readMediaRetryState } from "@/lib/media-retry";
 import { invalidateTranscripts, onTranscriptDeleted } from "@/lib/transcript-cache";
+import { prependTranscriptHistoryItem } from "@/lib/transcript-history-refresh";
 import { isCompletedStep } from "@/lib/transcript-processing";
 import { youtubeThumbnailUrl, youtubeVideoId, youtubeWatchUrl } from "@/lib/youtube-source";
 import { youtubeSubmissionsFor } from "@/lib/youtube-submissions";

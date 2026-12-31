@@ -5,6 +5,7 @@ import { QueryErrorState } from "@/components/ui/query-error-state";
 import { VirtualTranscriptHistory, type TranscriptHistoryGroup } from "@/components/virtual-transcript-history";
 import type { useTranscriptHistoryPanelState } from "@/hooks/use-transcript-history-panel-state";
 import type { useTranscriptHistoryQuery } from "@/hooks/use-transcript-history-query";
+import "@/lib/transcript-history-refresh";
 import { useI18n } from "@/i18n";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 import { transcriptHistoryItemKey } from "@/lib/virtual-transcript-history-layout";
