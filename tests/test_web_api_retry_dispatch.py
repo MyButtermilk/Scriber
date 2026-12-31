@@ -111,14 +111,18 @@ async def test_registration_during_pending_read_is_rechecked_before_dispatch(con
     _enqueue_retry(ctl, "late", tmp_path / "late.wav")
     loop = asyncio.get_running_loop()
     list_pending = ctl._job_store.list_pending
+    registered = threading.Event()
 
     def register():
         ctl._register_task("late", asyncio.create_task(asyncio.Event().wait()))
+        registered.set()
 
     def concurrent_read(**kwargs):
         jobs = list_pending(**kwargs)
         assert [job.transcript_id for job in jobs] == ["late"]
         loop.call_soon_threadsafe(register)
+        # A read that ends first can resume the scan before the loop registers the task.
+        assert registered.wait(5)
         return jobs
 
     schedule = Mock()
