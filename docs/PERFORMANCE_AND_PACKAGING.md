@@ -3296,6 +3296,20 @@ on a small laptop or a parallel dictation is not measured.
   profile/match outcomes, model-input-shape coverage, no synchronous store work
   on the event loop, and no additional full-PCM temporary.
 
+**Matching and list, 2026-12-31**
+
+Rematching a meeting no longer binds all its segment IDs once per profile. The
+profile list looks for meeting clips only for profiles without a stored preview.
+Local medians on a noisy PC, synthetic data; the wait is the longest Live Mic
+audio claim during the rematch.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Rematch, 40 profiles, 1,700 segments | 107 ms | 50 ms |
+| Rematch, 500 profiles, 12,000 segments | 5.9 s | 1.3 s |
+| Audio claim wait during the latter | 6.6 s | 0.4 s |
+| Profile list, 40 / 500 profiles with previews | 14 / 123 ms | 8 / 66 ms |
+
 ### `PERF-MTG-08` - Stream large exports
 
 **Evidence**

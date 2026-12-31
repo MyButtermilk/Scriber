@@ -28,7 +28,7 @@ import asyncio
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -84,7 +84,7 @@ class VoiceLibraryStorePort(Protocol):
 
     def speaker_profiles(self) -> list[dict[str, Any]]: ...
 
-    def speaker_profile_preview_candidates(self) -> dict[str, dict[str, Any]]: ...
+    def speaker_profile_preview_candidates(self, profile_ids: Iterable[str]) -> dict[str, dict[str, Any]]: ...
 
     def speaker_profile_previews(self) -> dict[str, dict[str, Any]]: ...
 
@@ -791,10 +791,14 @@ async def list_speaker_profiles(request: web.Request) -> web.Response:
             }
         )
     try:
-        items, preview_candidates, stored_previews = await asyncio.gather(
+        items, stored_previews = await asyncio.gather(
             asyncio.to_thread(deps.meeting_store.speaker_profiles),
-            asyncio.to_thread(deps.meeting_store.speaker_profile_preview_candidates),
             asyncio.to_thread(deps.meeting_store.speaker_profile_previews),
+        )
+        # Only a profile without a stored preview needs a clip from its meetings.
+        missing = [str(item["id"]) for item in items if item["id"] not in stored_previews]
+        preview_candidates = (
+            await asyncio.to_thread(deps.meeting_store.speaker_profile_preview_candidates, missing) if missing else {}
         )
     except _STORE_FAILURES as exc:
         state.preview_grants.clear()
@@ -958,7 +962,9 @@ async def speaker_profile_preview(request: web.Request) -> web.Response:
         return _preview_response(audio)
 
     try:
-        current_candidates = await asyncio.to_thread(deps.meeting_store.speaker_profile_preview_candidates)
+        current_candidates = await asyncio.to_thread(
+            deps.meeting_store.speaker_profile_preview_candidates, [grant.profile_id]
+        )
     except _STORE_FAILURES as exc:
         return _unknown_speaker_preview_response(state, token, exc)
     candidate = current_candidates.get(grant.profile_id)

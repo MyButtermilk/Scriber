@@ -3625,6 +3625,60 @@ def test_voice_reprocess_creates_neutral_microphone_speaker_and_safe_preselectio
     }
 
 
+def test_voice_reprocess_ignores_its_own_old_evidence_without_listing_the_segments(store: MeetingStore):
+    def vector(angle: float) -> list[float]:
+        return [math.cos(angle), math.sin(angle)] + [0.0] * 254
+
+    meetings = []
+    for name in ("earlier", "current"):
+        meeting = store.create(create_request(title=name))
+        segments = store.replace_segments(
+            meeting["id"],
+            "canonical",
+            [
+                {
+                    "id": f"{name}-{index}",
+                    "source": "system",
+                    "speakerLabel": "Remote",
+                    "startMs": index * 3_000,
+                    "endMs": index * 3_000 + 2_500,
+                    "text": "Sample",
+                }
+                for index in range(50)
+            ],
+        )
+        meetings.append((meeting["id"], segments[0]["speakerId"]))
+        store.transition(meeting["id"], "finalizing")
+        store.transition(meeting["id"], "ready")
+    (earlier_id, earlier_speaker), (current_id, current_speaker) = meetings
+    learned = store.register_speaker_embedding(earlier_id, earlier_speaker, "earlier-0", vector(0.0))
+    for index in range(2):
+        old = store.register_speaker_embedding(current_id, current_speaker, f"current-{index}", vector(0.4))
+        assert old["profileId"] == learned["profileId"]
+    conn = database._get_connection()
+    with conn:
+        # The segment of an old observation can already be gone.
+        conn.execute("UPDATE speaker_profile_observations SET segment_id=NULL WHERE segment_id='current-1'")
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        result = store.rematch_speaker_embeddings(
+            current_id,
+            [{"speakerId": current_speaker, "segmentId": "current-2", "source": "system", "embedding": vector(0.3)}],
+        )
+    finally:
+        conn.set_trace_callback(None)
+
+    # Only the earlier meeting counts, not this meeting's previous evidence.
+    match = result["speakers"][0]["voiceMatch"]
+    assert match["profileId"] == learned["profileId"]
+    assert match["confidence"] == pytest.approx(math.cos(0.3))
+    assert store.speaker_profiles()[0]["sampleCount"] == 3
+    reads = [sql for sql in statements if sql.startswith("SELECT") and "FROM speaker_profile_observations" in sql]
+    assert reads
+    assert not [sql for sql in reads if "current-" in sql]
+
+
 def test_voice_reprocess_rolls_back_virtual_speaker_when_segment_changed(
     store: MeetingStore,
 ):
@@ -3713,7 +3767,8 @@ def test_learned_voice_preview_candidate_is_bounded_and_never_exposes_a_path(
         )
         conn.commit()
 
-    candidate = store.speaker_profile_preview_candidates()[learned["profileId"]]
+    assert store.speaker_profile_preview_candidates(["another-profile"]) == {}
+    candidate = store.speaker_profile_preview_candidates([learned["profileId"]])[learned["profileId"]]
 
     assert candidate == {
         "profileId": learned["profileId"],
