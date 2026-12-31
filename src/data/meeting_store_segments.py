@@ -371,14 +371,22 @@ class _MeetingStoreSegmentsMixin:
                     sequence=sequence,
                 )
             if replace_revision is not None and not has_duplicate_keys:
-                if prepared_rows:
-                    conn.executemany(
+                # FTS5 flushes its index after every statement, so insert many rows
+                # at once. Halving the size for the tail keeps the set of statement
+                # texts small: sqlite3 caches each one, about 1 MB for 512 rows.
+                start, size = 0, 512
+                while start < len(prepared_rows):
+                    while size > len(prepared_rows) - start:
+                        size //= 2
+                    conn.execute(
                         """INSERT INTO meeting_segments (
                            id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
                            start_ms,end_ms,text,confidence,alignment_quality,is_final,sequence,created_at
-                           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        prepared_rows,
+                           ) VALUES """
+                        + ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"] * size),
+                        [value for row in prepared_rows[start : start + size] for value in row],
                     )
+                    start += size
             else:
                 upsert_sql = """INSERT INTO meeting_segments (
                        id,meeting_id,revision,source,provider_segment_id,speaker_id,speaker_label,
