@@ -527,7 +527,6 @@ class _MeetingStoreSpeakersMixin:
         conn: sqlite3.Connection,
         profile_id: str,
         *,
-        exclude_segment_ids: set[str] | None = None,
         exclude_meeting_id: str = "",
     ) -> tuple[builtins.list[tuple[builtins.list[float], float]], int]:
         profile = conn.execute(
@@ -549,27 +548,22 @@ class _MeetingStoreSpeakersMixin:
                         enrollment_norm,
                     )
                 )
-        excluded = sorted(exclude_segment_ids or set())
-        excluded_sql = (
-            f" AND (segment_id IS NULL OR segment_id NOT IN ({','.join('?' for _ in excluded)}))" if excluded else ""
-        )
         meeting_sql = " AND meeting_id<>?" if exclude_meeting_id else ""
         params: tuple[Any, ...] = (
             profile_id,
-            *excluded,
             *((exclude_meeting_id,) if exclude_meeting_id else ()),
         )
         observations = conn.execute(
             f"""SELECT embedding_blob FROM speaker_profile_observations
                 WHERE profile_id=? AND embedding_blob IS NOT NULL
-                {excluded_sql}{meeting_sql}
+                {meeting_sql}
                 ORDER BY quality DESC,created_at DESC LIMIT 20""",
             params,
         ).fetchall()
         observation_count = int(
             conn.execute(
                 f"""SELECT COUNT(*) FROM speaker_profile_observations
-                    WHERE profile_id=?{excluded_sql}{meeting_sql}""",
+                    WHERE profile_id=?{meeting_sql}""",
                 params,
             ).fetchone()[0]
         )
@@ -944,6 +938,8 @@ class _MeetingStoreSpeakersMixin:
                         raise ValueError("Voice reprocessing segment does not belong to the selected speaker.")
                 replaced_segment_ids = set(segment_rows)
 
+                # An observation always carries the meeting of its segment, so
+                # the meeting alone excludes all evidence replaced below.
                 profiles = conn.execute("SELECT id FROM speaker_profiles").fetchall()
                 candidate_centroids: dict[str, builtins.list[float]] = {}
                 for profile in profiles:
@@ -951,7 +947,6 @@ class _MeetingStoreSpeakersMixin:
                     vectors, _sample_count = self._speaker_profile_vectors_conn(
                         conn,
                         profile_id,
-                        exclude_segment_ids=replaced_segment_ids,
                         exclude_meeting_id=meeting_id,
                     )
                     if vectors:
