@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import io
+import json
 import math
 import re
 import sqlite3
@@ -394,8 +395,8 @@ class _MeetingStoreSpeakersMixin:
             "updatedAt": str(row["updated_at"]),
         }
 
-    def speaker_profile_preview_candidates(self) -> dict[str, dict[str, Any]]:
-        """Return one private, retained-audio observation per learned profile.
+    def speaker_profile_preview_candidates(self, profile_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Return one private, retained-audio observation per requested profile.
 
         These descriptors are an internal capability-minting boundary.  They
         intentionally contain no filesystem path and must never be serialized
@@ -421,10 +422,12 @@ class _MeetingStoreSpeakersMixin:
                    WHEN s.source='microphone' THEN 'playback_microphone'
                    WHEN s.source='system' THEN 'playback_system'
                    ELSE '' END OR (a.kind='playback_mix' AND a.relative_path=o.meeting_id||'/final/playback.opus'))
-               WHERE m.state IN ('ready','analysis_failed')
+               WHERE p.id IN (SELECT value FROM json_each(?))
+                 AND m.state IN ('ready','analysis_failed')
                  AND s.source IN ('microphone','system')
                  AND s.end_ms-s.start_ms>=2000
-               ORDER BY p.id,quality DESC,(s.end_ms-s.start_ms) DESC,o.created_at DESC,a.kind='playback_mix'"""
+               ORDER BY p.id,quality DESC,(s.end_ms-s.start_ms) DESC,o.created_at DESC,a.kind='playback_mix'""",
+                (json.dumps([*profile_ids]),),
             )
             .fetchall()
         )

@@ -3630,7 +3630,8 @@ def test_learned_voice_preview_candidate_is_bounded_and_never_exposes_a_path(
         )
         conn.commit()
 
-    candidate = store.speaker_profile_preview_candidates()[learned["profileId"]]
+    assert store.speaker_profile_preview_candidates(["another-profile"]) == {}
+    candidate = store.speaker_profile_preview_candidates([learned["profileId"]])[learned["profileId"]]
 
     assert candidate == {
         "profileId": learned["profileId"],

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
 
@@ -95,6 +96,7 @@ class _Store:
         self.preview_candidates: dict[str, dict[str, Any]] = {}
         self.stored_previews: dict[str, dict[str, Any]] = {}
         self.saved_previews: list[tuple[str, bytes]] = []
+        self.candidate_requests: list[list[str]] = []
 
     def delete_all_speaker_profiles(self) -> int:
         self.deleted_profiles = 2
@@ -106,8 +108,11 @@ class _Store:
     def speaker_profiles(self) -> list[dict[str, Any]]:
         return [dict(item) for item in self.profiles]
 
-    def speaker_profile_preview_candidates(self) -> dict[str, dict[str, Any]]:
-        return dict(self.preview_candidates)
+    def speaker_profile_preview_candidates(self, profile_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        self.candidate_requests.append([*profile_ids])
+        return {
+            key: self.preview_candidates[key] for key in self.candidate_requests[-1] if key in self.preview_candidates
+        }
 
     def speaker_profile_previews(self) -> dict[str, dict[str, Any]]:
         return dict(self.stored_previews)
@@ -437,7 +442,9 @@ async def test_voice_routes_redact_unknown_model_status_and_store_read_failures(
         for store_method in ("speaker_profiles", "speaker_profile_preview_candidates", "speaker_profile_previews"):
             with monkeypatch.context() as read_fail:
                 read_fail.setattr(
-                    harness.store, store_method, lambda: (_ for _ in ()).throw(OSError("C:\\private\\voice-library.db"))
+                    harness.store,
+                    store_method,
+                    lambda *_a: (_ for _ in ()).throw(OSError("C:\\private\\voice-library.db")),
                 )
                 response = await client.get("/api/meetings/speaker-profiles")
             assert response.status == 503, f"{store_method=}"
@@ -518,6 +525,34 @@ async def test_profile_collection_redacts_a_failed_durable_gate_recheck(harness)
         await client.close()
 
     assert checks == 2
+
+
+@pytest.mark.asyncio
+async def test_profile_collection_looks_for_clips_only_for_profiles_without_a_stored_preview(harness, monkeypatch):
+    harness.store.profiles = [
+        {"id": name, "displayName": name, "sampleCount": 1, "isNamed": True} for name in ("stored", "missing")
+    ]
+    stored = {"source": "enrollment", "durationMs": 2_000}
+    harness.store.stored_previews["stored"] = stored
+    harness.store.preview_candidates["missing"] = {
+        "meetingId": "b" * 32,
+        "source": "system",
+        "startMs": 0,
+        "durationMs": 4_000,
+    }
+    monkeypatch.setattr(voice_component_routes, "_speaker_preview_path", lambda *_a, **_kw: None)
+    client = await _client(harness)
+    try:
+        response = await client.get("/api/meetings/speaker-profiles")
+        assert [item["preview"]["durationMs"] for item in (await response.json())["items"]] == [2_000, 4_000]
+        assert harness.store.candidate_requests == [["missing"]]
+
+        harness.store.stored_previews["missing"] = stored
+        response = await client.get("/api/meetings/speaker-profiles")
+        assert [item["preview"]["durationMs"] for item in (await response.json())["items"]] == [2_000, 2_000]
+        assert harness.store.candidate_requests == [["missing"]]
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio
