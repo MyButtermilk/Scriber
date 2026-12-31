@@ -1612,6 +1612,79 @@ def test_replace_segments_atomically_removes_stale_canonical_tail_and_fts_rows(
     assert store.search_segments(meeting_id, "obsolete tail marker") == []
 
 
+def _long_transcript(count: int) -> list[dict[str, object]]:
+    texts = {3: "before\x00after", 700: "Launch 🚀 done"}
+    return [
+        {
+            "id": f"turn-{i:05d}",
+            "source": "microphone" if i % 3 == 0 else "system",
+            "sequence": i,
+            "startMs": i * 1_000,
+            "endMs": i * 1_000 + 900,
+            "text": texts.get(i, f"Turn number{i}"),
+            "confidence": None if i % 2 else 0.5,
+            "speakerLabel": f"Speaker {i % 4}",
+        }
+        for i in range(count)
+    ]
+
+
+def test_replace_segments_saves_a_long_transcript_in_few_statements(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    turns = _long_transcript(1_203)
+    conn = database._get_connection()
+    inserts = set()
+
+    def trace(sql):
+        if sql.lstrip().startswith("INSERT INTO meeting_segments ("):
+            # The callback repeats the statement for every trigger it fires.
+            inserts.add(sql)
+
+    conn.set_trace_callback(trace)
+    try:
+        returned = store.replace_segments(meeting_id, "canonical", turns)
+    finally:
+        conn.set_trace_callback(None)
+
+    # Every statement flushes the full-text index once.
+    assert 1 <= len(inserts) <= 12
+    expected = [
+        (t["id"], t["source"], t["sequence"], t["startMs"], t["endMs"], t["text"], t["confidence"], t["speakerLabel"])
+        for t in turns
+    ]
+    stored = conn.execute(
+        """SELECT id,source,sequence,start_ms,end_ms,text,confidence,speaker_label
+           FROM meeting_segments WHERE meeting_id=? ORDER BY rowid""",
+        (meeting_id,),
+    ).fetchall()
+    assert [tuple(row) for row in stored] == expected
+    assert [turn["id"] for turn in returned] == [turn["id"] for turn in turns]
+    indexed = conn.execute(
+        """SELECT s.id,f.meeting_id,f.segment_id,f.revision,f.text,f.speaker_label
+           FROM meeting_segments_fts f JOIN meeting_segments s ON s.rowid=f.rowid ORDER BY f.rowid"""
+    ).fetchall()
+    assert [tuple(row) for row in indexed] == [
+        (t["id"], meeting_id, t["id"], "canonical", t["text"], t["speakerLabel"]) for t in turns
+    ]
+    with conn:
+        conn.execute("INSERT INTO meeting_segments_fts(meeting_segments_fts) VALUES('integrity-check')")
+    assert "turn-01202" in {hit["id"] for hit in store.search_segments(meeting_id, "number1202")}
+
+
+def test_replace_segments_keeps_the_old_transcript_when_a_late_row_fails(store: MeetingStore):
+    meeting_id = store.create(create_request())["id"]
+    store.replace_segments(meeting_id, "canonical", _long_transcript(40))
+    replacement = [{**turn, "id": f"new-{turn['id']}", "text": "Replacement"} for turn in _long_transcript(1_203)]
+    replacement[-1]["id"] = replacement[0]["id"]
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed: meeting_segments.id"):
+        store.replace_segments(meeting_id, "canonical", replacement)
+
+    assert [item["id"] for item in store.detail(meeting_id)["segments"]] == [f"turn-{i:05d}" for i in range(40)]
+    assert store.search_segments(meeting_id, "Replacement") == []
+    assert "turn-00039" in {hit["id"] for hit in store.search_segments(meeting_id, "number39")}
+
+
 def test_replace_segments_rolls_back_delete_when_replacement_is_invalid(store: MeetingStore):
     meeting_id = store.create(create_request())["id"]
     store.replace_segments(
