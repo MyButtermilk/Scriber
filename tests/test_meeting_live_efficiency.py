@@ -103,6 +103,7 @@ async def test_reconnected_speakers_reuse_neither_old_ids_nor_old_labels():
     events = []
     sockets = [FakeWebSocket() for _ in range(4)]
     stream = _stream(connect=iter(sockets).__next__, segments=events)
+    stream._reconnect_initial_delay_s = 0.01
     await stream.start()
     try:
         for index, socket in enumerate(sockets):
