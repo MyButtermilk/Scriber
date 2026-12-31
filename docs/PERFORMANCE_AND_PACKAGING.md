@@ -1279,6 +1279,18 @@ Timings are informational CPU measurements, not installed Windows latency or
 whole-Meeting render time. Other derived arrays and cache work remain outside
 this benchmark.
 
+### Meeting preview during a provider outage (2026-12-31)
+
+Without provider endpoints, Smart Turn kept all microphone audio since the turn
+began. After 4 h it held 904 MB and one analysis took 2,207 ms (median of five).
+It now keeps at most 16 s for the model's 8-s window: 35 MB and 80 ms, unchanged
+at 8 h. The real model returned the same probability for 72 of 72 turns.
+
+A connection must hold for the maximum reconnect delay of 5 s before the
+backoff resets. A local peer that answers once and closes caused 166 reconnects
+in 10 s across both sources, now 4. Preview audio beyond the bounded queue is
+dropped while the backoff waits; the saved recording is not affected.
+
 ### Review follow-up: stale Settings and speculative work (2026-10-06)
 
 Idle Settings preload now awaits only the settings resource. Its publication

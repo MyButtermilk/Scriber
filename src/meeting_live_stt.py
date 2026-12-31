@@ -27,6 +27,8 @@ from src.soniox_websocket import connect_soniox_websocket
 
 SONIOX_REALTIME_URL = soniox_realtime_websocket_url("us")
 END_TOKENS = {"<end>", "<fin>"}
+# Smart Turn V3 looks at the last 8 s of a turn, here as 16 kHz PCM16 bytes.
+_SMART_TURN_WINDOW_BYTES = 8 * 32_000
 
 
 @dataclass(frozen=True)
@@ -152,6 +154,22 @@ def create_meeting_smart_turn_analyzer() -> Any:
     return analyzer
 
 
+def _trim_smart_turn_audio(analyzer: Any) -> None:
+    """Drop audio older than the model window, which Pipecat keeps until the turn ends.
+
+    Pipecat analyzes at most the newest 8 s, so removing older chunks cannot
+    change a result. An analysis may be reading the current list on its worker
+    thread: replace the list, never shorten it in place.
+    """
+    chunks = analyzer._audio_buffer
+    kept_bytes = 0
+    for index in range(len(chunks) - 1, 0, -1):
+        kept_bytes += chunks[index][1].nbytes
+        if kept_bytes >= _SMART_TURN_WINDOW_BYTES:
+            analyzer._audio_buffer = chunks[index:]
+            return
+
+
 def _pcm_has_speech(pcm: bytes, *, rms_threshold: int = 260) -> bool:
     return pcm16le_meets_rms_threshold(pcm, threshold=rms_threshold)
 
@@ -225,6 +243,7 @@ class SonioxMeetingStream:
         self._speaker_numbers: dict[str, int] = {}
         self._next_speaker_number = 1
         self.smart_turn_analyzer = smart_turn_analyzer
+        self._smart_turn_untrimmed_bytes = 0
         self.smart_turn_analyses = 0
         self.smart_turn_incomplete = 0
         self.smart_turn_failures = 0
@@ -285,6 +304,11 @@ class SonioxMeetingStream:
         if self.smart_turn_analyzer is not None:
             try:
                 self.smart_turn_analyzer.append_audio(pcm, _pcm_has_speech(pcm))
+                # One trim per window of new audio keeps the cost per packet flat.
+                self._smart_turn_untrimmed_bytes += len(pcm)
+                if self._smart_turn_untrimmed_bytes >= _SMART_TURN_WINDOW_BYTES:
+                    self._smart_turn_untrimmed_bytes = 0
+                    _trim_smart_turn_audio(self.smart_turn_analyzer)
             except Exception:
                 # Smart Turn refines preview boundaries only. It must never
                 # interrupt provider streaming or durable audio capture.
@@ -480,9 +504,11 @@ class SonioxMeetingStream:
             raise task_error
 
     async def _connection_loop(self, websocket: Any) -> None:
+        loop = asyncio.get_running_loop()
         delay = self._reconnect_initial_delay_s
         try:
             while True:
+                opened_at = loop.time()
                 self.websocket = websocket
                 self._connection_proven = False
                 self._connection_timeline_offset_ms = self._next_timeline_ms
@@ -543,13 +569,16 @@ class SonioxMeetingStream:
                     if self.on_status is not None:
                         await self.on_status(self.source, "reconnecting", self.reconnect_count)
 
-                if self._connection_proven:
+                held_s = loop.time() - opened_at if self._connection_proven else 0.0
+                if held_s >= self._reconnect_max_delay_s:
                     delay = self._reconnect_initial_delay_s
                 else:
-                    # The provider accepted the socket but not the session, for
-                    # example because of a quota. Do not reconnect in a tight loop.
+                    # The provider rejected the session, for example because of
+                    # a quota, or answered and soon dropped it. Do not reconnect
+                    # in a tight loop. Time a working connection held counts
+                    # toward the delay, so a flapping one loses less preview.
                     with suppress(TimeoutError):
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay - held_s)
                     delay = min(delay * 2.0, self._reconnect_max_delay_s)
 
                 websocket = None
