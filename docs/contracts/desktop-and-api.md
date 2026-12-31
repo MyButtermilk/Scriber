@@ -71,6 +71,13 @@
   allow the bounded unhealthy window (`SCRIBER_BACKEND_UNHEALTHY_TIMEOUT_MS`,
   30 seconds by default), then use the authenticated graceful shutdown path
   before the existing hard-termination fallback and restart it.
+- Supervisor retries slow down. Each start that runs out of time doubles the limit
+  for the next one (30 seconds, up to 8 minutes), because a killed start loses its
+  database work. A backend that exits before it was ready is started again at once,
+  then after pauses of 1 to 30 seconds. A failed hotkey registration is retried
+  after 0.5 to 30 seconds. Readiness resets the start limit and pause. An explicit
+  restart, retry, recording start or update ends the start pause. A new backend
+  session or an explicit hotkey refresh ends the hotkey pause.
 - Keep Windows shell identity contrast-safe. The installed PE bundle icon
   (`Frontend/src-tauri/icons/icon.ico`), all normal/update/recording tray
   artwork, and the runtime main-window icon use the same white-disc feather at

@@ -237,6 +237,19 @@ describe("backend status invalidation", () => {
     expect(result.current.backendStarting).toBe(false);
   });
 
+  it("ends the shell's start pause only for a user request", async () => {
+    native.invoke.mockResolvedValue(status(false));
+    const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
+    await settle();
+    await act(async () => vi.advanceTimersByTimeAsync(5000));
+    await settle();
+    expect(native.invoke.mock.calls).toEqual([["ensure_backend_running"], ["ensure_backend_running"]]);
+    await act(async () => {
+      await result.current.checkNow(true);
+    });
+    expect(native.invoke).toHaveBeenLastCalledWith("ensure_backend_running", { retryNow: true });
+  });
+
   it("refreshes restarting and ready states immediately without trusting event payloads", async () => {
     const { result } = renderHook(useBackendStatus, { wrapper: BackendStatusProvider });
     await settle();

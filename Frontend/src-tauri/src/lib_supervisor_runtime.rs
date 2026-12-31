@@ -36,7 +36,7 @@ impl TrayMicCommand {
         body: Option<&Value>,
     ) -> Result<(), String> {
         let manager = app.state::<BackendManager>();
-        let backend_status = manager.ensure_started();
+        let backend_status = manager.ensure_started_now();
         if !backend_status.ready {
             return Err(format!(
                 "backend is not ready for live recording: {}",
@@ -386,6 +386,7 @@ fn start_managed_backend(state: &mut BackendState, port: u16, message: &str) -> 
             state.started_at = None;
             state.child = None;
             state.launch_kind = "none".to_string();
+            state.note_failed_start(Instant::now());
         }
     }
     // A freshly spawned backend is never immediately ready; readiness is confirmed on
@@ -393,10 +394,41 @@ fn start_managed_backend(state: &mut BackendState, port: u16, message: &str) -> 
     status_from_state(state, false)
 }
 
-fn managed_backend_start_timed_out(started_at: Option<Instant>, now: Instant) -> bool {
+fn managed_backend_start_timed_out(
+    started_at: Option<Instant>,
+    now: Instant,
+    limit: Duration,
+) -> bool {
     started_at
-        .map(|started_at| now.duration_since(started_at) >= backend_start_timeout())
+        .map(|started_at| now.duration_since(started_at) >= limit)
         .unwrap_or(false)
+}
+
+fn doubled(base: Duration, times: u32, maximum: Duration) -> Duration {
+    base.saturating_mul(2u32.saturating_pow(times)).min(maximum)
+}
+
+/// A killed start loses its database work. Give the next one twice the time,
+/// or a slow PC repeats the same work forever.
+fn backend_start_limit(timed_out_starts: u32) -> Duration {
+    let base = backend_start_timeout();
+    doubled(base, timed_out_starts, BACKEND_START_TIMEOUT_MAX.max(base))
+}
+
+/// The first retry is immediate: the backend may only have lost its port.
+fn backend_start_pause(failed_starts: u32) -> Duration {
+    match failed_starts {
+        0 | 1 => Duration::ZERO,
+        failures => doubled(Duration::from_secs(1), failures - 2, SUPERVISOR_RETRY_MAX),
+    }
+}
+
+fn hotkey_retry_interval(failures: u32) -> Duration {
+    doubled(
+        Duration::from_millis(500),
+        failures.saturating_sub(1),
+        SUPERVISOR_RETRY_MAX,
+    )
 }
 
 fn managed_backend_unhealthy_timed_out(unhealthy_since: Option<Instant>, now: Instant) -> bool {
@@ -1467,7 +1499,7 @@ fn handle_shortcut_id_event<R: Runtime>(
             }
         }
 
-        let mut status = manager.ensure_started();
+        let mut status = manager.ensure_started_now();
         if should_wait_for_hotkey_backend(status.ready, status.starting) {
             let deadline = Instant::now() + Duration::from_secs(10);
             while should_wait_for_hotkey_backend(status.ready, status.starting)

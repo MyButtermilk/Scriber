@@ -574,6 +574,13 @@ struct BackendState {
     session_generation: u64,
     control: Arc<BackendControl>,
     hotkey_refresh_pending: bool,
+    /// Failed registrations in a row for this session.
+    hotkey_failures: u32,
+    /// Starts since the backend was last ready that ran out of time.
+    timed_out_starts: u32,
+    /// Starts since the backend was last ready that ended by themselves.
+    failed_starts: u32,
+    start_retry_at: Option<Instant>,
 }
 
 impl BackendState {
@@ -588,6 +595,7 @@ impl BackendState {
     fn invalidate_readiness(&mut self) {
         self.last_ready_at = None;
         self.hotkey_refresh_pending = true;
+        self.hotkey_failures = 0;
         // A stale registration result must not settle or be needed to wake
         // the next generation. This state is the supervisor's wait predicate.
         self.control.changed.notify_all();
@@ -597,6 +605,16 @@ impl BackendState {
         self.invalidate_readiness();
         self.session_generation = self.session_generation.wrapping_add(1);
         self.session_generation
+    }
+
+    fn note_failed_start(&mut self, now: Instant) {
+        self.failed_starts = self.failed_starts.saturating_add(1);
+        self.start_retry_at = Some(now + backend_start_pause(self.failed_starts));
+    }
+
+    fn end_start_pause(&mut self) {
+        self.failed_starts = 0;
+        self.start_retry_at = None;
     }
 
     fn owns_session(&self, session: BackendSession) -> bool {
@@ -891,6 +909,10 @@ impl BackendManager {
                 session_generation: 0,
                 control,
                 hotkey_refresh_pending: true,
+                hotkey_failures: 0,
+                timed_out_starts: 0,
+                failed_starts: 0,
+                start_retry_at: None,
             }),
         }))
     }
@@ -1021,6 +1043,7 @@ impl BackendManager {
             return;
         }
         state.invalidate_readiness();
+        state.end_start_pause();
         if state.terminating.is_some() {
             let _guard = self
                 .control
@@ -1059,13 +1082,24 @@ impl BackendManagerInner {
         self.shutdown_reason().is_none() && state.hotkey_refresh_pending
     }
 
+    fn hotkey_retry_interval(&self) -> Duration {
+        hotkey_retry_interval(lock_unpoisoned(&self.state).hotkey_failures)
+    }
+
+    fn end_hotkey_pause(&self) {
+        lock_unpoisoned(&self.state).hotkey_failures = 0;
+    }
+
     fn finish_hotkey_refresh(&self, session: BackendSession, succeeded: bool) -> bool {
         let mut state = lock_unpoisoned(&self.state);
         if !state.owns_session(session) {
             return false;
         }
         state.hotkey_refresh_pending = !succeeded;
-        if !succeeded {
+        if succeeded {
+            state.hotkey_failures = 0;
+        } else {
+            state.hotkey_failures = state.hotkey_failures.saturating_add(1);
             // Settings, capture resume and destroyed-window cleanup all use
             // this path. Wake even a supervisor in its 45-second idle wait.
             self.control.changed.notify_all();
@@ -1080,8 +1114,11 @@ impl BackendManagerInner {
             .control
             .changed
             .wait_timeout_while(state, interval, |s| {
-                !exiting()
-                    && (interval != BACKEND_SUPERVISOR_IDLE_INTERVAL || !s.hotkey_refresh_pending)
+                // An explicit refresh or a new backend session brings a
+                // retry forward that the current wait would still delay.
+                let retry_due = s.hotkey_refresh_pending
+                    && hotkey_retry_interval(s.hotkey_failures) < interval;
+                !exiting() && !retry_due
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !exiting()
@@ -1120,7 +1157,12 @@ impl BackendManagerInner {
         };
         // Log writes, native drains and closing the kill job can block.
         // Publish the detached generation before doing any of that work.
-        self.detach_and_stop(state, &message, Some(outcome))
+        let never_ready = state.started_at.is_some();
+        state = self.detach_and_stop(state, &message, Some(outcome));
+        if never_ready {
+            state.note_failed_start(Instant::now());
+        }
+        state
     }
 
     fn detach_and_stop<'a>(
@@ -1200,6 +1242,12 @@ impl BackendManagerInner {
         }
     }
 
+    /// For a user action, which never waits for the pause between failed starts.
+    fn ensure_started_now(&self) -> BackendStatus {
+        lock_unpoisoned(&self.state).end_start_pause();
+        self.ensure_started()
+    }
+
     fn ensure_started(&self) -> BackendStatus {
         // Phase 1: snapshot under lock, then release before the blocking health check.
         let (session, force_managed, starting, access) = {
@@ -1271,6 +1319,8 @@ impl BackendManagerInner {
                 state.started_at = None;
                 state.unhealthy_since = None;
                 state.last_ready_at = Some(Instant::now());
+                state.timed_out_starts = 0;
+                state.end_start_pause();
                 state.message = if state.child.is_some() {
                     "Managed backend is ready".to_string()
                 } else {
@@ -1281,7 +1331,9 @@ impl BackendManagerInner {
             if state.child.is_some() {
                 let now = Instant::now();
                 if state.started_at.is_some() {
-                    if managed_backend_start_timed_out(state.started_at, now) {
+                    let limit = backend_start_limit(state.timed_out_starts);
+                    if managed_backend_start_timed_out(state.started_at, now, limit) {
+                        state.timed_out_starts = state.timed_out_starts.saturating_add(1);
                         state = self.stop_managed_child_outside_lock(
                             state,
                             "Managed backend startup timed out; restarting",
@@ -1307,6 +1359,10 @@ impl BackendManagerInner {
                 }
             }
 
+            if state.start_retry_at.is_some_and(|at| Instant::now() < at) {
+                // Keep the message with the reason of the last failure.
+                return status_from_state(&state, false);
+            }
             let new_port = select_backend_port(state.port);
             start_managed_backend(&mut state, new_port, "Managed backend process started")
         }
@@ -1319,6 +1375,7 @@ impl BackendManagerInner {
             if state.launch_config.is_none() || self.shutdown_reason().is_some() {
                 return Err(state.message.clone());
             }
+            state.end_start_pause();
             if state.terminating.is_some() {
                 // Coalesce with the replacement already in flight.
                 return Ok(status_from_state(&state, false));

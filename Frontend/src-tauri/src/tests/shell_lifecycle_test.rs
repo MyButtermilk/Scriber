@@ -963,3 +963,252 @@ fn shutdown_accepts_a_framed_reply_without_waiting_for_eof() {
     server.join().unwrap();
     assert_eq!(reply.unwrap(), crate::ShutdownAck::Confirmed);
 }
+
+/// A manager whose detached children are dropped and whose replacement start
+/// stays without a launch configuration, so no real backend process appears.
+fn manager_without_real_starts() -> BackendManager {
+    let slot = Arc::new(std::sync::OnceLock::<BackendManager>::new());
+    let own = slot.clone();
+    let manager = BackendManager::with_terminator(
+        None,
+        Arc::new(move |termination| {
+            if let Some(mut child) = termination.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            crate::lock_unpoisoned(&own.get().unwrap().state).launch_config = None;
+        }),
+    );
+    let _ = slot.set(manager.clone());
+    let mut state = crate::lock_unpoisoned(&manager.state);
+    state.port = crate::allocate_loopback_port().unwrap();
+    state.base_url = crate::base_url(state.port);
+    drop(state);
+    manager
+}
+
+/// Runs one supervisor tick for a child and reports whether it was replaced.
+fn tick_starts_a_replacement(
+    manager: &BackendManager,
+    child: std::process::Child,
+    started_at: Option<Instant>,
+) -> bool {
+    let detached = {
+        let mut state = crate::lock_unpoisoned(&manager.state);
+        state.launch_config = Some(crate::BackendLaunchConfig {
+            app_version: "0.0.0-test".into(),
+            resource_dir: None,
+        });
+        state.child = Some(child);
+        state.started_at = started_at;
+        // Detaching the child is the first new session, a start the second.
+        state.session_generation + 1
+    };
+    assert!(!manager.ensure_started().ready);
+    crate::lock_unpoisoned(&manager.state).session_generation > detached
+}
+
+fn exited_test_child() -> std::process::Child {
+    let mut child = spawn_idle_test_child();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    child
+}
+
+#[test]
+fn a_backend_that_cannot_start_is_retried_once_at_once_and_then_after_pauses() {
+    let manager = manager_without_real_starts();
+    let started = Some(Instant::now());
+    assert!(tick_starts_a_replacement(
+        &manager,
+        exited_test_child(),
+        started
+    ));
+    assert!(!tick_starts_a_replacement(
+        &manager,
+        exited_test_child(),
+        started
+    ));
+    let status = manager.ensure_started();
+    assert!(!status.running && !status.starting);
+    assert!(status.message.contains("exited"), "{}", status.message);
+
+    // A crash of a backend that had been ready never waits.
+    crate::lock_unpoisoned(&manager.state).end_start_pause();
+    for _ in 0..3 {
+        assert!(tick_starts_a_replacement(
+            &manager,
+            exited_test_child(),
+            None
+        ));
+    }
+
+    // One hour of a start that fails after 0.7 s: about 5,100 starts before.
+    let (mut seconds, mut starts) = (0.0, 0);
+    while seconds < 3600.0 {
+        starts += 1;
+        seconds += 0.7 + crate::backend_start_pause(starts).as_secs_f64();
+    }
+    assert!((100..=125).contains(&starts), "{starts} starts per hour");
+}
+
+#[test]
+fn every_explicit_action_ends_the_pause_between_starts() {
+    let manager = manager_without_real_starts();
+    let pause = || {
+        let mut state = crate::lock_unpoisoned(&manager.state);
+        state.failed_starts = 9;
+        state.start_retry_at = Some(Instant::now() + Duration::from_secs(3600));
+    };
+    let assert_ended = |action: &str| {
+        let state = crate::lock_unpoisoned(&manager.state);
+        assert_eq!(state.failed_starts, 0, "{action}");
+        assert!(state.start_retry_at.is_none(), "{action}");
+    };
+    pause();
+    let _ = manager.ensure_started_now();
+    assert_ended("hotkey, tray recording or retry button");
+
+    manager.configure_launch("0.0.0-test".into(), None).unwrap();
+    pause();
+    let before = crate::lock_unpoisoned(&manager.state).session_generation;
+    let _ = manager.restart();
+    assert_ended("restart");
+    assert_eq!(
+        crate::lock_unpoisoned(&manager.state).session_generation,
+        before + 2,
+        "restart must start a backend itself"
+    );
+
+    pause();
+    let owner = uuid::Uuid::new_v4();
+    manager.shutdown(crate::BackendShutdown::Update(owner));
+    assert!(manager.finish_update(Some(owner)));
+    assert_ended("update");
+}
+
+#[test]
+fn a_start_that_ran_out_of_time_gets_twice_the_time() {
+    let _env = crate::lock_unpoisoned(&super::START_TIMEOUT_ENV_LOCK);
+    let limits = [0, 1, 2, 3, 4, 5, u32::MAX].map(|n| crate::backend_start_limit(n).as_secs());
+    assert_eq!(limits, [30, 60, 120, 240, 480, 480, 480]);
+
+    let manager = manager_without_real_starts();
+    let started = || Instant::now().checked_sub(Duration::from_secs(45));
+    assert!(started().is_some(), "needs 45 s of uptime");
+    // The replacement is immediate, there is no pause after a timeout.
+    assert!(tick_starts_a_replacement(
+        &manager,
+        spawn_idle_test_child(),
+        started()
+    ));
+    assert!(!tick_starts_a_replacement(
+        &manager,
+        spawn_idle_test_child(),
+        started()
+    ));
+    let mut state = crate::lock_unpoisoned(&manager.state);
+    assert_eq!(state.timed_out_starts, 1);
+    assert_eq!(state.message, "Managed backend is starting");
+    let mut child = state.child.take().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_ready_backend_resets_the_start_limit_and_the_pause() {
+    let listener = TcpListener::bind((DEFAULT_HOST, 0)).unwrap();
+    let manager = manager_without_real_starts();
+    manager.configure_launch("0.0.0-test".into(), None).unwrap();
+    {
+        let mut state = crate::lock_unpoisoned(&manager.state);
+        state.port = listener.local_addr().unwrap().port();
+        state.base_url = crate::base_url(state.port);
+        state.child = Some(spawn_idle_test_child());
+        state.timed_out_starts = 3;
+        state.failed_starts = 3;
+        state.start_retry_at = Some(Instant::now() + Duration::from_secs(3600));
+    }
+    let server = thread::spawn(move || {
+        let mut stream = accept_shell_test_request(&listener);
+        let _ = read_http_request_head(&mut stream).unwrap();
+        let body = r#"{"ok":true,"apiVersion":"1","runtimeMode":"test"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    assert!(manager.ensure_started().ready);
+    server.join().unwrap();
+    {
+        let state = crate::lock_unpoisoned(&manager.state);
+        assert_eq!((state.timed_out_starts, state.failed_starts), (0, 0));
+        assert!(state.start_retry_at.is_none());
+    }
+    manager.shutdown(crate::BackendShutdown::Exit);
+}
+
+#[test]
+fn an_unavailable_hotkey_is_retried_less_often_until_something_changes() {
+    let manager = BackendManager::with_terminator(None, Arc::new(|_| {}));
+    let session = crate::lock_unpoisoned(&manager.state).session();
+    let fail = || {
+        assert!(manager.finish_hotkey_refresh(session, false));
+        manager.hotkey_retry_interval().as_millis()
+    };
+    assert_eq!(
+        [(); 8].map(|()| fail()),
+        [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+    );
+    // One hour: 7,200 registrations before, each with three requests.
+    let (mut seconds, mut attempts) = (0.0, 0);
+    while seconds < 3600.0 {
+        attempts += 1;
+        seconds += crate::hotkey_retry_interval(attempts).as_secs_f64();
+    }
+    assert!(attempts <= 126, "{attempts} registrations per hour");
+
+    assert!(manager.finish_hotkey_refresh(session, true));
+    assert_eq!(fail(), 500);
+    assert_eq!(fail(), 1_000);
+    crate::lock_unpoisoned(&manager.state).advance_session();
+    assert_eq!(manager.hotkey_retry_interval(), Duration::from_millis(500));
+}
+
+#[test]
+fn explicit_refresh_and_new_session_end_a_long_hotkey_wait() {
+    let manager = BackendManager::with_terminator(None, Arc::new(|_| {}));
+    let app = mock_builder()
+        .manage(manager.clone())
+        .manage(DesktopHotkeyState::new())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let explicit: [&dyn Fn(); 2] = [
+        &|| assert!(crate::refresh_global_hotkey_for_app(app.handle()).is_err()),
+        &|| {
+            crate::lock_unpoisoned(&manager.state).advance_session();
+        },
+    ];
+    for action in explicit {
+        let session = crate::lock_unpoisoned(&manager.state).session();
+        for _ in 0..9 {
+            assert!(manager.finish_hotkey_refresh(session, false));
+        }
+        let interval = manager.hotkey_retry_interval();
+        assert_eq!(interval, crate::SUPERVISOR_RETRY_MAX);
+        let worker = manager.clone();
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let supervisor = thread::spawn(move || {
+            let _ = wake_tx.send(worker.wait_for_supervisor_tick(interval));
+        });
+        assert!(
+            wake_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the pause must hold without a change"
+        );
+        action();
+        assert_eq!(wake_rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+        supervisor.join().unwrap();
+    }
+}

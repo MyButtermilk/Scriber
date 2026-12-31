@@ -94,6 +94,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8765;
 const BACKEND_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Ceiling for the doubled limit: long enough for the update work of a huge
+/// library on a starved PC, short enough to still replace a hung process.
+const BACKEND_START_TIMEOUT_MAX: Duration = Duration::from_secs(480);
+/// Longest pause between failed backend starts or hotkey registrations.
+const SUPERVISOR_RETRY_MAX: Duration = Duration::from_secs(30);
 const BACKEND_START_TIMEOUT_ENV: &str = "SCRIBER_BACKEND_START_TIMEOUT_MS";
 const BACKEND_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKEND_UNHEALTHY_TIMEOUT_ENV: &str = "SCRIBER_BACKEND_UNHEALTHY_TIMEOUT_MS";
@@ -1114,6 +1119,7 @@ fn refresh_global_hotkey_for_app<R: Runtime>(
 ) -> Result<DesktopHotkeyStatus, String> {
     let hotkey_state = app.state::<DesktopHotkeyState>();
     let _registration_guard = lock_unpoisoned(&hotkey_state.registration);
+    app.state::<BackendManager>().end_hotkey_pause();
     refresh_global_hotkey_for_app_locked(app, &hotkey_state)
 }
 

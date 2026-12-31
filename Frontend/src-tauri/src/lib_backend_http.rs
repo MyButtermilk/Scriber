@@ -81,7 +81,7 @@ fn start_backend_supervisor(app: AppHandle) {
                 }
             } else if manager.hotkey_refresh_pending() || !tray_refreshed_after_ready {
                 not_ready_ticks = 0;
-                Duration::from_millis(500)
+                manager.hotkey_retry_interval()
             } else {
                 not_ready_ticks = 0;
                 BACKEND_SUPERVISOR_IDLE_INTERVAL
