@@ -102,7 +102,7 @@ async def test_smart_turn_buffer_is_bounded_without_changing_the_model_input(pac
     assert trimmed.params.max_duration_secs == 8, "Pipecat changed the window that _SMART_TURN_WINDOW_BYTES assumes"
     stream = _stream(smart_turn_analyzer=trimmed)
     rng = np.random.default_rng(1)
-    peak_chunks = 0
+    peak_ms = 0.0
     # Leading quiet, then a turn shorter than, around and far beyond the window.
     for quiet_s, turn_s in ((0, 2), (1, 7), (2, 7.6), (0, 8), (12, 8.3), (1, 15.9), (0, 16), (2, 47), (0, 130)):
         for index in range(round((quiet_s + turn_s) * 1000 / packet_ms)):
@@ -115,7 +115,7 @@ async def test_smart_turn_buffer_is_bounded_without_changing_the_model_input(pac
             stream.enqueue(pcm.tobytes())
             reference.append_audio(pcm.tobytes(), speaking)
             clock.now += packet_ms / 1000
-            peak_chunks = max(peak_chunks, len(trimmed._audio_buffer))
+            peak_ms = max(peak_ms, sum(chunk.nbytes for _, chunk in trimmed._audio_buffer) / 32)
         await trimmed.analyze_end_of_turn()
         await reference.analyze_end_of_turn()
         assert np.array_equal(trimmed.model_input, reference.model_input)
@@ -123,7 +123,7 @@ async def test_smart_turn_buffer_is_bounded_without_changing_the_model_input(pac
         reference.clear()
 
     assert stream.smart_turn_failures == 0
-    assert peak_chunks * packet_ms <= 16_100
+    assert peak_ms <= 16_100
 
 
 @pytest.mark.asyncio
