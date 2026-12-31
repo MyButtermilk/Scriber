@@ -1245,10 +1245,20 @@ results.
 
 Remaining candidates after the follow-up above: history search still renders
 its toolbar and page shell. API keys, Azure fields, speaker rename and the
-voice-enrollment name still re-render all of Settings. YouTube/File progress events
-refetch every loaded history page; with four pages loaded, 20 synthetic
-progress events caused 80 page requests. That path needs an exact row-patch
-contract before it can change.
+voice-enrollment name still re-render all of Settings.
+
+### History refresh after one changed transcript (2026-12-31)
+
+A finished dictation used to read every loaded history page again, one after
+another and usually twice. It now reads the first page once and keeps the other
+loaded pages if nothing else has changed. Medians of paired runs with a
+synthetic library of 6,690 dictations in headless Edge, on a busy machine:
+
+| Loaded pages | Requests before | After | Row visible before | After |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 2 | 1 | 55 ms | 51 ms |
+| 20 | 26 | 1 | 1,379 ms | 101 ms |
+| 67 | 73 | 1 | 4,817 ms | 398 ms |
 
 ### Live Meeting projection and row rendering (2026-10-06)
 

@@ -1017,7 +1017,10 @@ describe("failed transcript", () => {
     act(() => location.navigate("/podcasts"));
     finish(Response.json({ id: "b".repeat(32) }));
     await waitFor(() =>
-      expect(invalidate).toHaveBeenCalledWith(expect.objectContaining({ queryKey: ["/api/transcripts"] })),
+      expect(invalidate).toHaveBeenCalledWith(
+        expect.objectContaining({ queryKey: ["/api/transcripts"] }),
+        expect.anything(),
+      ),
     );
     expect(location.history.at(-1)).toBe("/podcasts");
   });

@@ -175,7 +175,7 @@ const INPUT_WARNING_ACTIONS_BY_CODE: Record<string, InputWarningAction[]> = {
 };
 
 interface LiveMicStageProps {
-  onSessionFinished: () => void;
+  onSessionFinished: (transcriptId: string) => void;
 }
 
 // Recording controls, live text, elapsed time and warnings update at stream
@@ -503,7 +503,7 @@ const LiveMicStage = memo(function LiveMicStage({ onSessionFinished }: LiveMicSt
             stream.finish(transcriptId, content, status);
             setFailure(null);
           }
-          onSessionFinished();
+          onSessionFinished(transcriptId);
           break;
         }
         case "error":

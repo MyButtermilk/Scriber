@@ -1,9 +1,10 @@
 import { useCallback, useMemo } from "react";
-import { infiniteQueryOptions, useInfiniteQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { infiniteQueryOptions, useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { apiUrl } from "@/lib/backend";
 import { fetchJsonWithTimeout } from "@/lib/fetch-with-timeout";
 import { useHiddenTranscripts } from "@/lib/hidden-transcripts";
 import { ApiRequestError } from "@/lib/request-errors";
+import { historyReader } from "@/lib/transcript-cache";
 import type { TranscriptHistoryItem } from "@/lib/api-types";
 
 export type TranscriptHistoryType = "mic" | "file" | "youtube" | "meeting";
@@ -118,7 +119,8 @@ interface TranscriptHistoryOptions {
 export function transcriptHistoryOptions<TItem>({ type, q }: TranscriptHistoryOptions) {
   return infiniteQueryOptions({
     queryKey: transcriptHistoryQueryKey(type, q),
-    queryFn: ({ pageParam, signal }) => fetchTranscriptHistoryPage<TItem>({ type, q, offset: pageParam, signal }),
+    queryFn: ({ pageParam, signal }) =>
+      (historyReader.read ?? fetchTranscriptHistoryPage)<TItem>({ type, q, offset: pageParam, signal }),
     initialPageParam: 0,
     getNextPageParam: (last: TranscriptHistoryPage<TItem>) =>
       last.hasMore && last.items.length ? last.offset + last.items.length : undefined,
@@ -152,7 +154,7 @@ export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options
   const loadNextPage = useCallback(async () => {
     // A running refresh can move rows to another page. Starting the next page
     // would cancel it and leave the loaded pages outdated for good.
-    if (client.getQueryState(transcriptHistoryQueryKey(type, q))?.fetchStatus === "fetching")
+    while (client.getQueryState(transcriptHistoryQueryKey(type, q))?.fetchStatus === "fetching")
       await refetch({ cancelRefetch: false });
     await fetchNextPage();
   }, [client, type, q, refetch, fetchNextPage]);
@@ -178,59 +180,5 @@ export function useTranscriptHistoryQuery<TItem extends { id?: string }>(options
     hasNextPage,
     fetchNextPage: loadNextPage,
     isFetchingNextPage,
-  };
-}
-
-export function prependTranscriptHistoryItem<TItem extends { id?: string }>(
-  previous: InfiniteData<TranscriptHistoryPage<TItem>, number> | undefined,
-  item: TItem,
-): InfiniteData<TranscriptHistoryPage<TItem>, number> {
-  if (!previous) {
-    return {
-      pages: [
-        {
-          items: [item],
-          total: 1,
-          offset: 0,
-          limit: TRANSCRIPT_HISTORY_PAGE_SIZE,
-          hasMore: false,
-        },
-      ],
-      pageParams: [0],
-    };
-  }
-
-  const alreadyPresent = previous.pages.some((page) =>
-    page.items.some((existing) => existing?.id && existing.id === item.id),
-  );
-  if (alreadyPresent) {
-    return previous;
-  }
-
-  const nextTotal = Math.max(
-    (previous.pages[0]?.total ?? 0) + 1,
-    previous.pages.reduce((count, page) => count + page.items.length, 0) + 1,
-  );
-  const loadedItems = [item, ...previous.pages.flatMap((page) => page.items)];
-  let loadedOffset = 0;
-  const pages = previous.pages.map((page) => {
-    const limit = Math.max(1, page.limit || TRANSCRIPT_HISTORY_PAGE_SIZE);
-    const pageItems = loadedItems.slice(loadedOffset, loadedOffset + limit);
-    const offset = loadedOffset;
-    loadedOffset += pageItems.length;
-    return {
-      ...page,
-      items: pageItems,
-      total: nextTotal,
-      offset,
-      limit,
-      hasMore: loadedOffset < nextTotal,
-    };
-  });
-
-  return {
-    ...previous,
-    pages,
-    pageParams: pages.map((page) => page.offset),
   };
 }

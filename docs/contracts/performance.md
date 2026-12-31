@@ -259,7 +259,10 @@ Already implemented and should not be regressed:
   echo with a timeline sweep instead of all mic-by-system pairs. Voice Library
   clips are decoded in batches; never decode a whole track for them. One clip
   without samples must not cost the other speakers of its track.
-- Coalesced `history_updated` events.
+- Coalesced `history_updated` events. A refresh for named rows keeps the loaded
+  history pages if the first page and the total prove that nothing else has
+  changed. Every other refresh reads all loaded pages.
+  `transcript-cache.test.tsx` guards both.
 - Live Meeting `meeting_segment` merges are linear: one scan plus binary-search
   insertion, with the stable full sort only for unsorted input or comparator
   ties. `meeting-segment-merge.test.ts` proves equivalence with
