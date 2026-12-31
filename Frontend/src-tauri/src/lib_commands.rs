@@ -56,9 +56,17 @@ fn native_overlay_renderer_ready() -> serde_json::Value {
 }
 
 #[tauri::command]
-async fn ensure_backend_running(app: AppHandle) -> Result<BackendStatus, String> {
+async fn ensure_backend_running(
+    app: AppHandle,
+    retry_now: Option<bool>,
+) -> Result<BackendStatus, String> {
     run_blocking_desktop_command("ensure_backend_running", move || {
-        app.state::<BackendManager>().ensure_started()
+        let manager = app.state::<BackendManager>();
+        if retry_now == Some(true) {
+            manager.ensure_started_now()
+        } else {
+            manager.ensure_started()
+        }
     })
     .await
 }
@@ -184,6 +192,7 @@ fn set_global_hotkey_capture_active_blocking<R: Runtime>(
         false,
         "Global hotkey capture finished; refreshing registration".to_string(),
     );
+    app.state::<BackendManager>().end_hotkey_pause();
     refresh_global_hotkey_for_app_locked(app, &hotkey_state)
 }
 

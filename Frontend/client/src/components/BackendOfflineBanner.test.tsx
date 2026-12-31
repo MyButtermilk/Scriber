@@ -52,7 +52,7 @@ it("offers recovery even if the native supervisor keeps reporting startup", () =
   status.isChecking = true;
   rerender(view());
   fireEvent.click(retry);
-  expect(status.checkNow).toHaveBeenCalledTimes(1);
+  expect(status.checkNow).toHaveBeenCalledExactlyOnceWith(true);
   status.isOnline = true;
   rerender(view());
   expect(screen.getByRole("textbox")).toBeInTheDocument();

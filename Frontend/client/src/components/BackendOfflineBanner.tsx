@@ -36,7 +36,7 @@ function RetryConnection({ compact = false }: { compact?: boolean }) {
       aria-disabled={isChecking}
       aria-busy={isChecking}
       onClick={() => {
-        if (!isChecking) void checkNow();
+        if (!isChecking) void checkNow(true);
       }}
     >
       <RefreshCw className={isChecking ? "motion-safe:animate-spin" : undefined} aria-hidden="true" />

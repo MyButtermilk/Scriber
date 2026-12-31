@@ -838,14 +838,20 @@ fn public_health_cannot_attach_to_a_backend_with_another_session_token() {
 fn managed_backend_start_timeout_waits_for_grace_period() {
     let now = Instant::now();
 
-    assert!(!managed_backend_start_timed_out(None, now));
+    assert!(!managed_backend_start_timed_out(
+        None,
+        now,
+        BACKEND_START_TIMEOUT
+    ));
     assert!(!managed_backend_start_timed_out(
         Some(now - (BACKEND_START_TIMEOUT - Duration::from_secs(1))),
-        now
+        now,
+        BACKEND_START_TIMEOUT
     ));
     assert!(managed_backend_start_timed_out(
         Some(now - BACKEND_START_TIMEOUT),
-        now
+        now,
+        BACKEND_START_TIMEOUT
     ));
 }
 
@@ -969,12 +975,16 @@ fn window_visibility_rejects_offscreen_or_tiny_slivers() {
     ));
 }
 
+static START_TIMEOUT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn backend_start_timeout_can_be_overridden_for_smoke_tests() {
+    let _env = super::lock_unpoisoned(&START_TIMEOUT_ENV_LOCK);
     let previous = std::env::var(BACKEND_START_TIMEOUT_ENV).ok();
     std::env::set_var(BACKEND_START_TIMEOUT_ENV, "1250");
 
     assert_eq!(backend_start_timeout(), Duration::from_millis(1250));
+    assert_eq!(super::backend_start_limit(1), Duration::from_millis(2500));
 
     match previous {
         Some(value) => std::env::set_var(BACKEND_START_TIMEOUT_ENV, value),

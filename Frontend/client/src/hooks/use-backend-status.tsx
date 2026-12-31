@@ -18,7 +18,8 @@ interface BackendStatus {
   backendStarting: boolean;
   checkCount: number;
   error: string | null;
-  checkNow: () => Promise<boolean>;
+  /** `retryNow` is for a user request: it ends the shell's pause between failed starts. */
+  checkNow: (retryNow?: boolean) => Promise<boolean>;
 }
 
 interface TauriBackendStatus {
@@ -72,7 +73,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
   const recheckRequestedRef = useRef(false);
   const healthChecksActiveRef = useRef(true);
 
-  const runHealthCheck = useCallback(async (): Promise<boolean> => {
+  const runHealthCheck = useCallback(async (retryNow: boolean): Promise<boolean> => {
     setIsChecking(true);
     try {
       if (isTauriRuntime()) {
@@ -88,7 +89,7 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
         try {
           const { invoke } = await import("@tauri-apps/api/core");
           const status = await withPromiseTimeout(
-            invoke<TauriBackendStatus>("ensure_backend_running"),
+            invoke<TauriBackendStatus>("ensure_backend_running", ...(retryNow ? [{ retryNow }] : [])),
             TAURI_SUPERVISOR_TIMEOUT_MS,
             "Tauri backend supervisor check",
           );
@@ -196,12 +197,12 @@ export function BackendStatusProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const checkHealth = useCallback(
-    function checkHealth(): Promise<boolean> {
+    function checkHealth(retryNow = false): Promise<boolean> {
       const existing = checkInFlightRef.current;
       if (existing) {
         return existing;
       }
-      const request = runHealthCheck();
+      const request = runHealthCheck(retryNow);
       checkInFlightRef.current = request;
       void request.finally(() => {
         if (checkInFlightRef.current === request) {
