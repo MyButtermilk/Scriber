@@ -135,6 +135,8 @@ async def test_known_soniox_job_resumes_get_without_reupload_or_recreate(soniox_
     store, job, source, make_pipeline = soniox_job
     interrupted_session = SonioxSession(fail_poll=True)
     first = make_pipeline(interrupted_session)
+    # The outage outlasts the poll deadline.
+    first._direct_file_poll_timeout_seconds = lambda: 0.5
     with pytest.raises(TimeoutError):
         await first._transcribe_file_direct_prepared(source, content_type="audio/mpeg", capability_prepared=True)
     assert [method for method, _ in interrupted_session.requests] == ["POST", "POST", "GET"]

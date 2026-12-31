@@ -14,7 +14,7 @@ from pipecat.transcriptions.language import Language
 from src.core.provider_errors import provider_transport_error
 from src.core.provider_text import format_utterances, transcript_text
 from src.runtime.http_response import read_response_text_limited
-from src.runtime.provider_progress import job_poll_delay, report_progress
+from src.runtime.provider_progress import get_accepted_job, job_poll_delay, report_progress
 from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -215,24 +215,30 @@ async def transcribe_with_gladia_pre_recorded(
         done_statuses = {"done", "completed", "success", "succeeded"}
         pending_statuses = {"queued", "processing", "running", "pending", "pre-recorded"}
         started_at = asyncio.get_running_loop().time()
+
+        async def read_status(response: Any) -> dict[str, Any]:
+            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
+            if response.status >= 400:
+                raise provider_transport_error(
+                    "gladia",
+                    "transcription status",
+                    status=response.status,
+                    response_body=raw,
+                )
+            return _parse_gladia_object(raw, "transcription status response")
+
         while True:
             if asyncio.get_running_loop().time() - started_at > timeout_secs:
                 raise TimeoutError("Gladia transcription timed out")
 
-            async with session.get(
+            status_payload = await get_accepted_job(
+                session,
                 f"{_GLADIA_BASE_URL}/pre-recorded/{job_id}",
+                read=read_status,
+                deadline=started_at + timeout_secs,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=30),
-            ) as response:
-                raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-                if response.status >= 400:
-                    raise provider_transport_error(
-                        "gladia",
-                        "transcription status",
-                        status=response.status,
-                        response_body=raw,
-                    )
-                status_payload = _parse_gladia_object(raw, "transcription status response")
+            )
 
             status = str(status_payload.get("status") or "").strip().lower()
             error_code = status_payload.get("error_code")

@@ -17,7 +17,7 @@ from src.core.provider_errors import (
 )
 from src.core.provider_text import format_utterances, transcript_text, vocabulary_terms
 from src.runtime.http_response import read_response_text_limited
-from src.runtime.provider_progress import report_progress
+from src.runtime.provider_progress import get_accepted_job, report_progress
 from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -222,30 +222,35 @@ async def transcribe_with_assemblyai_pre_recorded(
         poll_start = asyncio.get_running_loop().time()
         poll_delay = 0.75
 
+        async def read_status(poll_resp: Any) -> Any:
+            raw = await read_response_text_limited(poll_resp, 64 * 1024 * 1024)
+            if poll_resp.status not in (200, 201):
+                raise provider_transport_error(
+                    "assemblyai",
+                    "transcript_poll",
+                    status=poll_resp.status,
+                    response_body=raw,
+                )
+            return parse_provider_json_response(
+                "assemblyai",
+                "transcript_poll_response",
+                raw,
+                empty_value={},
+            )
+
         while True:
             elapsed = asyncio.get_running_loop().time() - poll_start
             if elapsed > timeout_secs:
                 raise TimeoutError("AssemblyAI transcription timed out")
 
-            async with session.get(
+            poll_payload = await get_accepted_job(
+                session,
                 f"{_ASSEMBLYAI_BASE_URL}/transcript/{transcript_id}",
+                read=read_status,
+                deadline=poll_start + timeout_secs,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=20),
-            ) as poll_resp:
-                raw = await read_response_text_limited(poll_resp, 64 * 1024 * 1024)
-                if poll_resp.status not in (200, 201):
-                    raise provider_transport_error(
-                        "assemblyai",
-                        "transcript_poll",
-                        status=poll_resp.status,
-                        response_body=raw,
-                    )
-                poll_payload = parse_provider_json_response(
-                    "assemblyai",
-                    "transcript_poll_response",
-                    raw,
-                    empty_value={},
-                )
+            )
 
             status = str(poll_payload.get("status") or "").lower()
             if status in done_statuses:

@@ -15,8 +15,6 @@ import re
 import tempfile
 from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import AsyncExitStack
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import IO, Any
 from uuid import uuid4
@@ -52,7 +50,7 @@ from src.runtime.audio_spool import (
 from src.runtime.cancellation import await_with_delayed_cancellation, to_thread_cancellation_barrier
 from src.runtime.env_values import env_float
 from src.runtime.http_response import read_response_text_limited
-from src.runtime.provider_progress import job_poll_delay, report_progress
+from src.runtime.provider_progress import get_accepted_job, job_poll_delay, report_progress, retry_after_seconds
 from src.runtime.remote_cleanup import remote_copy
 from src.runtime.task_supervisor import AsyncTaskSupervisor
 
@@ -561,6 +559,26 @@ async def _wait_for_gemini_file_active(
     )
     started_at = asyncio.get_running_loop().time()
     current = file_info
+
+    async def read_status(response: Any) -> dict[str, Any]:
+        raw = await read_response_text_limited(response, 1024 * 1024)
+        if response.status >= 400:
+            raise provider_transport_error(
+                "gemini",
+                "file_status",
+                status=response.status,
+                response_body=raw,
+            )
+        parsed = parse_provider_json_response(
+            "gemini",
+            "file_status_response",
+            raw,
+            empty_value={},
+        )
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Gemini file status response was invalid.")
+        return parsed
+
     while True:
         state = _gemini_file_state(current)
         if state == "ACTIVE":
@@ -574,27 +592,14 @@ async def _wait_for_gemini_file_active(
         if asyncio.get_running_loop().time() - started_at >= timeout:
             raise TimeoutError(f"Gemini file processing timed out after {timeout:.1f}s")
         await asyncio.sleep(poll_interval)
-        async with session.get(
+        parsed = await get_accepted_job(
+            session,
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
+            read=read_status,
+            deadline=started_at + timeout,
             params={"key": api_key},
             timeout=aiohttp.ClientTimeout(total=30),
-        ) as response:
-            raw = await read_response_text_limited(response, 1024 * 1024)
-            if response.status >= 400:
-                raise provider_transport_error(
-                    "gemini",
-                    "file_status",
-                    status=response.status,
-                    response_body=raw,
-                )
-            parsed = parse_provider_json_response(
-                "gemini",
-                "file_status_response",
-                raw,
-                empty_value={},
-            )
-            if not isinstance(parsed, dict):
-                raise RuntimeError("Gemini file status response was invalid.")
+        )
         updated_file = parsed.get("file")
         current = updated_file if isinstance(updated_file, dict) else parsed
 
@@ -819,17 +824,8 @@ async def transcribe_with_openai_audio_transcription(
 
 def _openrouter_retry_delay(header: str | None, attempt: int) -> float:
     """Honor seconds or an HTTP date; malformed hints use bounded backoff."""
-    value = str(header or "").strip()
-    if value.isascii() and value.isdecimal():
-        return float(value) if len(value) <= 10 else float("inf")
-    if value:
-        try:
-            retry_at = parsedate_to_datetime(value)
-            if retry_at.tzinfo is not None:
-                return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
-        except TypeError, ValueError, OverflowError:
-            pass
-    return 0.5 * (2**attempt) + random.uniform(0.0, 0.25)
+    hint = retry_after_seconds(header)
+    return hint if hint is not None else 0.5 * (2**attempt) + random.uniform(0.0, 0.25)
 
 
 async def transcribe_with_openrouter_audio_transcription(
@@ -1289,28 +1285,29 @@ async def transcribe_with_speechmatics_batch(
 
         report_progress(on_progress, "Processing transcription...")
         started_at = asyncio.get_running_loop().time()
+
+        async def read_job(response: Any, operation: str) -> Any:
+            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
+            if response.status >= 400:
+                raise provider_transport_error(
+                    "speechmatics",
+                    operation,
+                    status=response.status,
+                    response_body=raw,
+                )
+            return parse_provider_json_response("speechmatics", f"{operation}_response", raw, empty_value={})
+
         while True:
             if asyncio.get_running_loop().time() - started_at > timeout_secs:
                 raise TimeoutError("Speechmatics batch transcription timed out")
-            async with session.get(
+            status_payload = await get_accepted_job(
+                session,
                 f"{base_url}/jobs/{job_id}",
+                read=lambda response: read_job(response, "batch_status"),
+                deadline=started_at + timeout_secs,
                 headers={"Authorization": f"Bearer {api_key}"},
                 timeout=aiohttp.ClientTimeout(total=30),
-            ) as response:
-                raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-                if response.status >= 400:
-                    raise provider_transport_error(
-                        "speechmatics",
-                        "batch_status",
-                        status=response.status,
-                        response_body=raw,
-                    )
-                status_payload = parse_provider_json_response(
-                    "speechmatics",
-                    "batch_status_response",
-                    raw,
-                    empty_value={},
-                )
+            )
             job_payload = status_payload.get("job") if isinstance(status_payload.get("job"), dict) else status_payload
             status = str(job_payload.get("status") or "").strip().lower()
             if status in {"done", "completed", "success", "succeeded"}:
@@ -1324,30 +1321,19 @@ async def transcribe_with_speechmatics_batch(
             await asyncio.sleep(job_poll_delay(asyncio.get_running_loop().time() - started_at, poll_interval_secs))
 
         report_progress(on_progress, "Retrieving transcript...")
-        async with session.get(
+        parsed = await get_accepted_job(
+            session,
             f"{base_url}/jobs/{job_id}/transcript",
+            read=lambda response: read_job(response, "batch_transcript"),
+            deadline=started_at + timeout_secs,
             params={"format": "json-v2"},
             headers={"Authorization": f"Bearer {api_key}"},
             timeout=aiohttp.ClientTimeout(total=60),
-        ) as response:
-            raw = await read_response_text_limited(response, 64 * 1024 * 1024)
-            if response.status >= 400:
-                raise provider_transport_error(
-                    "speechmatics",
-                    "batch_transcript",
-                    status=response.status,
-                    response_body=raw,
-                )
-            parsed = parse_provider_json_response(
-                "speechmatics",
-                "batch_transcript_response",
-                raw,
-                empty_value={},
-            )
-            payload = parsed if isinstance(parsed, dict) else {}
-            if on_response_complete is not None:
-                on_response_complete()
-            return payload
+        )
+        payload = parsed if isinstance(parsed, dict) else {}
+        if on_response_complete is not None:
+            on_response_complete()
+        return payload
 
 
 from src.cloud_async_processors import (  # noqa: E402, F401
