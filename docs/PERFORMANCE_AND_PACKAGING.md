@@ -5363,10 +5363,11 @@ direct entry to the two routes that need the full language catalog.
 
 ## Supervisor retries (2026-12-31)
 
-The real supervisor loop and Python backend ran in a job capped at 0.1 core on a
-busy PC, with a synthetic 7,200-transcript library that needed its update work.
-With the fixed 30-second limit the backend was killed six times in 215 s and never
-became ready. With the doubled limit it was ready after 368 s, in the fourth start.
-A hotkey that cannot be registered caused 162 requests in 30 s, about 19,400 per
-hour. With growing pauses it caused 24 in 90 s and then three per 30 s, about 380
-per hour. A backend that always exits is now started about 120 times per hour.
+The real supervisor loop and Python backend ran in a job capped at 0.1 core. The PC
+was overloaded, so both versions got about 0.03 core. A synthetic library with 7,200
+transcripts needed its update work. With the fixed 30-second limit the backend was
+killed six times in 215 s and never became ready. With the doubled limit it was ready
+after 368 s, in the fourth start. A hotkey that cannot be registered caused 162
+requests in 30 s, about 19,400 per hour, and now 24 in the first 90 s. The schedule
+then gives three per 30 s, about 380 per hour. A backend that always exits is started
+at most about 125 times per hour by the same calculation.
