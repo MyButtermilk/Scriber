@@ -43,7 +43,7 @@ from src.pipeline_analyzers import LIVE_STT_STOP_END_FRAME_FINALIZES
 from src.runtime.audio_spool import append_pcm_frame, close_pcm_spool, create_pcm_spool, pcm_stream_to_wav
 from src.runtime.cancellation import await_with_delayed_cancellation
 from src.runtime.capture_time_encoder import CaptureTimeUpload
-from src.runtime.provider_progress import report_progress
+from src.runtime.provider_progress import get_accepted_job, report_progress
 from src.runtime.remote_cleanup import close_transport_in_background, delete_remote_copies
 from src.runtime.subprocess_utils import hidden_subprocess_kwargs
 from src.runtime.task_supervisor import AsyncTaskSupervisor
@@ -623,28 +623,38 @@ class SonioxAsyncProcessor(FrameProcessor):
             report_progress(self.on_progress, "Processing transcription...")
             poll_count = 0
 
+            async def read_status(r: Any) -> str:
+                await _pl()._raise_soniox_status(r, "transcription_poll")
+                status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
+                status = (status_payload.get("status") or "").lower()
+                if status in error_statuses:
+                    raise provider_transport_error(
+                        "soniox",
+                        "transcription",
+                        code="provider_error",
+                        response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
+                    )
+                return status
+
+            async def read_transcript(r3: Any) -> dict[str, Any]:
+                await _pl()._raise_soniox_status(r3, "transcript_fetch")
+                return await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
+
             while True:
                 elapsed = loop.time() - poll_start
                 if elapsed > poll_timeout:
                     raise TimeoutError("Soniox async transcription polling timed out")
 
-                async with self.session.get(
+                status = await get_accepted_job(
+                    self.session,
                     f"{self.base_url}/transcriptions/{transcription_id}",
+                    read=read_status,
+                    deadline=poll_start + poll_timeout,
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=15),
-                ) as r:
-                    await _pl()._raise_soniox_status(r, "transcription_poll")
-                    status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
-                    status = (status_payload.get("status") or "").lower()
-                    if status in done_statuses:
-                        break
-                    if status in error_statuses:
-                        raise provider_transport_error(
-                            "soniox",
-                            "transcription",
-                            code="provider_error",
-                            response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
-                        )
+                )
+                if status in done_statuses:
+                    break
 
                 poll_count += 1
                 elapsed = loop.time() - poll_start
@@ -662,24 +672,25 @@ class SonioxAsyncProcessor(FrameProcessor):
                 await asyncio.sleep(delay)
 
             report_progress(self.on_progress, "Retrieving transcript...")
-            async with self.session.get(
+            transcript_payload = await get_accepted_job(
+                self.session,
                 f"{self.base_url}/transcriptions/{transcription_id}/transcript",
+                read=read_transcript,
+                deadline=poll_start + poll_timeout,
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=60),
-            ) as r3:
-                await _pl()._raise_soniox_status(r3, "transcript_fetch")
-                transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
-                tokens = transcript_payload.get("tokens")
-                text = ""
-                if self.enable_speaker_diarization and isinstance(tokens, list):
-                    text = _format_speaker_transcript_tokens(tokens)
-                if not text:
-                    text = transcript_payload.get("text", "")
-                if text:
-                    logger.info(f"Soniox async transcription completed ({len(text)} chars)")
-                report_progress(self.on_progress, "Completed")
+            )
+            tokens = transcript_payload.get("tokens")
+            text = ""
+            if self.enable_speaker_diarization and isinstance(tokens, list):
+                text = _format_speaker_transcript_tokens(tokens)
+            if not text:
+                text = transcript_payload.get("text", "")
+            if text:
+                logger.info(f"Soniox async transcription completed ({len(text)} chars)")
+            report_progress(self.on_progress, "Completed")
 
-                return text
+            return text
 
         except Exception as e:
             logger.error("Soniox async transcription failed (error_type={})", type(e).__name__)

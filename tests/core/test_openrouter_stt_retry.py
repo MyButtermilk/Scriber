@@ -12,6 +12,7 @@ from aiohttp import web
 
 from src import cloud_async_stt
 from src.core.provider_errors import ProviderTransportError
+from src.runtime import provider_progress
 
 
 class ReplySession:
@@ -171,7 +172,7 @@ async def test_openrouter_honors_http_date_retry_after(monkeypatch):
     now = datetime(2026, 1, 1, tzinfo=UTC)
     clock = Mock(wraps=datetime)
     clock.now.return_value = now
-    monkeypatch.setattr(cloud_async_stt, "datetime", clock)
+    monkeypatch.setattr(provider_progress, "datetime", clock)
     sleep = AsyncMock()
     monkeypatch.setattr(cloud_async_stt, "asyncio", Mock(wraps=asyncio, sleep=sleep))
     retry_at = now + timedelta(seconds=2)

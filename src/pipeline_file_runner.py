@@ -44,6 +44,7 @@ from src.pipeline_processors import (
     _ProviderIngressDrainProcessor,
     _soniox_transcription_request,
 )
+from src.runtime.provider_progress import get_accepted_job
 from src.soniox_region import soniox_rest_api_base_url
 
 if TYPE_CHECKING:
@@ -1063,29 +1064,34 @@ class _ScriberPipelineFileRunnerMixin:
                 poll_timeout = poll_timeout_seconds
                 poll_count = 0
 
+                async def read_status(r: Any) -> str:
+                    await _pl()._raise_soniox_status(r, "transcription_poll")
+                    status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
+                    status = (status_payload.get("status") or "").lower()
+                    if status in error_statuses:
+                        raise provider_transport_error(
+                            "soniox",
+                            "transcription",
+                            code="provider_error",
+                            response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
+                        )
+                    return status
+
                 while True:
                     elapsed = asyncio.get_running_loop().time() - poll_start
                     if elapsed > poll_timeout:
                         raise TimeoutError("Soniox transcription timed out")
 
-                    async with session.get(
+                    status = await get_accepted_job(
+                        session,
                         f"{base_url}/transcriptions/{transcription_id}",
+                        read=read_status,
+                        deadline=poll_start + poll_timeout,
                         headers=headers,
                         timeout=aiohttp.ClientTimeout(total=15),
-                    ) as r:
-                        await _pl()._raise_soniox_status(r, "transcription_poll")
-                        status_payload = await _pl().read_response_json_limited(r, 64 * 1024 * 1024)
-                        status = (status_payload.get("status") or "").lower()
-
-                        if status in done_statuses:
-                            break
-                        if status in error_statuses:
-                            raise provider_transport_error(
-                                "soniox",
-                                "transcription",
-                                code="provider_error",
-                                response_body=str(status_payload.get("error_message", ""))[: 64 * 1024],
-                            )
+                    )
+                    if status in done_statuses:
+                        break
 
                     poll_count += 1
                     # Log every 10 seconds for debugging
@@ -1098,11 +1104,8 @@ class _ScriberPipelineFileRunnerMixin:
                 if self.on_progress:
                     self.on_progress("Retrieving transcript...")
 
-                async with session.get(
-                    f"{base_url}/transcriptions/{transcription_id}/transcript",
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as r3:
+                async def read_transcript(r3: Any) -> dict[str, Any]:
+                    nonlocal result_durable
                     await _pl()._raise_soniox_status(r3, "transcript_fetch")
                     transcript_payload = await _pl().read_response_json_limited(r3, 64 * 1024 * 1024)
                     if not isinstance(transcript_payload, dict) or not (
@@ -1123,6 +1126,16 @@ class _ScriberPipelineFileRunnerMixin:
                         result_durable = True
                     # A cancelled response exit must not lose an already received paid result.
                     self.last_structured_transcript_payload = transcript_payload
+                    return transcript_payload
+
+                transcript_payload = await get_accepted_job(
+                    session,
+                    f"{base_url}/transcriptions/{transcription_id}/transcript",
+                    read=read_transcript,
+                    deadline=poll_start + poll_timeout,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=60),
+                )
                 self._publish_soniox_file(transcript_payload)
             finally:
                 if checkpoint is None or result_durable:

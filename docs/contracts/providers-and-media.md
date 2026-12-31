@@ -130,6 +130,11 @@ Validate accepted authentication with a real download before reporting sign-in r
   exists. Retain owned source audio while resume requires it, and delete the
   checkpoints with transcript deletion. Soniox can resume known remote IDs
   through polling; a lost create response is not an idempotent request.
+  Once a provider has accepted a job, `get_accepted_job` repeats its status
+  and result GETs after a connection error, timeout, cut body, HTTP 429 or
+  500/502/503/504, within the job's existing poll deadline. Honor
+  `Retry-After`. Never repeat an upload or create request this way. Other
+  statuses and reported job failures are final.
   For checkpointed OpenRouter uploads, release only the exact part of the
   current attempt when the HTTP client reports an initial connection failure
   or connect timeout, one transport attempt, zero bytes written and no response.
