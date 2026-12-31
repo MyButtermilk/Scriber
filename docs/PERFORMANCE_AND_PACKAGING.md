@@ -680,6 +680,14 @@ The preview subscription test separately counted 500 legacy events, 200
 visible meter events, 20 activity events and zero hidden meter events over ten
 simulated seconds. The choice of view did not change live PCM delivery.
 
+On 2026-12-31 the live preview began to collect 10 ms packets for 50 ms before
+the event-loop hop. With a local fake provider, two tracks went from 200 to 32
+provider messages per second and from a median of 45.2 to 20.8 Gcycles per audio
+minute (five and six 20-second runs on a busy workstation, harness included).
+100 ms saved only about 10 % more, so the shorter delay was kept. Audio reaches
+the provider about 30 to 45 ms later. Over 160 synthetic Smart Turn cases, 4 to
+5 results near the threshold changed. Arrival jitter alone changed 2.
+
 ### Cohere Transcribe 2 offline recognition (2026-12-12)
 
 The verified community Q4 export at revision
