@@ -1,14 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ComponentProps } from "react";
-import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { LocaleProvider, LANGUAGE_STORAGE_KEY } from "@/i18n";
 import type { ScriberWebSocketMessage } from "@/contexts/WebSocketContext";
 import type { SoundSign } from "@/signs/SoundSign";
-import type { MeetingDetail, MeetingImportJob, MeetingSegment } from "@/lib/api-types";
+import type { MeetingDetail, MeetingImportJob, MeetingSegment, MeetingState } from "@/lib/api-types";
 import { backendSessionToken, setBackendSessionToken } from "@/lib/backend";
 import { advanceBackendSession } from "@/lib/backend-session";
-import { MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
+import { isActiveMeetingState, MEETING_HISTORY_QUERY_KEY, MEETING_LIST_QUERY_KEY } from "@/lib/meeting-cache";
 import { MEETING_IMPORTS_QUERY_KEY } from "@/lib/meeting-import-cache";
 import { createReviewPlaybackLookup, indexReviewSegments } from "@/lib/meeting-review-timeline";
 import { ActiveMeetingPill } from "@/components/meeting/ActiveMeetingPill";
@@ -511,6 +511,124 @@ it("keeps a pause and live sentences received while the first detail read is pen
   expect(await screen.findByTestId("meeting-detail-resume")).toBeVisible();
   act(() => receiveSegment(next.segments[2]));
   for (const segment of next.segments) expect(screen.getByText(segment.text)).toBeVisible();
+});
+
+describe("a meeting whose saved audio is processed", () => {
+  // The server's side of the poll: one open meeting, never the newest one.
+  function processing(state: MeetingState = "finalizing") {
+    const server = {
+      detail: { ...liveMeeting(), state, updatedAt: "2026-10-01T12:00:01Z" } as MeetingDetail | null,
+      compactReads: 0,
+      detailReads: 0,
+      failDetail: false,
+    };
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input, "http://localhost");
+      const { detail } = server;
+      if (url.pathname === "/api/meetings") {
+        server.compactReads++;
+        const activeMeeting = detail && isActiveMeetingState(detail.state) ? { ...detail, segments: undefined } : null;
+        // Like the real response, the summary has no transcript at all.
+        return Response.json({ activeMeeting, items: [meeting("newer")], total: 2, offset: 0, limit: 1 });
+      }
+      if (url.pathname === "/api/meetings/meeting-1") {
+        server.detailReads++;
+        if (server.failDetail) return new Response(null, { status: 503 });
+        return detail ? Response.json(detail) : new Response(null, { status: 404 });
+      }
+      return Response.json({ items: [] });
+    });
+    const change = (patch: Partial<MeetingDetail>) => {
+      server.detail = { ...server.detail!, ...patch };
+    };
+    /** Lets polls run and reports the reads they caused. */
+    const wait = async (ms: number) => {
+      const { compactReads, detailReads } = server;
+      await act(() => vi.advanceTimersByTimeAsync(ms));
+      return { compact: server.compactReads - compactReads, detail: server.detailReads - detailReads };
+    };
+    return { server, change, wait };
+  }
+
+  it.each([true, false])("reads each change once and otherwise only its status (socket %s)", async (connected) => {
+    observed.connected = connected;
+    const { server, change, wait } = processing();
+    render(workspace("meeting-1"));
+    await wait(100);
+    expect(server).toMatchObject({ compactReads: 0, detailReads: 1 });
+    expect(await wait(20_000)).toEqual({ compact: 10, detail: 0 });
+
+    const progress = { phase: "finalize", progress: 0.73, status: "Building local speaker profiles" } as const;
+    change({ processingProgress: { ...progress, updatedAt: "2026-10-01T12:00:02Z" } });
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 0 });
+    expect(screen.getByText("73%")).toBeVisible();
+
+    // The final transcript is saved well before the state changes.
+    change({ segments: meeting().segments, updatedAt: "2026-10-01T12:00:03Z" });
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 1 });
+    expect(client.getQueryData<MeetingDetail>(["/api/meetings", "meeting-1"])?.segments[0].revision).toBe("canonical");
+    expect(await wait(20_000)).toEqual({ compact: 10, detail: 0 });
+
+    change({ state: "analyzing", updatedAt: "2026-10-01T12:00:04Z" });
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 1 });
+    expect(client.getQueryData(["/api/meetings", "meeting-1"])).toMatchObject({ state: "analyzing" });
+    expect(await wait(20_000)).toEqual({ compact: 10, detail: 0 });
+
+    change({ state: "ready", updatedAt: "2026-10-01T12:00:05Z" });
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 1 });
+    expect(screen.getByText("Review passage 0")).toBeVisible();
+    expect(await wait(20_000)).toEqual({ compact: 0, detail: 0 });
+  });
+
+  it.each(["ready", "analysis_failed", "finalization_failed", "deleted"] as const)(
+    "notices on opening that it became %s while the page was closed",
+    async (outcome) => {
+      const { server, change, wait } = processing("analyzing");
+      const view = render(workspace("meeting-1"));
+      await wait(100);
+      view.unmount();
+      if (outcome === "deleted") server.detail = null;
+      else change({ state: outcome, updatedAt: "2026-10-01T12:00:05Z" });
+      render(workspace("meeting-1"));
+      expect(await wait(2_100)).toEqual({ compact: 1, detail: 1 });
+      const cached = client.getQueryData<MeetingDetail>(["/api/meetings", "meeting-1"]);
+      if (outcome === "deleted") expect(cached).toBeNull();
+      else expect(cached?.state).toBe(outcome);
+      expect(await wait(20_000)).toEqual({ compact: 0, detail: 0 });
+    },
+  );
+
+  it("tries a failed read of a detected change again", async () => {
+    const { server, change, wait } = processing();
+    render(workspace("meeting-1"));
+    await wait(100);
+    server.failDetail = true;
+    change({ state: "analyzing", updatedAt: "2026-10-01T12:00:04Z" });
+    expect(await wait(4_000)).toEqual({ compact: 2, detail: 2 });
+    server.failDetail = false;
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 1 });
+    expect(client.getQueryData(["/api/meetings", "meeting-1"])).toMatchObject({ state: "analyzing" });
+  });
+
+  it("still reads the transcript after an event has already delivered the newer date", async () => {
+    const { server, change, wait } = processing();
+    render(workspace("meeting-1"));
+    await wait(100);
+    change({ segments: meeting().segments, title: "Renamed", updatedAt: "2026-10-01T12:00:04Z" });
+    const { segments: _segments, ...summary } = server.detail!;
+    act(() => observed.receive!({ type: "meeting_state", apiVersion: "1", meeting: summary }));
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 1 });
+    expect(await wait(2_000)).toEqual({ compact: 1, detail: 0 });
+  });
+
+  it("reads the last sentences of a stopping meeting in full while the socket is down", async () => {
+    observed.connected = false;
+    const { wait } = processing("stopping");
+    render(workspace("meeting-1"));
+    await wait(100);
+    expect(await wait(4_000)).toEqual({ compact: 0, detail: 2 });
+  });
 });
 
 it("restores the saved progress when opening a cached processing meeting", () => {

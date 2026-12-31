@@ -49,7 +49,8 @@ export function isActiveMeetingState(state: MeetingState): boolean {
  * A connected websocket is normally the completion authority. Processing
  * states still poll because their terminal event may have happened while this
  * route was unmounted; disconnected capture states poll until the socket is
- * back. Terminal detail snapshots stop the interval automatically.
+ * back. Terminal detail snapshots stop the interval automatically. While a
+ * meeting is processed, `pollMeetingDetail` keeps each poll compact.
  */
 export function meetingDetailRefetchInterval(
   state: MeetingState | null | undefined,

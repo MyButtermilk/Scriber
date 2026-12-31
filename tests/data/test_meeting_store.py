@@ -48,6 +48,70 @@ def claim_delivery(store, meeting_id, *, target, request_payload):
     return delivery
 
 
+def test_partial_results_of_processing_change_the_date_that_the_open_page_polls(store):
+    meeting_id = store.create(create_request())["id"]
+    store.transition(meeting_id, "recording")
+    chunk = store.add_audio_chunk(
+        meeting_id,
+        source="system",
+        sequence=0,
+        relative_path=f"{meeting_id}/chunks/system-0.wav",
+        started_at_ms=0,
+        ended_at_ms=2_000,
+        sha256="a" * 64,
+    )
+    store.transition(meeting_id, "stopping")
+    store.transition(meeting_id, "finalizing")
+
+    def reports(write):
+        before = store.active()["updatedAt"]
+        write()
+        return store.active()["updatedAt"] != before
+
+    final = {"source": "system", "speakerLabel": "A", "startMs": 0, "endMs": 2_000, "text": "Final", "sequence": 0}
+    assert reports(lambda: store.replace_segments(meeting_id, "canonical", [final]))
+    segment = store.detail(meeting_id)["segments"][0]
+    assert reports(
+        lambda: store.register_speaker_embedding(meeting_id, segment["speakerId"], segment["id"], [1.0] + [0.0] * 255)
+    )
+    assert reports(
+        lambda: store.add_audio_asset(
+            meeting_id,
+            kind="playback_mix",
+            relative_path=f"{meeting_id}/final/playback.opus",
+            codec="opus",
+            sample_rate=48_000,
+            channels=1,
+            duration_ms=2_000,
+            byte_size=1,
+            sha256="b" * 64,
+            track_manifest=[
+                {
+                    "source": "system",
+                    "streamIndex": 0,
+                    "codec": "opus",
+                    "sampleRate": 48_000,
+                    "channels": 1,
+                    "timelineOriginMs": 0,
+                    "durationMs": 2_000,
+                    "sampleCount": 32_000,
+                    "pcmSha256": "c" * 64,
+                    "equalityVerified": False,
+                }
+            ],
+        )
+    )
+    assert reports(lambda: store.quarantine_audio_chunk(meeting_id, chunk["id"], reason="corrupt"))
+    # The summary already carries the percentage.
+    assert not reports(
+        lambda: store.set_processing_progress(meeting_id, phase="finalize", progress=0.5, status="Working")
+    )
+
+    ready = store.transition(meeting_id, "ready")
+    store.replace_segments(meeting_id, "canonical", [])
+    assert store.get(meeting_id)["updatedAt"] == ready["updatedAt"]
+
+
 @pytest.mark.parametrize("paused", [False, True])
 def test_capture_end_survives_processing_retries_recovery_and_reprocessing(store, monkeypatch, paused):
     now = "2026-09-25T07:04:46Z"
