@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -27,6 +28,13 @@ from src.soniox_websocket import connect_soniox_websocket
 
 SONIOX_REALTIME_URL = soniox_realtime_websocket_url("us")
 END_TOKENS = {"<end>", "<fin>"}
+_PACKET_BYTES = 320  # 10 ms, mono 16 kHz PCM16
+# One wakeup and one provider message per packet cost more than the audio itself.
+_BATCH_SECONDS = 0.05
+# A late timer may join more, but a blocked event loop never makes one huge message.
+_MAX_BATCH_BYTES = 10 * _PACKET_BYTES
+# Windows timers turn 50 ms into about 60 ms, so this keeps about 2.5 s, as 256 packets did.
+_BATCH_QUEUE_FRAMES = 42
 
 
 @dataclass(frozen=True)
@@ -284,7 +292,10 @@ class SonioxMeetingStream:
             return
         if self.smart_turn_analyzer is not None:
             try:
-                self.smart_turn_analyzer.append_audio(pcm, _pcm_has_speech(pcm))
+                # Loudness over a longer block would hide a short word or pause.
+                for offset in range(0, len(pcm), _PACKET_BYTES):
+                    packet = pcm[offset : offset + _PACKET_BYTES]
+                    self.smart_turn_analyzer.append_audio(packet, _pcm_has_speech(packet))
             except Exception:
                 # Smart Turn refines preview boundaries only. It must never
                 # interrupt provider streaming or durable audio capture.
@@ -884,6 +895,8 @@ class MeetingLiveTranscriber:
         realtime_url: str = SONIOX_REALTIME_URL,
     ) -> None:
         self.loop = asyncio.get_running_loop()
+        self._pending_lock = threading.Lock()
+        self._pending: list[tuple[SonioxMeetingStream, bytes, float | None]] = []
         session_id = uuid4().hex
         timeline_offsets = timeline_offsets or {}
         self.streams = {
@@ -897,6 +910,7 @@ class MeetingLiveTranscriber:
                 on_segment=on_segment,
                 on_gap=on_gap,
                 on_status=on_status,
+                queue_frames=_BATCH_QUEUE_FRAMES,
                 connect_factory=connect_factory,
                 session_id=session_id,
                 timeline_offset_ms=int(timeline_offsets.get(source, 0)),
@@ -918,10 +932,37 @@ class MeetingLiveTranscriber:
 
     def enqueue_from_thread(self, source: str, pcm: bytes, timeline_start_ms: float | None = None) -> None:
         stream = self.streams.get(source)
-        if stream is not None:
-            self.loop.call_soon_threadsafe(stream.enqueue, pcm, timeline_start_ms)
+        if stream is None:
+            return
+        with self._pending_lock:
+            if not self._pending:
+                # The first packet starts one timer for both tracks, so a stalled
+                # or lost track cannot hold back audio it already delivered.
+                self.loop.call_soon_threadsafe(self.loop.call_later, _BATCH_SECONDS, self._deliver_pending)
+            self._pending.append((stream, pcm, timeline_start_ms))
+
+    def _deliver_pending(self) -> None:
+        """Queue the collected packets, joined where they adjoin on the Meeting clock."""
+        with self._pending_lock:
+            pending, self._pending = self._pending, []
+        batches: dict[SonioxMeetingStream, tuple[bytearray, float | None]] = {}
+        for stream, pcm, start_ms in pending:
+            if stream in batches:
+                audio, first_ms = batches[stream]
+                adjoins = start_ms is None or (
+                    first_ms is not None and abs(first_ms + len(audio) / 32.0 - start_ms) < 0.001
+                )
+                if adjoins and len(audio) + len(pcm) <= _MAX_BATCH_BYTES:
+                    audio += pcm
+                    continue
+                stream.enqueue(bytes(audio), first_ms)
+            batches[stream] = (bytearray(pcm), start_ms)
+        for stream, (audio, first_ms) in batches.items():
+            stream.enqueue(bytes(audio), first_ms)
 
     async def stop(self) -> None:
+        # Every pause, stop, reconnect and failure path stops the recorder first.
+        self._deliver_pending()
         await asyncio.gather(*(stream.stop() for stream in self.streams.values()), return_exceptions=True)
 
     def snapshot(self) -> dict[str, Any]:
